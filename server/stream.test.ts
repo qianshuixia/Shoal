@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
-import type { Card, SessionInfo, Task } from '../shared/protocol.ts';
+import type { Card, SessionInfo, SessionStreamState, Task } from '../shared/protocol.ts';
 import { dedupeLiveThinking } from '../shared/ptyLive.ts';
 import {
   buildStreamBlocks,
@@ -980,5 +980,363 @@ describe('PTY live extraction & deduplication (agy 1.5.15+ regression guards)', 
       { id: 'pending-p-2', kind: 'user', text: '连续第 1 条排队消息', at: t3 + 1100, pending: 'queued', pendingId: 'p-2' },
       { id: 'pending-p-3', kind: 'user', text: '连续第 2 条排队消息', at: t3 + 1200, pending: 'queued', pendingId: 'p-3' },
     ]);
+  });
+
+  it('binds real agy timestamped & truncated subagent receipts, disambiguates shared-prefix parallel reviewers, settles replies, and prunes earlier turns', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shoal-stream-real-agy-sub-'));
+    dirs.push(dir);
+    const sharedPrefix = 'You are a strict pre-publication reviewer. Do not use any tools; everything you need is below. Follow all factual and tone rules carefully. ';
+    const id1 = '11111111-1111-4111-8111-111111111111';
+    const id2 = '22222222-2222-4222-8222-222222222222';
+    const id3 = '33333333-3333-4333-8333-333333333333';
+    const mainId = '2f717725-a06f-4bd5-b60d-54a00f3786a6';
+    const tp1 = childTranscriptFixture(dir, id1);
+    const tp2 = childTranscriptFixture(dir, id2);
+    const tp3 = childTranscriptFixture(dir, id3);
+
+    fs.writeFileSync(tp1, jl(
+      { step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-11-28T04:17:54Z', content: `[Message] sender=${mainId} content=${sharedPrefix}Review 5 outreach drafts.` },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-11-28T04:20:00Z', model: 'gemini-4-neon-xhigh', content: 'Review done.' },
+    ) + '\n');
+    fs.writeFileSync(tp2, jl(
+      { step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-11-28T04:17:55Z', content: `[Message] sender=${mainId} content=${sharedPrefix}Review a Phaser forum post.` },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-11-28T04:20:30Z', model: 'gemini-4-neon-xhigh', content: 'Phaser review done.' },
+    ) + '\n');
+    // Subagent 3 finishes in its own transcript without emitting a parent SYSTEM_MESSAGE (fallback completion check).
+    fs.writeFileSync(tp3, jl(
+      { step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-11-28T04:25:00Z', content: `[Message] sender=${mainId} content=Silent child review task.` },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-11-28T04:26:00Z', model: 'gemini-4-neon-xhigh', content: 'Completed silently.' },
+    ) + '\n');
+
+    const parentTp = path.join(dir, 'transcript_full.jsonl');
+    const realReceipt = (cid: string, truncated = false) =>
+      `Created At: 2026-11-28T12:17:04+08:00\nCompleted At: 2026-11-28T12:17:53+08:00\nCreated the following subagent:\n{\n  "conversationId": "${cid}",\n  "logAbsoluteUri": "file:///C:/brain/${cid}/transcript.jsonl"` +
+      (truncated
+        ? ',\n  "workspaceUris": [\n    "file:///C:/trun...'
+        : '\n}\nThe subagent will send you a message when it has completed its task or requires guidance. There is no need to poll for its response.');
+
+    const turn1Lines = [
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: '2026-11-28T04:15:00Z', content: '并行发布前评审' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-11-28T04:15:33Z',
+        model: 'gemini-4-neon-xhigh',
+        tool_calls: [
+          { name: 'invoke_subagent', args: { TypeName: '"gemini-reviewer"', Role: '"Outreach Pre-Publish Reviewer"', Prompt: JSON.stringify(`${sharedPrefix}Review 5 outreach drafts.`) } },
+          { name: 'invoke_subagent', args: { TypeName: '"gemini-reviewer"', Role: '"Phaser Post Pre-Publish Reviewer"', Prompt: JSON.stringify(`${sharedPrefix}Review a Phaser forum post.`) } },
+        ],
+      },
+      // Background task notification with `sender=<main>/task-42` must NOT match any subagent UUID.
+      { step_index: 2, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-11-28T04:16:00Z', content: `[Message] sender=${mainId}/task-42 content=Task completed` },
+      // Real agy receipts with leading timestamps + trailing guidance (and truncated variant for id2), no tool_call_id!
+      { step_index: 3, type: 'GENERIC', status: 'DONE', created_at: '2026-11-28T04:17:04Z', content: realReceipt(id1, false) },
+      { step_index: 4, type: 'GENERIC', status: 'DONE', created_at: '2026-11-28T04:17:12Z', content: realReceipt(id2, true) },
+      { step_index: 5, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-11-28T04:20:49Z', content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-28T04:20:49Z sender=${id2} priority=MESSAGE_PRIORITY_HIGH content=VERDICT: PASS (Phaser)\n</SYSTEM_MESSAGE>` },
+      { step_index: 6, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-11-28T04:21:25Z', content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-28T04:21:25Z sender=${id1} priority=MESSAGE_PRIORITY_HIGH content=VERDICT: PASS (Outreach)\n</SYSTEM_MESSAGE>` },
+      {
+        step_index: 7,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-11-28T04:24:50Z',
+        model: 'gemini-4-neon-xhigh',
+        tool_calls: [
+          { name: 'invoke_subagent', args: { TypeName: '"gemini-reviewer"', Role: '"Silent Reviewer"', Prompt: '"Silent child review task."' } },
+        ],
+      },
+      { step_index: 8, type: 'GENERIC', status: 'DONE', created_at: '2026-11-28T04:24:55Z', content: realReceipt(id3, false) },
+    ];
+    fs.writeFileSync(parentTp, jl(...turn1Lines) + '\n');
+
+    const task: Task = {
+      id: 't-real-sub', projectId: 'p1', title: '真实子代理', prompt: '并行发布前评审', titleAuto: false,
+      color: '#fff', agent: 'agy', sessionId: 's-real-sub', createdAt: 1000, phase: 'active', phaseSince: 1000,
+    };
+    const session: SessionInfo = {
+      id: 's-real-sub', taskId: 't-real-sub', agent: 'agy', nativeSessionId: mainId,
+      status: 'working', statusSince: 1000, startedAt: 1000, exitCode: null, cols: 120, rows: 36, transcriptPath: parentTp,
+    };
+
+    // During Turn 1: all 3 bound to real UUIDs and settled to `done` (never stuck in `running`!).
+    const builtTurn1 = buildStreamData({ task, session, cards: [] });
+    expect(builtTurn1.subagents).toHaveLength(3);
+    expect(builtTurn1.subagents.find(s => s.id === id1)).toMatchObject({ role: 'Outreach Pre-Publish Reviewer', status: 'done', summary: 'VERDICT: PASS (Outreach)' });
+    expect(builtTurn1.subagents.find(s => s.id === id2)).toMatchObject({ role: 'Phaser Post Pre-Publish Reviewer', status: 'done', summary: 'VERDICT: PASS (Phaser)' });
+    expect(builtTurn1.subagents.find(s => s.id === id3)).toMatchObject({ role: 'Silent Reviewer', status: 'done' });
+
+    // Once user sends Turn 2: ALL 3 completed subagents from Turn 1 are pruned completely!
+    fs.appendFileSync(parentTp, jl(
+      { step_index: 9, type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: '2026-11-28T05:00:00Z', content: '继续下一步' },
+    ) + '\n');
+    const builtTurn2 = buildStreamData({ task, session, cards: [] });
+    expect(builtTurn2.subagents).toEqual([]);
+  });
+
+  it('prevents quoted-prompt cross-binding, non-spawn explicit tool_call_id hijacking, and premature done on active re-dispatches', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shoal-stream-sub-edge-'));
+    dirs.push(dir);
+    const mainId = '2f717725-a06f-4bd5-b60d-54a00f3786a6';
+    const backendId = 'aaaaaaaa-1111-4111-8111-111111111111';
+    const frontendId = 'bbbbbbbb-2222-4222-8222-222222222222';
+    const fakeHijackId = 'cccccccc-3333-4333-8333-333333333333';
+    const redispatchId = 'dddddddd-4444-4444-8444-444444444444';
+
+    const frontendPrompt = 'Check button spacing';
+    const backendPrompt = `Audit auth flow and cross-check Frontend Reviewer task: ${frontendPrompt}`;
+    const tpBackend = childTranscriptFixture(dir, backendId);
+    const tpFrontend = childTranscriptFixture(dir, frontendId);
+    const tpRedispatch = childTranscriptFixture(dir, redispatchId);
+
+    fs.writeFileSync(tpBackend, jl(
+      { step_index: 0, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-11-28T06:00:01Z', content: `<SYSTEM_MESSAGE>\n[Message] sender=${mainId} content=${backendPrompt}\n</SYSTEM_MESSAGE>` },
+      // Round 1 DONE followed by Round 2 RUNNING (no tool_calls) must clear `settled` and stay running!
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-11-28T06:00:10Z', content: 'Draft findings' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', status: 'RUNNING', created_at: '2026-11-28T06:00:20Z', thinking: 'Re-checking edge case...' },
+    ) + '\n');
+    fs.writeFileSync(tpFrontend, jl(
+      { step_index: 0, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-11-28T06:00:02Z', content: `<SYSTEM_MESSAGE>\n[Message] sender=${mainId} content=${frontendPrompt}\n</SYSTEM_MESSAGE>` },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-11-28T06:00:15Z', content: 'Spacing OK' },
+    ) + '\n');
+    fs.writeFileSync(tpRedispatch, jl(
+      { step_index: 0, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-11-28T06:01:00Z', content: `<SYSTEM_MESSAGE>\n[Message] sender=${mainId} content=Long running verifier task\n</SYSTEM_MESSAGE>` },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-11-28T06:01:10Z', content: 'Round 1 complete' },
+    ) + '\n');
+
+    const parentTp = path.join(dir, 'transcript_full.jsonl');
+    fs.writeFileSync(parentTp, jl(
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: '2026-11-28T06:00:00Z', content: '评审前后端' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-11-28T06:00:01Z',
+        tool_calls: [
+          { id: 'call-read-1', name: 'read_file', args: { Path: '"notes.txt"' } },
+          { id: 'call-sub-be', name: 'invoke_subagent', args: { TypeName: '"gemini-reviewer"', Role: '"Backend Reviewer"', Prompt: JSON.stringify(backendPrompt) } },
+          { id: 'call-sub-fe', name: 'invoke_subagent', args: { TypeName: '"gemini-reviewer"', Role: '"Frontend Reviewer"', Prompt: JSON.stringify(frontendPrompt) } },
+        ],
+      },
+      // A read_file tool result with its own explicit `tool_call_id` quoting receipt text must NOT bind any spawn!
+      { step_index: 2, type: 'GENERIC', status: 'DONE', tool_call_id: 'call-read-1', created_at: '2026-11-28T06:00:02Z', content: `Created the following subagent:\n{"conversationId":"${fakeHijackId}"}` },
+      // Receipts without tool_call_id -> disambiguated strictly without B's role bonus overriding A's exact match.
+      { step_index: 3, type: 'GENERIC', status: 'DONE', created_at: '2026-11-28T06:00:03Z', content: `Created At: 2026-11-28T14:00:03+08:00\nCreated the following subagent:\n{"conversationId":"${backendId}"}` },
+      { step_index: 4, type: 'GENERIC', status: 'DONE', created_at: '2026-11-28T06:00:04Z', content: `Created At: 2026-11-28T14:00:04+08:00\nCreated the following subagent:\n{"conversationId":"${frontendId}"}` },
+      // Round-1 reply arrives BEFORE binding, then round-2 `send_message` arrives BEFORE binding -> must stay running!
+      {
+        step_index: 5,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-11-28T06:01:00Z',
+        tool_calls: [
+          { name: 'invoke_subagent', args: { TypeName: '"gemini-reviewer"', Role: '"Re-dispatched Reviewer"', Prompt: '"Long running verifier task"' } },
+        ],
+      },
+      { step_index: 6, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-11-28T06:01:12Z', content: `<SYSTEM_MESSAGE>\n[Message] sender=${redispatchId} content=Round 1 verdict\n</SYSTEM_MESSAGE>` },
+      {
+        step_index: 7,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-11-28T06:01:20Z',
+        tool_calls: [
+          { name: 'send_message', args: { Recipient: JSON.stringify(redispatchId), Message: '"Check round 2"' } },
+        ],
+      },
+      { step_index: 8, type: 'GENERIC', status: 'DONE', created_at: '2026-11-28T06:01:22Z', content: `Created the following subagent:\n{"conversationId":"${redispatchId}"}` },
+    ) + '\n');
+
+    const task: Task = {
+      id: 't-edge', projectId: 'p1', title: '边界验证', prompt: '评审前后端', titleAuto: false,
+      color: '#fff', agent: 'agy', sessionId: 's-edge', createdAt: 1000, phase: 'active', phaseSince: 1000,
+    };
+    const session: SessionInfo = {
+      id: 's-edge', taskId: 't-edge', agent: 'agy', nativeSessionId: mainId,
+      status: 'working', statusSince: 1000, startedAt: 1000, exitCode: null, cols: 120, rows: 36, transcriptPath: parentTp,
+    };
+
+    const built = buildStreamData({ task, session, cards: [] });
+    expect(built.subagents.find(s => s.id === fakeHijackId)).toBeUndefined();
+    expect(built.subagents.find(s => s.id === backendId)).toMatchObject({ role: 'Backend Reviewer', status: 'running' });
+    expect(built.subagents.find(s => s.id === frontendId)).toMatchObject({ role: 'Frontend Reviewer', status: 'done' });
+    const rd = built.subagents.find(s => s.id === redispatchId);
+    expect(rd).toMatchObject({ role: 'Re-dispatched Reviewer', status: 'running' });
+    expect(rd?.summary ?? '').not.toContain('Round 1 verdict');
+  });
+
+  it('watcher detects late-arriving child transcripts and transitions bound subagent from running to done without parent changes', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shoal-stream-late-child-'));
+    dirs.push(dir);
+    const mainId = '2f717725-a06f-4bd5-b60d-54a00f3786a6';
+    const subId = 'eeeeeeee-5555-4555-8555-555555555555';
+    const parentTp = path.join(dir, 'transcript_full.jsonl');
+
+    // Child transcript does NOT exist on disk yet when the parent receipt binds `subId`!
+    fs.writeFileSync(parentTp, jl(
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: '2026-11-28T06:05:00Z', content: '迟到子日志' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-11-28T06:05:01Z',
+        tool_calls: [{ name: 'invoke_subagent', args: { TypeName: '"gemini-reviewer"', Role: '"Late Child Reviewer"', Prompt: '"Inspect later"' } }],
+      },
+      { step_index: 2, type: 'GENERIC', status: 'DONE', created_at: '2026-11-28T06:05:02Z', content: `Created the following subagent:\n{"conversationId":"${subId}"}` },
+    ) + '\n');
+
+    const task: Task = {
+      id: 't-late', projectId: 'p1', title: '迟到子日志', prompt: '迟到子日志', titleAuto: false,
+      color: '#fff', agent: 'agy', sessionId: 's-late', createdAt: 1000, phase: 'active', phaseSince: 1000,
+    };
+    const session: SessionInfo = {
+      id: 's-late', taskId: 't-late', agent: 'agy', nativeSessionId: mainId,
+      status: 'working', statusSince: 1000, startedAt: 1000, exitCode: null, cols: 120, rows: 36, transcriptPath: parentTp,
+    };
+
+    const frames: SessionStreamState[] = [];
+    const client = {
+      readyState: 1,
+      send(data: string) {
+        const msg = JSON.parse(data) as { t: string; state: SessionStreamState };
+        if (msg.t === 'stream') frames.push(msg.state);
+      },
+    };
+    const watcher = createStreamWatcher({
+      getSession: (id) => (id === 's-late' ? session : undefined),
+      getTask: (id) => (id === 't-late' ? task : undefined),
+      getCards: () => [],
+      getActivity: () => null,
+      getPromptWait: () => null,
+    });
+    try {
+      watcher.watch(client, 's-late');
+      expect(frames.at(-1)?.subagents).toHaveLength(1);
+      expect(frames.at(-1)?.subagents?.[0]).toMatchObject({ id: subId, status: 'running' });
+
+      // Now child transcript appears late on disk already completed (parent transcript unchanged, no hooks!).
+      const childTp = childTranscriptFixture(dir, subId);
+      fs.writeFileSync(childTp, jl(
+        { step_index: 0, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-11-28T06:05:03Z', content: `[Message] sender=${mainId} content=Inspect later` },
+        { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-11-28T06:05:10Z', content: 'Finished cleanly.' },
+      ) + '\n');
+
+      // Wait for watcher poll (~120ms) to pick up the late-arriving child transcript automatically.
+      const deadline = Date.now() + 1200;
+      while (Date.now() < deadline && frames.at(-1)?.subagents?.[0]?.status !== 'done') {
+        await new Promise(r => setTimeout(r, 40));
+      }
+      expect(frames.at(-1)?.subagents?.[0]).toMatchObject({ id: subId, status: 'done' });
+    } finally {
+      watcher.close();
+    }
+  });
+
+  it('guards stale out-of-order replies (bound & unbound), disambiguates >2048-char shared-head+tail prompts differing in the middle, and avoids TOCTOU watcher sig caching', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shoal-stream-r2-edge-'));
+    dirs.push(dir);
+    const mainId = '2f717725-a06f-4bd5-b60d-54a00f3786a6';
+    const boundSubId = '12121212-1111-4111-8111-111111111111';
+    const unboundSubId = '34343434-2222-4222-8222-222222222222';
+    const longAId = '56565656-3333-4333-8333-333333333333';
+    const longBId = '78787878-4444-4444-8444-444444444444';
+
+    const sharedHead = 'Shared review preamble. '.repeat(110); // > 2500 chars
+    const sharedTail = ' Return PASS or FAIL with exact file:line citations.'.repeat(8); // > 400 chars
+    const promptA = `${sharedHead}TARGET_SECTION: auth/session.ts token rotation${sharedTail}`;
+    const promptB = `${sharedHead}TARGET_SECTION: web/DockTray.tsx collapse timer${sharedTail}`;
+
+    const tpA = childTranscriptFixture(dir, longAId);
+    const tpB = childTranscriptFixture(dir, longBId);
+    fs.writeFileSync(tpA, jl(
+      { step_index: 0, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-11-28T07:00:01Z', content: `<SYSTEM_MESSAGE>\n[Message] sender=${mainId} content=${promptA}\n</SYSTEM_MESSAGE>` },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-11-28T07:00:10Z', content: 'Auth review done' },
+    ) + '\n');
+    fs.writeFileSync(tpB, jl(
+      { step_index: 0, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-11-28T07:00:02Z', content: `<SYSTEM_MESSAGE>\n[Message] sender=${mainId} content=${promptB}\n</SYSTEM_MESSAGE>` },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-11-28T07:00:11Z', content: 'DockTray review done' },
+    ) + '\n');
+
+    const parentTp = path.join(dir, 'transcript_full.jsonl');
+    fs.writeFileSync(parentTp, jl(
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: '2026-11-28T07:00:00Z', content: '边界复核' },
+      // 1. Already-bound subagent re-dispatched at 07:00:20, then late round-1 reply with timestamp 07:00:05 arrives -> must stay running!
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-11-28T07:00:01Z',
+        tool_calls: [{ name: 'invoke_subagent', args: { TypeName: '"gemini-reviewer"', Role: '"Bound Redispatch"', Prompt: '"Check bound redispatch"' } }],
+      },
+      { step_index: 2, type: 'GENERIC', status: 'DONE', created_at: '2026-11-28T07:00:02Z', content: `Created the following subagent:\n{"conversationId":"${boundSubId}"}` },
+      {
+        step_index: 3,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-11-28T07:00:20Z',
+        tool_calls: [{ name: 'send_message', args: { Recipient: JSON.stringify(boundSubId), Message: '"Round 2 follow-up"' } }],
+      },
+      { step_index: 4, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-11-28T07:00:05Z', content: `<SYSTEM_MESSAGE>\n[Message] sender=${boundSubId} content=Stale round 1 reply\n</SYSTEM_MESSAGE>` },
+
+      // 2. Unbound subagent receives newer round-2 reply (07:00:35) BEFORE older stale round-1 reply (07:00:10), then receipt binds -> must preserve round-2 done!
+      {
+        step_index: 5,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-11-28T07:00:05Z',
+        tool_calls: [{ name: 'invoke_subagent', args: { TypeName: '"gemini-reviewer"', Role: '"Unbound OutOfOrder"', Prompt: '"Check unbound out-of-order"' } }],
+      },
+      {
+        step_index: 6,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-11-28T07:00:25Z',
+        tool_calls: [{ name: 'send_message', args: { Recipient: JSON.stringify(unboundSubId), Message: '"Round 2"' } }],
+      },
+      { step_index: 7, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-11-28T07:00:35Z', content: `<SYSTEM_MESSAGE>\n[Message] sender=${unboundSubId} content=Fresh round 2 verdict\n</SYSTEM_MESSAGE>` },
+      { step_index: 8, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-11-28T07:00:10Z', content: `<SYSTEM_MESSAGE>\n[Message] sender=${unboundSubId} content=Late stale round 1 verdict\n</SYSTEM_MESSAGE>` },
+      { step_index: 9, type: 'GENERIC', status: 'DONE', created_at: '2026-11-28T07:00:36Z', content: `Created the following subagent:\n{"conversationId":"${unboundSubId}"}` },
+
+      // 3. Two parallel >2048-char prompts with identical prefix AND identical suffix, differing only in the middle -> both must bind and finish!
+      {
+        step_index: 10,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-11-28T07:00:40Z',
+        tool_calls: [
+          { name: 'invoke_subagent', args: { TypeName: '"gemini-reviewer"', Role: '"Auth Reviewer"', Prompt: JSON.stringify(promptA) } },
+          { name: 'invoke_subagent', args: { TypeName: '"gemini-reviewer"', Role: '"DockTray Reviewer"', Prompt: JSON.stringify(promptB) } },
+        ],
+      },
+      { step_index: 11, type: 'GENERIC', status: 'DONE', created_at: '2026-11-28T07:00:41Z', content: `Created the following subagent:\n{"conversationId":"${longAId}"}` },
+      { step_index: 12, type: 'GENERIC', status: 'DONE', created_at: '2026-11-28T07:00:42Z', content: `Created the following subagent:\n{"conversationId":"${longBId}"}` },
+      { step_index: 13, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-11-28T07:00:50Z', content: `<SYSTEM_MESSAGE>\n[Message] sender=${longAId} content=PASS auth\n</SYSTEM_MESSAGE>` },
+      { step_index: 14, type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-11-28T07:00:51Z', content: `<SYSTEM_MESSAGE>\n[Message] sender=${longBId} content=PASS docktray\n</SYSTEM_MESSAGE>` },
+    ) + '\n');
+
+    const task: Task = {
+      id: 't-r2', projectId: 'p1', title: 'R2边界', prompt: '边界复核', titleAuto: false,
+      color: '#fff', agent: 'agy', sessionId: 's-r2', createdAt: 1000, phase: 'active', phaseSince: 1000,
+    };
+    const session: SessionInfo = {
+      id: 's-r2', taskId: 't-r2', agent: 'agy', nativeSessionId: mainId,
+      status: 'working', statusSince: 1000, startedAt: 1000, exitCode: null, cols: 120, rows: 36, transcriptPath: parentTp,
+    };
+
+    const built = buildStreamData({ task, session, cards: [] });
+    // 1. Bound subagent ignored stale round-1 reply and stayed running
+    const bSub = built.subagents.find(s => s.id === boundSubId);
+    expect(bSub).toMatchObject({ role: 'Bound Redispatch', status: 'running' });
+    expect(bSub?.summary ?? '').not.toContain('Stale round 1');
+    // 2. Unbound subagent preserved newer round-2 reply over stale late round-1 reply
+    expect(built.subagents.find(s => s.id === unboundSubId)).toMatchObject({
+      role: 'Unbound OutOfOrder',
+      status: 'done',
+      summary: 'Fresh round 2 verdict',
+    });
+    // 3. Long prompts differing only in the middle bound to exact UUIDs and settled
+    expect(built.subagents.find(s => s.id === longAId)).toMatchObject({ role: 'Auth Reviewer', status: 'done', summary: 'PASS auth' });
+    expect(built.subagents.find(s => s.id === longBId)).toMatchObject({ role: 'DockTray Reviewer', status: 'done', summary: 'PASS docktray' });
+    // 4. `observedSubagentFileSigs` records exact observed file signatures (TOCTOU-free)
+    expect(built.observedSubagentFileSigs.length).toBeGreaterThanOrEqual(2);
+    expect(built.missingSubagents.map(m => m.id)).toContain(boundSubId);
   });
 });

@@ -251,6 +251,82 @@ function submit() {
     };
     mode = 'question';
     renderQuestion();
+  } else if (cmd === 'question-wrapped') {
+    // Simulates agy's Go-wordwrap single-select layout where long CJK options wrap right after `(Recommended)`
+    // and bare `  2.` onto column 0, plus revisiting an answered single-select question via `← Back` (`✓`).
+    const t0 = Date.now();
+    fs.appendFileSync(transcript, JSON.stringify({
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: new Date(t0).toISOString(),
+      model: 'gemini-4-neon-xhigh',
+      content: '已核查第九项改造范围，请确认以下 2 项处理方案：',
+      tool_calls: [{
+        name: 'default_api:ask_question',
+        args: {
+          questions: JSON.stringify([
+            { question: '月禄（¥30）卡片及同源月禄弹窗上的“立刻送300 / 每天送20”如何处理？', is_multi_select: false, options: ['保留月禄去立刻送300', '保留月禄权益仅去送字', '直接隐藏下架月禄卡片'] },
+            { question: '主界面活动栏的“首充”活动入口本次是否一并处理？', is_multi_select: false, options: ['暂不动首充入口', '同步隐藏首充入口'] },
+          ]),
+        },
+      }],
+    }) + '\n');
+    fs.appendFileSync(transcript, JSON.stringify({
+      step_index: 2,
+      type: 'GENERIC',
+      status: 'RUNNING',
+      created_at: new Date(t0 + 50).toISOString(),
+    }) + '\n');
+    qState = {
+      idx: 0,
+      cursor: 0,
+      review: false,
+      reviewCursor: 0,
+      writeIn: false,
+      writeInBuf: '',
+      answers: [null, null],
+      answerIndices: [-1, -1],
+      questions: [
+        {
+          title: '月禄（¥30）卡片及同源月禄弹窗上的“立刻送300 / 每天送20”如何处理？',
+          multi: false,
+          backLabel: '← Back',
+          options: [
+            '(Recommended) 保留月禄，去掉“立刻送300”（前端隐藏该行并把“每天送20”改为“每日领取20”，双端清零月禄立即发放玉璧，仅保留30天每日领取）',
+            '保留月禄权益仅去“送”字（改写为“立即获得300”“每日领取20”，并修复服务端重复发600玉璧的叠加问题）',
+            '直接隐藏/下架充值页的月禄卡片，仅保留 6 档玉璧直充',
+            'Write-in...',
+          ],
+          wrappedRows: [
+            [
+              '(Recommended)',
+              '保留月禄，去掉“立刻送300”（前端隐藏该行并把“每天送20”改为“每日领取20”，双端清零月禄立即发放玉',
+              '璧，仅保留30天每日领取）',
+            ],
+            [
+              '',
+              '保留月禄权益仅去“送”字（改写为“立即获得300”“每日领取20”，并修复服务端重复发600玉璧的叠加问题',
+              '）',
+            ],
+            ['直接隐藏/下架充值页的月禄卡片，仅保留 6 档玉璧直充'],
+            ['Write-in...'],
+          ],
+        },
+        {
+          title: '主界面活动栏的“首充”活动入口本次是否一并处理？',
+          multi: false,
+          backLabel: '← Back',
+          options: [
+            '(Recommended) 仅改审读截图指出的商城充值页与同源月禄弹窗，暂不动主界面“首充”活动入口',
+            '一并隐藏主界面“首充”活动入口',
+            'Write-in...',
+          ],
+        },
+      ],
+    };
+    mode = 'question';
+    renderQuestion();
   } else if (cmd === 'stream') {
     // Simulates an agy-style multi-stage streaming turn: live thinking + todolist -> tool step -> live PTY answer -> lossless Markdown.
     const fileArg = [arg, ...rest].filter(Boolean).join(' ').trim();
@@ -399,7 +475,7 @@ function submit() {
       type: 'GENERIC',
       status: 'DONE',
       created_at: new Date(t0 + 180).toISOString(),
-      content: `Created the following subagent:\n{\n  "conversationId": "${subId}",\n  "logAbsoluteUri": "${subLogUri}"\n}`,
+      content: `Created At: ${new Date(t0 + 170).toISOString()}\nCompleted At: ${new Date(t0 + 180).toISOString()}\nCreated the following subagent:\n{\n  "conversationId": "${subId}",\n  "logAbsoluteUri": "${subLogUri}"\n}\nThe subagent will send you a message when it has completed its task or requires guidance. There is no need to poll for its response.`,
     }) + '\n');
     fs.appendFileSync(transcript, JSON.stringify({
       step_index: 4,
@@ -641,7 +717,16 @@ function renderQuestion() {
         const checked = Array.isArray(qState.answers[qState.idx]) && qState.answers[qState.idx].includes(i);
         lines.push(`${prefix}${i + 1}. [${checked ? 'x' : ' '}] ${opt}`);
       } else {
-        lines.push(`${prefix}${i + 1}. ${opt}`);
+        const answeredMark = qState.answerIndices && qState.answerIndices[qState.idx] === i ? '✓' : '';
+        const rows = q.wrappedRows?.[i];
+        if (rows) {
+          const head = [answeredMark, rows[0]].filter(Boolean).join(' ');
+          lines.push(head ? `${prefix}${i + 1}. ${head}` : `${prefix}${i + 1}.`);
+          for (let r = 1; r < rows.length; r++) lines.push(rows[r]);
+        } else {
+          const head = [answeredMark, opt].filter(Boolean).join(' ');
+          lines.push(`${prefix}${i + 1}. ${head}`);
+        }
       }
     });
     if (qState.writeIn) {
@@ -650,7 +735,7 @@ function renderQuestion() {
       const nav = [];
       nav.push('↑/↓ Navigate');
       if (q.multi) nav.push('space Toggle');
-      if (qState.idx > 0) nav.push('← Prev');
+      if (qState.idx > 0) nav.push(q.backLabel || '← Prev');
       if (qState.idx + 1 < qState.questions.length) nav.push('→ Next');
       nav.push(q.multi ? 'enter Confirm' : 'enter Select');
       nav.push('esc Skip');
@@ -683,7 +768,7 @@ function finishQuestion(cancelled = false) {
     created_at: new Date(tDone).toISOString(),
     content: summary,
   }) + '\n');
-  const finalReply = cancelled ? '已收到取消指令。' : `已收到全部 3 项选择：\n\n${summary}`;
+  const finalReply = cancelled ? '已收到取消指令。' : `已收到全部 ${qs.questions.length} 项选择：\n\n${summary}`;
   fs.appendFileSync(transcript, JSON.stringify({
     step_index: 3,
     type: 'PLANNER_RESPONSE',
@@ -805,6 +890,7 @@ function handleQuestionKey(ch) {
         }, 160);
       } else {
         qState.answers[qState.idx] = picked;
+        if (qState.answerIndices) qState.answerIndices[qState.idx] = qState.cursor;
         if (qState.idx + 1 < qState.questions.length) {
           qState.idx++;
           qState.cursor = 0;

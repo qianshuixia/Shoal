@@ -3,7 +3,7 @@
 // Known failure modes -> expected behaviour (pass criterion):
 // 1. State only readable from the status text -> every row has a glyph; working / idle differ.
 // 2. Every row carries a task color -> only the row shown in a pane has the swatch.
-// 3. Stopped tasks pile up -> 活跃 hides them with a count, the choice survives reload, the count button shows them again.
+// 3. Completed/exited noise piles up -> 活跃 shows only live active & unapproved tasks, hides approved/exited/archived/empty projects & history footers, survives reload, and shows an empty state with one-click fallback to 全部.
 // 4. Search steals or loses focus -> Alt+K opens, typing filters, Enter opens the task in the focused pane, Esc closes.
 // 5. Pane focus needs the mouse in dual layout -> Alt+2 / Alt+1 move the focused pane.
 import { test, expect, type Page } from '@playwright/test';
@@ -37,35 +37,106 @@ test('row glyph reflects state; the swatch is only on the row shown in a pane', 
   await expect(row(page, calm.session.id).locator(':scope > *').last().getByTestId('agent-icon')).toHaveCount(1);
 });
 
-test('活跃 hides stopped tasks with a count, survives reload, and expands locally without leaking other projects', async ({ page, request }) => {
+test('活跃 shows only live active and unapproved tasks, hides approved/exited/archived/empty projects, survives reload, and reacts live to approve/follow-up', async ({ page, request }) => {
   const projectA = await createProject(request, token('fltA'));
   const projectB = await createProject(request, token('fltB'));
-  const liveA = await createFakeTask(request, projectA.id, 'live-a', '');
+  const workingA = await createFakeTask(request, projectA.id, 'working-a', 'sleep 30');
+  const idleA = await createFakeTask(request, projectA.id, 'idle-a', '');
+  const reviewLiveA = await createFakeTask(request, projectA.id, 'review-live-a', 'finish-live');
+  const reviewExitedA = await createFakeTask(request, projectA.id, 'review-exited-a', 'finish-exited');
+  const approvedLiveA = await createFakeTask(request, projectA.id, 'approved-live-a', 'already-done');
   const deadA = await createFakeTask(request, projectA.id, 'dead-a', 'exit 0');
+  const archivedA = await createFakeTask(request, projectA.id, 'archived-a', 'exit 0');
+  const approvedLiveB = await createFakeTask(request, projectB.id, 'approved-live-b', 'done-in-b');
   const deadB = await createFakeTask(request, projectB.id, 'dead-b', 'exit 0');
+
   await page.goto('/');
-  await expectStatus(page, deadA.session.id, 'exited');
-  await expectStatus(page, deadB.session.id, 'exited');
   await expect(page.getByTestId('filter-all')).toHaveAttribute('aria-checked', 'true');
+  await expectStatus(page, workingA.session.id, 'working');
+  await expectStatus(page, idleA.session.id, 'idle');
+  await expect(row(page, reviewLiveA.session.id)).toHaveAttribute('data-phase', 'review');
+  await expect(row(page, reviewExitedA.session.id)).toHaveAttribute('data-phase', 'review');
+  await expect(row(page, approvedLiveA.session.id)).toHaveAttribute('data-phase', 'review');
+  await expect(row(page, approvedLiveB.session.id)).toHaveAttribute('data-phase', 'review');
+  await expectStatus(page, deadA.session.id, 'exited');
+  await expectStatus(page, archivedA.session.id, 'exited');
+  await expectStatus(page, deadB.session.id, 'exited');
 
+  // Exit reviewExitedA while keeping it unapproved (phase === 'review').
+  await row(page, reviewExitedA.session.id).click();
+  await page.keyboard.type('exit 0\r');
+  await expectStatus(page, reviewExitedA.session.id, 'exited');
+  await expect(row(page, reviewExitedA.session.id)).toHaveAttribute('data-phase', 'review');
+
+  // Approve approvedLiveA and approvedLiveB (keeping their sessions live) and archive archivedA.
+  expect((await request.post(`/api/tasks/${approvedLiveA.task.id}/approve`, { data: {} })).ok()).toBeTruthy();
+  expect((await request.post(`/api/tasks/${approvedLiveB.task.id}/approve`, { data: {} })).ok()).toBeTruthy();
+  expect((await request.post(`/api/tasks/${archivedA.task.id}/archive`, { data: {} })).ok()).toBeTruthy();
+  await expect(row(page, approvedLiveA.session.id)).toHaveAttribute('data-phase', 'approved');
+  await expect(row(page, approvedLiveB.session.id)).toHaveAttribute('data-phase', 'approved');
+  await expect(page.getByTestId('archived-toggle')).toBeVisible();
+
+  // Switch to 活跃: keep live active (working/idle) + unapproved review (live & exited); hide everything else.
   await page.getByTestId('filter-active').click();
+  await expect(page.getByTestId('filter-active')).toHaveAttribute('aria-checked', 'true');
+  await expect(row(page, workingA.session.id)).toHaveCount(1);
+  await expect(row(page, idleA.session.id)).toHaveCount(1);
+  await expect(row(page, reviewLiveA.session.id)).toHaveCount(1);
+  await expect(row(page, reviewExitedA.session.id)).toHaveCount(1);
+  await expect(row(page, approvedLiveA.session.id)).toHaveCount(0);
   await expect(row(page, deadA.session.id)).toHaveCount(0);
-  await expect(row(page, deadB.session.id)).toHaveCount(0);
-  await expect(row(page, liveA.session.id)).toHaveCount(1);
-  await expect(group(page, projectA.id).getByTestId('group-hidden')).toHaveText('另有 1 个已退出');
-  await expect(group(page, projectB.id).getByTestId('group-hidden')).toHaveText('另有 1 个已退出');
+  await expect(row(page, archivedA.session.id)).toHaveCount(0);
+  await expect(group(page, projectA.id).getByTestId('group-foot')).toHaveCount(0);
+  await expect(group(page, projectB.id)).toHaveCount(0);
+  await expect(page.getByTestId('archive-section')).toHaveCount(0);
+  await page.locator('aside.sidebar').screenshot({ path: path.join(OUT, 'active-focused.png') });
 
+  // Choice and focused visibility survive reload.
   await page.reload();
   await expect(page.getByTestId('filter-active')).toHaveAttribute('aria-checked', 'true');
-  await expect(row(page, deadA.session.id)).toHaveCount(0);
+  await expect(row(page, workingA.session.id)).toHaveCount(1);
+  await expect(row(page, reviewExitedA.session.id)).toHaveCount(1);
+  await expect(row(page, approvedLiveA.session.id)).toHaveCount(0);
+  await expect(group(page, projectB.id)).toHaveCount(0);
+  await expect(page.getByTestId('archive-section')).toHaveCount(0);
 
-  // Expanding projectA locally shows only projectA's stopped task while keeping global 活跃 checked and projectB hidden.
-  await group(page, projectA.id).getByTestId('group-hidden').click();
-  await expect(page.getByTestId('filter-active')).toHaveAttribute('aria-checked', 'true');
-  await expect(row(page, deadA.session.id)).toHaveCount(1);
-  await expect(row(page, deadB.session.id)).toHaveCount(0);
-  await group(page, projectA.id).getByTestId('group-collapse-stopped').click();
-  await expect(row(page, deadA.session.id)).toHaveCount(0);
+  // Approving reviewLiveA removes it from 活跃 immediately while keeping its pane open; a follow-up brings it back.
+  await row(page, reviewLiveA.session.id).click();
+  await expect(pane(page, 0)).toHaveAttribute('data-session-id', reviewLiveA.session.id);
+  await pane(page, 0).getByTestId('review-approve').click();
+  await expect(row(page, reviewLiveA.session.id)).toHaveCount(0);
+  await expect(pane(page, 0)).toHaveAttribute('data-session-id', reviewLiveA.session.id);
+  await pane(page, 0).locator('.xterm').click();
+  await page.keyboard.type('follow up\r');
+  await expect(row(page, reviewLiveA.session.id)).toHaveCount(1);
+
+  // Switching back to 全部 restores approved tasks, empty/stopped projects, and the Archive section.
+  await page.getByTestId('filter-all').click();
+  await expect(row(page, approvedLiveA.session.id)).toHaveCount(1);
+  await expect(group(page, projectB.id)).toHaveCount(1);
+  await expect(page.getByTestId('archive-section')).toHaveCount(1);
+});
+
+test('活跃 shows empty state with one-click fallback when no active or unapproved tasks remain', async ({ page, request }) => {
+  const project = await createProject(request, token('emptyAct'));
+  const done = await createFakeTask(request, project.id, 'done-live', 'done-once');
+  const dead = await createFakeTask(request, project.id, 'dead-only', 'exit 0');
+
+  await page.goto('/');
+  await expect(row(page, done.session.id)).toHaveAttribute('data-phase', 'review');
+  await expectStatus(page, dead.session.id, 'exited');
+  expect((await request.post(`/api/tasks/${done.task.id}/approve`, { data: {} })).ok()).toBeTruthy();
+  await expect(row(page, done.session.id)).toHaveAttribute('data-phase', 'approved');
+
+  await page.getByTestId('filter-active').click();
+  await expect(page.getByTestId('project-group')).toHaveCount(0);
+  await expect(page.getByTestId('side-active-empty')).toBeVisible();
+  await page.locator('aside.sidebar').screenshot({ path: path.join(OUT, 'active-empty.png') });
+
+  await page.getByTestId('side-show-all').click();
+  await expect(page.getByTestId('filter-all')).toHaveAttribute('aria-checked', 'true');
+  await expect(group(page, project.id)).toHaveCount(1);
+  await expect(row(page, done.session.id)).toHaveCount(1);
 });
 
 test('全部 folds stopped tasks past the latest 2 and archives only non-review stopped tasks in one click', async ({ page, request }) => {

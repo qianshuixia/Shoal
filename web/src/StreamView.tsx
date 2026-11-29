@@ -19,6 +19,7 @@ import { AssistantMessage } from './stream/AssistantMessage.tsx';
 import { CardBlock } from './stream/CardBlock.tsx';
 import { DockTray } from './stream/DockTray.tsx';
 import { LiveTail } from './stream/LiveTail.tsx';
+import { createPtyLiveHoldBuffer, samePtyLiveExtract } from './stream/ptyHold.ts';
 import { PromptBanner } from './stream/PromptBanner.tsx';
 import { QuestionCard } from './stream/QuestionCard.tsx';
 import { StepBlockView, StepGroup } from './stream/StepGroup.tsx';
@@ -88,7 +89,7 @@ function questionSettleKey(q: PtyInteractivePrompt | null): string {
     q.progress?.total ?? 0,
     q.title,
     q.subtitle ?? '',
-    q.options.map((o) => [o.number ?? '', o.label, o.checked ?? null]),
+    q.options.map((o) => [o.number ?? '', o.label, o.checked ?? null, o.answered ?? null]),
     q.rawHint,
   ]);
 }
@@ -259,15 +260,12 @@ function StreamViewImpl({
       return;
     }
     if (!working) setPtyExtract(null);
+    const HOLD_MS = 260;
     let throttleTimer: number | undefined;
-    let holdTimer: number | undefined;
-    let lastValid: PtyLiveExtract | null = null;
-
-    const sameExtract = (a: PtyLiveExtract | null, b: PtyLiveExtract | null): boolean =>
-      a?.answerText === b?.answerText &&
-      a?.thinkingText === b?.thinkingText &&
-      a?.spinnerText === b?.spinnerText &&
-      JSON.stringify(a?.subagents ?? null) === JSON.stringify(b?.subagents ?? null);
+    const emitMerged = (next: PtyLiveExtract | null) => {
+      setPtyExtract((prev) => (samePtyLiveExtract(prev, next) ? prev : next));
+    };
+    const holdBuffer = createPtyLiveHoldBuffer(HOLD_MS, emitMerged);
 
     const sample = () => {
       throttleTimer = undefined;
@@ -288,47 +286,17 @@ function StreamViewImpl({
       setPtyQuestion((prev) => (prev?.fingerprint === nextInteractive?.fingerprint ? prev : nextInteractive));
 
       if (!working) return;
+      if (nextInteractive) {
+        // Purge any mid-draw question fragment held in `heldAnswer` so it cannot flash when QuestionCard closes.
+        holdBuffer.clearAnswer();
+      }
       const ext = extractPtyLiveFromLines(agent, snap.lines, lastUserRef.current, snap.isAlternate);
       liveExtRef.current = ext;
-      const hasText = !!(ext.answerText || ext.thinkingText);
+      if (ext.answerText) lastLiveAnswerLenRef.current = ext.answerText.length;
 
-      if (hasText) {
-        clearTimeout(holdTimer);
-        holdTimer = undefined;
-        lastValid = ext;
-        if (ext.answerText) lastLiveAnswerLenRef.current = ext.answerText.length;
-        setPtyExtract((prev) => (sameExtract(prev, ext) ? prev : ext));
-      } else if (lastValid) {
-        if (!holdTimer) {
-          holdTimer = window.setTimeout(() => {
-            holdTimer = undefined;
-            // Decide from the NEWEST sample, not the one captured when the timer was armed: a later sample may have
-            // brought text back, and an older closure must never rewind it.
-            const latest = liveExtRef.current;
-            if (latest && (latest.answerText || latest.thinkingText)) {
-              lastValid = latest;
-              setPtyExtract((prev) => (sameExtract(prev, latest) ? prev : latest));
-              return;
-            }
-            lastValid = null;
-            const settled = latest && (latest.spinnerText || latest.subagents?.length)
-              ? {
-                  ...(latest.spinnerText ? { spinnerText: latest.spinnerText } : {}),
-                  ...(latest.subagents?.length ? { subagents: latest.subagents } : {}),
-                }
-              : null;
-            setPtyExtract((prev) => (sameExtract(prev, settled) ? prev : settled));
-          }, 220);
-        } else if (ext.subagents?.length) {
-          setPtyExtract((prev) => {
-            const next = prev ? { ...prev, subagents: ext.subagents } : { subagents: ext.subagents };
-            return sameExtract(prev, next) ? prev : next;
-          });
-        }
-      } else {
-        const next = ext.spinnerText || ext.subagents?.length ? ext : null;
-        setPtyExtract((prev) => (sameExtract(prev, next) ? prev : next));
-      }
+      // Hold `answerText`, `thinkingText`, and `subagents` independently across transient ConPTY
+      // mid-redraw frames so neither LiveTail nor DockTray collapses and re-mounts on blank frames.
+      emitMerged(holdBuffer.push(ext));
     };
 
     const schedule = () => {
@@ -341,9 +309,27 @@ function StreamViewImpl({
     return () => {
       unsub();
       clearTimeout(throttleTimer);
-      clearTimeout(holdTimer);
+      holdBuffer.dispose();
     };
-  }, [working, exited, sessionId, agent, session?.blocked, session?.hasTerminalDraft]);
+  }, [working, exited, sessionId, agent]);
+
+  // Re-sample only prompt/question state when blocked or server draft flags flip without resetting live hold timers.
+  useEffect(() => {
+    if (!sessionId || exited) return;
+    const snap = readTermLiveSnapshot(sessionId);
+    if (!snap) return;
+    const nextPrompt = extractPtyPromptState(agent, snap.lines, snap.isAlternate);
+    setPtyPrompt((prev) =>
+      prev.found === nextPrompt.found &&
+      prev.draft?.text === nextPrompt.draft?.text &&
+      prev.draft?.multiline === nextPrompt.draft?.multiline &&
+      prev.draft?.hasOpaqueToken === nextPrompt.draft?.hasOpaqueToken
+        ? prev
+        : nextPrompt,
+    );
+    const nextInteractive = extractPtyInteractivePrompt(agent, snap.lines, snap.isAlternate);
+    setPtyQuestion((prev) => (prev?.fingerprint === nextInteractive?.fingerprint ? prev : nextInteractive));
+  }, [sessionId, exited, agent, session?.blocked, session?.hasTerminalDraft]);
 
   const activeQuestion = !exited && !prompt && !session?.blocked ? ptyQuestion : null;
   const hiddenByBlock = (!!prompt || !!session?.blocked) && activeQuestion === null;
@@ -489,9 +475,15 @@ function StreamViewImpl({
     setVisibleLimit((n) => n + WINDOW_SIZE);
   };
 
-  // Auto-grow composer height up to ~6 lines without transiently collapsing `.sv-dock` (which would
-  // clamp `.sv-scroll.scrollTop` and cause the message list to jump up/down on every keystroke).
-  useAutoResizeTextarea(composerRef, input, { fallbackMaxHeightPx: 156, mounted: !exited });
+  // Auto-grow composer height up to ~6 lines via off-screen mirror without collapsing `.sv-dock`,
+  // and pin `.sv-scroll` synchronously before paint when wrapping onto a new line so zero jump occurs.
+  useAutoResizeTextarea(composerRef, input, {
+    fallbackMaxHeightPx: 156,
+    mounted: !exited,
+    onGrow: () => {
+      if (scroll.isSticking()) scroll.stickToBottom(true);
+    },
+  });
 
   // Reset transient prompt note when session or prompt changes.
   useEffect(() => {
@@ -725,7 +717,7 @@ function StreamViewImpl({
     if (!sessionId || termBusy || working || session?.blocked) return;
     setTermBusy(true);
     setError('');
-    scroll.stickToBottom(false);
+    scroll.stickToBottom(true);
     try {
       const out = await sendTerminalDraft(sessionId, session?.terminalDraftSeq);
       if (!mountedRef.current) return;
@@ -733,7 +725,7 @@ function StreamViewImpl({
         setError(out.message, true);
         return;
       }
-      scroll.stickToBottom(false);
+      scroll.stickToBottom(true);
     } finally {
       if (mountedRef.current) setTermBusy(false);
     }
@@ -839,7 +831,7 @@ function StreamViewImpl({
     setError('');
     setInput('');
     setAttachments([]);
-    scroll.stickToBottom(false);
+    scroll.stickToBottom(true);
     const sendKey = JSON.stringify([targetSid, text, uploadedNames, localPaths]);
     const clientMsgId = resolveStreamSendId(targetSid, sendKey, newClientMsgId);
     try {
@@ -851,7 +843,7 @@ function StreamViewImpl({
         clientMsgId,
       });
       clearStreamSendId(targetSid, clientMsgId);
-      if (mountedRef.current) scroll.stickToBottom(false);
+      if (mountedRef.current) scroll.stickToBottom(true);
     } catch (e) {
       // Restore/merge failed draft unconditionally even if component unmounted or remounted while in flight.
       const cur = getStreamDraft(targetSid);

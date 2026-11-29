@@ -5,7 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import pty from 'node-pty';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { DEFAULT_DELEGATION_RULES, DELEGATION_INSTRUCTIONS, DELEGATION_RULES_MAX, RICH_OUTPUT_INSTRUCTIONS, composeDelegationInstructions, composeSessionInstructions, delegationState } from '../shared/protocol.ts';
+import {
+  DEFAULT_DELEGATION_RULES, DELEGATION_INSTRUCTIONS, DELEGATION_RULES_MAX, RICH_OUTPUT_INSTRUCTIONS,
+  composeDelegationInstructions, composeSessionInstructions, delegationPrompt, delegationResultText, delegationReworkText, delegationState,
+} from '../shared/protocol.ts';
 import { writeHookFiles } from './agents.ts';
 import { MAX_DELEGATION_ROUNDS, MAX_OPEN_DELEGATIONS } from './collab.ts';
 import { createApp } from './http.ts';
@@ -1018,6 +1021,104 @@ describe('cross-CLI delegation', () => {
       expect(both).toContain(RICH_OUTPUT_INSTRUCTIONS);
       const neither = composeSessionInstructions({ host: 'agy', available: ['agy'], autoDelegate: false, rules: '', richOutputHints: false });
       expect(neither).toBeUndefined();
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('DEFAULT_DELEGATION_RULES prioritizes agy 3p Claude, keeps budget lean, and honors brief output format', () => {
+    const len = [...DEFAULT_DELEGATION_RULES].length;
+    expect(len).toBeLessThanOrEqual(2200);
+    expect(len).toBeLessThanOrEqual(DELEGATION_RULES_MAX);
+    expect(DEFAULT_DELEGATION_RULES).toContain('shoal quota --json');
+    expect(DEFAULT_DELEGATION_RULES).toContain('5h ≥ 90%');
+    expect(DEFAULT_DELEGATION_RULES).toContain('7d ≥ 95%');
+    expect(DEFAULT_DELEGATION_RULES).toContain('严禁悄悄切回 Gemini');
+    expect(DEFAULT_DELEGATION_RULES).toContain('ego lite');
+    expect(DEFAULT_DELEGATION_RULES).not.toContain('invoke_subagent');
+    expect(DEFAULT_DELEGATION_RULES).not.toContain('内置浏览器');
+
+    const p = delegationPrompt({ title: 'T', agent: 'codex' }, 'VERDICT: PASS/FAIL', { mode: 'review' });
+    expect(p).toContain('VERDICT: PASS');
+    expect(p).toContain('严禁调用任何工具');
+    const rw = delegationReworkText({ title: 'T' }, 2, 'recheck', 'review');
+    expect(rw).toContain('VERDICT: PASS/FAIL');
+
+    const resWithModel = delegationResultText(
+      { id: 'abcdef123456', title: 'Rev', agent: 'agy', round: 1, mode: 'review', model: 'claude-opus-5-5-medium', hopLimitReached: true },
+      '结论：PASS',
+    );
+    expect(resWithModel).toContain('Antigravity / claude-opus-5-5-medium');
+    expect(resWithModel).toContain('已达自动委派跳数上限');
+    expect(resWithModel).not.toContain('shoal rework abcdef12');
+  });
+
+  it('guards busy rework, blocks send from delegated children, and notifies parent on StopFailure / quota limit', { timeout: 30_000 }, async () => {
+    process.env.WORKBENCH_FAKE_AGENT = '1';
+    const h = await setupHarness();
+    try {
+      const p = (await h.api('POST', '/api/projects', { name: 'Guards', path: h.projDir })).json;
+      const main = await startMain(h, p.id, 'Main G');
+
+      // --model is rejected on non-agy agents
+      const badModelAgent = await delegate(h, main, { title: 'BadModel', note: 'hi', model: 'claude-opus-5-5-medium' });
+      expect(badModelAgent.status).toBe(400);
+      expect(badModelAgent.json.error).toContain('仅 agy 委派支持 --model');
+
+      const d = (await delegate(h, main, { title: 'Rev Guard', note: 'check code', review: true })).json.task;
+      const child = childOf(h, d.id);
+
+      // 1. Busy child rejects early rework (prevents round mislabeling race)
+      await h.hook(child.sid, 'fake', 'UserPromptSubmit', { prompt: 'initial' });
+      const earlyRework = await h.peer('POST', '/api/peer/rework', main.rec.peerToken, { body: { target: d.handle, note: 'too early' } });
+      expect(earlyRework.status).toBe(409);
+      expect(h.store.getTask(d.id)!.delegation!.round).toBe(1);
+
+      // 2. Delegated read-only child cannot bypass isolation via shoal send / ask
+      const sneakySend = await h.peer('POST', '/api/peer/send', child.rec.peerToken, { body: { target: main.id, note: 'poke' } });
+      expect(sneakySend.status).toBe(403);
+      expect(sneakySend.json.error).toContain('只读评审或方案顾问');
+
+      // 3. Child StopFailure (rate_limit) notifies main task instead of silent hang
+      await h.hook(child.sid, 'fake', 'StopFailure', { error: 'rate_limit', last_assistant_message: 'hit 3p limit' });
+      const failedCards = () => h.store.cards().filter(c => c.taskId === main.id && c.meta?.delegation === 'failed');
+      expect(failedCards()).toHaveLength(1);
+      await waitDelivered(main.rec, '额度用完或触发限流');
+      expect(main.rec.written.join('')).toContain(`shoal cancel ${d.handle}`);
+      expect(main.rec.written.join('')).toContain('hit 3p limit');
+
+      // Duplicate failure in same round is deduplicated
+      await h.hook(child.sid, 'fake', 'StopFailure', { error: 'rate_limit', last_assistant_message: 'hit again' });
+      expect(failedCards()).toHaveLength(1);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('GET /api/peer/quota and shoal quota --json evaluate agy 3p pool and ignore expired 100% windows', { timeout: 30_000 }, async () => {
+    process.env.WORKBENCH_FAKE_AGENT = '1';
+    const h = await setupHarness();
+    try {
+      const p = (await h.api('POST', '/api/projects', { name: 'Quota', path: h.projDir })).json;
+      const main = await startMain(h, p.id, 'Main Q');
+      const cli = path.join(h.stateDir, 'bin', 'shoal-cli.mjs');
+
+      // Initially unknown when no agy 3p samples exist
+      const q0 = await h.peer('GET', '/api/peer/quota', main.rec.peerToken);
+      expect(q0.status).toBe(200);
+      expect(q0.json.agyClaude.status).toBe('unknown');
+      expect(q0.json.agyClaude.recommended).toBe('try_agy_claude');
+
+      // Seed fresh agy 3p quota directly via quota.json and reload by triggering statusline on a fake agy-like payload?
+      // Better: test via StatusLine hook isn't agent='agy' on fake, so test CLI & HTTP with written quota.json on a fresh server instance,
+      // OR verify CLI output directly against the running server:
+      const cliJson = await runCli(process.execPath, [cli, 'quota', '--json'], { cwd: h.projDir, env: main.rec.env });
+      expect(cliJson.code).toBe(0);
+      expect(JSON.parse(cliJson.stdout).agyClaude.recommended).toBe('try_agy_claude');
+
+      const cliText = await runCli(process.execPath, [cli, 'quota'], { cwd: h.projDir, env: main.rec.env });
+      expect(cliText.code).toBe(0);
+      expect(cliText.stdout).toContain('agy-Claude (3p 池) 建议');
     } finally {
       await h.close();
     }

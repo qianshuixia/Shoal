@@ -6,8 +6,8 @@ import type {
   PeerDelegationList, PeerListResult, PeerSendBody, PeerSendResult, PeerTaskSummary, PermissionMode, Project, SessionInfo, Task, TaskDelegation,
 } from '../shared/protocol.ts';
 import {
-  agentLabel, DELEGATION_LABEL, delegationBlockedText, delegationHandle, delegationPrompt, delegationReworkText,
-  delegationResultText, delegationState, forwardText, isDeepAgent, MAX_DELEGATION_ROUNDS,
+  agentLabel, DELEGATION_LABEL, delegationBlockedText, delegationFailedText, delegationHandle, delegationPrompt, delegationReworkText,
+  delegationResultText, delegationState, forwardText, isDeepAgent, isValidAgyModel, MAX_DELEGATION_ROUNDS,
 } from '../shared/protocol.ts';
 import { capBody } from './cards.ts';
 import { delegationTitle } from './titles.ts';
@@ -48,7 +48,9 @@ export interface CollabDeps {
   availableAgents: () => AgentKind[];
   delegatableAgents?: () => AgentKind[];
   // retitleFrom: the title was made up from this text, so an AI title (when enabled) may replace it.
-  createPeerTask: (opts: { projectId: string; agent: AgentKind; title: string; prompt: string; delegation?: TaskDelegation; retitleFrom?: string; permissionMode?: PermissionMode }) => { task: Task; session: SessionInfo };
+  createPeerTask: (opts: { projectId: string; agent: AgentKind; title: string; prompt: string; model?: string; delegation?: TaskDelegation; retitleFrom?: string; permissionMode?: PermissionMode }) => { task: Task; session: SessionInfo };
+  // Optional live observed model for a session (from hook/transcript activity tracking).
+  getActivityModel?: (sessionId: string) => string | undefined;
   // Ends the child's process and archives it with the outcome written into its delegation.
   closeDelegation: (task: Task, outcome: 'accepted' | 'canceled') => Task;
   deliverToTask: (opts: {
@@ -103,9 +105,11 @@ export function createCollabManager(deps: CollabDeps) {
   const obligations = new Map<string, ReplyObligation>(); // id -> obligation
   const deliveredHops = new Map<string, number>(); // targetSessionId -> hop of just-delivered injected prompt
   const sessionHops = new Map<string, number>(); // sessionId -> active turn's hop depth (0 = human turn)
+  const seededInitialHop = new Set<string>(); // sessions whose first CLI-arg prompt should keep its seeded hop
   const turnSentCounts = new Map<string, Map<string, number>>(); // sessionId -> (targetKey -> send count in current turn)
   const latestPreviews = new Map<string, string>(); // taskId -> one-line reply summary
   const blockNotified = new Map<string, number>(); // delegated task id -> round whose blocked notice was already sent
+  const failNotified = new Map<string, number>(); // delegated task id -> round whose failure/limit notice was already sent
 
   const collabDirOf = (projectId: string) => path.join(stateDir, 'collab', projectId);
   const peersFileOf = (projectId: string) => path.join(collabDirOf(projectId), 'PEERS.md');
@@ -203,6 +207,7 @@ export function createCollabManager(deps: CollabDeps) {
   function clearSessionState(sessionId: string): void {
     deliveredHops.delete(sessionId);
     sessionHops.delete(sessionId);
+    seededInitialHop.delete(sessionId);
     turnSentCounts.delete(sessionId);
     for (const [id, o] of obligations) {
       if (o.targetSessionId === sessionId) obligations.delete(id);
@@ -212,6 +217,7 @@ export function createCollabManager(deps: CollabDeps) {
   function removeTaskSnapshot(projectId: string, taskId: string): void {
     latestPreviews.delete(taskId);
     blockNotified.delete(taskId);
+    failNotified.delete(taskId);
     for (const [id, o] of obligations) {
       if (o.targetTaskId === taskId || o.sourceTaskId === taskId) obligations.delete(id);
     }
@@ -250,6 +256,7 @@ export function createCollabManager(deps: CollabDeps) {
 
   function seedSessionHop(sessionId: string, hop: number): void {
     sessionHops.set(sessionId, hop);
+    seededInitialHop.add(sessionId);
   }
 
   function onSystemDelivered(targetSessionId: string, hop: number, obligationId?: string): void {
@@ -265,6 +272,7 @@ export function createCollabManager(deps: CollabDeps) {
   function onPromptStart(sessionId: string, systemInjected: boolean): void {
     turnSentCounts.delete(sessionId);
     if (systemInjected) {
+      seededInitialHop.delete(sessionId);
       const hop = deliveredHops.get(sessionId) ?? 1;
       deliveredHops.delete(sessionId);
       sessionHops.set(sessionId, hop);
@@ -274,6 +282,8 @@ export function createCollabManager(deps: CollabDeps) {
           o.stage = 'armed';
         }
       }
+    } else if (seededInitialHop.delete(sessionId)) {
+      // Preserve the hop seeded for a delegated/forwarded child's launch prompt (-i / positional arg).
     } else {
       sessionHops.set(sessionId, 0);
     }
@@ -287,9 +297,15 @@ export function createCollabManager(deps: CollabDeps) {
     }
   }
 
-  // Pastes a delegated task's result or blocked notice into its main task. Skipped when the main task is gone or archived.
+  function actualModelOf(session: SessionInfo | undefined): string | undefined {
+    if (!session) return undefined;
+    const obs = deps.getActivityModel?.(session.id)?.trim();
+    return obs || undefined;
+  }
+
+  // Pastes a delegated task's result, blocked notice, or failure notice into its main task. Skipped when the main task is gone or archived.
   function relayToParent(
-    child: Task, session: SessionInfo, kind: 'result' | 'blocked', makeText: () => string, resultCardId?: string,
+    child: Task, session: SessionInfo, kind: 'result' | 'blocked' | 'failed', makeText: (hopLimitReached: boolean) => string, resultCardId?: string,
   ): void {
     const d = child.delegation;
     if (!d) return;
@@ -298,17 +314,18 @@ export function createCollabManager(deps: CollabDeps) {
     const parentProject = store.getProject(parent.projectId);
     if (!parentProject) return;
     const hop = sessionHops.get(session.id) ?? 1;
-    if (hop >= MAX_DELEGATION_HOPS) {
-      console.warn(`[collab] 委派链过长 (hop ${hop})，不再自动送回主任务`);
+    if (hop > MAX_DELEGATION_HOPS) {
+      console.warn(`[collab] 委派链超出硬上限 (hop ${hop})，不再自动送回主任务`);
       return;
     }
-    const nextHop = hop + 1;
+    const nextHop = Math.min(hop + 1, MAX_DELEGATION_HOPS);
+    const hopLimitReached = nextHop >= MAX_DELEGATION_HOPS;
     try {
       let deliveredSessionId = '';
       const delivered = deps.deliverToTask({
         targetTask: parent,
         project: parentProject,
-        text: makeText(),
+        text: makeText(hopLimitReached),
         system: true,
         onDelivered: () => {
           if (deliveredSessionId) onSystemDelivered(deliveredSessionId, nextHop);
@@ -334,7 +351,20 @@ export function createCollabManager(deps: CollabDeps) {
     if (blockNotified.get(task.id) === d.round) return;
     blockNotified.set(task.id, d.round);
     const blocked = session.blocked;
-    relayToParent(task, session, 'blocked', () => delegationBlockedText({ title: task.title, agent: session.agent }, blocked));
+    relayToParent(task, session, 'blocked', () => delegationBlockedText(
+      { title: task.title, agent: session.agent, model: task.model, actualModel: actualModelOf(session) }, blocked,
+    ));
+  }
+
+  function onChildFailed(task: Task, session: SessionInfo, failure: { kind: 'limit' | 'error' | 'exited'; message?: string }): void {
+    const d = task.delegation;
+    if (!d || task.phase === 'archived') return;
+    if (failNotified.get(task.id) === d.round) return;
+    failNotified.set(task.id, d.round);
+    relayToParent(task, session, 'failed', () => delegationFailedText(
+      { id: task.id, title: task.title, agent: session.agent, round: d.round, mode: d.mode, model: task.model, actualModel: actualModelOf(session) },
+      failure,
+    ));
   }
 
   function onPrimaryStop(opts: {
@@ -343,10 +373,17 @@ export function createCollabManager(deps: CollabDeps) {
     replyText: string;
     resultCardId?: string;
     canceledOrLimit?: boolean;
+    failure?: { kind: 'limit' | 'error'; message?: string };
   }): void {
-    const { task, session, replyText, resultCardId, canceledOrLimit } = opts;
+    const { task, session, replyText, resultCardId, canceledOrLimit, failure } = opts;
     if (canceledOrLimit) {
       disarmOnFailureOrCancel(session.id);
+      if (failure) {
+        const fresh = store.getTask(task.id);
+        if (fresh?.delegation && fresh.phase !== 'archived') {
+          onChildFailed(fresh, session, failure);
+        }
+      }
       return;
     }
 
@@ -356,8 +393,9 @@ export function createCollabManager(deps: CollabDeps) {
     const fresh = store.getTask(task.id);
     if (fresh?.delegation && fresh.phase !== 'archived') {
       const { round, mode } = fresh.delegation;
-      relayToParent(fresh, session, 'result', () => delegationResultText(
-        { id: fresh.id, title: fresh.title, agent: session.agent, round, mode }, replyText,
+      relayToParent(fresh, session, 'result', (hopLimitReached) => delegationResultText(
+        { id: fresh.id, title: fresh.title, agent: session.agent, round, mode, model: fresh.model, actualModel: actualModelOf(session), hopLimitReached },
+        replyText,
       ), resultCardId);
     }
 
@@ -551,6 +589,11 @@ export function createCollabManager(deps: CollabDeps) {
 
   function sendPeer(callerSessionId: string, body: PeerSendBody): PeerSendResult {
     const { task: caller, project } = verifyCaller(callerSessionId);
+    if (caller.delegation) {
+      throw new CollabError(403, caller.delegation.mode
+        ? '只读评审或方案顾问子任务不能调用 shoal send / ask 向其他会话发消息'
+        : '委派子任务不能通过 shoal send / ask 触发其他会话');
+    }
     const currentHop = sessionHops.get(callerSessionId) ?? 0;
     const hop = currentHop + 1;
     if (hop > MAX_AUTO_HOPS) {
@@ -684,11 +727,14 @@ export function createCollabManager(deps: CollabDeps) {
     const d = task.delegation!;
     const s = sessionOf(task);
     const replyFile = turnFileOf(task.projectId, task.id);
+    const actualModel = actualModelOf(s);
     return {
       id: task.id,
       handle: delegationHandle(task.id),
       title: task.title,
       agent: task.agent,
+      ...(task.model ? { model: task.model } : {}),
+      ...(actualModel ? { actualModel } : {}),
       state: delegationState(task, s)!,
       round: d.round,
       brief: d.brief,
@@ -735,6 +781,11 @@ export function createCollabManager(deps: CollabDeps) {
     if (open >= MAX_OPEN_DELEGATIONS) {
       throw new CollabError(409, `未关闭的委派任务已有 ${open} 个（上限 ${MAX_OPEN_DELEGATIONS}），请先用 shoal done / shoal cancel 处理已有的`);
     }
+    const rawModel = typeof body.model === 'string' ? body.model.trim() : '';
+    if (rawModel) {
+      if (agent !== 'agy') throw new CollabError(400, `仅 agy 委派支持 --model 指定模型（当前目标：${agent}）`);
+      if (!isValidAgyModel(rawModel)) throw new CollabError(400, `无效的 agy 模型标识：${rawModel}`);
+    }
     const brief = composeText(project, body);
     if (body.review === true && body.plan === true) throw new CollabError(400, '--review 和 --plan 只能选一个');
     const mode: DelegationMode | undefined = body.review === true ? 'review' : body.plan === true ? 'plan' : undefined;
@@ -746,6 +797,7 @@ export function createCollabManager(deps: CollabDeps) {
       agent,
       title,
       prompt: delegationPrompt({ title: caller.title, agent: caller.agent }, brief, { mode }),
+      ...(rawModel ? { model: rawModel } : {}),
       delegation: { parentTaskId: caller.id, brief: firstLinePreview(brief, 140), round: 1, createdAt: Date.now(), ...(mode ? { mode } : {}) },
       ...(parentMode ? { permissionMode: parentMode } : {}),
     });
@@ -794,6 +846,10 @@ export function createCollabManager(deps: CollabDeps) {
     const child = resolveDelegated(caller, typeof body.target === 'string' ? body.target : '', { includeArchived: false });
     const feedback = composeText(project, body);
     const d = child.delegation!;
+    const curState = delegationState(child, sessionOf(child));
+    if (curState === 'working' || curState === 'rework') {
+      throw new CollabError(409, `委派任务「${child.title}」仍在执行第 ${d.round} 轮，请等本轮结果回传后再发起复核/返工`);
+    }
     const nextRound = d.round + 1;
     if (nextRound > MAX_DELEGATION_ROUNDS) {
       const next = d.mode === 'review' ? '仍有 BLOCKING 的交给用户决定'
@@ -840,6 +896,7 @@ export function createCollabManager(deps: CollabDeps) {
     }
     const { task: delivered, session } = result;
     boundSessionId = session.id;
+    failNotified.delete(child.id);
     syncProjectPeers(project.id);
     return { task: summarize(store.getTask(child.id) ?? delivered), queued: (session.queued ?? 0) > 0 };
   }
@@ -895,6 +952,7 @@ export function createCollabManager(deps: CollabDeps) {
     settle,
     listDelegations,
     onChildBlocked,
+    onChildFailed,
   };
 }
 

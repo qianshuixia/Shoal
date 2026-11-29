@@ -71,17 +71,31 @@ export interface AgyModelOption {
   desc: string;
 }
 
-// Curated Gemini 4 / Orchestrator tiers for Antigravity CLI (gemini-3.8-flash* is intentionally excluded).
+// Curated Antigravity CLI models (Gemini 4 + Orchestrator + 3p Claude pool; gemini-3.8-flash* is intentionally excluded).
 export const AGY_MODELS: readonly AgyModelOption[] = [
   { slug: '', label: '跟随全局默认（settings.json）', desc: '沿用 ~/.gemini/antigravity-cli/settings.json 中的默认模型' },
-  { slug: 'gemini-pro-orchestrator', label: 'Orchestrator (Carbon) · 推荐', desc: 'Carbon 顶层规划与终审 + Hydrogen 高速改码自检' },
-  { slug: 'gemini-4-hydrogen-medium', label: 'Gemini 4 Hydrogen (Medium)', desc: '日常维护、脚本与单测高速执行' },
+  { slug: 'gemini-4-neon-xhigh', label: 'Gemini 4 Neon (XHigh)', desc: '旗舰高推理，适合复杂规划、深度评审与疑难定位' },
+  { slug: 'gemini-4-neon-medium', label: 'Gemini 4 Neon (Medium)', desc: '旗舰均衡档位，兼顾质量与速度' },
   { slug: 'gemini-4-carbon-medium', label: 'Gemini 4 Carbon (Medium)', desc: '单模型均衡深度推理' },
   { slug: 'gemini-4-carbon-high', label: 'Gemini 4 Carbon (High)', desc: '复杂架构设计、隐蔽并发与安全审计' },
+  { slug: 'gemini-4-hydrogen-medium', label: 'Gemini 4 Hydrogen (Medium)', desc: '日常维护、脚本与单测高速执行' },
+  { slug: 'gemini-pro-orchestrator', label: 'Orchestrator (Carbon)', desc: '单指令全自动长跑（Carbon 规划 + Hydrogen 执行，不建议多轮对话默认）' },
+  { slug: 'claude-opus-5-5-medium', label: 'Claude Opus 5.5 (Medium) · 3p 池', desc: 'Antigravity 自带 3p 共享池，适合 Claude 视角只读评审与大方案' },
+  { slug: 'claude-opus-5-5-high', label: 'Claude Opus 5.5 (High) · 3p 池', desc: 'Antigravity 自带 3p 共享池高推理，适合复杂架构与深度评审' },
+  { slug: 'claude-sonnet-5-5-medium', label: 'Claude Sonnet 5.5 (Medium) · 3p 池', desc: 'Antigravity 自带 3p 共享池轻量 Claude 档位' },
 ] as const;
 
-export const isValidAgyModel = (slug: unknown): slug is string =>
-  typeof slug === 'string' && AGY_MODELS.some(m => m.slug === slug);
+const SAFE_AGY_MODEL_RE = /^(?:gemini-4-[a-z0-9-]+|gemini-pro-orchestrator(?:-[a-z0-9-]+)?|claude-(?:opus|sonnet|haiku)-[a-z0-9.-]+|gpt-[a-z0-9.-]+)$/;
+
+export const isValidAgyModel = (slug: unknown): slug is string => {
+  if (typeof slug !== 'string') return false;
+  if (slug === '') return true;
+  if (/3\.8-flash/i.test(slug)) return false;
+  return AGY_MODELS.some(m => m.slug === slug) || SAFE_AGY_MODEL_RE.test(slug);
+};
+
+export const isAgyClaudeModel = (slug: string | undefined): boolean =>
+  typeof slug === 'string' && /^claude-/i.test(slug.trim());
 
 export interface Task {
   id: string;
@@ -394,9 +408,9 @@ export interface Card {
     replyBack?: boolean;
     isAutoReply?: boolean;
     peerHop?: number;
-    // Set on a forward card written by delegation: a child's round result or blocked notice sent to the main task,
-    // or the rework note sent to the child.
-    delegation?: 'result' | 'rework' | 'blocked';
+    // Set on a forward card written by delegation: a child's round result, blocked notice or failure notice sent to the
+    // main task, or the rework note sent to the child.
+    delegation?: 'result' | 'rework' | 'blocked' | 'failed';
   };
 }
 
@@ -563,51 +577,36 @@ export const DELEGATION_RULES_MAX = 4000;
 // Built-in division of labor, from each vendor's own docs plus hands-on experience (Nov 2026; sources in
 // docs/collab-spec.md §4.5). Names capabilities, not model versions, so it ages slowly; users replace it in Settings.
 export const DEFAULT_DELEGATION_RULES = [
-  '三个 CLI 各用各的订阅额度，按长处分工，互相补位、互相把关。本会话是主会话：听懂用户要什么，拆开，该自己做的自己做，该派的派出去；交回来的结果都由你验收，再用用户听得懂的话汇报，不原样转贴子任务的长报告。下面的长处和弱项来自各家官方资料和实际使用经验，「最」字是实际使用中的倾向，不是定论，以手头任务的实际结果为准；具体模型以各 CLI 当前设置为准。',
+  '三个模型家族（Claude、OpenAI/Codex、Gemini）各用各的订阅额度，按长处分工、独立把关。本会话是主会话：负责拆解、派发、独立核实与转述，不原样转贴长报告。',
   '',
-  '### 谁擅长什么',
-  '- Claude Code：需求澄清、拆解和方案设计，长时间、多步骤的编码和重构，前端视觉和动效（三家里审美最好），终端操作，代码评审，中英文写作。弱项：容易改不全、漏掉同类位置、没看到结果就说做完；不能生成图片；网络安全类任务常被拦截。',
-  '- Codex：三家里最严谨。适合接口已定的成块实现（后端、算法、数据处理、性能、数据库迁移），查 bug 修 bug，数学和科学计算，大批量同类改动（选低档模型更省额度），代码评审（自带 `/review`）。弱项：照字面执行，任务里的事实写错也照做、很少反问；汇报信息密、难读；审美弱，不派视觉设计；渗透测试、漏洞利用这类安全任务会被拒绝；默认沙箱关闭网络访问。',
-  '- Antigravity：思路活，思考角度和另两家不同，适合头脑风暴、独立出方案、当界面文案和交互的顾问；看懂截图、设计稿、PDF、图表和视频；超长上下文的全库通读；用内置浏览器点击、截图、验收页面；Google AI Ultra 等付费套餐还自带独立的第三方 Claude 模型额度，可在 Claude Code 额度暂时受限时顶替做评审、规划和方案把关（调用方式见「额度」）。弱项：三家里最粗心，容易编造文件、行号、结论和对用户的承诺，它的判断要对照代码和实际数据核实后再用；复杂终端任务和大型工程改动不如前两家稳。',
+  '### 能力与额度池',
+  '- Claude（Claude Code 独立池 / Antigravity `3p` 共享池）：长于拆解设计、多步重构、前端视觉动效、代码评审与写作；弱项：易改不全或未验先报、不能生图、安全类易拦。',
+  '- Codex（OpenAI 独立池）：最严谨，长于接口已定的后端/算法/迁移/批量改造、排障与代码评审；弱项：照字面执行、少反问、汇报密、审美弱、普通权限沙箱无网络。',
+  '- Antigravity（`Gemini` 主池 + `3p` Claude/GPT 池）：Gemini 长于独立方案、多模态、全库通读与交互文案，但最易编造行号和结论须核实；同时自带 `3p` 池可直接跑 Claude 只读评审。浏览器统一走 ego lite。',
   '',
-  '### 什么时候委派',
-  '- 只能派给上面列出的、已安装且与本会话不同家的 CLI。下面说「派 X」「请 X」而本会话就是 X 时，自己做；没装的也自己做，并在汇报里说明原因。',
-  '- 委派有成本：你要写清任务，对方要读懂，交回后你还要读 diff、再跑一遍检查。几十行以内的修改、修评审意见、要和页面来回对接口的功能、几次工具调用能做完的事，自己做。',
-  '- 值得派的：接口和验收标准已定、能独立完成的成块工作，优先派 Codex；本会话明显不擅长而另一家擅长的，例如 Codex 会话遇到视觉设计交给 Claude Code，要看视频或在浏览器里验收页面交给 Antigravity，Antigravity 会话遇到复杂重构或终端排障交给 Claude Code 或 Codex；想要独立实现或换个思路时，比如修了两轮还没修好的 bug。',
-  '- brief 里的事实先核实再写，写明接口、验收标准、必须保持不变的行为和要一起改的同类位置；执行者只看得到 brief 和工作目录。提交、推送和发版留在本会话。',
-  '- 子任务说做完不算完：读 diff，自己跑检查，对照验收标准。评审者和方案顾问交回后对照派出前的 `git status` 和 `git diff`，确认它们没有改文件。',
-  '- 同一批文件不要同时交给两个执行者改。',
+  '### 委派门槛与验收',
+  '- 按「模型家族」计数：同次多方评审每家族至多一方；允许同宿主异模型家族（如 agy-Gemini 派 agy-Claude）。',
+  '- 免委派：几十行内非核心修改、修评审意见、高频微调自己做。执行派发：成块后端/批量改造优先 Codex；重度重构与前端视觉优先 Claude Code；排障两轮未果换家族。',
+  '- 验收铁律：执行交回必审 diff 并自跑检查，同批文件不同时派双写者，提交/推送/发版留主会话。只读子任务交回后核对未误改工作区（主会话并发有改动时按非主会话文件范围核查）。',
   '',
-  '### 大方案和界面文案',
-  '- 大方案（架构怎么定、数据怎么存、要不要长期依赖某个服务、系统下一步整体怎么改）自己出一份，同时派另一家独立出一份，本会话不是 Antigravity 时优先派它。用 `shoal delegate <agent> --plan`，brief 只给用户的原话和必要背景，不给你的草稿和倾向。小事自己想清楚就做。',
-  '- 两份由你合并：有分歧以代码和实际数据为准，对方没核实的先核实。交给用户一份方案，写明两边一致的、采纳对方的、不采纳的和理由；两边都有道理、定不下来的原样摆给用户拍板。',
-  '- 界面文案和交互自己先做一版，再用 `--plan` 请 Antigravity（本会话就是它时请 Claude Code）当顾问改一遍：告诉它这一页给谁用、要让人做成什么、现在的文案和交互，它在回复里给替代稿。它的修改对照功能实际怎么用核实后再采纳，专业说法和对用户的承诺尤其要核实。只改几个字的不用。',
+  '### Claude 评审优先走 Antigravity `3p` 额度',
+  '- 只读类（Claude 视角评审、`--plan` 大方案、文案顾问）优先用 agy `3p` 池 Claude（`shoal delegate agy --model <claude-slug> --review` / `--plan`，动态查 `agy models`），把 Claude Code 独立周额度留给重度编码重构。',
+  '- 降级条件：派前先跑 `shoal quota --json` 查 `agy` `3p` 池（忽略已过重置点窗口）；仅当新鲜窗口 5h ≥ 90% 或 7d ≥ 95%、无可用 Claude 模型或实测限流失败时，改派 `shoal delegate claude`。汇报须注明 agy-Claude 或降级 Claude Code。',
+  '- 严禁静默换源：agy 3p 不足时严禁悄悄切回 Gemini 冒充 Claude；两者皆不可用则如实降为两方并汇报。',
   '',
-  '### 什么时候评审',
-  '用 `shoal delegate <agent> --review` 派出只读评审者。以下情况主动发起，不必等用户开口：',
-  '- 动手前，需求或方案涉及跨模块设计、数据迁移、安全、计费、权限或公开接口。',
-  '- 交付前，改动较大（例如超过约 300 行或跨多个模块），或修改的是很难回滚的东西。',
-  '- 用户说「评审一下」「三方评审」「大家一起看看」。',
-  '一般改动请一位评审者，挑与本会话不同家的 CLI，代码评审优先 Codex（本会话就是 Codex 时请 Claude Code）。上面列出的高风险情况，或用户明确要求时，做三方评审。',
+  '### 路由矩阵（按主会话当前家族）',
+  '| 主会话家族 | 单人评审 | 三方评审（3 家族独立上下文） | 大方案（`--plan`） | 文案/交互顾问 |',
+  '|---|---|---|---|---|',
+  '| Claude | Codex | 主会话 Claude + Codex + agy/Gemini（禁切 Claude） | agy/Gemini | agy/Gemini |',
+  '| OpenAI (Codex) | agy/Claude | 主会话 OpenAI + agy/Gemini + agy/Claude（两独立会话） | agy/Gemini | agy/Gemini（中文精修用 agy/Claude） |',
+  '| Gemini (agy) | 代码用 Codex；点名用 agy/Claude | 主会话 Gemini + Codex + agy/Claude | agy/Claude | agy/Claude |',
+  '- 表中 agy/Claude 均遵循「优先 agy 3p，不足降级 Claude Code」；用户点名 Claude Code 时按指定执行。若 agy 主会话已切 Claude，按第一行补齐 Codex + 独立 Gemini。大方案 brief 只给原话与事实，不附草稿。',
   '',
-  '### 评审意见怎么裁决',
-  '- 只有后果严重、并且说得出怎么发生的才挡交付：算错钱、丢数据、越权或泄露、发错消息、发布出事故、达不到验收标准。其余都是建议：顺手能改的改掉，没改的在汇报里列出，不挡交付。',
-  '- 同一个评审对象最多两轮：首评加一次复核（`shoal rework`）。复核后还有 BLOCKING，不再打回，把剩下的分歧、双方理由和你的建议交给用户，由用户决定继续改还是放行。',
-  '- 同一类问题被用户纠正或被评审退回后，能写成检查（类型检查、守卫测试）的，就在同一次修改里写成检查，比再加一条文字规则可靠。',
-  '',
-  '### 三方评审怎么做',
-  '1. 写一份自包含的评审 brief 并存成项目内文件。内容包括：评审对象（需求、方案或 diff 范围）、背景、验收标准、要重点检查的角度、已知风险。评审者看不到本对话。',
-  '2. 对另外两个 CLI 各运行一次 `shoal delegate <agent> --review --file <brief>`。另一家没装时只派一位，在汇报里说明这次是两方评审；若只是 Claude Code 额度暂时受限，可按「额度」一节改走 Antigravity 套餐自带的 Claude 额度补位。',
-  '3. 等待期间自己先独立评审，写下自己的结论，再看对方的结论，避免被带偏。',
-  '4. 按上一节逐条裁决：认可就修改；有异议就写明依据；信息不够就补充后再请评审者确认。',
-  '5. 对评审者执行 `shoal done <id>`，然后向用户汇报实际参与各方的结论、各自的分歧和最终裁决。',
-  '',
-  '### 额度',
-  '- 三家都按 5 小时窗口加每周上限计量。别让一家的额度耗尽：同类工作在空闲的 CLI 之间轮换，大批量的机械改动用便宜的模型，评审 brief 写清范围，不要让评审者通读整个仓库。',
-  '- **Claude 额度暂时受限时用 Antigravity 补位**：如果用户的 Antigravity 付费套餐（如 Google AI Ultra）自带第三方 Claude 模型额度（与 Gemini 额度和 Claude Code 独立订阅分开计量），在 Claude Code 限流或额度用完时，可用这份额度顶替原本交给 Claude 的评审、规划、大方案把关和界面文案建议：',
-  '  - **本会话是 Antigravity 时**：优先通过内部子代理/worker 调用 Claude，保持主会话模型与缓存不变。注意 `invoke_subagent` 的 `Model` 参数仅接受档位枚举（`inherit` / `pro` / `flash`），在 Gemini 主会话里默认不会切到 Claude；跨模型调用 Claude 时，先查当前可用模型（`swarm` 的 `models` 或 `agy models`，不写死版本号），按本规则用 `swarm` 派生单个绑定可用 Claude 模型的只读 worker 完成评审或规划，拿回结论后及时 `kill` 回收（或按用户意愿用 `/model` 切换主会话）。',
-  '  - **本会话是 Codex 等其他 CLI 时**：若需 Claude 视角但 Claude Code 限流，可用 `shoal delegate agy --review` 或 `--plan` 派给 Antigravity，并在 brief 里写明「Claude Code 额度暂时受限，若当前套餐有可用 Claude 额度，请在内部通过绑定 Claude 模型的只读子代理/worker 完成本次评审或规划」。',
-  '  - **核实与透明汇报**：若当前 Antigravity 账号没有可用 Claude 模型或该额度也用完，退回 Gemini 或降级处理，不冒充 Claude；使用该额度补位时同样遵守只读与核实纪律，并在汇报中写明由 Antigravity 套餐自带的 Claude 额度补位。',
+  '### 评审触发、裁决与轮次',
+  '- 主动评审：动手前涉跨模块/迁移/安全/计费/权限/公开接口；交付前超约 300 行/跨多模块/难回滚；用户说「评审一下/三方评审」。高风险或点名做三方，其余中等改动请一位。',
+  '- 裁决：仅后果严重且说得出触发路径（算错钱、丢数据、越权泄露、发错消息、发布事故、不达验收）才为 BLOCKING；同类缺陷同步写成类型检查或守卫测试。',
+  '- 轮次与格式：常规评审默认首评 + 1 次复核（最多 2 轮正式评审，纯补信息提问和限流失败不占轮次），复核仍有 BLOCKING 交用户拍板；`review-loop` 最多 3 轮；公开发布按 `agy-prepublish-review` 以最终文本 PASS 为准，brief 指定格式（如 `VERDICT: PASS/FAIL`）优先。',
+  '- 三方步骤：写项目内自包含 brief → 并行派另两家族 → 等待期间主会话先独立写结论防被带偏 → 收齐逐条裁决、`shoal done` 关闭并汇总各方结论、分歧与取舍。',
 ].join('\n');
 export const DEFAULT_SETTINGS: Settings = { aiTitles: false, closeAction: 'tray', autoDelegate: true, richOutputHints: true };
 
@@ -953,6 +952,7 @@ export interface PeerDelegateBody {
   note?: string;
   stdinText?: string;
   filePath?: string;
+  model?: string; // optional agy model slug (e.g. 'claude-opus-5-5-medium' or 'gemini-4-neon-xhigh')
   review?: boolean; // dispatch a read-only reviewer instead of an executor
   plan?: boolean; // dispatch a read-only advisor that drafts an independent plan; exclusive with review
 }
@@ -962,6 +962,8 @@ export interface DelegationSummary {
   handle: string; // delegationHandle(id)
   title: string;
   agent: AgentKind;
+  model?: string; // requested model slug when explicitly specified
+  actualModel?: string; // observed active model from hook / transcript when available
   state: DelegationState;
   round: number;
   brief: string;
@@ -969,6 +971,33 @@ export interface DelegationSummary {
   createdAt: number;
   mode?: DelegationMode;
   latestReplyFile?: string;
+}
+
+export interface PeerQuotaWindow extends QuotaWindow {
+  expired: boolean; // resetsAt <= now (window already rolled over; stale 100% must not be treated as exhausted)
+  remainingPercent: number;
+}
+
+export interface PeerQuotaAgent {
+  at: number;
+  stale: boolean; // sample older than freshness window
+  plan?: string;
+  source?: string;
+  windows: PeerQuotaWindow[];
+}
+
+export interface PeerQuotaResult {
+  now: number;
+  agents: Partial<Record<AgentKind, PeerQuotaAgent>>;
+  agyClaude: {
+    status: 'available' | 'insufficient' | 'unknown';
+    recommended: 'use_agy_claude' | 'fallback_claude_code' | 'try_agy_claude';
+    reason: string;
+    pool: '3p' | 'claude' | null;
+    at: number | null;
+    stale: boolean;
+    windows: PeerQuotaWindow[];
+  };
 }
 
 export interface PeerDelegateResult {
@@ -1002,13 +1031,13 @@ export const DELEGATION_INSTRUCTIONS = [
   '## Shoal delegation',
   'You run inside Shoal, a workbench that hosts the Claude Code, Codex and Antigravity CLIs side by side on the user\'s own subscriptions. The `shoal` command is on PATH.',
   '- Ordinary work needs no shoal command. Work your own CLI\'s subagents can do stays with them.',
-  '- Delegate to another vendor\'s CLI with `shoal delegate <claude|codex|agy>` when the user asks for it, when the user\'s instruction files route that kind of work to that agent, or when an independent implementation or review by a different model is worth a separate session. Do not switch to a different agent than the one asked for.',
+  '- Delegate with `shoal delegate <claude|codex|agy> [--model <slug>]` when the user asks for it, when the user\'s instruction files route that kind of work to another model family, or when an independent implementation or review by a different model family is worth a separate session. `--model <slug>` is supported for `agy` (e.g. `claude-opus-5-5-medium` on the 3p pool). Do not silently switch model family.',
   '- The child sees only your brief, not this conversation. Write it self-contained: goal, files to read, behavior that must not change, checks to run. Pass it with `--stdin` or `--file <path inside the project>`; `-m` is for a single line.',
-  '- `shoal delegate <agent> --review` dispatches a read-only reviewer: it changes no files and only returns a PASS/FAIL verdict with BLOCKING / NON-BLOCKING findings. Use it for an independent review of a requirement, plan or change. A three-way review means dispatching it to both other CLIs, reviewing independently yourself, then ruling on every finding and summarizing.',
-  '- `shoal delegate <agent> --plan` dispatches a read-only advisor: it changes no files and returns its own independent plan (recommendation, alternatives and trade-offs, risks). For an independent plan, give it the user\'s request and the facts it needs, not your draft, and merge its plan with yours. To improve something that exists (UI copy, for example), give it the current version; it replies with replacements and does not edit files.',
-  '- After delegating, do not wait or poll. Continue other work or end your turn: the child\'s result is pasted into this session when its round finishes.',
-  '- Review each result yourself. Then `shoal done <id>` accepts and closes the child, `shoal rework <id> --stdin` sends it back with specific findings, and `shoal cancel <id>` drops it. Fix small findings yourself instead of sending them back.',
-  '- `shoal status` lists your delegated tasks; `shoal help` lists every command.',
+  '- `shoal delegate <agent> --review` dispatches a read-only reviewer: it changes no files and returns a PASS/FAIL verdict with BLOCKING / NON-BLOCKING findings. A three-way review means 3 independent model families (Claude, OpenAI/Codex, Gemini) each reviewing independently before you rule on every finding and summarize.',
+  '- `shoal delegate <agent> --plan` dispatches a read-only advisor: it changes no files and returns an independent plan (recommendation, trade-offs, risks) or replacement copy.',
+  '- After delegating, do not wait or poll. Continue other work or end your turn: the child\'s result (or quota/failure notice) is pasted into this session when its round finishes.',
+  '- Review each result yourself. Then `shoal done <id>` accepts and closes the child, `shoal rework <id> --stdin` sends it back after its round finishes, and `shoal cancel <id>` drops it. Fix small findings yourself instead of sending them back.',
+  '- `shoal quota [--json]` checks live per-pool subscription usage (including Antigravity\'s `gemini` and `3p` Claude/GPT pools and whether a window has expired); `shoal status` lists your delegated tasks; `shoal help` lists every command.',
   '- When the user asks about another task in this project: `shoal peers` lists them with the file holding each one\'s latest reply, `shoal send <target>` messages one, and `shoal ask <target>` also brings its reply back.',
 ].join('\n');
 
@@ -1056,11 +1085,11 @@ export function delegationPrompt(parent: { title: string; agent: AgentKind }, br
     return [
       `你是任务「${parent.title}」（${agentLabel(parent.agent)}）请来的独立方案顾问。只按下面「任务」里给的问题和背景出方案。`,
       '',
-      '- 只读：不修改、创建或删除项目文件，不提交，不安装依赖，不运行会改动工作区或外部状态的命令；可以读文件、搜索、运行只读检查。',
+      '- 只读：不修改、创建或删除项目文件，不提交，不安装依赖，不运行会改动工作区或外部状态的命令；可以读文件、搜索、运行只读检查（若任务说明禁用工具则不调工具）。',
       '- 独立出方案：不要猜主任务倾向哪种做法；需要时自己读代码和资料核实现状。任务给了现有版本请你改进的（例如界面文案），在回复里给出替代版本和理由，不直接改文件。',
-      '- 用一条回复交付：先写推荐方案和理由，再写考虑过的其他做法和取舍、主要风险和还没定的问题。关键判断写依据（文件:行号、命令输出或来源链接），没核实的标「未验证」。这条回复会自动送回主任务，不需要你自己回传。',
+      '- 用一条回复交付：先写推荐方案和理由，再写考虑过的其他做法和取舍、主要风险和还没定的问题（若任务说明指定了专门输出格式，以任务说明为准）。关键判断写依据（文件:行号、命令输出或来源链接），没核实的标「未验证」。这条回复会自动送回主任务，不需要你自己回传。',
       '- 需要更多信息就在回复里提问并结束本轮，主任务会补充。',
-      '- 不要再用 `shoal` 把任务委派或转发给其他 CLI（本 CLI 内部只读子代理不受限）。',
+      '- 不要调用 `shoal` 向其他会话发送、委派或转发消息（本 CLI 内部只读子代理不受限）。',
       '',
       '## 任务',
       brief.trim(),
@@ -1070,11 +1099,11 @@ export function delegationPrompt(parent: { title: string; agent: AgentKind }, br
     return [
       `你是任务「${parent.title}」（${agentLabel(parent.agent)}）请来的独立评审者。只按下面「任务」里给的评审对象和角度评审。`,
       '',
-      '- 只读：不修改、创建或删除项目文件，不提交，不安装依赖，不运行会改动工作区或外部状态的命令；可以读文件、搜索、运行只读检查。',
-      '- 用一条回复交付：第一行写「结论：PASS」或「结论：FAIL」，然后列 BLOCKING 和 NON-BLOCKING。有 BLOCKING 就是 FAIL。每条写依据（文件:行号、命令输出或来源链接），没核实的标「未验证」。这条回复会自动送回主任务，不需要你自己回传。',
+      '- 只读：不修改、创建或删除项目文件，不提交，不安装依赖，不运行会改动工作区或外部状态的命令；可以读文件、搜索、运行只读检查（若任务说明明确要求不使用工具，则严禁调用任何工具）。',
+      '- 用一条回复交付：默认第一行写「结论：PASS」或「结论：FAIL」，然后列 BLOCKING 和 NON-BLOCKING；若下面「任务」指定了专门输出格式（例如 `VERDICT: PASS` / `FAIL`），严格以任务说明为准。有 BLOCKING 就是 FAIL。每条写依据（文件:行号、命令输出或来源链接），没核实的标「未验证」。这条回复会自动送回主任务，不需要你自己回传。',
       '- BLOCKING 只放后果严重、并且说得出怎么发生的问题，例如算错钱、丢数据、越权或泄露、发错消息、发布出事故、达不到任务里的验收标准；任务另给了标准的按任务。其余都放 NON-BLOCKING（建议）。',
       '- 需要更多信息就在回复里提问并结束本轮，主任务会补充。',
-      '- 不要再用 `shoal` 把任务委派或转发给其他 CLI（本 CLI 内部只读子代理不受限）。',
+      '- 不要调用 `shoal` 向其他会话发送、委派或转发消息（本 CLI 内部只读子代理不受限）。',
       '',
       '## 任务',
       brief.trim(),
@@ -1093,51 +1122,71 @@ export function delegationPrompt(parent: { title: string; agent: AgentKind }, br
   ].join('\n');
 }
 
+function delegationActorLabel(child: { agent: AgentKind; model?: string; actualModel?: string }): string {
+  const base = agentLabel(child.agent);
+  const req = child.model?.trim();
+  const obs = child.actualModel?.trim();
+  if (req && obs && req.toLowerCase() !== obs.toLowerCase()) return `${base}，请求模型 ${req} / 实际 ${obs}`;
+  if (obs) return `${base} / ${obs}`;
+  if (req) return `${base} / ${req}`;
+  return base;
+}
+
 // Pasted into the main task when a delegated task finishes a round.
-export function delegationResultText(child: { id: string; title: string; agent: AgentKind; round: number; mode?: DelegationMode }, reply: string): string {
+export function delegationResultText(
+  child: { id: string; title: string; agent: AgentKind; round: number; mode?: DelegationMode; model?: string; actualModel?: string; hopLimitReached?: boolean },
+  reply: string,
+): string {
   const h = delegationHandle(child.id);
   const last = child.round >= MAX_DELEGATION_ROUNDS;
+  const actor = delegationActorLabel(child);
+  const hopNote = child.hopLimitReached
+    ? ['- 已达自动委派跳数上限，不能继续自动委派或复核；如需继续请由用户介入']
+    : [];
   if (child.mode === 'plan') {
     return [
-      `方案顾问「${child.title}」（${agentLabel(child.agent)}，第 ${child.round} 轮）交来了独立方案。它是只读的，不改文件。`,
+      `方案顾问「${child.title}」（${actor}，第 ${child.round} 轮）交来了独立方案。它是只读的，不改文件。`,
       '',
       '## 方案',
       reply.trim() || '（没有拿到这一轮的回复，请打开子任务的终端查看）',
       '',
       '## 下一步',
       '- 和你自己的方案对照合并：分歧以代码、数据和实测为准，标「未验证」的先核实再采用；向用户汇报时说明两份方案的主要分歧和你的取舍。',
-      last
+      ...hopNote,
+      ...(!child.hopLimitReached ? [last
         ? `- 已到第 ${MAX_DELEGATION_ROUNDS} 轮上限，不能再追问；还有疑问的自己核实或问用户`
-        : `- 需要它回答追问或按补充背景修订：\`shoal rework ${h} --stdin\``,
+        : `- 需要它回答追问或按补充背景修订：\`shoal rework ${h} --stdin\``] : []),
       `- 结束：\`shoal done ${h}\``,
     ].join('\n');
   }
   if (child.mode === 'review') {
     return [
-      `评审者「${child.title}」（${agentLabel(child.agent)}，第 ${child.round} 轮）给出了评审结论。它是只读的，修改由你来做。`,
+      `评审者「${child.title}」（${actor}，第 ${child.round} 轮）给出了评审结论。它是只读的，修改由你来做。`,
       '',
       '## 评审结论',
       reply.trim() || '（没有拿到这一轮的回复，请打开子任务的终端查看）',
       '',
       '## 下一步',
       '- 逐条裁决：认可的自己修改；有异议的写明依据。BLOCKING 全部解决后再继续；复核次数按分工与评审规则，不再复核时仍有 BLOCKING 的，把分歧交给用户决定。',
-      last
+      ...hopNote,
+      ...(!child.hopLimitReached ? [last
         ? `- 已到第 ${MAX_DELEGATION_ROUNDS} 轮上限，不能再复核；仍有 BLOCKING 的交给用户决定`
-        : `- 需要它复核修改或补充意见：\`shoal rework ${h} --stdin\`，写清改了什么、请它看什么`,
+        : `- 需要它复核修改或补充意见：\`shoal rework ${h} --stdin\`，写清改了什么、请它看什么`] : []),
       `- 评审结束：\`shoal done ${h}\``,
     ].join('\n');
   }
   return [
-    `委派任务「${child.title}」（${agentLabel(child.agent)}，第 ${child.round} 轮）交付了结果，请验收。`,
+    `委派任务「${child.title}」（${actor}，第 ${child.round} 轮）交付了结果，请验收。`,
     '',
     '## 结果',
     reply.trim() || '（没有拿到这一轮的回复，请打开子任务的终端查看）',
     '',
     '## 下一步',
     `- 通过并关闭：\`shoal done ${h}\``,
-    last
+    ...hopNote,
+    ...(!child.hopLimitReached ? [last
       ? `- 已到第 ${MAX_DELEGATION_ROUNDS} 轮上限，不能再打回；没解决的自己接手修改，或请用户决定`
-      : `- 打回返工：\`shoal rework ${h} --stdin\`，写清具体问题；小问题直接自己改`,
+      : `- 打回返工：\`shoal rework ${h} --stdin\`，写清具体问题；小问题直接自己改`] : []),
     `- 放弃：\`shoal cancel ${h}\``,
     '改动在同一个工作目录里，可以用 git status / git diff 查看。',
   ].join('\n');
@@ -1158,7 +1207,7 @@ export function delegationReworkText(parent: { title: string }, round: number, f
   if (mode === 'review') {
     return [
       `主任务「${parent.title}」请你复核，这是第 ${round} 轮。你仍是只读评审者：不修改、创建或删除项目文件，修改由主任务来做。`,
-      '上一轮你只提了问题的，根据下面补充的信息完成评审。否则核对上一轮的意见是否解决、这次的改动有没有带来新问题：仍没解决的 BLOCKING 保留，上一轮已经提过的问题不要换个说法再提。按同样的格式用一条回复交付：第一行写「结论：PASS」或「结论：FAIL」，再列 BLOCKING 和 NON-BLOCKING。',
+      '上一轮你只提了问题的，根据下面补充的信息完成评审。否则核对上一轮的意见是否解决、这次的改动有没有带来新问题：仍没解决的 BLOCKING 保留，上一轮已经提过的问题不要换个说法再提。沿用首轮约定的格式用一条回复交付（默认第一行写「结论：PASS」或「结论：FAIL」，若首轮/复核说明指定了 `VERDICT: PASS/FAIL` 等格式或禁用工具，以说明为准）。',
       '',
       '## 复核说明',
       feedback.trim(),
@@ -1173,9 +1222,31 @@ export function delegationReworkText(parent: { title: string }, round: number, f
 }
 
 // Pasted into the main task once per round when a delegated task stops at a dialog only the user can answer.
-export function delegationBlockedText(child: { title: string; agent: AgentKind }, blocked: NonNullable<SessionInfo['blocked']>): string {
+export function delegationBlockedText(child: { title: string; agent: AgentKind; model?: string; actualModel?: string }, blocked: NonNullable<SessionInfo['blocked']>): string {
   const what = blocked === 'startup' ? '启动确认' : '权限确认';
-  return `委派任务「${child.title}」（${agentLabel(child.agent)}）停在${what}提示上，需要用户到它的终端里处理，你无法代为确认。请告诉用户，然后继续其他工作。这一轮里同类提示不再重复通知。`;
+  return `委派任务「${child.title}」（${delegationActorLabel(child)}）停在${what}提示上，需要用户到它的终端里处理，你无法代为确认。请告诉用户，然后继续其他工作。这一轮里同类提示不再重复通知。`;
+}
+
+// Pasted into the main task once per round when a delegated child fails due to quota/rate limit, StopFailure, or unexpected exit.
+export function delegationFailedText(
+  child: { id: string; title: string; agent: AgentKind; round: number; mode?: DelegationMode; model?: string; actualModel?: string },
+  failure: { kind: 'limit' | 'error' | 'exited'; message?: string },
+): string {
+  const h = delegationHandle(child.id);
+  const actor = delegationActorLabel(child);
+  const what = failure.kind === 'limit' ? '额度用完或触发限流' : failure.kind === 'exited' ? '进程意外退出且未交付结果' : '本轮执行失败';
+  const isAgyClaude = child.agent === 'agy' && (isAgyClaudeModel(child.model) || isAgyClaudeModel(child.actualModel));
+  const detail = failure.message?.trim() ? `\n原因：${failure.message.trim()}` : '';
+  const fallback = isAgyClaude && (child.mode === 'review' || child.mode === 'plan')
+    ? `\n- 按规则降级改派 Claude Code：先 \`shoal cancel ${h}\` 释放槽位，再运行 \`shoal delegate claude ${child.mode === 'review' ? '--review' : '--plan'} ...\`（汇报中注明因 agy 3p 额度不足降级）`
+    : '';
+  return [
+    `委派任务「${child.title}」（${actor}，第 ${child.round} 轮）${what}，未产生有效结果。${detail}`,
+    '',
+    '## 下一步',
+    `- 关闭并释放槽位：\`shoal cancel ${h}\`${fallback}`,
+    '- 可运行 `shoal quota --json` 核查各池余量后决定改派或告知用户。',
+  ].join('\n');
 }
 
 export const FORWARD_NOTE = '下面是另一个任务的结果，供你参考。';

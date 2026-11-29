@@ -8,10 +8,10 @@ import { pipeline as pipelineAsync } from 'node:stream/promises';
 import { WebSocketServer } from 'ws';
 import type { WebSocket } from 'ws';
 import type {
-  AgentKind, ArchiveStoppedResult, Card, ClientMsg, CreateProjectBody, CreateTaskBody, DirListing, FeedbackBody, FeedbackResult, ForwardBody, ForwardResult, HookBody, InteractiveKey, PeerDelegateBody, PeerDelegationActionBody, PeerSendBody, PermissionMode, Project,
+  AgentKind, ArchiveStoppedResult, Card, ClientMsg, CreateProjectBody, CreateTaskBody, DirListing, FeedbackBody, FeedbackResult, ForwardBody, ForwardResult, HookBody, InteractiveKey, PeerDelegateBody, PeerDelegationActionBody, PeerQuotaAgent, PeerQuotaResult, PeerQuotaWindow, PeerSendBody, PermissionMode, Project,
   GitInfo, QuotaInfo, RenameTaskBody, ResumeInterruptedResult, ResumeResult, ResumeTaskBody, ServerMsg, SessionContext, SessionInfo, Settings, Snapshot, SwitchAgentBody, SwitchResult, Task, TaskDelegation, TaskPhase,
 } from '../shared/protocol.ts';
-import { DEFAULT_DELEGATION_RULES, DELEGATION_RULES_MAX, canResume, composeSessionInstructions, feedbackPrompt, forwardText, isDeepAgent, isSystemPromptText, isValidAgyModel, rawPreviewOf } from '../shared/protocol.ts';
+import { DEFAULT_DELEGATION_RULES, DELEGATION_RULES_MAX, canResume, composeSessionInstructions, delegationState, feedbackPrompt, forwardText, isDeepAgent, isSystemPromptText, isValidAgyModel, rawPreviewOf } from '../shared/protocol.ts';
 import { createActivityTracker } from './activity.ts';
 import { readPrompt } from './prompt.ts';
 import { createStreamWatcher } from './stream.ts';
@@ -473,11 +473,12 @@ export function createApp(cfg: AppConfig) {
     sessions,
     availableAgents: currentAgents,
     delegatableAgents: currentDelegatableAgents,
-    createPeerTask: ({ projectId, agent, title, prompt, delegation, retitleFrom, permissionMode }) => {
-      const created = createTask({ projectId, agent, title, prompt }, { delegation, permissionMode });
+    createPeerTask: ({ projectId, agent, title, prompt, model, delegation, retitleFrom, permissionMode }) => {
+      const created = createTask({ projectId, agent, title, prompt, ...(model !== undefined ? { model } : {}) }, { delegation, permissionMode });
       if (retitleFrom) aiRetitle(created.task.id, created.task.title, retitleFrom);
       return created;
     },
+    getActivityModel: sid => activity.get(sid)?.model,
     closeDelegation,
     deliverToTask: ({ targetTask, project, text, system, onDelivered, cardMeta }) => {
       const prev = targetTask.sessionId ? sessions.list().find(s => s.id === targetTask.sessionId) : undefined;
@@ -507,6 +508,15 @@ export function createApp(cfg: AppConfig) {
         if (m.session.status === 'working' && task.phase !== 'active') setPhase(task, 'active');
         else if (saved?.status !== m.session.status) collab.syncProjectPeers(task.projectId);
         if (task.delegation && m.session.blocked) collab.onChildBlocked(task, m.session);
+        if (
+          saved?.status !== 'exited'
+          && m.session.status === 'exited'
+          && task.delegation
+          && task.phase !== 'archived'
+          && delegationState(task, m.session) === 'failed'
+        ) {
+          collab.onChildFailed(task, m.session, { kind: 'exited' });
+        }
       }
       if (saved?.status !== 'exited' && m.session.status === 'exited' && isCustomCodexAgent(m.session.agent)) {
         refreshCodexQuota(true);
@@ -1157,8 +1167,9 @@ export function createApp(cfg: AppConfig) {
     const task = session ? store.getTask(session.taskId) : undefined;
     if (!session || !task || task.sessionId !== session.id) return;
     const p = (body.payload ?? {}) as Record<string, unknown>;
-    if (detectLimit(session.agent, 'Stop', p)) {
-      collab.onPrimaryStop({ task, session, replyText: '', canceledOrLimit: true });
+    const lim = detectLimit(session.agent, 'Stop', p);
+    if (lim) {
+      collab.onPrimaryStop({ task, session, replyText: '', canceledOrLimit: true, failure: { kind: 'limit', message: lim.message } });
       return; // out of quota, not a result
     }
     const replyText = lastReply(session.agent, body.payload);
@@ -1676,6 +1687,88 @@ export function createApp(cfg: AppConfig) {
     throw new HttpError(404, '未找到接口');
   }
 
+  const QUOTA_STALE_MS = 30 * 60_000;
+  function buildPeerQuota(now = Date.now()): PeerQuotaResult {
+    const raw = quota.all();
+    const agents: Partial<Record<AgentKind, PeerQuotaAgent>> = {};
+    for (const [agent, info] of Object.entries(raw)) {
+      if (!info) continue;
+      const windows: PeerQuotaWindow[] = info.windows.map(w => ({
+        ...w,
+        expired: w.resetsAt <= now,
+        remainingPercent: Math.max(0, Math.round((100 - w.usedPercent) * 100) / 100),
+      }));
+      agents[agent as AgentKind] = {
+        at: info.at,
+        stale: now - info.at > QUOTA_STALE_MS,
+        ...(info.plan ? { plan: info.plan } : {}),
+        ...(info.source ? { source: info.source } : {}),
+        windows,
+      };
+    }
+
+    const agyInfo = agents.agy;
+    const pool3p = agyInfo?.windows.filter(w => w.pool === '3p') ?? [];
+    const poolClaude = agyInfo?.windows.filter(w => w.pool === 'claude') ?? [];
+    const poolName: '3p' | 'claude' | null = pool3p.length ? '3p' : poolClaude.length ? 'claude' : null;
+    const poolWindows = pool3p.length ? pool3p : poolClaude;
+    const active = poolWindows.filter(w => !w.expired);
+
+    let agyClaude: PeerQuotaResult['agyClaude'];
+    if (!agyInfo || !poolWindows.length) {
+      agyClaude = {
+        status: 'unknown',
+        recommended: 'try_agy_claude',
+        reason: '暂无 agy 3p 池额度样本，可先尝试 agy-Claude；若实测限流再降级 Claude Code',
+        pool: poolName,
+        at: agyInfo?.at ?? null,
+        stale: true,
+        windows: [],
+      };
+    } else if (!active.length) {
+      agyClaude = {
+        status: 'unknown',
+        recommended: 'try_agy_claude',
+        reason: `agy ${poolName} 池样本窗口已过重置点，可先尝试 agy-Claude（切勿拿已过期 100% 误判耗尽）`,
+        pool: poolName,
+        at: agyInfo.at,
+        stale: true,
+        windows: poolWindows,
+      };
+    } else {
+      const hit = active.find(w => {
+        const isShort = (w.windowMinutes !== undefined && w.windowMinutes <= 360) || /^5h$/i.test(w.label);
+        return isShort ? w.usedPercent >= 90 : w.usedPercent >= 95;
+      });
+      if (hit) {
+        const isShort = (hit.windowMinutes !== undefined && hit.windowMinutes <= 360) || /^5h$/i.test(hit.label);
+        const cap = isShort ? 90 : 95;
+        agyClaude = {
+          status: 'insufficient',
+          recommended: 'fallback_claude_code',
+          reason: `agy ${poolName} 池 ${hit.label} 已用 ${hit.usedPercent}%（≥${cap}%），建议降级 Claude Code`,
+          pool: poolName,
+          at: agyInfo.at,
+          stale: agyInfo.stale,
+          windows: poolWindows,
+        };
+      } else {
+        const summary = active.map(w => `${w.label} ${w.usedPercent}%`).join(' / ');
+        agyClaude = {
+          status: 'available',
+          recommended: 'use_agy_claude',
+          reason: `agy ${poolName} 池余量充足（${summary}）${agyInfo.stale ? '（样本偏旧，如实测限流再降级）' : ''}`,
+          pool: poolName,
+          at: agyInfo.at,
+          stale: agyInfo.stale,
+          windows: poolWindows,
+        };
+      }
+    }
+
+    return { now, agents, agyClaude };
+  }
+
   async function handlePeer(req: http.IncomingMessage, res: http.ServerResponse, pathname: string) {
     if (req.headers.origin !== undefined) throw new HttpError(403, 'CLI 内部协作接口禁止跨源浏览器访问');
     const rawAuth = req.headers.authorization ?? '';
@@ -1688,6 +1781,9 @@ export function createApp(cfg: AppConfig) {
     const method = req.method ?? 'GET';
     if (method === 'GET' && pathname === '/api/peer/peers') {
       return send(res, 200, collab.listPeers(caller.session.id));
+    }
+    if (method === 'GET' && pathname === '/api/peer/quota') {
+      return send(res, 200, buildPeerQuota());
     }
     if (method === 'POST' && pathname === '/api/peer/send') {
       if (!(req.headers['content-type'] ?? '').toLowerCase().startsWith('application/json')) throw new HttpError(415, '需要 application/json');
@@ -1759,7 +1855,19 @@ export function createApp(cfg: AppConfig) {
         else if (hookBody.event === 'StopFailure') {
           const task = latest ? store.getTask(latest.taskId) : undefined;
           if (latest && task && task.sessionId === latest.id) {
-            collab.onPrimaryStop({ task, session: latest, replyText: '', canceledOrLimit: true });
+            const p = (hookBody.payload ?? {}) as Record<string, unknown>;
+            const err = typeof p.error === 'string' ? p.error.trim() : '';
+            const last = typeof p.last_assistant_message === 'string' ? p.last_assistant_message.trim() : '';
+            const lim = detectLimit(latest.agent, 'StopFailure', p);
+            const isLimit = Boolean(lim) || err === 'rate_limit' || err === 'billing_error' || err === 'quota_exceeded';
+            const message = lim?.message || last || (err ? `API 返回 ${err}` : undefined);
+            collab.onPrimaryStop({
+              task,
+              session: latest,
+              replyText: '',
+              canceledOrLimit: true,
+              failure: { kind: isLimit ? 'limit' : 'error', ...(message ? { message } : {}) },
+            });
           }
         }
         if (hookBody.event === 'Stop' || hookBody.event === 'PostInvocation') needTelemetry = true;

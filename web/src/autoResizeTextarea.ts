@@ -1,16 +1,105 @@
 import { useLayoutEffect, useRef } from 'react';
 import type { RefObject } from 'react';
 
+const MIRROR_STYLE_PROPS = [
+  'fontFamily',
+  'fontSize',
+  'fontStyle',
+  'fontVariant',
+  'fontWeight',
+  'letterSpacing',
+  'lineHeight',
+  'paddingTop',
+  'paddingRight',
+  'paddingBottom',
+  'paddingLeft',
+  'borderTopWidth',
+  'borderRightWidth',
+  'borderBottomWidth',
+  'borderLeftWidth',
+  'borderTopStyle',
+  'borderRightStyle',
+  'borderBottomStyle',
+  'borderLeftStyle',
+  'textIndent',
+  'textTransform',
+  'textRendering',
+  'tabSize',
+  'whiteSpace',
+  'wordBreak',
+  'overflowWrap',
+  'wordSpacing',
+  'direction',
+] as const;
+
+let mirrorEl: HTMLTextAreaElement | null = null;
+let activeMirrorUsers = 0;
+
+function destroyMeasureMirror(): void {
+  if (!mirrorEl) return;
+  mirrorEl.value = '';
+  mirrorEl.remove();
+  mirrorEl = null;
+}
+
+function getMeasureMirror(): HTMLTextAreaElement | null {
+  if (typeof document === 'undefined' || !document.body) return null;
+  if (mirrorEl && mirrorEl.isConnected) return mirrorEl;
+  const ta = document.createElement('textarea');
+  ta.tabIndex = -1;
+  ta.readOnly = true;
+  ta.setAttribute('aria-hidden', 'true');
+  ta.style.position = 'fixed';
+  ta.style.top = '-99999px';
+  ta.style.left = '-99999px';
+  ta.style.visibility = 'hidden';
+  ta.style.pointerEvents = 'none';
+  ta.style.zIndex = '-1';
+  ta.style.margin = '0';
+  ta.style.resize = 'none';
+  ta.style.overflowX = 'hidden';
+  ta.style.overflowY = 'hidden';
+  ta.style.boxSizing = 'border-box';
+  ta.style.contain = 'strict';
+  document.body.appendChild(ta);
+  mirrorEl = ta;
+  return ta;
+}
+
+/**
+ * Measures the natural border-box height of a live DOM `<textarea>` using an off-screen mirror node,
+ * so the live focused textarea is NEVER collapsed to `height: auto` and its parent dock NEVER reflows
+ * or changes height by even a subpixel on same-line keystrokes (preventing sibling scroller jumps and
+ * Windows WebView2 IME candidate window jitter).
+ */
+function measureNaturalHeightOffscreen(el: HTMLTextAreaElement, cs: CSSStyleDeclaration, border: number): number | null {
+  if (typeof HTMLTextAreaElement === 'undefined' || !(el instanceof HTMLTextAreaElement)) return null;
+  const rect = el.getBoundingClientRect();
+  if (rect.width <= 0) return null;
+  const mirror = getMeasureMirror();
+  if (!mirror) return null;
+
+  try {
+    for (const prop of MIRROR_STYLE_PROPS) {
+      mirror.style[prop] = cs[prop];
+    }
+    mirror.rows = Math.max(1, el.rows || 1);
+    mirror.style.width = `${rect.width}px`;
+    mirror.style.minHeight = cs.minHeight && cs.minHeight !== 'auto' ? cs.minHeight : '0px';
+    mirror.style.maxHeight = 'none';
+    mirror.style.height = 'auto';
+    mirror.value = el.value;
+    return mirror.scrollHeight + border;
+  } finally {
+    // Never retain user draft text in the hidden DOM node; if no hook owns the mirror, remove it immediately.
+    mirror.value = '';
+    if (activeMirrorUsers <= 0) destroyMeasureMirror();
+  }
+}
+
 /**
  * Resize a `<textarea>` to fit its content (capped by CSS `max-height` or `fallbackMaxHeightPx`)
- * WITHOUT transiently shrinking its parent container in-flow.
- *
- * Why: naive `el.style.height = 'auto'; el.style.height = el.scrollHeight + 'px'` forces a
- * synchronous layout while the textarea is collapsed to 1 row. Inside a flex column where a
- * sibling message list (`.sv-scroll` / `.mob-scroll`) has `flex: 1`, that intermediate layout
- * briefly expands the scroller and causes the browser to clamp `scrollTop` downward; restoring
- * `el.style.height` does NOT un-clamp `scrollTop`, so the conversation jumps down on every
- * keystroke and sticky auto-scroll pulls it back up (and for 3+ lines, can even falsely detach).
+ * WITHOUT transiently shrinking its parent container or collapsing the focused textarea in-flow.
  *
  * Returns the height delta in CSS pixels (`> 0` when grown, `< 0` when shrunk, `0` unchanged).
  */
@@ -30,6 +119,26 @@ export function autoResizeTextarea(el: HTMLTextAreaElement, fallbackMaxHeightPx?
     return 0;
   }
 
+  // Real browser DOM path: measure in an isolated off-screen mirror textarea so the live focused
+  // textarea and its parent composer NEVER collapse or trigger a forced layout of `.sv-scroll`.
+  const offscreenNatural = measureNaturalHeightOffscreen(el, cs, border);
+  if (offscreenNatural !== null) {
+    const capped = cap !== undefined && offscreenNatural > cap;
+    const target = capped ? cap : offscreenNatural;
+    const targetPx = Math.ceil(target);
+    const nextOverflow = capped ? 'auto' : 'hidden';
+    const curInlinePx = Number.parseFloat(el.style.height);
+    const heightChanged = !Number.isFinite(curInlinePx) || Math.abs(curInlinePx - targetPx) >= 0.5;
+    if (heightChanged) {
+      el.style.height = `${targetPx}px`;
+    }
+    if (el.style.overflowY !== nextOverflow) {
+      el.style.overflowY = nextOverflow;
+    }
+    return heightChanged ? targetPx - prevHeight : 0;
+  }
+
+  // Fallback path (non-DOM unit tests / environments without document.body):
   // Fast path 2: no scrollbar distorting inner width and content strictly grew past current height ->
   // expand directly without ever collapsing to `auto`.
   if (el.style.overflowY === 'hidden' && el.scrollHeight > el.clientHeight + 1) {
@@ -41,10 +150,7 @@ export function autoResizeTextarea(el: HTMLTextAreaElement, fallbackMaxHeightPx?
     return target - prevHeight;
   }
 
-  // General path (initial sizing, same-line typing, or possible shrink):
-  // Lock the parent's `min-height` to at least its current rendered height (`Math.ceil`) while
-  // measuring `height: auto`. That guarantees the flex dock never shrinks during the forced
-  // layout read, so the sibling scroller's `maxScroll` never decreases and `scrollTop` never clamps.
+  // General fallback: lock parent's `min-height` while measuring `height: auto`.
   const parent = el.parentElement;
   const prevParentMinH = parent ? parent.style.minHeight : '';
   const prevScrollTop = el.scrollTop;
@@ -67,8 +173,6 @@ export function autoResizeTextarea(el: HTMLTextAreaElement, fallbackMaxHeightPx?
   }
 
   try {
-    // Hide vertical scrollbar while measuring so a transient scrollbar during `height: auto`
-    // never narrows the text column and triggers a phantom extra wrapped line.
     el.style.overflowY = 'hidden';
     el.style.height = 'auto';
     const natural = el.scrollHeight + border;
@@ -106,6 +210,17 @@ export function useAutoResizeTextarea(
   useLayoutEffect(() => {
     onGrowRef.current = opts?.onGrow;
   });
+
+  // Track active mounted auto-resize hooks so the shared off-screen mirror node is removed
+  // cleanly from `document.body` once the last textarea unmounts.
+  useLayoutEffect(() => {
+    if (!mounted) return;
+    activeMirrorUsers++;
+    return () => {
+      activeMirrorUsers = Math.max(0, activeMirrorUsers - 1);
+      if (activeMirrorUsers === 0) destroyMeasureMirror();
+    };
+  }, [mounted]);
 
   useLayoutEffect(() => {
     if (!mounted) return;

@@ -1,6 +1,5 @@
 import { memo, useMemo, useState } from 'react';
 import type { StreamToolEntry } from '../../../shared/protocol.ts';
-import { SmoothText } from '../StreamMarkdown.tsx';
 import { fileBase, fmtSec } from './format.ts';
 import { classifyTool, formatStepSummary, summarizeStepGroup, type StepBlock, type ToolClass } from './steps.ts';
 
@@ -132,7 +131,7 @@ export const StepBlockView = memo(function StepBlockView({
               onClick={() => isLongThinking && setExpanded((v) => !v)}
               title={!expanded && isLongThinking ? '点击展开完整思考过程' : undefined}
             >
-              {fresh ? <SmoothText text={block.thinking!} active /> : block.thinking}
+              {block.thinking}
             </div>
           )}
 

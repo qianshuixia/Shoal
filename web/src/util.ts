@@ -7,6 +7,42 @@ export function taskBand(task: Pick<Task, 'phase'>, session?: Pick<SessionInfo, 
   return task.phase === 'approved' ? 1 : 0;
 }
 
+// Whether a top-level task belongs in the focused 活跃 sidebar view:
+// - Live active sessions (starting / idle / working / needs_you / quota limit)
+// - Unapproved review tasks (待验收), even if the session process has exited
+// - Any non-archived parent that still has an open (non-archived) delegated child
+// Approved (已通过), archived (已归档), and non-review exited tasks are excluded.
+export function isActiveFilterTask(
+  task: Pick<Task, 'phase' | 'sessionId'>,
+  sessionsById: ReadonlyMap<string, Pick<SessionInfo, 'status'>>,
+  hasOpenKids = false,
+): boolean {
+  if (task.phase === 'archived') return false;
+  if (hasOpenKids) return true;
+  if (task.phase === 'review') return true;
+  if (task.phase !== 'active') return false;
+  const session = task.sessionId ? sessionsById.get(task.sessionId) : undefined;
+  return !!session && session.status !== 'exited';
+}
+
+// Filter a project's listed tasks for the 活跃 sidebar view: keep only matching top-level tasks and their open
+// (non-archived) delegated children. Closed delegations are omitted in 活跃 mode.
+export function activeFilterTasks(
+  tasks: readonly Task[],
+  sessionsById: ReadonlyMap<string, Pick<SessionInfo, 'status'>>,
+): { top: Task[]; childrenOf: Map<string, Task[]> } {
+  const { top, childrenOf } = nestDelegated(tasks);
+  const activeTop: Task[] = [];
+  const activeChildren = new Map<string, Task[]>();
+  for (const t of top) {
+    const openKids = (childrenOf.get(t.id) ?? []).filter((k) => k.phase !== 'archived');
+    if (!isActiveFilterTask(t, sessionsById, openKids.length > 0)) continue;
+    activeTop.push(t);
+    if (openKids.length > 0) activeChildren.set(t.id, openKids);
+  }
+  return { top: activeTop, childrenOf: activeChildren };
+}
+
 // Recency key for sorting within a band (descending). Live sessions intentionally ignore statusSince / phaseSince so
 // background hook transitions (working <-> needs_you <-> review) never move rows under the pointer.
 export function taskActivityAt(

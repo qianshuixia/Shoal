@@ -1,9 +1,10 @@
+import { memo } from 'react';
 import type { SessionStreamState } from '../../../shared/protocol.ts';
 import { SmoothText, StreamMarkdown } from '../StreamMarkdown.tsx';
 import { fmtCompactSec } from './format.ts';
 import { useTick } from './useTick.ts';
 
-export function LiveTail({
+export const LiveTail = memo(function LiveTail({
   live,
   hasActiveStepTail,
   runningSubagentCount,
@@ -99,4 +100,4 @@ export function LiveTail({
       )}
     </section>
   );
-}
+});

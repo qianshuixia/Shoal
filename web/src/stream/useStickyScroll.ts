@@ -3,6 +3,7 @@ import type { KeyboardEvent, PointerEvent, RefObject, TouchEvent, WheelEvent } f
 
 export const BOTTOM_EPS = 28;
 export const REATTACH_EPS = 16;
+const SNAP_EPS = 2;
 
 const PROGRAMMATIC_WINDOW_MS = 180;
 const SCROLLBAR_TRAIL_MS = 180;
@@ -82,7 +83,7 @@ export function evaluateScrollEvent(input: ScrollEvalInput): ScrollEvalOutcome {
   }
 
   if (stick) {
-    return { action: 'keep', showJump: false, nudgeToBottom: dist > 1.5 };
+    return { action: 'keep', showJump: false, nudgeToBottom: dist > SNAP_EPS };
   }
   return { action: 'keep', showJump: dist > BOTTOM_EPS, nudgeToBottom: false };
 }
@@ -390,12 +391,10 @@ export function useStickyScroll({
       const dist = maxScroll - el.scrollTop;
 
       if (stickRef.current) {
-        if (viewportShrank) {
-          // Bottom dock expanded (e.g. DockTray / PromptBanner / multi-line composer) or window shrank:
-          // snap immediately so the latest reply is pushed up cleanly instead of clipped behind the dock.
+        if (viewportShrank || dist > SNAP_EPS) {
+          // Bottom dock expanded, window shrank, or content grew (streaming text, Mermaid SVG, images, Shiki):
+          // snap synchronously before paint so the viewport never flashes 1 frame out of position or chases with rAF lag.
           kickScroll(true);
-        } else if (dist > 1.5) {
-          kickScroll(!hydratedRef.current);
         } else if (viewportGrew || contentShrank) {
           syncGeo(el);
           setShowJump(false);
@@ -473,7 +472,7 @@ export function useStickyScroll({
     if (stickRef.current) {
       if (el && el.clientHeight > 0) {
         const dist = Math.max(0, el.scrollHeight - el.clientHeight) - el.scrollTop;
-        if (dist > 1.5) kickScroll(false);
+        if (dist > SNAP_EPS) kickScroll(true);
         else syncGeo(el);
       }
       return;
@@ -613,7 +612,7 @@ export function useStickyScroll({
     // outcome.action === 'keep'
     if (outcome.showJump) setShowJump(true);
     if (outcome.nudgeToBottom && stickRef.current) {
-      kickScroll(false);
+      kickScroll(true);
     }
   }, [cancelRaf, kickScroll, scrollRef, writeScrollTop]);
 

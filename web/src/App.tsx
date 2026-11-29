@@ -30,7 +30,8 @@ import type { StreamSendOpts } from './StreamView.tsx';
 import { emitDraftActionResult } from './stream/draftActions.ts';
 import { emitInteractiveInputResult } from './stream/interactiveActions.ts';
 import { sameDelegates } from './stream/delegates.ts';
-import { needsList, nestDelegated, reviewList, sortProjectTasks, taskActivityAt, taskBand } from './util.ts';
+import { reconcileStreamState } from './stream/reconcile.ts';
+import { activeFilterTasks, needsList, nestDelegated, reviewList, sortProjectTasks, taskActivityAt, taskBand } from './util.ts';
 
 // File kinds the Inspector Files panel can show; anything else (binary, too large, missing) opens externally.
 const INSPECTABLE_KINDS: ReadonlySet<FilePayload['kind']> = new Set(['text', 'image', 'video', 'audio', 'pdf']);
@@ -429,7 +430,10 @@ export function App() {
         });
         break;
       case 'stream':
-        setStreamStates((prev) => ({ ...prev, [msg.state.sessionId]: msg.state }));
+        setStreamStates((prev) => ({
+          ...prev,
+          [msg.state.sessionId]: reconcileStreamState(prev[msg.state.sessionId], msg.state),
+        }));
         break;
       case 'draft-action-result':
         // Not state: StreamView awaits the one reply it asked for via a module-level pub/sub.
@@ -1168,6 +1172,11 @@ export function App() {
   // A closed delegated task stays listed under its main task while that task is listed, instead of in 已归档.
   const listedTaskIds = new Set(data.tasks.filter((t) => t.phase !== 'archived').map((t) => t.id));
   const closedKid = (t: Task) => t.phase === 'archived' && !!t.delegation && listedTaskIds.has(t.delegation.parentTaskId);
+  const projectEntries = sortedProjects.flatMap((project) => {
+    const projectTasks = data.tasks.filter((t) => t.projectId === project.id && (t.phase !== 'archived' || closedKid(t)));
+    if (filter === 'active' && activeFilterTasks(projectTasks, sessionsById).top.length === 0) return [];
+    return [{ project, tasks: projectTasks }];
+  });
   // A delegated row opens beside its main task when that one is on screen, like the main pane's 委派 HUD does.
   const openChild = (sessionId: string, parentTaskId: string) => {
     const parentSession = tasksById.get(parentTaskId)?.sessionId;
@@ -1395,7 +1404,7 @@ export function App() {
                   aria-checked={filter === k}
                   className={`ghost seg-btn ${filter === k ? 'on' : ''}`}
                   data-testid={`filter-${k}`}
-                  title={k === 'active' ? '隐藏已退出的任务（待验收的保留）' : '每个项目默认保留最近 2 个已退出任务，其余局部收起'}
+                  title={k === 'active' ? '只显示正在活动和未验收的任务，隐藏已通过、已退出、已归档与空项目' : '每个项目默认保留最近 2 个已退出任务，其余局部收起'}
                   onClick={() => changeFilter(k)}
                 >{label}</button>
               ))}
@@ -1416,11 +1425,16 @@ export function App() {
               还没有项目。<button className="link" onClick={() => setDialog('project')}>选一个目录</button>开始。
             </div>
           )}
-          {sortedProjects.map((project) => (
+          {data.projects.length > 0 && filter === 'active' && projectEntries.length === 0 && (
+            <div className="side-empty" data-testid="side-active-empty">
+              当前没有进行中或未验收的任务。<button className="link" data-testid="side-show-all" onClick={() => changeFilter('all')}>查看全部</button>
+            </div>
+          )}
+          {projectEntries.map(({ project, tasks: projectTasks }) => (
             <ProjectGroup
               key={project.id}
               project={project}
-              tasks={data.tasks.filter((t) => t.projectId === project.id && (t.phase !== 'archived' || closedKid(t)))}
+              tasks={projectTasks}
               sessionsById={sessionsById}
               activityById={data.activity ?? {}}
               visibleIds={visibleIds}
@@ -1450,20 +1464,22 @@ export function App() {
               onResume={(task) => void resumeTask(task)}
             />
           ))}
-          <ArchiveSection
-            projects={sortedProjects}
-            tasks={data.tasks.filter((t) => t.phase === 'archived' && !closedKid(t))}
-            sessionsById={sessionsById}
-            visibleIds={visibleIds}
-            focusedId={focusedSessionId}
-            now={now}
-            open={archiveOpen}
-            onToggle={() => setArchiveOpen((v) => !v)}
-            onOpen={(id) => showSession(id)}
-            onRemove={removeTask}
-            onRename={renameTask}
-            onUnarchive={(task) => void setPhase(task, 'unarchive')}
-          />
+          {filter === 'all' && (
+            <ArchiveSection
+              projects={sortedProjects}
+              tasks={data.tasks.filter((t) => t.phase === 'archived' && !closedKid(t))}
+              sessionsById={sessionsById}
+              visibleIds={visibleIds}
+              focusedId={focusedSessionId}
+              now={now}
+              open={archiveOpen}
+              onToggle={() => setArchiveOpen((v) => !v)}
+              onOpen={(id) => showSession(id)}
+              onRemove={removeTask}
+              onRename={renameTask}
+              onUnarchive={(task) => void setPhase(task, 'unarchive')}
+            />
+          )}
         </div>
         <div className="side-dock" data-testid="side-dock">
           <button
@@ -1679,6 +1695,7 @@ export function App() {
           onCreated={(p: Project) => {
             setData((d) => ({ ...d, projects: upsert(d.projects, p) }));
             setDialog(null);
+            if (filter === 'active') setNotice(`已添加项目「${p.name}」，新建任务后将出现在「活跃」列表`);
           }}
         />
       )}
@@ -1825,15 +1842,16 @@ function ProjectGroup({ project, tasks, sessionsById, activityById, visibleIds, 
   // Status changes inside a live band (working / needs you / review) never move a row under the cursor.
   tasks = sortProjectTasks(tasks, sessionsById);
   // Delegated tasks sit under their main task: folding, the 已退出 count and ordering apply to the top-level rows only.
-  const { top, childrenOf } = nestDelegated(tasks);
-  // 活跃 hides all non-review stopped tasks; 全部 keeps the latest 2 stopped tasks visible and locally folds older ones.
-  // Closed delegated tasks are listed too (folded under their main task); only open ones keep a main task from folding.
+  // 活跃 shows only live active or unapproved review tasks (plus parents with open delegated kids) with no history footers;
+  // 全部 keeps the latest 2 stopped tasks visible and locally folds older ones.
+  const { top, childrenOf } = filter === 'active' ? activeFilterTasks(tasks, sessionsById) : nestDelegated(tasks);
+  // Closed delegated tasks are listed too (folded under their main task in 全部); only open ones keep a main task from folding.
   const openKids = (t: Task) => (childrenOf.get(t.id) ?? []).some((k) => k.phase !== 'archived');
   const stopped = (t: Task) => taskBand(t, t.sessionId ? sessionsById.get(t.sessionId) : undefined) === 2 && t.phase !== 'review' && !openKids(t);
-  const stoppedTasks = top.filter(stopped);
-  const visibleLimit = filter === 'active' ? 0 : RECENT_STOPPED_LIMIT;
+  const stoppedTasks = filter === 'active' ? [] : top.filter(stopped);
+  const visibleLimit = RECENT_STOPPED_LIMIT;
   let seenStopped = 0;
-  const shown = historyExpanded
+  const shown = filter === 'active' || historyExpanded
     ? top
     : top.filter((t) => {
         if (!stopped(t)) return true;
@@ -1841,8 +1859,9 @@ function ProjectGroup({ project, tasks, sessionsById, activityById, visibleIds, 
         return seenStopped <= visibleLimit;
       });
   const hidden = top.length - shown.length;
-  const canCollapseBack = historyExpanded && stoppedTasks.length > visibleLimit;
-  const showArchiveStopped = stoppedTasks.length >= 2 || (filter === 'active' && stoppedTasks.length >= 1);
+  const canCollapseBack = filter === 'all' && historyExpanded && stoppedTasks.length > visibleLimit;
+  const showArchiveStopped = filter === 'all' && stoppedTasks.length >= 2;
+  const collapsedCount = filter === 'active' ? shown.length : tasks.filter((t) => t.phase !== 'archived').length;
   const toggleTree = (id: string) => setCollapsedTrees((s) => {
     const n = new Set(s);
     if (n.has(id)) n.delete(id); else n.add(id);
@@ -1963,7 +1982,7 @@ function ProjectGroup({ project, tasks, sessionsById, activityById, visibleIds, 
         {collapsed && working > 0 && <span className="group-live" data-testid="group-live">{working} 工作中</span>}
         {collapsed && waiting > 0 && <span className="group-needs" data-testid="group-needs">{waiting} 个在等你</span>}
         {collapsed && reviewing > 0 && <span className="group-review" data-testid="group-review">{reviewing} 待验收</span>}
-        {collapsed && !working && !waiting && !reviewing && <span className="group-count">{tasks.filter((t) => t.phase !== 'archived').length || ''}</span>}
+        {collapsed && !working && !waiting && !reviewing && <span className="group-count">{collapsedCount || ''}</span>}
         <button className="icon-btn remove-project" data-testid="project-remove" title="从工作台移除项目" onClick={onRemoveProject}>
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.5 8h6l.5-8M7 7v3.5M9 7v3.5" /></svg>
         </button>
@@ -1998,7 +2017,7 @@ function ProjectGroup({ project, tasks, sessionsById, activityById, visibleIds, 
         <div className="group-foot" data-testid="group-foot">
           {hidden > 0 && (
             <button className="group-hidden" data-testid="group-hidden" onClick={onToggleHistory}>
-              {filter === 'active' ? `另有 ${hidden} 个已退出` : `展开其余 ${hidden} 个已退出`}
+              展开其余 {hidden} 个已退出
             </button>
           )}
           {hidden === 0 && canCollapseBack && (

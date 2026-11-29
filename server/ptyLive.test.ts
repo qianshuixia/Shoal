@@ -335,3 +335,244 @@ it('classifies optionless Review Answers as review even when user answers mentio
   expect(tabNav?.actions.find(a => a.id === 'prev')).toMatchObject({ key: 'shift+tab', keyHint: 'Shift+Tab' });
   expect(tabNav?.actions.find(a => a.id === 'next')).toMatchObject({ key: 'tab', keyHint: 'Tab' });
 });
+
+it('extracts agy wrapped bare-number CJK options (e.g. standalone `  2.` / `> 2.`) without leaking into LiveTail', () => {
+  const realAgyLines = mkLines([
+    '────────────────────────────────────────────────────────────────────────────────',
+    'Question 2/3: 月禄（¥30）卡片及同源月禄弹窗上的“立刻送300 / 每天送20”如何处理？',
+    '',
+    '> 1. (Recommended)',
+    '保留月禄，去掉“立刻送300”（前端隐藏该行并把“每天送20”改为“每日领取20”，双端清零月禄立即发放玉',
+    '璧，仅保留30天每日领取）',
+    '  2.',
+    '保留月禄权益仅去“送”字（改写为“立即获得300”“每日领取20”，并修复服务端重复发600玉璧的叠加问题',
+    '）',
+    '  3. 直接隐藏/下架充值页的月禄卡片，仅保留 6 档玉璧直充',
+    '  4. Write-in...',
+    '',
+    '  ↑/↓ Navigate · ← Back · → Next · enter Select · esc Skip · ctrl+r Review',
+    'esc to cancel                                              auto · Gemini 4 Neon',
+  ]);
+
+  const parsed = extractPtyInteractivePrompt('agy', realAgyLines, false);
+  expect(parsed).not.toBeNull();
+  expect(parsed?.mode).toBe('select');
+  expect(parsed?.progress).toEqual({ current: 2, total: 3 });
+  expect(parsed?.selectedIndex).toBe(0);
+  expect(parsed?.options).toHaveLength(4);
+  expect(parsed?.options[0]).toMatchObject({
+    index: 0,
+    number: '1',
+    recommended: true,
+    selected: true,
+    label: '保留月禄，去掉“立刻送300”（前端隐藏该行并把“每天送20”改为“每日领取20”，双端清零月禄立即发放玉璧，仅保留30天每日领取）',
+  });
+  expect(parsed?.options[1]).toMatchObject({
+    index: 1,
+    number: '2',
+    selected: false,
+    label: '保留月禄权益仅去“送”字（改写为“立即获得300”“每日领取20”，并修复服务端重复发600玉璧的叠加问题）',
+  });
+  expect(parsed?.options[2]).toMatchObject({
+    index: 2,
+    number: '3',
+    label: '直接隐藏/下架充值页的月禄卡片，仅保留 6 档玉璧直充',
+  });
+  expect(parsed?.options[3]).toMatchObject({ index: 3, number: '4', label: 'Write-in...', isWriteIn: true });
+  expect(parsed?.actions.map((a) => a.id)).toEqual(['prev', 'next', 'review', 'skip']);
+  expect(extractPtyLiveFromLines('agy', realAgyLines, undefined, false).answerText).toBeUndefined();
+
+  // Cursor sitting on the bare wrapped Option 2 (`> 2.`) AND bare wrapped multi-select checkboxes (`> 1. [x]`).
+  const cursorOnBare2 = mkLines([
+    '────────────────────────────────────────',
+    'Question 2/3: 月禄如何处理？',
+    '',
+    '  1. (Recommended)',
+    '保留月禄，去掉“立刻送300”',
+    '> 2.',
+    '保留月禄权益仅去“送”字',
+    '  3. Write-in...',
+    '',
+    '  ↑/↓ Navigate · ← Back · → Next · enter Select · esc Skip',
+  ]);
+  const parsed2 = extractPtyInteractivePrompt('agy', cursorOnBare2, false);
+  expect(parsed2?.mode).toBe('select');
+  expect(parsed2?.selectedIndex).toBe(1);
+  expect(parsed2?.options[1]).toMatchObject({ number: '2', selected: true, label: '保留月禄权益仅去“送”字' });
+
+  const bareMulti = mkLines([
+    '────────────────────────────────────────',
+    'Question 1/2: 多选长选项？',
+    '> 1. [x]',
+    '保留完整双端回归测试与配置表检查',
+    '  2. [ ]',
+    '仅运行轻量类型检查',
+    '  ↑/↓ Navigate · space Toggle · enter Confirm · esc Skip',
+  ]);
+  const parsedMulti = extractPtyInteractivePrompt('agy', bareMulti, false);
+  expect(parsedMulti?.mode).toBe('multi');
+  expect(parsedMulti?.options).toMatchObject([
+    { number: '1', checked: true, label: '保留完整双端回归测试与配置表检查' },
+    { number: '2', checked: false, label: '仅运行轻量类型检查' },
+  ]);
+});
+
+it('keeps revisited single-select `✓` in select mode, supports spaced options and bottom todolist chrome', () => {
+  // Single-select revisited via `← Back` renders `✓` on the previously chosen option without `space Toggle`:
+  // MUST stay `mode: 'select'` (never misclassified as `multi`!) and expose `answered: true`.
+  const revisited = mkLines([
+    '────────────────────────────────────────',
+    'Question 1/3: 本次要怎么提交并推送？',
+    '',
+    '> 1. ✓ (Recommended)',
+    '全部未提交改动一起提交并推送',
+    '  2. 仅拆分提交本会话改动',
+    '  3. Write-in...',
+    '',
+    '  ↑/↓ Navigate · → Next · enter Select · esc Skip · ctrl+r Review',
+    '  ⎿  ✓ 提交并推送双端第七、八项改动',
+    '     ● 与虾哥确认第九项改造方案',
+    'esc to cancel                                              auto · Gemini 4 Neon',
+  ]);
+  const parsedRev = extractPtyInteractivePrompt('agy', revisited, false);
+  expect(parsedRev?.mode).toBe('select');
+  expect(parsedRev?.options[0]).toMatchObject({
+    number: '1',
+    recommended: true,
+    answered: true,
+    selected: true,
+    label: '全部未提交改动一起提交并推送',
+  });
+  expect(parsedRev?.options[0].checked).toBeUndefined();
+  expect(extractPtyLiveFromLines('agy', revisited, undefined, false).answerText).toBeUndefined();
+
+  // Blank lines separating options with descriptions must NOT break the option group.
+  const spaced = mkLines([
+    '────────────────────────────────────────',
+    'Question 1/2: Choose deployment strategy?',
+    '',
+    '> 1. Rolling update',
+    { text: '     Zero downtime with gradual rollout', muted: true },
+    '',
+    '  2. Blue-green',
+    { text: '     Instant rollback via traffic switch', muted: true },
+    '',
+    '  3. Write-in...',
+    '',
+    '  ↑/↓ Navigate · enter Select · esc Cancel',
+  ]);
+  const parsedSpaced = extractPtyInteractivePrompt('claude', spaced, false);
+  expect(parsedSpaced?.mode).toBe('select');
+  expect(parsedSpaced?.options).toHaveLength(3);
+  expect(parsedSpaced?.options[0]).toMatchObject({
+    number: '1',
+    label: 'Rolling update',
+    description: 'Zero downtime with gradual rollout',
+  });
+  expect(parsedSpaced?.options[1]).toMatchObject({
+    number: '2',
+    label: 'Blue-green',
+    description: 'Instant rollback via traffic switch',
+  });
+
+  // Unindented column-0 `"2."` wrapped inside Option 1 prose must NOT hijack Option 2 when real `  2.` follows.
+  const proseNumber = mkLines([
+    '────────────────────────────────────────',
+    'Question 1/2: 核对版本号？',
+    '> 1. 升级到第',
+    '2.',
+    '版并保留兼容',
+    '  2. 维持当前版本',
+    '  ↑/↓ Navigate · enter Select · esc Skip',
+  ]);
+  const parsedProseNum = extractPtyInteractivePrompt('agy', proseNumber, false);
+  expect(parsedProseNum?.mode).toBe('select');
+  expect(parsedProseNum?.options).toHaveLength(2);
+  expect(parsedProseNum?.options[0].label).toBe('升级到第2.版并保留兼容');
+  expect(parsedProseNum?.options[1].label).toBe('维持当前版本');
+
+  // Muted placeholder text inside Write-in input must NOT be reported as user-typed `writeInText`,
+  // while bright user text after a dim `>` glyph (`muted: true, promptTextMuted: false`) or gray box border MUST be preserved.
+  const mutedWriteIn = extractPtyInteractivePrompt('agy', [
+    { startRow: 0, text: '────────────────────────────────────────────' },
+    { startRow: 1, text: 'Question 1/2: 自定义说明？' },
+    { startRow: 2, text: '  1. 默认' },
+    { startRow: 3, text: '> 2. Write-in...' },
+    { startRow: 4, text: '  > Type your answer...', promptTextMuted: true },
+    { startRow: 5, text: '  enter Confirm · shift+enter Newline · esc Back' },
+  ], false);
+  expect(mutedWriteIn?.mode).toBe('write-in');
+  expect(mutedWriteIn?.writeInText).toBe('');
+
+  const brightWriteInDimGlyph = extractPtyInteractivePrompt('agy', [
+    { startRow: 0, text: '────────────────────────────────────────────' },
+    { startRow: 1, text: 'Question 1/2: 自定义说明？' },
+    { startRow: 2, text: '  1. 默认' },
+    { startRow: 3, text: '> 2. Write-in...' },
+    { startRow: 4, text: '  > 真实用户输入', muted: true, promptTextMuted: false },
+    { startRow: 5, text: '  enter Confirm · esc Back' },
+  ], false);
+  expect(brightWriteInDimGlyph?.mode).toBe('write-in');
+  expect(brightWriteInDimGlyph?.writeInText).toBe('真实用户输入');
+
+  const boxedWriteIn = extractPtyInteractivePrompt('agy', [
+    { startRow: 0, text: '╭──────────────────────────────────────────╮' },
+    { startRow: 1, text: '│ Question 1/2: 自定义说明？               │' },
+    { startRow: 2, text: '│   1. 默认                                │' },
+    { startRow: 3, text: '│ > 2. Write-in...                         │' },
+    { startRow: 4, text: '│   > 灰框内真实输入                       │', muted: true },
+    { startRow: 5, text: '│   enter Confirm · esc Back               │' },
+    { startRow: 6, text: '╰──────────────────────────────────────────╯' },
+  ], false);
+  expect(boxedWriteIn?.mode).toBe('write-in');
+  expect(boxedWriteIn?.writeInText).toBe('灰框内真实输入');
+
+  // Bare option header immediately followed by unindented `Write-in...` / `自定义回答` / `Cancel` must attach as label (never drop option).
+  const bareWriteInOpt = extractPtyInteractivePrompt('agy', mkLines([
+    '────────────────────────────────────────',
+    'Question 1/2: 下一步操作？',
+    '  1. 继续执行',
+    '> 2.',
+    'Write-in...',
+    '  3.',
+    'Cancel',
+    '  ↑/↓ Navigate · enter Select · esc Skip',
+  ]), false);
+  expect(bareWriteInOpt?.mode).toBe('select');
+  expect(bareWriteInOpt?.selectedIndex).toBe(1);
+  expect(bareWriteInOpt?.options).toMatchObject([
+    { number: '1', label: '继续执行' },
+    { number: '2', label: 'Write-in...', selected: true, isWriteIn: true },
+    { number: '3', label: 'Cancel' },
+  ]);
+
+  // Indented leading-checkmark option (`  ✓ 1. ...`) above cursor must NOT be truncated by top-boundary marker scan,
+  // and a wrapped `Question N/M: 核对...` title must stay joined inside `title` (not split into `subtitle`).
+  const leadingCheckOpt = extractPtyInteractivePrompt('agy', mkLines([
+    '────────────────────────────────────────',
+    'Question 1/2: 核对已选项并在必要时',
+    '补充额外约束？',
+    '  ✓ 1. 已选方案 A',
+    '>   2. 候选方案 B',
+    '  ↑/↓ Navigate · enter Select · esc Skip',
+  ]), false);
+  expect(leadingCheckOpt?.mode).toBe('select');
+  expect(leadingCheckOpt?.title).toBe('核对已选项并在必要时补充额外约束？');
+  expect(leadingCheckOpt?.subtitle).toBeUndefined();
+  expect(leadingCheckOpt?.options).toMatchObject([
+    { number: '1', label: '已选方案 A', answered: true },
+    { number: '2', label: '候选方案 B', selected: true },
+  ]);
+
+  // Framed composer draft containing an unindented column-0 `2.` continuation must still be recognized as a user draft (not a menu).
+  const framedDraftWithBare2 = extractPtyPromptState('agy', mkLines([
+    '────────────────────────────────────────',
+    '> 1. 升级到第',
+    '2.',
+    '版并保留兼容',
+    '────────────────────────────────────────',
+    '  auto · Gemini 4',
+  ]), false);
+  expect(framedDraftWithBare2.found).toBe(true);
+  expect(framedDraftWithBare2.draft?.text).toContain('升级到第');
+});

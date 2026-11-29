@@ -278,9 +278,22 @@ describe('Antigravity model tier selection & API validation', () => {
     expect(isValidAgyModel('')).toBe(true);
     expect(isValidAgyModel('gemini-pro-orchestrator')).toBe(true);
     expect(isValidAgyModel('gemini-4-hydrogen-medium')).toBe(true);
+    expect(isValidAgyModel('gemini-4-neon-xhigh')).toBe(true);
+    expect(isValidAgyModel('claude-opus-5-5-medium')).toBe(true);
+    expect(isValidAgyModel('claude-sonnet-5-5-high')).toBe(true);
     expect(isValidAgyModel('gemini-3.8-flash-high')).toBe(false);
+    expect(isValidAgyModel('--bad-flag')).toBe(false);
 
     const stateDir = makeTmp('wb-agy-launch-');
+    const withClaude = buildLaunch({
+      agent: 'agy',
+      sessionId: 'sid-claude',
+      prompt: '独立评审',
+      stateDir,
+      model: 'claude-opus-5-5-medium',
+    });
+    expect(withClaude.args).toContain('--model');
+    expect(withClaude.args[withClaude.args.indexOf('--model') + 1]).toBe('claude-opus-5-5-medium');
     const withOrchestrator = buildLaunch({
       agent: 'agy',
       sessionId: 'sid-1',
@@ -317,9 +330,9 @@ describe('Antigravity model tier selection & API validation', () => {
       vi.stubEnv('PATH', `${fakeAgyBin}${path.delimiter}${process.env.PATH ?? ''}`);
     }
 
-    const spawns: Array<{ args: string[] }> = [];
-    vi.spyOn(pty, 'spawn').mockImplementation(((_file: string, args: string[] | string) => {
-      spawns.push({ args: Array.isArray(args) ? args : [args] });
+    const spawns: Array<{ args: string[]; env?: Record<string, string> }> = [];
+    vi.spyOn(pty, 'spawn').mockImplementation(((_file: string, args: string[] | string, opts?: pty.IPtyForkOptions) => {
+      spawns.push({ args: Array.isArray(args) ? args : [args], env: opts?.env as Record<string, string> | undefined });
       return {
         pid: 5000 + spawns.length, cols: 120, rows: 36, process: 'agy', handleFlowControl: false,
         onData: () => ({ dispose() {} }),
@@ -377,9 +390,96 @@ describe('Antigravity model tier selection & API validation', () => {
       expect(explicitDefault.status).toBe(200);
       expect(explicitDefault.json.task.model).toBeUndefined();
       expect(spawns[1].args).not.toContain('--model');
+
+      // Peer delegation with --model claude-opus-5-5-medium, /api/peer/quota 3p evaluation, and agy-Claude failure fallback hint.
+      const peerToken = spawns[1].env?.WORKBENCH_PEER_TOKEN;
+      expect(peerToken).toBeTruthy();
+      const peer = async (method: string, url: string, body?: unknown) => {
+        const res = await fetch(`${base}${url}`, {
+          method,
+          headers: {
+            authorization: `Bearer ${peerToken}`,
+            ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+          },
+          body: body !== undefined ? JSON.stringify(body) : undefined,
+        });
+        return { status: res.status, json: res.status === 204 ? null : await res.json() };
+      };
+      const sendHook = async (sessionId: string, event: string, payload: Record<string, unknown>) => {
+        const res = await fetch(`${base}/hook`, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ sessionId, agent: 'agy', event, payload, at: Date.now() }),
+        });
+        expect(res.status).toBe(204);
+      };
+
+      const badDelegModel = await peer('POST', '/api/peer/delegate', { agent: 'agy', model: 'gemini-3.8-flash-high', review: true, note: 'bad' });
+      expect(badDelegModel.status).toBe(400);
+
+      const claudeDeleg = await peer('POST', '/api/peer/delegate', {
+        agent: 'agy', model: 'claude-opus-5-5-medium', review: true, title: 'Claude 3p Rev', note: 'review rules',
+      });
+      expect(claudeDeleg.status).toBe(200);
+      expect(claudeDeleg.json.task.model).toBe('claude-opus-5-5-medium');
+      expect(spawns[2].args).toContain('--model');
+      expect(spawns[2].args[spawns[2].args.indexOf('--model') + 1]).toBe('claude-opus-5-5-medium');
+
+      const mainSid = explicitDefault.json.session.id as string;
+      const futureIso = new Date(Date.now() + 3_600_000).toISOString();
+      const pastIso = new Date(Date.now() - 60_000).toISOString();
+
+      // Active 3p pool within limits -> use_agy_claude
+      await sendHook(mainSid, 'RateLimits', {
+        quota: {
+          '3p-5h': { remaining_fraction: 0.75, reset_time: futureIso },
+          '3p-weekly': { remaining_fraction: 0.88, reset_time: futureIso },
+        },
+      });
+      const qAvail = await peer('GET', '/api/peer/quota');
+      expect(qAvail.status).toBe(200);
+      expect(qAvail.json.agyClaude.status).toBe('available');
+      expect(qAvail.json.agyClaude.recommended).toBe('use_agy_claude');
+
+      // Active 3p 5h >= 90% -> fallback_claude_code
+      await sendHook(mainSid, 'RateLimits', {
+        quota: {
+          '3p-5h': { remaining_fraction: 0.08, reset_time: futureIso },
+          '3p-weekly': { remaining_fraction: 0.50, reset_time: futureIso },
+        },
+      });
+      const qHigh = await peer('GET', '/api/peer/quota');
+      expect(qHigh.json.agyClaude.status).toBe('insufficient');
+      expect(qHigh.json.agyClaude.recommended).toBe('fallback_claude_code');
+
+      // Expired 100% 3p window (past resetsAt) must NOT false-positive as exhausted
+      await sendHook(mainSid, 'RateLimits', {
+        quota: {
+          '3p-5h': { remaining_fraction: 0, reset_time: pastIso },
+        },
+      });
+      const qExpired = await peer('GET', '/api/peer/quota');
+      expect(qExpired.json.agyClaude.windows[0].expired).toBe(true);
+      expect(qExpired.json.agyClaude.status).toBe('unknown');
+      expect(qExpired.json.agyClaude.recommended).toBe('try_agy_claude');
+
+      // agy-Claude reviewer hitting StopFailure notifies parent with Claude Code fallback hint
+      const childTask = store.getTask(claudeDeleg.json.task.id)!;
+      await sendHook(childTask.sessionId!, 'StopFailure', {
+        conversationId: 'conv-claude-rev-1',
+        workspacePaths: [projDir, path.join(stateDir, 'agy-hooks')],
+        error: 'rate_limit',
+        last_assistant_message: '3p pool exhausted',
+      });
+      const failCard = store.cards().find(c => c.taskId === explicitDefault.json.task.id && c.meta?.delegation === 'failed');
+      expect(failCard).toBeDefined();
+      expect(failCard!.body).toContain('Antigravity / claude-opus-5-5-medium');
+      expect(failCard!.body).toContain('shoal delegate claude --review');
     } finally {
       await sessions.killAll();
+      await new Promise<void>(resolve => app.wss.close(() => resolve()));
       await new Promise<void>(resolve => app.server.close(() => resolve()));
+      await new Promise<void>(resolve => setTimeout(resolve, 30));
     }
   });
 });

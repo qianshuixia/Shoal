@@ -272,13 +272,15 @@ test('StreamView subagents visibility: live internal subagent tray, zero wrapped
   await expect(page.locator('.inspector')).toContainText('break_max');
   await page.getByTestId('layout-1').click();
 
-  // Wait for subagent completion -> status settles and final assistant reply renders cleanly.
+  // Wait for subagent completion -> status settles, drawer auto-collapses, and final assistant reply renders cleanly.
   await expectStatus(page, sid, 'needs_you', 10_000);
   await expect(sv).toContainText('独立评审已通过（VERDICT: PASS）');
   await expect(subToggle).toContainText('✓');
+  await expect(sv.getByTestId('sv-subagents-list')).toHaveCount(0);
+  await expect(sv.getByTestId('sv-subagents-dismiss')).toBeVisible();
 
   // Also verify Shoal cross-CLI delegation (`shoal delegate`) is surfaced inside StreamView's unified tray
-  // (never hidden behind z-index: 15) and its `打开` button opens the child task side-by-side!
+  // (never hidden behind z-index: 15), completed internal subagent is folded out of the active list, and its `打开` button opens side-by-side!
   const svInput = sv.getByTestId('sv-input');
   await svInput.fill('shoal delegate fake --review --title "Codex评审子任务" -m "[[sleep 4]] check code"');
   await svInput.press('Enter');
@@ -286,6 +288,8 @@ test('StreamView subagents visibility: live internal subagent tray, zero wrapped
   await expect(delegItem).toBeVisible({ timeout: 15_000 });
   await expect(delegItem).toContainText('Codex评审子任务');
   await expect(delegItem).toContainText('委派·评审');
+  // Previous turn's completed internal subagent is pruned cleanly on the new user turn (no stale `gemini-reviewer` left!).
+  await expect(sv.locator('[data-testid="sv-subagent-item"][data-kind="subagent"]')).toHaveCount(0);
   await delegItem.getByTestId('sv-subagent-open').click();
   await expect(pane(page, 1)).toBeVisible();
   await expect(pane(page, 1).getByTestId('pane-title')).toContainText('Codex评审子任务');
@@ -971,4 +975,180 @@ test('StreamView interactive question picker: renders native QuestionCard (no Li
   await expect(sv.getByTestId('sv-term-draft-bar')).toHaveCount(0);
   const sizeAfter = await page.evaluate((id) => (window as any).__wbTermSize(id), sid);
   expect(sizeAfter).toEqual(initialSize);
+});
+
+test('StreamView wrapped bare-number options & single-select back checkmark: renders clean QuestionCard without LiveTail leak', async ({ page, request }) => {
+  await page.setViewportSize({ width: 1280, height: 860 });
+  const projName = token('qwrap');
+  const project = await createProject(request, projName);
+  await page.goto('/');
+
+  const { session } = await createFakeTask(request, project.id, '长文案折行选项验收', 'question-wrapped');
+  const sid = session.id;
+  const p0 = pane(page, 0);
+  await row(page, sid).click();
+  await expect(p0).toHaveAttribute('data-session-id', sid);
+
+  await expect.poll(() => termText(page, sid), { timeout: 10_000 }).toContain('Question 1/2');
+  await p0.getByTestId('pane-mode-stream').click();
+  const sv = p0.getByTestId('stream-view');
+  const qCard = sv.getByTestId('sv-question-card');
+  await expect(qCard).toBeVisible({ timeout: 5_000 });
+  await expect(qCard).toHaveAttribute('data-mode', 'select');
+  await expect(qCard.getByTestId('sv-question-progress')).toContainText('1 / 2');
+  await expect(qCard.getByTestId('sv-question-opt')).toHaveCount(4);
+  await expect(sv.getByTestId('sv-live-answer')).toHaveCount(0);
+  await expect(sv.getByTestId('sv-term-draft-bar')).toHaveCount(0);
+
+  // Option 1 (`(Recommended)` wrapped before CJK text) & Option 2 (bare `  2.` wrapped before CJK text) must reconstruct cleanly.
+  const opt1 = qCard.getByTestId('sv-question-opt').nth(0);
+  const opt2 = qCard.getByTestId('sv-question-opt').nth(1);
+  await expect(opt1).toContainText('推荐');
+  await expect(opt1).toContainText('双端清零月禄立即发放玉璧，仅保留30天每日领取）');
+  await expect(opt2).toContainText('保留月禄权益仅去“送”字（改写为“立即获得300”“每日领取20”，并修复服务端重复发600玉璧的叠加问题）');
+
+  // Verify `[推荐]` badge sits inline with the first line of the wrapped label (not forced onto a separate row).
+  const recBox = await opt1.locator('.sv-qcard-rec').boundingBox();
+  const labelBox = await opt1.locator('.sv-qcard-opt-label').boundingBox();
+  expect(recBox).not.toBeNull();
+  expect(labelBox).not.toBeNull();
+  expect(Math.abs(recBox!.y - labelBox!.y)).toBeLessThanOrEqual(6);
+  await page.screenshot({ path: path.join(OUT, '17-question-wrapped.png') });
+
+  // Click Option 2 (bare `  2.`) -> advances to Question 2/2.
+  await opt2.click();
+  await expect(qCard.getByTestId('sv-question-progress')).toContainText('2 / 2', { timeout: 5_000 });
+
+  // Click `上一题` (`← Back`) -> returns to Question 1/2 showing `✓` on Option 2 while staying in `select` mode!
+  await qCard.getByTestId('sv-question-action-prev').click();
+  await expect(qCard.getByTestId('sv-question-progress')).toContainText('1 / 2', { timeout: 5_000 });
+  await expect(qCard).toHaveAttribute('data-mode', 'select');
+  await expect(qCard.getByTestId('sv-question-opt').nth(1)).toContainText('已选');
+  await expect(qCard.getByTestId('sv-question-opt').nth(1)).not.toHaveAttribute('data-checked');
+
+  // Re-select Option 1 -> advances to Question 2/2 -> select Option 1 -> Review -> Submit All!
+  await qCard.getByTestId('sv-question-opt').nth(0).click();
+  await expect(qCard.getByTestId('sv-question-progress')).toContainText('2 / 2', { timeout: 5_000 });
+  await qCard.getByTestId('sv-question-opt').nth(0).click();
+  await expect(qCard).toHaveAttribute('data-mode', 'review', { timeout: 5_000 });
+  await qCard.getByTestId('sv-question-opt').first().click();
+  await expect(qCard).toHaveCount(0, { timeout: 5_000 });
+  await expectStatus(page, sid, 'needs_you', 10_000);
+  await expect(sv).toContainText('已收到全部 2 项选择');
+});
+
+test('StreamView 125% DPI stability: zero flicker on reload, line wrap/shrink typing, and completed subagent dismiss', async ({ browser, request }) => {
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 }, deviceScaleFactor: 1.25 });
+  const page = await ctx.newPage();
+  try {
+    const projName = token('dpi125');
+    const project = await createProject(request, projName);
+    await page.goto('/');
+
+    // 1. Seed a rich conversation so `.sv-scroll` overflows well past one viewport, then reload at 125% DPI.
+    const { session } = await createFakeTask(request, project.id, '125%缩放防抖验收', 'rich');
+    const sid = session.id;
+    const p0 = pane(page, 0);
+    await row(page, sid).click();
+    await expect(p0).toHaveAttribute('data-session-id', sid);
+    await expectStatus(page, sid, 'needs_you', 10_000);
+
+    await p0.getByTestId('pane-mode-stream').click();
+    const sv = p0.getByTestId('stream-view');
+    await expect(sv).toBeVisible();
+    await expect(sv.getByTestId('sv-mermaid-svg').locator('svg')).toBeVisible({ timeout: 10_000 });
+    await expect(sv.getByTestId('sv-echarts-canvas').locator('canvas')).toBeVisible({ timeout: 10_000 });
+
+    // Reload page directly into Dialog mode (mode persists in localStorage) and continuously observe
+    // throughout Mermaid/ECharts async hydration that `sv-jump-bottom` NEVER flashes and `.sv-scroll` never detaches.
+    await page.addInitScript(() => {
+      const w = window as unknown as { __reloadJumpCount?: number };
+      w.__reloadJumpCount = 0;
+      const obs = new MutationObserver(() => {
+        if (document.querySelector('[data-testid="sv-jump-bottom"]')) {
+          w.__reloadJumpCount = (w.__reloadJumpCount ?? 0) + 1;
+        }
+      });
+      const start = () => {
+        if (document.body) obs.observe(document.body, { childList: true, subtree: true });
+      };
+      if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
+      else start();
+    });
+    await page.reload();
+    await row(page, sid).click();
+    await expect(sv).toBeVisible();
+    await expect(sv.getByTestId('sv-mermaid-svg').locator('svg')).toBeVisible({ timeout: 10_000 });
+    await expect(sv.getByTestId('sv-echarts-canvas').locator('canvas')).toBeVisible({ timeout: 10_000 });
+    const scroller = sv.locator('.sv-scroll');
+    const distFromBottom = () =>
+      scroller.evaluate((el) => Math.max(0, el.scrollHeight - el.clientHeight) - el.scrollTop);
+    await expect.poll(distFromBottom, { timeout: 5_000 }).toBeLessThanOrEqual(4);
+    await expect(sv.getByTestId('sv-jump-bottom')).toHaveCount(0);
+    const reloadJumpCount = await page.evaluate(() => (window as unknown as { __reloadJumpCount?: number }).__reloadJumpCount ?? 0);
+    expect(reloadJumpCount).toBe(0);
+
+    // 2. Typing on multi-line input + growing/shrinking lines at 125% DPI must keep zero same-line scroll jitter
+    //    and stay pinned to the bottom without flashing `sv-jump-bottom`!
+    const input = sv.getByTestId('sv-input');
+    await input.click();
+    await input.fill('第一行测试文本\n第二行起点：');
+    await page.waitForTimeout(120);
+    await expect.poll(distFromBottom, { timeout: 3_000 }).toBeLessThanOrEqual(4);
+
+    await scroller.evaluate((el) => {
+      const w = window as unknown as { __dpiProbe?: { stop: () => { scrollEvents: number; maxDrop: number; clientHeightDelta: number } } };
+      const startTop = el.scrollTop;
+      let minTop = startTop;
+      let minH = el.clientHeight;
+      let maxH = el.clientHeight;
+      let scrollEvents = 0;
+      const onScroll = () => {
+        scrollEvents++;
+        if (el.scrollTop < minTop) minTop = el.scrollTop;
+        if (el.clientHeight < minH) minH = el.clientHeight;
+        if (el.clientHeight > maxH) maxH = el.clientHeight;
+      };
+      el.addEventListener('scroll', onScroll, { passive: true });
+      w.__dpiProbe = {
+        stop: () => {
+          el.removeEventListener('scroll', onScroll);
+          return { scrollEvents, maxDrop: Math.max(0, startTop - minTop), clientHeightDelta: maxH - minH };
+        },
+      };
+    });
+    await page.keyboard.type('125_dpi_zero_jitter_typing_check', { delay: 20 });
+    await page.waitForTimeout(140);
+    const dpiProbe = await scroller.evaluate(() => (window as unknown as { __dpiProbe: { stop: () => { scrollEvents: number; maxDrop: number; clientHeightDelta: number } } }).__dpiProbe.stop());
+    expect(dpiProbe.scrollEvents).toBe(0);
+    expect(dpiProbe.maxDrop).toBe(0);
+    expect(dpiProbe.clientHeightDelta).toBe(0);
+    await expect(sv.getByTestId('sv-jump-bottom')).toHaveCount(0);
+
+    // Grow across 3 lines via Shift+Enter, then shrink back with Backspace -> stays cleanly pinned at bottom.
+    await page.keyboard.press('Shift+Enter');
+    await page.keyboard.type('第三行', { delay: 15 });
+    await page.keyboard.press('Shift+Enter');
+    await page.keyboard.type('第四行', { delay: 15 });
+    await expect.poll(distFromBottom, { timeout: 3_000 }).toBeLessThanOrEqual(4);
+    await expect(sv.getByTestId('sv-jump-bottom')).toHaveCount(0);
+    for (let i = 0; i < 8; i++) await page.keyboard.press('Backspace');
+    await expect.poll(distFromBottom, { timeout: 3_000 }).toBeLessThanOrEqual(4);
+    await expect(sv.getByTestId('sv-jump-bottom')).toHaveCount(0);
+    await page.screenshot({ path: path.join(OUT, '16-dpi125-stable.png') });
+
+    // 3. Completed subagent dismiss pill (`×`) clears the finished indicator immediately on demand.
+    const { session: subSession } = await createFakeTask(request, project.id, '125%子代理清理', 'subagent 600');
+    await row(page, subSession.id).click();
+    await expect(p0).toHaveAttribute('data-session-id', subSession.id);
+    await expect(sv).toBeVisible();
+    await expect(sv).toContainText('独立评审已通过', { timeout: 10_000 });
+    await expectStatus(page, subSession.id, 'needs_you', 10_000);
+    const dismissBtn = sv.getByTestId('sv-subagents-dismiss');
+    await expect(dismissBtn).toBeVisible({ timeout: 5_000 });
+    await dismissBtn.click();
+    await expect(sv.getByTestId('sv-subagents-toggle')).toHaveCount(0);
+  } finally {
+    await ctx.close();
+  }
 });

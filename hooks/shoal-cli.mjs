@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Zero-dependency CLI injected into Shoal workbench PTYs via <stateDir>/bin.
-// Subcommands: `shoal peers`, `shoal send <target> ...`, `shoal ask <target> ...`,
+// Subcommands: `shoal peers`, `shoal quota`, `shoal send <target> ...`, `shoal ask <target> ...`,
 // `shoal delegate <agent> ...`, `shoal status`, `shoal rework / done / cancel <id>`.
 import fs from 'node:fs';
 import process from 'node:process';
@@ -8,20 +8,21 @@ import process from 'node:process';
 const USAGE = [
   'Shoal 跨 CLI 同项目协作命令：',
   '  shoal peers [--json]',
+  '  shoal quota [--json]                       查看各 CLI 与 agy 分池（Gemini / 3p）订阅额度与过期状态',
   '  shoal send <target> [-m "短说明"] [--file <path>] [--stdin] [--new]',
   '  shoal ask  <target> [-m "短说明"] [--file <path>] [--stdin] [--new]',
   '',
-  '委派（把一件事派给另一个 CLI 的新任务，每轮结果自动送回当前会话）：',
-  '  shoal delegate <claude|codex|agy> [--review|--plan] [--title "标题"] [-m "一行说明"] [--file <path>] [--stdin]',
-  '      --review 派只读评审者（回 PASS/FAIL）；--plan 派只读方案顾问（独立出一份方案）；都不加是执行者',
+  '委派（把一件事派给另一个模型家族的新任务，每轮结果自动送回当前会话）：',
+  '  shoal delegate <claude|codex|agy> [--review|--plan] [--model <slug>] [--title "标题"] [-m "一行说明"] [--file <path>] [--stdin]',
+  '      --review 派只读评审者（回 PASS/FAIL）；--plan 派只读方案顾问；--model 仅 agy 支持（如 claude-opus-5-5-medium）',
   '  shoal status [--json]                      查看已委派的任务和状态',
-  '  shoal rework <句柄|#序号|标题片段> [-m "意见"] [--file <path>] [--stdin]   打回返工',
+  '  shoal rework <句柄|#序号|标题片段> [-m "意见"] [--file <path>] [--stdin]   打回返工/复核',
   '  shoal done   <句柄|#序号|标题片段>          验收通过并关闭',
   '  shoal cancel <句柄|#序号|标题片段>          放弃并关闭',
   '',
   '提示：<target> 支持 #序号（如 #2）、taskId 前缀、任务标题或 agent 名（claude/codex/agy）。',
   '在 PowerShell 中请勿给目标加未加引号的 @ 前缀；多行正文请使用 --file 或 --stdin。',
-  '委派后不要等待或轮询：结果会自动送回当前会话。',
+  '委派后不要等待或轮询：结果（或限流/失败通知）会自动送回当前会话。',
 ].join('\n');
 
 // Mirrors DELEGATION_LABEL in shared/protocol.ts (this script has no imports from the repo).
@@ -90,6 +91,34 @@ if (cmd === 'peers') {
   process.exit(0);
 }
 
+if (cmd === 'quota') {
+  const data = await callJson('GET', '/api/peer/quota');
+  if (args.includes('--json')) {
+    process.stdout.write(`${JSON.stringify(data, null, 2)}\n`);
+    process.exit(0);
+  }
+  const fmtTime = (ms) => (typeof ms === 'number' && Number.isFinite(ms) ? new Date(ms).toLocaleString('zh-CN', { hour12: false }) : '未知');
+  const entries = Object.entries(data.agents ?? {});
+  if (!entries.length) {
+    process.stdout.write('当前暂无已采集的订阅额度数据。\n');
+  } else {
+    process.stdout.write(`订阅额度快照（观测时间 ${fmtTime(data.now)}）：\n`);
+    for (const [agent, info] of entries) {
+      const stale = info.stale ? ' [样本偏旧]' : '';
+      process.stdout.write(`  [${agent}] 采样 ${fmtTime(info.at)}${stale}${info.plan ? ` (${info.plan})` : ''}:\n`);
+      for (const w of info.windows ?? []) {
+        const pool = w.poolLabel ? `${w.poolLabel} ` : w.pool ? `${w.pool} ` : '';
+        const exp = w.expired ? ' [已过重置点]' : '';
+        process.stdout.write(`    - ${pool}${w.label}: 已用 ${w.usedPercent}% (剩余 ${w.remainingPercent}%, 重置 ${fmtTime(w.resetsAt)})${exp}\n`);
+      }
+    }
+  }
+  if (data.agyClaude) {
+    process.stdout.write(`agy-Claude (3p 池) 建议：${data.agyClaude.recommended} — ${data.agyClaude.reason}\n`);
+  }
+  process.exit(0);
+}
+
 if (cmd === 'status') {
   const data = await callJson('GET', '/api/peer/delegations');
   if (args.includes('--json')) {
@@ -104,7 +133,10 @@ if (cmd === 'status') {
   process.stdout.write(`项目「${data.projectName}」中由当前会话委派的任务：\n`);
   for (const t of data.tasks) {
     const reply = t.latestReplyFile ? ` -> ${t.latestReplyFile}` : '';
-    process.stdout.write(`  ${t.handle} [${t.agent}${t.mode ? ` · ${MODE_LABEL[t.mode] ?? t.mode}` : ''}] ${t.title} · ${stateLabel(t.state)} · 第 ${t.round} 轮 · ${t.brief}${reply}\n`);
+    const modelTag = t.actualModel && t.model && t.actualModel !== t.model
+      ? ` · ${t.model} -> ${t.actualModel}`
+      : (t.actualModel || t.model) ? ` · ${t.actualModel || t.model}` : '';
+    process.stdout.write(`  ${t.handle} [${t.agent}${modelTag}${t.mode ? ` · ${MODE_LABEL[t.mode] ?? t.mode}` : ''}] ${t.title} · ${stateLabel(t.state)} · 第 ${t.round} 轮 · ${t.brief}${reply}\n`);
   }
   process.exit(0);
 }
@@ -116,6 +148,7 @@ if (!['send', 'ask', 'delegate', 'rework', 'done', 'cancel'].includes(cmd)) {
 let target = '';
 let note = '';
 let title = '';
+let model = '';
 let filePath = '';
 let useStdin = false;
 let createIfAgent = false;
@@ -128,6 +161,9 @@ for (let i = 1; i < args.length; i++) {
   if (a === '--title') {
     if (i + 1 >= args.length) fail(`${a} 缺少参数值`, 2);
     title = args[++i];
+  } else if (a === '--model') {
+    if (i + 1 >= args.length) fail(`${a} 缺少模型 slug`, 2);
+    model = args[++i];
   } else if (a === '-m' || a === '--message' || a === '--note') {
     if (i + 1 >= args.length) fail(`${a} 缺少参数值`, 2);
     note = note ? `${note}\n${args[++i]}` : args[++i];
@@ -150,10 +186,11 @@ for (let i = 1; i < args.length; i++) {
 }
 
 if (review && plan) fail('--review 和 --plan 只能选一个', 2);
+if (model && cmd !== 'delegate') fail('--model 仅可用于 shoal delegate', 2);
 target = (positionals[0] ?? '').replace(/^@+/, '');
 if (!target) {
   fail(cmd === 'delegate'
-    ? '用法：shoal delegate <claude|codex|agy> [--review|--plan] [--title "标题"] [-m "说明"] [--file <path>] [--stdin]'
+    ? '用法：shoal delegate <claude|codex|agy> [--review|--plan] [--model <slug>] [--title "标题"] [-m "说明"] [--file <path>] [--stdin]'
     : `用法：shoal ${cmd} <${cmd === 'send' || cmd === 'ask' ? 'target' : '句柄|#序号|标题片段'}>${cmd === 'done' || cmd === 'cancel' ? '' : ' [-m "内容"] [--file <path>] [--stdin]'}`, 2);
 }
 if (cmd === 'done' || cmd === 'cancel') {
@@ -180,6 +217,7 @@ if (cmd === 'delegate') {
   const r = await callJson('POST', '/api/peer/delegate', {
     agent: target,
     ...(title ? { title } : {}),
+    ...(model ? { model } : {}),
     ...(note ? { note } : {}),
     ...(filePath ? { filePath } : {}),
     ...(stdinText ? { stdinText } : {}),
@@ -187,8 +225,9 @@ if (cmd === 'delegate') {
     ...(plan ? { plan: true } : {}),
   });
   const t = r.task;
+  const modelNote = t.model ? ` (${t.model})` : '';
   process.stdout.write(
-    `${review ? '已派出只读评审' : plan ? '已派出只读方案顾问' : '已派发'}给 ${t.agent}：「${t.title}」(句柄 ${t.handle})。它每完成一轮，结果会自动送回当前会话。不要等待或轮询：继续处理其他工作，没有其他工作就结束本轮。`
+    `${review ? '已派出只读评审' : plan ? '已派出只读方案顾问' : '已派发'}给 ${t.agent}${modelNote}：「${t.title}」(句柄 ${t.handle})。它每完成一轮，结果（或限流/失败通知）会自动送回当前会话。不要等待或轮询：继续处理其他工作，没有其他工作就结束本轮。`
     + (review
       ? `裁决完用 \`shoal done ${t.handle}\` 关闭；改完需要它复核用 \`shoal rework ${t.handle} --stdin\`。\n`
       : plan

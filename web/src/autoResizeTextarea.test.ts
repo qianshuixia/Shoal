@@ -204,4 +204,75 @@ describe('autoResizeTextarea', () => {
     expect(autoResizeTextarea(el, 156)).toBe(0);
     expect(events).toEqual([]);
   });
+
+  it('clears draft text from the off-screen mirror and removes it from document.body when no hook owns it', () => {
+    const origDoc = globalThis.document;
+    const origTaCtor = globalThis.HTMLTextAreaElement;
+    try {
+      class FakeTextArea {
+        tabIndex = 0;
+        readOnly = false;
+        rows = 1;
+        value = '';
+        clientWidth = 640;
+        offsetHeight = 40;
+        clientHeight = 40;
+        scrollHeight = 72;
+        scrollTop = 0;
+        isConnected = false;
+        style: Record<string, string> = { height: '40px', overflowY: 'hidden' };
+        attrs: Record<string, string> = {};
+        setAttribute(k: string, v: string) { this.attrs[k] = v; }
+        getBoundingClientRect() { return { width: 640, height: this.offsetHeight }; }
+        remove() {
+          this.isConnected = false;
+          const idx = appended.indexOf(this);
+          if (idx >= 0) appended.splice(idx, 1);
+        }
+      }
+      const appended: FakeTextArea[] = [];
+      let createdMirror: FakeTextArea | null = null;
+      (globalThis as unknown as { HTMLTextAreaElement: unknown }).HTMLTextAreaElement = FakeTextArea;
+      (globalThis as unknown as { document: unknown }).document = {
+        body: {
+          appendChild(node: FakeTextArea) {
+            node.isConnected = true;
+            appended.push(node);
+            return node;
+          },
+        },
+        createElement(tag: string) {
+          expect(tag).toBe('textarea');
+          createdMirror = new FakeTextArea();
+          createdMirror.scrollHeight = 84;
+          return createdMirror;
+        },
+      };
+      globalThis.getComputedStyle = (() => ({
+        maxHeight: '156px',
+        minHeight: '36px',
+      })) as unknown as typeof getComputedStyle;
+
+      const live = new FakeTextArea();
+      live.value = 'sensitive draft text';
+      const delta = autoResizeTextarea(live as unknown as HTMLTextAreaElement, 156);
+      expect(delta).toBe(44);
+      expect(live.style.height).toBe('84px');
+      expect(createdMirror).not.toBeNull();
+      expect(createdMirror!.value).toBe('');
+      expect(createdMirror!.isConnected).toBe(false);
+      expect(appended).toHaveLength(0);
+
+      // Zero rendered border-box width (`rect.width === 0` while `clientWidth > 0`) must return before creating a mirror.
+      createdMirror = null;
+      const zeroRect = new FakeTextArea();
+      zeroRect.getBoundingClientRect = () => ({ width: 0, height: 40 });
+      autoResizeTextarea(zeroRect as unknown as HTMLTextAreaElement, 156);
+      expect(createdMirror).toBeNull();
+      expect(appended).toHaveLength(0);
+    } finally {
+      (globalThis as unknown as { document: unknown }).document = origDoc;
+      (globalThis as unknown as { HTMLTextAreaElement: unknown }).HTMLTextAreaElement = origTaCtor;
+    }
+  });
 });

@@ -37,6 +37,7 @@ export interface PtyQuestionOption {
   recommended?: boolean;
   selected: boolean;
   checked?: boolean;
+  answered?: boolean;
   isWriteIn?: boolean;
   isSubmit?: boolean;
   isBack?: boolean;
@@ -105,7 +106,7 @@ const AGY_BANNER_RE = /^(?:[▄▀█░▒▓\s]{3,}|Antigravity CLI\s|\S+@\S+\
 const AGY_SUBAGENT_BAR_WITH_META_RE = /^([●○◉◐◓◑◒✓✗!⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷])\s+(Agent|Swarm)\((.+)\)\s*·\s*(.+)$/;
 const AGY_SUBAGENT_BAR_PLAIN_RE = /^([●○◉◐◓◑◒✓✗!⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷])\s+(Agent|Swarm)\(([^)]+)\)\s*$/;
 const SUBAGENT_ELAPSED_RE = /\s*·\s*(\d+(?:h\d+m|m\d+s|m|s))\s*$/;
-const MENU_OPTION_RE = /^[>❯›][\s\u00a0]+\d+[.)]\s/;
+const MENU_OPTION_RE = /^[>❯›][\s\u00a0]+\d+[.)](?:\s|$)/;
 const OPAQUE_TOKEN_RE = /\[(?:Image|Pasted text|Attachment|File)\s*#?\d*[^\]]*\]/i;
 const CLAUDE_PLACEHOLDER_RE = /^❯[\s\u00a0]+Try\s+"/i;
 const CODEX_PLACEHOLDER_RE = /^›[\s\u00a0]+(?:Improve documentation|Summarize recent commits|Explain this codebase|Write tests|Find and fix|Ask Codex|Type a message)/i;
@@ -478,6 +479,7 @@ function isPromptFooterLine(raw: string): boolean {
 }
 
 const NUMBERED_ITEM_RE = /^\s*(?:[>❯›][\s\u00a0]+)?(\d+)[.)]\s+\S/;
+const BARE_NUMBERED_ITEM_RE = /^(?:\s+|[>❯›][\s\u00a0]+)(\d+)[.)]\s*$/;
 
 function isInteractiveMenuSlice(slice: TermLineSample[], inFramedBox: boolean): boolean {
   const firstNorm = slice[0].text.replace(/\u00a0/g, ' ').trimStart();
@@ -488,7 +490,12 @@ function isInteractiveMenuSlice(slice: TermLineSample[], inFramedBox: boolean): 
   // is a real user draft unless followed by consecutive numbered menu options (`2. ...`).
   if (slice.length >= 2) {
     for (let i = 1; i < slice.length; i++) {
-      const m = NUMBERED_ITEM_RE.exec(slice[i].text.replace(/\u00a0/g, ' '));
+      const norm = slice[i].text.replace(/\u00a0/g, ' ');
+      const m =
+        NUMBERED_ITEM_RE.exec(norm) ??
+        (i + 1 < slice.length && slice[i + 1].text.replace(/\u00a0/g, ' ').trim()
+          ? BARE_NUMBERED_ITEM_RE.exec(norm)
+          : null);
       if (m && m[1] === '2') return true;
     }
   }
@@ -633,8 +640,8 @@ const PANEL_FRAME_TOP_RE = /^\s*[╭┌][─━═]+[╮┐]\s*$/;
 const PANEL_FRAME_BOTTOM_RE = /^\s*[╰└][─━═]+[╯┘]\s*$/;
 const QUESTION_HEADER_RE = /^Question\s+(\d+)\s*\/\s*(\d+)\s*(?:[:：]\s*(.*))?$/i;
 const PICKER_CURSOR_RE = /^(\s*)([>❯›▸▶])(?:\s+(.*)|)$/;
-const NUMBERED_OPT_RE = /^(\d+)[.)]\s+(?:(?:\[([ xX✓✔])\]|([☐☑✓✔]))\s+)?(.+?)\s*$/;
-const CHECKBOX_OPT_RE = /^(?:\[([ xX✓✔])\]|([☐☑✓✔]))\s+(?:(\d+)[.)]\s+)?(.+?)\s*$/;
+const NUMBERED_OPT_RE = /^(\d+)[.)](?:\s+(?:(?:\[([ xX✓✔])\]|([☐☑])|([✓✔]))(?:\s+(.*?))?|(.*?)))?\s*$/;
+const CHECKBOX_OPT_RE = /^(?:\[([ xX✓✔])\]|([☐☑])|([✓✔]))(?:\s+(?:(\d+)[.)](?:\s+(.*?))?|(.*?)))?\s*$/;
 const RECOMMENDED_PREFIX_RE = /^(?:\(Recommended\)|（推荐）|\[Recommended\])\s*/i;
 const RECOMMENDED_SUFFIX_RE = /\s*(?:\(Recommended\)|（推荐）|\[Recommended\])$/i;
 const WRITE_IN_LABEL_RE = /^(?:write-in\b|other\b|type\s+something\b|type\s+your\s+(?:own\s+)?answer\b|custom\s+answer\b|其他[（(]?自定义|自定义回答)/i;
@@ -666,7 +673,7 @@ interface ParsedHintBar {
 
 function unboxPanelLine(raw: string): string {
   const norm = raw.replace(/\u00a0/g, ' ');
-  return norm.replace(/^\s*[│┃║]\s?/, '').replace(/\s?[│┃║]\s*$/, '');
+  return norm.replace(/^\s*[│┃║▏▎]\s?/, '').replace(/\s?[│┃║]\s*$/, '');
 }
 
 function joinWrappedLine(prev: string, next: string): string {
@@ -676,7 +683,14 @@ function joinWrappedLine(prev: string, next: string): string {
   if (!b) return a;
   const lastCh = a[a.length - 1];
   const firstCh = b[0];
-  if (CJK_CHAR_RE.test(lastCh) || CJK_CHAR_RE.test(firstCh)) return a + b;
+  if (
+    CJK_CHAR_RE.test(lastCh) ||
+    CJK_CHAR_RE.test(firstCh) ||
+    lastCh === '“' || lastCh === '‘' ||
+    firstCh === '”' || firstCh === '’'
+  ) {
+    return a + b;
+  }
   return `${a} ${b}`;
 }
 
@@ -711,7 +725,7 @@ function parseHintLineTokens(raw: string): ParsedHintBar | null {
     if (seg.length > 42) return null;
     if (/^(?:(?:tab\/)?(?:↑\/↓|↓\/↑|j\/k|arrow\s*keys?)\s+(?:to\s+)?(?:navigate|move|select)|navigate\s+(?:↑\/↓|↓\/↑))$/i.test(seg)) {
       hasNavigate = true;
-    } else if (/^(?:←\/→|left\/right)\s+(?:to\s+)?(?:prev(?:ious)?\/next|next\/prev|switch|navigate|move|change)$/i.test(seg)) {
+    } else if (/^(?:←\/→|left\/right)\s+(?:to\s+)?(?:prev(?:ious)?\/next|next\/prev|back\/next|next\/back|questions?|switch|navigate|move|change)$/i.test(seg)) {
       prevKey = 'left';
       nextKey = 'right';
     } else if (/^(?:←|left)\s+(?:to\s+)?(?:prev(?:ious)?|back|switch)$/i.test(seg)) {
@@ -729,20 +743,22 @@ function parseHintLineTokens(raw: string): ParsedHintBar | null {
     } else if (/^(?:space\/enter|enter\/space)\s+(?:to\s+)?(?:toggle|select)$/i.test(seg)) {
       hasToggle = true;
       hasSelect = true;
-    } else if (/^enter\s+(?:to\s+)?(?:select|choose)$/i.test(seg)) {
+    } else if (/^enter\s+(?:to\s+)?(?:select|choose|edit|open)$/i.test(seg)) {
       hasSelect = true;
-    } else if (/^enter\s+(?:to\s+)?(?:confirm|save|continue)$/i.test(seg)) {
+    } else if (/^enter\s+(?:to\s+)?(?:confirm|save|continue|done|next|send|apply)$/i.test(seg)) {
       hasConfirm = true;
     } else if (/^enter\s+(?:to\s+)?submit(?:\s+(?:all|answer|answers))?$/i.test(seg)) {
       hasSubmit = true;
     } else if (/^esc\s+(?:to\s+)?skip$/i.test(seg)) {
       hasSkip = true;
-    } else if (/^esc\s+(?:to\s+)?(?:back|go\s+back)$/i.test(seg)) {
+    } else if (/^esc\s+(?:to\s+)?(?:back|go\s+back|return)$/i.test(seg)) {
       hasBack = true;
-    } else if (/^esc\s+(?:to\s+)?(?:cancel|close|interrupt|dismiss|discard)$/i.test(seg)) {
+    } else if (/^esc\s+(?:to\s+)?(?:cancel|close|interrupt|dismiss|discard|exit)$/i.test(seg)) {
       hasCancel = true;
-    } else if (/^ctrl\+r\s+(?:to\s+)?review$/i.test(seg)) {
+    } else if (/^ctrl\+r\s+(?:to\s+)?review(?:\s*(?:&|and)\s*submit)?$/i.test(seg)) {
       hasReview = true;
+    } else if (/^(?:shift\+enter|alt\+enter|ctrl\+j)\s+(?:to\s+)?(?:new\s*line|newline|insert\s+newline)$/i.test(seg)) {
+      // Valid write-in multiline shortcut segment.
     } else if (/^[0-9][-–][0-9]\s+(?:to\s+)?(?:quick\s+)?(?:select|choose)$/i.test(seg)) {
       // Valid numeric quick-select shortcut segment.
     } else {
@@ -884,15 +900,19 @@ function cleanRecommended(raw: string): { label: string; recommended: boolean } 
   return { label, recommended };
 }
 
-function parseOptionStart(raw: string): {
+interface ParsedOptionStart {
   cursor: boolean;
   number?: string;
-  checked?: boolean;
+  explicitChecked?: boolean;
+  bareCheckmark?: boolean;
   label: string;
   numbered: boolean;
-} | null {
+}
+
+function parseOptionStart(raw: string): ParsedOptionStart | null {
   const unboxed = unboxPanelLine(raw);
   if (!unboxed.trim()) return null;
+  const indented = /^\s+/.test(unboxed);
   const cm = PICKER_CURSOR_RE.exec(unboxed);
   const cursor = !!cm;
   const body = (cm ? (cm[3] ?? '') : unboxed.trimStart()).trim();
@@ -901,14 +921,35 @@ function parseOptionStart(raw: string): {
   const nm = NUMBERED_OPT_RE.exec(body);
   if (nm) {
     const boxMark = nm[2] ?? nm[3];
-    const checked = boxMark !== undefined ? boxMark !== ' ' && boxMark !== '☐' : undefined;
-    return { cursor, number: nm[1], checked, label: nm[4].trim(), numbered: true };
+    const explicitChecked = boxMark !== undefined ? boxMark !== ' ' && boxMark !== '☐' : undefined;
+    const bareCheckmark = nm[4] !== undefined ? true : undefined;
+    const label = (nm[5] ?? nm[6] ?? '').trim();
+    // Guard bare numbered headers (`  2.`, `> 2.`, `2. [ ]`, `2. ✓`) against unindented wrapped prose lines like `2.`.
+    if (!label && !cursor && explicitChecked === undefined && !bareCheckmark && !indented) return null;
+    return {
+      cursor,
+      number: nm[1],
+      ...(explicitChecked !== undefined ? { explicitChecked } : {}),
+      ...(bareCheckmark ? { bareCheckmark: true } : {}),
+      label,
+      numbered: true,
+    };
   }
   const cbm = CHECKBOX_OPT_RE.exec(body);
   if (cbm) {
     const boxMark = cbm[1] ?? cbm[2];
-    const checked = boxMark !== ' ' && boxMark !== '☐';
-    return { cursor, number: cbm[3], checked, label: cbm[4].trim(), numbered: !!cbm[3] };
+    const explicitChecked = boxMark !== undefined ? boxMark !== ' ' && boxMark !== '☐' : undefined;
+    const bareCheckmark = cbm[3] !== undefined ? true : undefined;
+    const label = (cbm[5] ?? cbm[6] ?? '').trim();
+    if (!label && bareCheckmark && !cursor && !cbm[4]) return null;
+    return {
+      cursor,
+      number: cbm[4],
+      ...(explicitChecked !== undefined ? { explicitChecked } : {}),
+      ...(bareCheckmark ? { bareCheckmark: true } : {}),
+      label,
+      numbered: !!cbm[4],
+    };
   }
   return null;
 }
@@ -968,7 +1009,7 @@ export function extractPtyInteractivePrompt(
   const hintRowIndices: number[] = [];
   let hasGlobalCancel = false;
 
-  while (end > 0 && scanned < 10) {
+  while (end > 0 && scanned < 24) {
     const raw = lines[end - 1].text;
     const unboxed = unboxPanelLine(raw);
     const t = unboxed.trim();
@@ -1019,6 +1060,15 @@ export function extractPtyInteractivePrompt(
       end--;
       continue;
     }
+    if (BRAILLE_SPINNER_RE.test(t)) {
+      end--;
+      continue;
+    }
+    // Strip agy's live todolist panel (`  ⎿  ✓ ...` / `     ● ...` / `     ○ ...`) if rendered below the hint bar.
+    if ((agent === 'agy' || agent === 'fake') && /^\s{2,}/.test(raw) && AGY_TODO_LINE_RE.test(t)) {
+      end--;
+      continue;
+    }
     break;
   }
 
@@ -1027,7 +1077,7 @@ export function extractPtyInteractivePrompt(
   if (end <= 0 || !hint) return null;
 
   // 2. Locate the top boundary of the interactive panel (bounded by horizontal rule, box top, or CLI output anchor).
-  const minStart = Math.max(0, end - 36);
+  const minStart = Math.max(0, end - 64);
   let start = minStart;
   for (let i = end - 1; i >= minStart; i--) {
     const raw = lines[i].text;
@@ -1039,8 +1089,11 @@ export function extractPtyInteractivePrompt(
       break;
     }
     if (AGY_MARKER_RE.test(t) || AGY_STATS_RE.test(t) || AGY_BANNER_RE.test(t) || OUTPUT_STOP_RE.test(t)) {
-      start = i + 1;
-      break;
+      // Do not truncate indented leading-checkmark options (e.g. `  ✓ 1. Option` / `  ✓ Option`) as tool markers.
+      if (!(/^\s+/.test(unboxed) && parseOptionStart(raw))) {
+        start = i + 1;
+        break;
+      }
     }
     if (QUESTION_HEADER_RE.test(t)) {
       start = i;
@@ -1063,7 +1116,8 @@ export function extractPtyInteractivePrompt(
     rowIdx: number;
     cursor: boolean;
     number?: string;
-    checked?: boolean;
+    explicitChecked?: boolean;
+    bareCheckmark?: boolean;
     label: string;
     description?: string;
     numbered: boolean;
@@ -1094,10 +1148,49 @@ export function extractPtyInteractivePrompt(
     const unboxed = unboxPanelLine(sample.text);
     const t = unboxed.trim();
     if (!t) {
-      commitGroup();
+      // Keep the active option group open across a blank separator line when the next non-empty line
+      // directly continues this numbered or checkbox option sequence (e.g. spaced options with descriptions).
+      let keepsGroup = false;
+      if (curOpts.length > 0) {
+        let nextIdx = i + 1;
+        while (nextIdx < slice.length && !unboxPanelLine(slice[nextIdx].text).trim()) nextIdx++;
+        if (nextIdx < slice.length) {
+          const nextOpt = parseOptionStart(slice[nextIdx].text);
+          if (nextOpt) {
+            const lastOpt = curOpts[curOpts.length - 1];
+            if (nextOpt.numbered && lastOpt.numbered) {
+              keepsGroup = Number(nextOpt.number) === Number(lastOpt.number) + 1;
+            } else if (
+              !nextOpt.numbered &&
+              !lastOpt.numbered &&
+              nextOpt.explicitChecked !== undefined &&
+              lastOpt.explicitChecked !== undefined
+            ) {
+              keepsGroup = true;
+            }
+          }
+        }
+      }
+      if (!keepsGroup) commitGroup();
       continue;
     }
-    const parsed = parseOptionStart(sample.text);
+    let parsed = parseOptionStart(sample.text);
+    // A bare option header (`  2.` / `> 2.` / `  2. [ ]` / `  2. ✓` produced when a TUI word-wraps a long
+    // CJK/unbroken label onto the next row) is only valid when non-empty continuation text follows on `i + 1`.
+    if (parsed && !parsed.label) {
+      const nextSample = i + 1 < slice.length ? slice[i + 1] : undefined;
+      const nextUnboxed = nextSample ? unboxPanelLine(nextSample.text) : '';
+      const nextTrim = nextUnboxed.trim();
+      const hasNextText =
+        !!nextTrim &&
+        !PICKER_CURSOR_RE.test(nextUnboxed) &&
+        !WRITE_IN_INPUT_LINE_RE.test(nextTrim) &&
+        !parseOptionStart(nextSample!.text) &&
+        !TAB_BAR_RE.test(nextTrim) &&
+        !QUESTION_HEADER_RE.test(nextTrim) &&
+        !REVIEW_TITLE_RE.test(nextTrim);
+      if (!hasNextText) parsed = null;
+    }
     if (parsed) {
       if (parsed.numbered) {
         const expected = curOpts.length === 0 ? 1 : Number(curOpts[curOpts.length - 1].number) + 1;
@@ -1115,25 +1208,29 @@ export function extractPtyInteractivePrompt(
     if (curOpts.length > 0) {
       const prev = curOpts[curOpts.length - 1];
       const isCursorOrPrompt = PICKER_CURSOR_RE.test(unboxed);
+      const prevTrimmed = prev.label.trim();
+      const prevHasBodyLabel =
+        prevTrimmed.length > 0 &&
+        !(RECOMMENDED_PREFIX_RE.test(prevTrimmed) && !prevTrimmed.replace(RECOMMENDED_PREFIX_RE, '').trim());
       const prevCleanLabel = cleanRecommended(prev.label).label;
-      const prevIsWriteIn = WRITE_IN_LABEL_RE.test(prevCleanLabel);
+      const prevIsWriteIn = prevHasBodyLabel && WRITE_IN_LABEL_RE.test(prevCleanLabel);
       const isIndented = /^\s+/.test(unboxed);
       const isBoundaryLine =
         isCursorOrPrompt ||
         (isWriteInHint && prevIsWriteIn) ||
         (!isIndented &&
           (prevIsWriteIn ||
-            CONTINUATION_BOUNDARY_ACTION_RE.test(t) ||
+            (prevHasBodyLabel && CONTINUATION_BOUNDARY_ACTION_RE.test(t)) ||
             TAB_BAR_RE.test(t) ||
             QUESTION_HEADER_RE.test(t) ||
             REVIEW_TITLE_RE.test(t) ||
-            STRUCTURAL_WRITE_IN_LABEL_RE.test(t) ||
+            (prevHasBodyLabel && STRUCTURAL_WRITE_IN_LABEL_RE.test(t)) ||
             WRITE_IN_INPUT_LINE_RE.test(t)));
       if (isBoundaryLine) {
         commitGroup();
         continue;
       }
-      if (sample.muted && (/^\s{2,}/.test(unboxed) || prev.description !== undefined)) {
+      if (prevHasBodyLabel && sample.muted && (/^\s{2,}/.test(unboxed) || prev.description !== undefined)) {
         prev.description = prev.description ? joinWrappedLine(prev.description, t) : t;
       } else {
         // Accept both indented and narrow-screen hard-wrapped unindented continuations inside a hint-verified panel.
@@ -1189,9 +1286,16 @@ export function extractPtyInteractivePrompt(
   const headerSlice = firstOptIdx >= 0 ? slice.slice(0, firstOptIdx) : slice;
   const trailingSlice = lastOptEndIdx >= 0 && lastOptEndIdx + 1 < slice.length ? slice.slice(lastOptEndIdx + 1) : [];
 
+  // Prefer `promptTextMuted` (measured on the text cells after `>`/`❯`/`›`) over `muted` (measured on the first
+  // glyph/border cell) so a dim prompt glyph or gray box border never wipes bright user-typed Write-in text.
+  const isWriteInLineMuted = (sample: TermLineSample): boolean =>
+    sample.promptTextMuted !== undefined
+      ? sample.promptTextMuted
+      : !!sample.muted && !/^\s*[│┃║▏▎]/.test(sample.text);
+
   let progress: { current: number; total: number } | undefined;
   const titleLines: string[] = [];
-  const subtitleLines: string[] = [];
+  const subtitleEntries: Array<{ text: string; muted: boolean }> = [];
   let inTitle = false;
 
   for (const sample of headerSlice) {
@@ -1200,8 +1304,9 @@ export function extractPtyInteractivePrompt(
       if (titleLines.length > 0) inTitle = false;
       continue;
     }
+    const muted = isWriteInLineMuted(sample);
     if (TAB_BAR_RE.test(t)) {
-      subtitleLines.push(t);
+      subtitleEntries.push({ text: t, muted });
       continue;
     }
     const qm = QUESTION_HEADER_RE.exec(t);
@@ -1215,32 +1320,56 @@ export function extractPtyInteractivePrompt(
     if (titleLines.length === 0) {
       titleLines.push(t);
       inTitle = true;
-    } else if (inTitle && !REVIEW_TITLE_RE.test(titleLines[0])) {
+    } else if (inTitle && (!!progress || !REVIEW_TITLE_RE.test(titleLines[0]))) {
       titleLines[titleLines.length - 1] = joinWrappedLine(titleLines[titleLines.length - 1], t);
     } else {
-      subtitleLines.push(t);
+      subtitleEntries.push({ text: t, muted });
     }
   }
 
-  const options: PtyQuestionOption[] = rawOpts.map((opt, index) => {
-    const { label, recommended } = cleanRecommended(opt.label);
-    return {
-      index,
-      ...(opt.number ? { number: opt.number } : {}),
-      label,
-      ...(opt.description ? { description: opt.description } : {}),
-      ...(recommended ? { recommended: true } : {}),
-      selected: opt.cursor,
-      ...(opt.checked !== undefined ? { checked: opt.checked } : {}),
-      ...(WRITE_IN_LABEL_RE.test(label) ? { isWriteIn: true } : {}),
-      ...(SUBMIT_LABEL_RE.test(label) ? { isSubmit: true } : {}),
-      ...(BACK_LABEL_RE.test(label) ? { isBack: true } : {}),
-    };
-  });
+  // Distinguish genuine multi-select checkboxes (`[ ]`/`[x]`/`☐`/`☑` or `space Toggle` hint) from single-select
+  // already-answered checkmarks (`1. ✓ ...` shown by agy when revisiting a question via `← Back`).
+  const hasExplicitCheckbox = rawOpts.some((o) => o.explicitChecked !== undefined);
+  const isMultiByHintOrBox = hasExplicitCheckbox || hint.hasToggle;
+
+  const options: PtyQuestionOption[] = rawOpts
+    .filter((opt) => !!opt.label.trim())
+    .map((opt, index) => {
+      const { label, recommended } = cleanRecommended(opt.label);
+      const isWriteIn = WRITE_IN_LABEL_RE.test(label);
+      const isSubmit = SUBMIT_LABEL_RE.test(label);
+      const isBack = BACK_LABEL_RE.test(label);
+      let checked: boolean | undefined;
+      let answered: boolean | undefined;
+      if (isMultiByHintOrBox) {
+        if (opt.explicitChecked !== undefined) checked = opt.explicitChecked;
+        else if (opt.bareCheckmark) checked = true;
+        else if (hint.hasToggle && !hasExplicitCheckbox && !isWriteIn && !isSubmit && !isBack) checked = false;
+      } else if (opt.bareCheckmark) {
+        answered = true;
+      }
+      return {
+        index,
+        ...(opt.number ? { number: opt.number } : {}),
+        label,
+        ...(opt.description ? { description: opt.description } : {}),
+        ...(recommended ? { recommended: true } : {}),
+        selected: opt.cursor,
+        ...(checked !== undefined ? { checked } : {}),
+        ...(answered ? { answered: true } : {}),
+        ...(isWriteIn ? { isWriteIn: true } : {}),
+        ...(isSubmit ? { isSubmit: true } : {}),
+        ...(isBack ? { isBack: true } : {}),
+      };
+    });
 
   const selectedIndex = options.findIndex((o) => o.selected);
   const title = titleLines.join('\n').trim();
-  const trailingText = trailingSlice.map((l) => unboxPanelLine(l.text).trim()).filter(Boolean);
+  const trailingEntries = trailingSlice
+    .map((l) => ({ text: unboxPanelLine(l.text).trim(), muted: isWriteInLineMuted(l) }))
+    .filter((e) => !!e.text);
+  const trailingText = trailingEntries.map((e) => e.text);
+  const subtitleLines = subtitleEntries.map((e) => e.text);
 
   // 5. Classify mode with strict anti-false-positive guards.
   let mode: PtyInteractivePrompt['mode'] | null = null;
@@ -1257,7 +1386,7 @@ export function extractPtyInteractivePrompt(
     !selectedIsWriteIn &&
     !hasTrailingInput &&
     (options.some((o) => o.isSubmit) ||
-      (REVIEW_TITLE_RE.test(title) && (options.length > 0 || hint.hasSubmit || hint.hasConfirm)) ||
+      (!progress && REVIEW_TITLE_RE.test(title) && (options.length > 0 || hint.hasSubmit || hint.hasConfirm)) ||
       (!progress && !hasSubtitleInput && !hasStructuralWriteInHeader && hint.hasSubmit && !hint.hasNavigate && options.length === 0 && (subtitleLines.length > 0 || title.length > 0)));
 
   if (isReviewScreen) {
@@ -1267,12 +1396,12 @@ export function extractPtyInteractivePrompt(
     (selectedIsWriteIn || hasTrailingInput || hasSubtitleInput || hasStructuralWriteInHeader || (options.length === 0 && !!progress))
   ) {
     mode = 'write-in';
-    const inputCandidates = trailingText.length > 0 ? trailingText : subtitleLines;
+    const inputCandidates = trailingEntries.length > 0 ? trailingEntries : subtitleEntries;
     for (let i = inputCandidates.length - 1; i >= 0; i--) {
-      const m = WRITE_IN_INPUT_LINE_RE.exec(inputCandidates[i]);
+      const m = WRITE_IN_INPUT_LINE_RE.exec(inputCandidates[i].text);
       if (m) {
-        writeInText = m[1].trim();
-        if (inputCandidates === subtitleLines) subtitleLines.splice(i, 1);
+        writeInText = inputCandidates[i].muted ? '' : m[1].trim();
+        if (inputCandidates === subtitleEntries) subtitleLines.splice(i, 1);
         break;
       }
     }
@@ -1281,8 +1410,7 @@ export function extractPtyInteractivePrompt(
       if (/^write-in\s*[:：]?$/i.test(subtitleLines[i])) subtitleLines.splice(i, 1);
     }
   } else if (options.length >= 2 && selectedIndex >= 0) {
-    const hasCheckbox = options.some((o) => o.checked !== undefined);
-    mode = hasCheckbox || hint.hasToggle ? 'multi' : 'select';
+    mode = isMultiByHintOrBox ? 'multi' : 'select';
   }
 
   if (!mode) return null;
@@ -1311,7 +1439,7 @@ export function extractPtyInteractivePrompt(
     finalTitle,
     subtitle ?? '',
     selectedIndex,
-    options.map((o) => [o.number ?? '', o.label, o.checked ?? null, o.selected]),
+    options.map((o) => [o.number ?? '', o.label, o.checked ?? null, o.answered ?? null, o.selected]),
     writeInText ?? '',
     hint?.raw ?? '',
   ]);

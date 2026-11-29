@@ -36,9 +36,66 @@ const PROMPT_POLL_MS = 350;
 
 const SKIP_USER_PREFIX = ['<command-', '<local-command', '<system-reminder>'];
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const SUBAGENT_RECEIPT_RE = /^Created the following subagent:\s*(\{[\s\S]*\})\s*$/i;
-const SYSTEM_SENDER_RE = /sender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i;
+const SUBAGENT_RECEIPT_START_RE = /(?:^|\r?\n)Created the following subagent:\s*\{/i;
+const SUBAGENT_RECEIPT_CONV_RE = /"conversationId"\s*:\s*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"/i;
+const SYSTEM_SENDER_RE = /sender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?![/\w-])/i;
 const SYSTEM_CONTENT_RE = /\bcontent=([\s\S]+)$/;
+
+// Extracts the spawned subagent conversation UUID from agy's GENERIC receipt content.
+// Real agy wraps the JSON payload with leading `Created At:`/`Completed At:` lines and trailing guidance text,
+// and compact `transcript.jsonl` may truncate `workspaceUris` after `"conversationId"`.
+function extractAgySubagentReceiptConvId(content: string, allowRawJson: boolean): { convId: string; isReceipt: boolean } {
+  const m = SUBAGENT_RECEIPT_START_RE.exec(content);
+  if (m) {
+    const braceStart = content.indexOf('{', m.index);
+    const tail = braceStart >= 0 ? content.slice(braceStart) : content.slice(m.index);
+    // Try parsing the balanced JSON object first when untrimmed/untruncated.
+    let depth = 0;
+    let inStr = false;
+    let esc = false;
+    let braceEnd = -1;
+    for (let i = 0; i < tail.length; i++) {
+      const ch = tail[i];
+      if (inStr) {
+        if (esc) esc = false;
+        else if (ch === '\\') esc = true;
+        else if (ch === '"') inStr = false;
+      } else if (ch === '"') {
+        inStr = true;
+      } else if (ch === '{') {
+        depth++;
+      } else if (ch === '}') {
+        depth--;
+        if (depth === 0) {
+          braceEnd = i;
+          break;
+        }
+      }
+    }
+    if (braceEnd > 0) {
+      try {
+        const data: unknown = JSON.parse(tail.slice(0, braceEnd + 1));
+        if (isObj(data) && UUID_RE.test(str(data.conversationId))) {
+          return { convId: str(data.conversationId), isReceipt: true };
+        }
+      } catch { /* fall through to truncated-receipt regex */ }
+    }
+    const idMatch = SUBAGENT_RECEIPT_CONV_RE.exec(tail.slice(0, 512));
+    if (idMatch && UUID_RE.test(idMatch[1])) {
+      return { convId: idMatch[1], isReceipt: true };
+    }
+    return { convId: '', isReceipt: true };
+  }
+  if (allowRawJson) {
+    try {
+      const data: unknown = JSON.parse(content.trim());
+      if (isObj(data) && UUID_RE.test(str(data.conversationId))) {
+        return { convId: str(data.conversationId), isReceipt: true };
+      }
+    } catch { /* not a structured spawn receipt */ }
+  }
+  return { convId: '', isReceipt: false };
+}
 
 const cap = (s: string, max: number): string =>
   s.length > max ? `${s.slice(0, max)}…\n（内容过长已截断）` : s;
@@ -149,13 +206,17 @@ interface SubagentTailInfo {
   recentSteps: StreamSubagentStep[];
   files: string[];
   updatedAt?: number;
+  settled?: boolean;
+  settledAt?: number;
   filePath: string;
+  fileSig: string;
 }
 
 const SUBAGENT_TAIL_CACHE_MAX = 64;
 const subagentTailCache = new Map<string, { sig: string; info: SubagentTailInfo }>();
+const subagentPromptCache = new Map<string, { sig: string; text: string }>();
 
-function readHeadText(file: string, maxBytes = 4096): string {
+function readHeadText(file: string, maxBytes = 65_536): string {
   try {
     const fd = openChildTranscript(file);
     try {
@@ -171,6 +232,45 @@ function readHeadText(file: string, maxBytes = 4096): string {
   } catch {
     return '';
   }
+}
+
+function extractChildPromptText(file: string): string {
+  let sig = '';
+  try {
+    const st = fs.statSync(file);
+    sig = `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`;
+  } catch {
+    return '';
+  }
+  const cached = subagentPromptCache.get(file);
+  if (cached && cached.sig === sig) return cached.text;
+
+  const head = readHeadText(file, 65_536);
+  if (!head) return '';
+  let text = '';
+  const nl = head.indexOf('\n');
+  const firstLine = (nl >= 0 ? head.slice(0, nl) : head).trim();
+  if (firstLine) {
+    try {
+      const obj: unknown = JSON.parse(firstLine);
+      if (isObj(obj) && typeof obj.content === 'string') {
+        const contentMatch = SYSTEM_CONTENT_RE.exec(obj.content);
+        const body = (contentMatch ? contentMatch[1] : obj.content).replace(/\s*<\/SYSTEM_MESSAGE>\s*$/i, '');
+        text = body.replace(/\s+/g, ' ').trim();
+      }
+    } catch { /* truncated first line (>16KB): fall back to raw normalized head */ }
+  }
+  if (!text) {
+    const rawMatch = SYSTEM_CONTENT_RE.exec(head);
+    const rawBody = (rawMatch ? rawMatch[1] : head).replace(/(?:\\r?\\n|\s)*<\/SYSTEM_MESSAGE>[\s\S]*$/i, '');
+    text = rawBody.replace(/\\n/g, ' ').replace(/\\"/g, '"').replace(/\\\\/g, '\\').replace(/\s+/g, ' ').trim();
+  }
+  if (subagentPromptCache.size >= SUBAGENT_TAIL_CACHE_MAX) {
+    const oldest = subagentPromptCache.keys().next().value;
+    if (oldest) subagentPromptCache.delete(oldest);
+  }
+  subagentPromptCache.set(file, { sig, text });
+  return text;
 }
 
 function readAgySubagentTail(convId: string, logPath?: string): SubagentTailInfo | null {
@@ -201,6 +301,8 @@ function readAgySubagentTail(convId: string, logPath?: string): SubagentTailInfo
   let latestThinking = '';
   let latestContent = '';
   let updatedAt: number | undefined;
+  let settled = false;
+  let settledAt: number | undefined;
   const recentSteps: StreamSubagentStep[] = [];
   const filesWritten: string[] = [];
   const filesRead: string[] = [];
@@ -221,26 +323,37 @@ function readAgySubagentTail(convId: string, logPath?: string): SubagentTailInfo
     if (str(v.model)) model = str(v.model);
     if (stepIdx > maxStepIdx) maxStepIdx = stepIdx;
 
-    if (type === 'SYSTEM_MESSAGE') {
+    if (type === 'SYSTEM_MESSAGE' || type === 'USER_INPUT') {
       // A new turn was dispatched to this subagent: drop previous round's settled summary while it thinks.
       latestThinking = '';
       latestContent = '';
+      settled = false;
+      settledAt = undefined;
       continue;
     }
 
     if (type === 'PLANNER_RESPONSE') {
+      const th = str(v.thinking).trim();
+      const ct = str(v.content).trim();
+      if (th) latestThinking = clipSummary(th, 96);
+      if (ct) latestContent = clipSummary(ct, 96);
+      // A still-running planner turn clears any earlier round's `settled` flag without locking `stepIdx:PR`
+      // so the subsequent `DONE` record for the same step is still parsed cleanly.
+      if (status === 'RUNNING' || status === 'PENDING') {
+        settled = false;
+        settledAt = undefined;
+        continue;
+      }
       if (stepIdx >= 0) {
         const key = `${stepIdx}:PR`;
         if (seenKeys.has(key)) continue;
         seenKeys.add(key);
       }
       for (const s of recentSteps) if (s.status === 'running') s.status = 'done';
-      const th = str(v.thinking).trim();
-      const ct = str(v.content).trim();
-      if (th) latestThinking = clipSummary(th, 96);
-      if (ct) latestContent = clipSummary(ct, 96);
       const calls = Array.isArray(v.tool_calls) ? v.tool_calls.filter(isObj) : [];
       if (calls.length > 0) {
+        settled = false;
+        settledAt = undefined;
         for (const c of calls) {
           const parsed = summarizeToolCall(str(c.name) || 'tool', c.args);
           stepCount++;
@@ -256,9 +369,20 @@ function readAgySubagentTail(convId: string, logPath?: string): SubagentTailInfo
         }
       } else {
         stepCount++;
+        if (status === 'DONE') {
+          settled = true;
+          settledAt = at ?? updatedAt;
+        } else {
+          settled = false;
+          settledAt = undefined;
+        }
       }
     } else if (type === 'GENERIC') {
-      if (status === 'RUNNING' || status === 'PENDING') continue;
+      if (status === 'RUNNING' || status === 'PENDING') {
+        settled = false;
+        settledAt = undefined;
+        continue;
+      }
       if (stepIdx >= 0) {
         const key = `${stepIdx}:G`;
         if (seenKeys.has(key)) continue;
@@ -270,6 +394,10 @@ function readAgySubagentTail(convId: string, logPath?: string): SubagentTailInfo
   }
 
   const runningStep = recentSteps.find(s => s.status === 'running');
+  if (runningStep) {
+    settled = false;
+    settledAt = undefined;
+  }
   const summary = runningStep?.summary || latestThinking || latestContent || recentSteps.at(-1)?.summary || undefined;
   const files = (mergeUniqueFiles(filesWritten, filesRead) ?? []).slice(0, 6);
   const info: SubagentTailInfo = {
@@ -279,7 +407,9 @@ function readAgySubagentTail(convId: string, logPath?: string): SubagentTailInfo
     recentSteps,
     files,
     ...(updatedAt ? { updatedAt } : {}),
+    ...(settled ? { settled: true, ...(settledAt ? { settledAt } : {}) } : {}),
     filePath: file,
+    fileSig: `${checkedChildPath(file) ?? file}:${sig}`,
   };
   subagentTailCache.set(file, { sig, info });
   if (subagentTailCache.size > SUBAGENT_TAIL_CACHE_MAX) {
@@ -413,9 +543,12 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
     entry: StreamToolEntry;
     step?: Extract<StreamBlock, { kind: 'step' }>;
     callId: string;
-    promptNeedle: string;
+    promptFull: string;
+    promptTail: string;
   }> = [];
   const unresolvedAgyReceipts = new Map<string, { convId: string; at?: number; failed: boolean; candidates: typeof pendingAgySpawns }>();
+  const repliedAgySenders = new Map<string, { at?: number; summary?: string }>();
+  const dispatchedAgyRecipients = new Map<string, { at: number; turnIdx: number }>();
   let userTurnIdx = 0;
   let recordOffset = 0;
   let recordId = '';
@@ -461,35 +594,125 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
   function bindAgySpawn(index: number, convId: string, failed: boolean, at?: number): boolean {
     if (index < 0 || lookupSubagent(convId)) return false;
     const [spawned] = pendingAgySpawns.splice(index, 1);
+    const key = convId.toLowerCase();
     subagentsById.delete(spawned.sub.id.toLowerCase());
     spawned.sub.id = spawned.entry.subagentId = convId;
     if (failed) spawned.sub.status = 'error';
     if (at) spawned.sub.updatedAt = at;
-    subagentsById.set(convId.toLowerCase(), spawned.sub);
+    // Apply any follow-up `send_message` that arrived before the spawn receipt resolved.
+    const priorDispatch = dispatchedAgyRecipients.get(key);
+    dispatchedAgyRecipients.delete(key);
+    if (priorDispatch) {
+      spawned.sub.lastDispatchAt = Math.max(spawned.sub.lastDispatchAt ?? 0, priorDispatch.at);
+      spawned.sub.turnIdx = Math.max(spawned.sub.turnIdx, priorDispatch.turnIdx);
+      spawned.sub.updatedAt = Math.max(spawned.sub.updatedAt ?? 0, priorDispatch.at);
+    }
+    // Apply any SYSTEM_MESSAGE reply from this subagent that arrived before the receipt resolved,
+    // then release the consumed entry so stale replies cannot leak across re-dispatches.
+    const priorReply = repliedAgySenders.get(key);
+    repliedAgySenders.delete(key);
+    const replyValid = priorReply && !failed && (
+      !spawned.sub.lastDispatchAt ||
+      (priorReply.at !== undefined && priorReply.at >= spawned.sub.lastDispatchAt)
+    );
+    if (replyValid) {
+      spawned.sub.status = 'done';
+      spawned.sub.repliedAt = priorReply.at ?? spawned.sub.updatedAt ?? Date.now();
+      if (priorReply.at) spawned.sub.updatedAt = Math.max(spawned.sub.updatedAt ?? 0, priorReply.at);
+      if (priorReply.summary) spawned.sub.replySummary = priorReply.summary;
+    }
+    subagentsById.set(key, spawned.sub);
     if (spawned.step) markToolEntry({ step: spawned.step, entry: spawned.entry }, failed);
     return true;
   }
 
+  function matchSpawnAgainstChildPrompt(
+    candidates: typeof pendingAgySpawns,
+    childPrompt: string,
+  ): (typeof pendingAgySpawns)[number] | undefined {
+    if (!childPrompt) return undefined;
+    // Rank candidates with strict hierarchical tiers so a shorter prompt quoted inside a longer
+    // sibling prompt (even with its role name mentioned) can NEVER outscore the true prompt:
+    //   Tier 4: exact equality with full prompt
+    //   Tier 3: anchored start match + tail match (disambiguates >2048-char shared headers)
+    //   Tier 2: anchored start match or anchored end match
+    //   Tier 1: unanchored full-prompt containment (fallback only when child has wrapper text)
+    // Role presence only breaks an exact (tier, primaryScore) tie.
+    const scored = candidates.map((spawn) => {
+      const full = spawn.promptFull;
+      const tail = spawn.promptTail;
+      let tier = 0;
+      let primary = 0;
+      if (full.length >= 8) {
+        const startsWithFull = childPrompt.startsWith(full);
+        const fullStartsWithChild = full.startsWith(childPrompt) && childPrompt.length >= 8;
+        const endsWithTail = tail.length >= 16 && childPrompt.endsWith(tail);
+        const hasTail = tail.length >= 16 && childPrompt.includes(tail);
+        if (childPrompt === full) {
+          tier = 4;
+          primary = full.length;
+        } else if (startsWithFull && (endsWithTail || hasTail)) {
+          tier = 3;
+          primary = full.length + tail.length;
+        } else if (startsWithFull || fullStartsWithChild) {
+          tier = 2;
+          primary = Math.min(full.length, childPrompt.length);
+        } else if (endsWithTail) {
+          tier = 2;
+          primary = tail.length;
+        } else if (childPrompt.includes(full)) {
+          tier = 1;
+          primary = full.length;
+        }
+      } else if (tail.length >= 16 && childPrompt.endsWith(tail)) {
+        tier = 2;
+        primary = tail.length;
+      }
+      const roleTie = spawn.sub.role && spawn.sub.role.length >= 4 && childPrompt.includes(spawn.sub.role) ? 1 : 0;
+      return { spawn, tier, primary, roleTie };
+    });
+
+    const cmp = (
+      a: { tier: number; primary: number; roleTie: number },
+      b: { tier: number; primary: number; roleTie: number },
+    ) => (a.tier - b.tier) || (a.primary - b.primary) || (a.roleTie - b.roleTie);
+
+    let best: (typeof scored)[number] | undefined;
+    for (const s of scored) {
+      if (s.tier <= 0) continue;
+      if (!best || cmp(s, best) > 0) best = s;
+    }
+    if (!best) return undefined;
+    const winners = scored.filter((s) => s.tier > 0 && cmp(s, best!) === 0);
+    return winners.length === 1 ? winners[0].spawn : undefined;
+  }
+
   function resolvePendingReceipts(hooks?: ReadonlyMap<string, SubagentHookState>): boolean {
     let changed = false;
-    for (const [id, receipt] of unresolvedAgyReceipts) {
-      const candidates = receipt.candidates.filter(spawn => pendingAgySpawns.includes(spawn));
-      if (!candidates.length || lookupSubagent(id)) {
-        unresolvedAgyReceipts.delete(id);
-        continue;
-      }
-      const hinted = hooks?.get(id)?.transcriptPath;
-      const childFile = resolveAgySubagentTranscript(receipt.convId) ?? (hinted && checkedChildPath(hinted));
-      if (!childFile) continue;
-      const head = readHeadText(childFile).replace(/\\n/g, ' ').replace(/\s+/g, ' ');
-      const matching = candidates.filter(spawn => {
-        const needle = spawn.promptNeedle.slice(0, 48);
-        return needle.length >= 8 && head.includes(needle)
-          || !!spawn.sub.role && spawn.sub.role.length >= 4 && head.includes(spawn.sub.role);
-      });
-      if (matching.length === 1 && bindAgySpawn(pendingAgySpawns.indexOf(matching[0]), receipt.convId, receipt.failed, receipt.at)) {
-        unresolvedAgyReceipts.delete(id);
-        changed = true;
+    let progress = true;
+    while (progress) {
+      progress = false;
+      for (const [id, receipt] of unresolvedAgyReceipts) {
+        const candidates = receipt.candidates.filter(spawn => pendingAgySpawns.includes(spawn));
+        if (!candidates.length || lookupSubagent(id)) {
+          unresolvedAgyReceipts.delete(id);
+          continue;
+        }
+        const hinted = hooks?.get(id)?.transcriptPath;
+        const childFile = resolveAgySubagentTranscript(receipt.convId) ?? (hinted && checkedChildPath(hinted));
+        let winner: (typeof pendingAgySpawns)[number] | undefined;
+        if (childFile) {
+          const childPrompt = extractChildPromptText(childFile);
+          winner = matchSpawnAgainstChildPrompt(candidates, childPrompt);
+        } else if (candidates.length === 1 && receipt.candidates.length > 1) {
+          // All sibling candidates in the same batch were already matched unambiguously -> last one left is unique.
+          winner = candidates[0];
+        }
+        if (winner && bindAgySpawn(pendingAgySpawns.indexOf(winner), receipt.convId, receipt.failed, receipt.at)) {
+          unresolvedAgyReceipts.delete(id);
+          changed = true;
+          progress = true;
+        }
       }
     }
     return changed;
@@ -548,14 +771,27 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
       const content = str(v.content);
       const sender = SYSTEM_SENDER_RE.exec(content)?.[1];
       if (sender) {
+        const key = sender.toLowerCase();
+        const bodyMatch = SYSTEM_CONTENT_RE.exec(content);
+        const snippet = clipSummary(bodyMatch ? bodyMatch[1] : content, 96);
+        const prevReply = repliedAgySenders.get(key);
+        const pendingDispatch = dispatchedAgyRecipients.get(key);
+        const staleVsPrev = prevReply?.at !== undefined && (at === undefined || at < prevReply.at);
+        const staleVsDispatch = pendingDispatch !== undefined && (at === undefined || at < pendingDispatch.at);
+        if (!staleVsPrev && !staleVsDispatch) {
+          repliedAgySenders.set(key, { at, ...(snippet ? { summary: snippet } : {}) });
+        }
         const sub = lookupSubagent(sender);
         if (sub) {
-          sub.status = 'done';
-          sub.repliedAt = at ?? sub.updatedAt ?? Date.now();
-          if (at) sub.updatedAt = at;
-          const bodyMatch = SYSTEM_CONTENT_RE.exec(content);
-          const snippet = clipSummary(bodyMatch ? bodyMatch[1] : content, 96);
-          if (snippet) sub.replySummary = snippet;
+          const staleForSub =
+            (sub.lastDispatchAt !== undefined && at !== undefined && at < sub.lastDispatchAt) ||
+            (sub.repliedAt !== undefined && at !== undefined && at < sub.repliedAt);
+          if (!staleForSub) {
+            sub.status = 'done';
+            sub.repliedAt = at ?? sub.updatedAt ?? Date.now();
+            if (at) sub.updatedAt = Math.max(sub.updatedAt ?? 0, at);
+            if (snippet) sub.replySummary = snippet;
+          }
         }
       }
       return;
@@ -606,9 +842,11 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
             lastDispatchAt: at,
             turnIdx: userTurnIdx,
           });
-          const promptNeedle = str(a.Prompt || a.prompt).replace(/\s+/g, ' ').trim().slice(0, 80);
+          const rawPrompt = str(a.Prompt || a.prompt).replace(/\s+/g, ' ').trim();
+          const promptFull = rawPrompt.slice(0, 65_536);
+          const promptTail = rawPrompt.length > 256 ? rawPrompt.slice(-256) : '';
           entry.subagentId = sub.id;
-          pendingAgySpawns.push({ sub, entry, callId, promptNeedle });
+          pendingAgySpawns.push({ sub, entry, callId, promptFull, promptTail });
         } else if (shortName === 'swarm') {
           const a = unquoteObj(c.args);
           const act = str(a.action).toLowerCase();
@@ -675,6 +913,7 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
           const recipient = str(a.Recipient || a.recipient).trim();
           const sub = recipient ? lookupSubagent(recipient) : undefined;
           if (sub) {
+            repliedAgySenders.delete(sub.id.toLowerCase());
             sub.status = 'running';
             sub.lastDispatchAt = at ?? Date.now();
             if (at) sub.updatedAt = at;
@@ -682,6 +921,13 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
             delete sub.repliedAt;
             delete sub.replySummary;
             entry.subagentId = sub.id;
+          } else if (recipient && UUID_RE.test(recipient)) {
+            // Re-dispatch arrived before the spawn receipt bound `recipient`: wipe any stale round-1 reply
+            // and record the new dispatch timestamp so `bindAgySpawn` keeps the subagent `running`.
+            const key = recipient.toLowerCase();
+            repliedAgySenders.delete(key);
+            dispatchedAgyRecipients.set(key, { at: at ?? Date.now(), turnIdx: userTurnIdx });
+            entry.subagentId = recipient;
           }
         }
 
@@ -731,16 +977,15 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
       const content = str(v.content);
       let matchedTool = explicitCallId ? toolIndex.get(explicitCallId) : undefined;
       const byCall = explicitCallId ? pendingAgySpawns.findIndex(p => p.callId === explicitCallId) : -1;
-      const receipt = pendingAgySpawns.length ? SUBAGENT_RECEIPT_RE.exec(content.trim())?.[1] : undefined;
-      let convId = '';
-      if (pendingAgySpawns.length && (byCall >= 0 || !explicitCallId && receipt)) {
-        try {
-          const data: unknown = JSON.parse(receipt ?? content);
-          if (isObj(data) && UUID_RE.test(str(data.conversationId))) convId = str(data.conversationId);
-        } catch { /* Not a structured spawn receipt. */ }
-      }
-      if (convId && pendingAgySpawns.length > 0) {
-        const matchIdx = byCall >= 0 ? byCall : pendingAgySpawns.length === 1 ? 0 : -1;
+      // If `explicitCallId` is present for a non-spawn tool (e.g. `read_file`), its content must NEVER
+      // hijack a pending `invoke_subagent` spawn even if the read file quotes receipt-like text.
+      const canBeSubagentReceipt = pendingAgySpawns.length > 0 && (!explicitCallId || byCall >= 0);
+      const receipt = canBeSubagentReceipt
+        ? extractAgySubagentReceiptConvId(content, byCall >= 0)
+        : { convId: '', isReceipt: false };
+      const convId = receipt.convId;
+      if (convId && canBeSubagentReceipt) {
+        const matchIdx = byCall >= 0 ? byCall : (!explicitCallId && pendingAgySpawns.length === 1) ? 0 : -1;
         if (matchIdx >= 0) bindAgySpawn(matchIdx, convId, failed, at);
         else if (unresolvedAgyReceipts.size < 24) {
           unresolvedAgyReceipts.set(convId.toLowerCase(), { convId, at, failed, candidates: [...pendingAgySpawns] });
@@ -755,7 +1000,7 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
         if (spawned.step) matchedTool = { step: spawned.step, entry: spawned.entry };
       }
       if (matchedTool) markToolEntry(matchedTool, failed);
-      else if (!explicitCallId && !receipt) markNextRunningTool(failed);
+      else if (!explicitCallId && !receipt.isReceipt) markNextRunningTool(failed);
       if (at) lastEventAt = at;
     }
   };
@@ -1096,6 +1341,7 @@ function parseStreamDataInternal(agent: AgentKind, raw: string, keyPrefix = 's',
   const parser = createTranscriptParser(agent, keyPrefix);
   parser.append(raw);
   if (tail) parser.append(tail.raw, tail.offset);
+  parser.resolvePendingReceipts();
   return parser.snapshot();
 }
 
@@ -1260,7 +1506,7 @@ function buildStreamDataFromParsed(opts: {
   parsed: ParsedParentCache;
   subagentHooks?: ReadonlyMap<string, SubagentHookState>;
   pendingInputs?: PendingUserInput[];
-}): ParsedTranscriptStream & { subagentFiles: string[]; truncated?: boolean } {
+}): ParsedTranscriptStream & { subagentFiles: string[]; observedSubagentFileSigs: string[]; missingSubagents: Array<{ id: string; logPath?: string }>; truncated?: boolean } {
   const { task, session, parsed, subagentHooks, pendingInputs } = opts;
   const taskCards = opts.cards.filter(c => c.taskId === task.id).sort((a, b) => a.createdAt - b.createdAt);
   const agent = session?.agent ?? task.agent;
@@ -1316,7 +1562,16 @@ function buildStreamDataFromParsed(opts: {
   }
 
   const keptRaw: RawSubagent[] = parsed.rawSubagents
-    .filter(s => s.status === 'running' || s.turnIdx === parsed.lastUserTurnIdx)
+    .filter(s => {
+      if (s.turnIdx === parsed.lastUserTurnIdx) return true;
+      if (s.status !== 'running') return false;
+      // An unbound agy temp-id spawn from an earlier turn can never receive a SYSTEM_MESSAGE or Stop hook;
+      // never leave unbindable historical ghosts stuck in `running` across later user turns.
+      if ((agent === 'agy' || agent === 'fake') && s.kind === 'subagent' && !UUID_RE.test(s.id) && !s.logPath) {
+        return false;
+      }
+      return true;
+    })
     .slice(-MAX_VISIBLE_SUBAGENTS)
     .map(s => ({ ...s }));
   const byId = new Map(keptRaw.map(s => [s.id.toLowerCase(), s]));
@@ -1352,23 +1607,52 @@ function buildStreamDataFromParsed(opts: {
   // Enforce display cap BEFORE reading child transcripts on disk so I/O stays strictly bounded.
   const boundedRaw = keptRaw.slice(-MAX_VISIBLE_SUBAGENTS);
   const subagentFiles: string[] = [];
+  const observedSubagentFileSigs: string[] = [];
+  const missingSubagents: Array<{ id: string; logPath?: string }> = [];
   if (agent === 'agy' || agent === 'fake') {
     for (const sub of boundedRaw) {
       if (!UUID_RE.test(sub.id) && !sub.logPath) continue;
       const tail = readAgySubagentTail(sub.id, sub.logPath);
-      if (!tail) continue;
+      if (!tail) {
+        // Track bound subagents whose child transcript has not yet appeared on disk so the
+        // watcher detects late-arriving child logs even when parent transcript & hooks stay idle.
+        missingSubagents.push({ id: sub.id, ...(sub.logPath ? { logPath: sub.logPath } : {}) });
+        continue;
+      }
       subagentFiles.push(tail.filePath);
+      observedSubagentFileSigs.push(tail.fileSig);
       if (tail.model) sub.model = tail.model;
       if (tail.summary) sub.summary = tail.summary;
       if (tail.stepCount > 0) sub.stepCount = tail.stepCount;
       if (tail.recentSteps.length > 0) sub.recentSteps = tail.recentSteps;
       if (tail.files.length > 0) sub.files = tail.files;
       if (tail.updatedAt) sub.updatedAt = Math.max(sub.updatedAt ?? 0, tail.updatedAt);
+      if (sub.status === 'running' && tail.settled) {
+        const hk = subagentHooks?.get(sub.id.toLowerCase());
+        const settledAt = tail.settledAt ?? tail.updatedAt ?? 0;
+        const dispatchFresh = !sub.lastDispatchAt || settledAt >= sub.lastDispatchAt;
+        const hookNotNewer = !hk || hk.status !== 'running' || hk.hookAt <= settledAt;
+        if (dispatchFresh && hookNotNewer) {
+          sub.status = 'done';
+          if (settledAt) sub.repliedAt = Math.max(sub.repliedAt ?? 0, settledAt);
+        }
+      }
     }
   }
 
-  const subagents = boundedRaw.map(s => finalizeSubagent(s, working));
-  return { blocks, todos: parsed.todos, subagents, subagentFiles, ...(parsed.truncated && { truncated: true }) };
+  // Drop earlier-turn subagents that just settled via hooks or child transcript inspection so completed
+  // historical subagents disappear cleanly instead of lingering in later turns.
+  const visibleRaw = boundedRaw.filter(s => s.status === 'running' || s.turnIdx === parsed.lastUserTurnIdx);
+  const subagents = visibleRaw.map(s => finalizeSubagent(s, working));
+  return {
+    blocks,
+    todos: parsed.todos,
+    subagents,
+    subagentFiles,
+    observedSubagentFileSigs,
+    missingSubagents,
+    ...(parsed.truncated && { truncated: true }),
+  };
 }
 
 export function buildStreamData(opts: {
@@ -1377,7 +1661,7 @@ export function buildStreamData(opts: {
   cards: Card[];
   subagentHooks?: ReadonlyMap<string, SubagentHookState>;
   pendingInputs?: PendingUserInput[];
-}): ParsedTranscriptStream & { subagentFiles: string[]; truncated?: boolean } {
+}): ParsedTranscriptStream & { subagentFiles: string[]; observedSubagentFileSigs: string[]; missingSubagents: Array<{ id: string; logPath?: string }>; truncated?: boolean } {
   const { task, session } = opts;
   const tp = session ? resolveLiveTranscript(session, { preferFull: true }) : undefined;
   const raw = tp ? readTranscriptRaw(tp) : null;
@@ -1417,6 +1701,7 @@ interface WatchedSession {
   cachedTodos: StreamTodoItem[];
   cachedSubagents: StreamSubagent[];
   subagentFiles: string[];
+  missingSubagents: Array<{ id: string; logPath?: string }>;
   prompt: PromptView | null;
   promptSeq: number;
   lastPromptKey: string;
@@ -1456,6 +1741,11 @@ export function createStreamWatcher(deps: StreamWatcherDeps) {
   const subagentSig = (w: WatchedSession): string => {
     const parts: string[] = [];
     for (const file of w.subagentFiles) parts.push(fileSig(checkedChildPath(file)));
+    for (const m of w.missingSubagents) {
+      const f = (UUID_RE.test(m.id) ? resolveAgySubagentTranscript(m.id) : undefined)
+        ?? (m.logPath && checkedChildPath(m.logPath));
+      parts.push(f ? fileSig(f) : `missing:${m.id}`);
+    }
     const hooks = subagentHooks.get(w.sessionId);
     if (hooks) {
       for (const [k, v] of hooks) parts.push(`${k}:${v.status}:${v.updatedAt}`);
@@ -1517,7 +1807,20 @@ export function createStreamWatcher(deps: StreamWatcherDeps) {
     w.cachedTodos = built.todos;
     w.cachedSubagents = built.subagents;
     w.subagentFiles = built.subagentFiles;
-    w.lastTranscriptSig = `${prefix}|${subagentSig(w)}`;
+    w.missingSubagents = built.missingSubagents;
+    // Save the exact subagent file signatures observed DURING `buildStreamDataFromParsed` instead of
+    // re-statting disk afterward, eliminating the TOCTOU window where a child file appearing mid-build
+    // would be cached alongside the stale `running` snapshot and skipped by subsequent polls.
+    const hookSigParts: string[] = [];
+    if (hooks) {
+      for (const [k, v] of hooks) hookSigParts.push(`${k}:${v.status}:${v.updatedAt}`);
+    }
+    const observedSubSig = [
+      ...built.observedSubagentFileSigs,
+      ...built.missingSubagents.map(m => `missing:${m.id}`),
+      ...hookSigParts,
+    ].join(',');
+    w.lastTranscriptSig = `${prefix}|${observedSubSig}`;
     return true;
   };
 
@@ -1670,6 +1973,7 @@ export function createStreamWatcher(deps: StreamWatcherDeps) {
           cachedTodos: [],
           cachedSubagents: [],
           subagentFiles: [],
+          missingSubagents: [],
           prompt: null,
           promptSeq: 0,
           lastPromptKey: '',

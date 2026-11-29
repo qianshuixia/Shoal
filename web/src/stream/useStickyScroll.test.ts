@@ -118,6 +118,27 @@ describe('evaluateScrollEvent', () => {
     );
     expect(res).toEqual({ action: 'keep', showJump: false, nudgeToBottom: false });
   });
+
+  it('ignores fractional Windows DPI ceiling gaps (<= 2px) without triggering spurious nudgeToBottom loops', () => {
+    const res = evaluateScrollEvent(
+      baseInput({
+        stick: true,
+        prev: { scrollTop: 1398.4, scrollHeight: 2000, clientHeight: 600 },
+        curr: { scrollTop: 1398.4, scrollHeight: 2000, clientHeight: 600 },
+      }),
+    );
+    expect(res).toEqual({ action: 'reattach' });
+
+    const fractionalCeiling = evaluateScrollEvent(
+      baseInput({
+        stick: true,
+        prev: { scrollTop: 1398.4, scrollHeight: 2000, clientHeight: 600 },
+        curr: { scrollTop: 1398.4, scrollHeight: 2000, clientHeight: 600 },
+        inUserUpCooldown: true,
+      }),
+    );
+    expect(fractionalCeiling).toEqual({ action: 'keep', showJump: false, nudgeToBottom: false });
+  });
 });
 
 describe('computeNextSmoothTop', () => {

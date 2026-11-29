@@ -143,7 +143,6 @@ interface RevealSegment {
 }
 
 const TOKEN_SETTLE_MS = 280;
-const REVEAL_FRAME_MS = 40;
 
 export function SmoothText({
   text,
@@ -508,74 +507,22 @@ function stabilizePartialMarkdown(slice: string): string {
   return healed;
 }
 
-function prefersReducedMotion(): boolean {
-  return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-    && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-}
-
 export const StreamMarkdown = memo(function StreamMarkdown({
   content,
   projectPath,
   onInspectFile,
   animateEntrance = false,
-  initialRevealedChars = 0,
+  initialRevealedChars: _initialRevealedChars = 0,
   streaming = false,
   privacy = false,
 }: StreamMarkdownProps) {
-  // Live text is already arriving incrementally: never layer the per-character reveal on top of it.
-  const shouldReveal = animateEntrance && !streaming && !prefersReducedMotion() && content.length > 0;
-  const [revealLen, setRevealLen] = useState<number>(() => {
-    if (!shouldReveal) return content.length;
-    return Math.min(content.length, Math.max(0, initialRevealedChars));
-  });
-  const revealRef = useRef(revealLen);
-  revealRef.current = revealLen;
-
-  useEffect(() => {
-    if (!shouldReveal) {
-      setRevealLen(content.length);
-      return;
-    }
-    if (revealRef.current >= content.length) {
-      setRevealLen(content.length);
-      return;
-    }
-    let raf = 0;
-    let lastTs = performance.now();
-    const totalRemain = content.length - revealRef.current;
-    const targetDurationMs = Math.min(1150, Math.max(280, totalRemain * 3.2));
-    const charsPerMs = Math.max(0.08, totalRemain / targetDurationMs);
-
-    const tick = (now: number) => {
-      // Commit at most every REVEAL_FRAME_MS: each commit re-runs remend + lexer over the whole visible prefix.
-      if (now - lastTs < REVEAL_FRAME_MS) {
-        raf = requestAnimationFrame(tick);
-        return;
-      }
-      const dt = Math.min(120, now - lastTs);
-      lastTs = now;
-      const cur = revealRef.current;
-      if (cur >= content.length) return;
-      const remain = content.length - cur;
-      const step = Math.max(2, Math.ceil(charsPerMs * dt));
-      let next = Math.min(content.length, cur + Math.min(remain, step));
-      if (next < content.length) {
-        const code = content.charCodeAt(next - 1);
-        if (code >= 0xd800 && code <= 0xdbff) next++;
-      }
-      revealRef.current = next;
-      setRevealLen(next);
-      if (next < content.length) raf = requestAnimationFrame(tick);
-    };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
-  }, [content, shouldReveal]);
-
-  const revealing = shouldReveal && revealLen < content.length;
-  const visibleContent = useMemo(() => {
-    if (revealing) return stabilizePartialMarkdown(content.slice(0, revealLen));
-    return streaming ? stabilizePartialMarkdown(content) : content;
-  }, [content, revealing, revealLen, streaming]);
+  // Render settled blocks immediately at their final height (with an opacity-only fade-in) instead of
+  // stepping character count across frames, which caused Markdown tables/code/diagram cards to morph height
+  // and made `.sv-scroll` jump repeatedly during streaming transitions and refreshes.
+  const visibleContent = useMemo(
+    () => (streaming ? stabilizePartialMarkdown(content) : content),
+    [content, streaming],
+  );
   const tokens = useMemo(() => streamMarked.lexer(visibleContent), [visibleContent]);
   // True while the last fence is still open: only that tail block is "growing" (settled blocks above render normally).
   const unclosedFence = useMemo(
@@ -597,7 +544,7 @@ export const StreamMarkdown = memo(function StreamMarkdown({
     list.map((tok, idx) => {
       const k = `${keyPrefix}-${idx}`;
       const cls = stagger ? 'sv-block-enter' : undefined;
-      const delayStyle = stagger ? { animationDelay: `${Math.min(idx * 28, 180)}ms` } : undefined;
+      const delayStyle = stagger ? { animationDelay: `${Math.min(idx * 24, 140)}ms` } : undefined;
       switch (tok.type) {
         case 'space':
           return null;
@@ -627,7 +574,7 @@ export const StreamMarkdown = memo(function StreamMarkdown({
         case 'code': {
           const c = tok as Tokens.Code;
           const lang = (c.lang ?? '').trim().toLowerCase().split(/[\s{]/)[0] ?? '';
-          const isTailBlock = (revealing || unclosedFence) && idx === list.length - 1 && list === tokens;
+          const isTailBlock = unclosedFence && idx === list.length - 1 && list === tokens;
           if (lang === 'mermaid') {
             return (
               <div key={k} className={cls} style={delayStyle}>
@@ -714,8 +661,8 @@ export const StreamMarkdown = memo(function StreamMarkdown({
     });
 
   return (
-    <div className={`sv-md ${revealing ? 'is-revealing' : ''}`} data-testid="sv-markdown">
-      {renderBlocks(tokens, 'sv', animateEntrance && !shouldReveal)}
+    <div className="sv-md" data-testid="sv-markdown">
+      {renderBlocks(tokens, 'sv', animateEntrance && !streaming)}
     </div>
   );
 });

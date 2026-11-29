@@ -215,6 +215,7 @@ export function QuestionCard({
                   <span className="sv-qcard-opt-content">
                     <span className="sv-qcard-opt-row">
                       {opt.recommended && <span className="sv-qcard-rec">推荐</span>}
+                      {opt.answered && <span className="sv-qcard-ans">已选</span>}
                       <span className="sv-qcard-opt-label" data-private="">{display}</span>
                     </span>
                     {opt.description && (

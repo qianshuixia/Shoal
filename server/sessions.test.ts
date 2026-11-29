@@ -6,9 +6,10 @@ import pty from 'node-pty';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from './http.ts';
 import {
-  agyHookDisposition, agyPrimaryWorkspaces, CODEX_NEWLINE, deliverable, enterReady, isAgyIntermediateStop,
+  agyHookDisposition, agyPrimaryWorkspaces, CODEX_NEWLINE, CONPTY_PASTE_END_GAP_MS, CONPTY_SINGLE_WRITE_MAX_BYTES,
+  CONPTY_WRITE_CHUNK_BYTES, CONPTY_WRITE_GAP_MS, deliverable, enterReady, isAgyIntermediateStop,
   isTerminalReportSequence, modePrefix, nativeIdUpdate, pasteFrame, prependEnvPath, sanitizePaste,
-  SessionManager, STARTUP_BLOCK_RE, stripAnsiForMatch, trackModes,
+  SessionManager, splitConptyChunks, STARTUP_BLOCK_RE, stripAnsiForMatch, trackModes,
 } from './sessions.ts';
 import type { DeliveryState } from './sessions.ts';
 import { createFileStore } from './store.ts';
@@ -987,4 +988,470 @@ describe('shutdown & Windows ConPTY process-tree cleanup', () => {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+});
+
+describe('Windows ConPTY 4096-byte boundary chunking & paste closure', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('splitConptyChunks keeps <=2048B single-chunk, splits >2048B into <=1024B chunks, keeps ECMA-48/CODEX_NEWLINE intact, hard-caps oversized escapes, and isolates PASTE_END', () => {
+    expect(splitConptyChunks('')).toEqual([]);
+    const short = '\x1b[200~短消息 hello\x1b[201~';
+    expect(splitConptyChunks(short)).toEqual([short]);
+    const exactSingleLimit = '\x1b[200~' + 'a'.repeat(CONPTY_SINGLE_WRITE_MAX_BYTES - 12) + '\x1b[201~';
+    expect(Buffer.byteLength(exactSingleLimit, 'utf8')).toBe(CONPTY_SINGLE_WRITE_MAX_BYTES);
+    expect(splitConptyChunks(exactSingleLimit)).toEqual([exactSingleLimit]);
+
+    // 4097-byte bracketed paste with mixed Chinese, 4-byte emoji surrogate pairs, and PASTE_END straddling byte 4096.
+    const body = '评审结论：🚀' + '中'.repeat(1300) + 'a'.repeat(10);
+    const pad = 4097 - 12 - Buffer.byteLength(body, 'utf8');
+    expect(pad).toBeGreaterThan(0);
+    const exact4097 = pasteFrame(body + 'x'.repeat(pad), true);
+    expect(Buffer.byteLength(exact4097, 'utf8')).toBe(4097);
+    const chunks = splitConptyChunks(exact4097);
+    expect(chunks.length).toBeGreaterThanOrEqual(5); // 4 body chunks (<=1024B each) + isolated PASTE_END
+    expect(chunks.join('')).toBe(exact4097);
+    expect(chunks.at(-1)).toBe('\x1b[201~');
+    for (const c of chunks) {
+      expect(Buffer.byteLength(c, 'utf8')).toBeLessThanOrEqual(CONPTY_WRITE_CHUNK_BYTES);
+      expect(Buffer.from(c, 'utf8').toString('utf8')).toBe(c);
+    }
+
+    // CODEX_NEWLINE positioned right across the 1024-byte split boundary must remain completely intact in one chunk.
+    const codexFrame = pasteFrame('a'.repeat(1010) + '\n' + 'b'.repeat(1200), true, CODEX_NEWLINE);
+    const codexChunks = splitConptyChunks(codexFrame);
+    expect(codexChunks.join('')).toBe(codexFrame);
+    expect(codexChunks.some(c => c.includes(CODEX_NEWLINE))).toBe(true);
+    expect(codexChunks.at(-1)).toBe('\x1b[201~');
+
+    // ECMA-48 nF sequences (`\x1b(B`, `\x1b)0`) near a chunk boundary must never be split between `\x1b(` and `B`.
+    const nfPayload = 'x'.repeat(1022) + '\x1b(B' + 'y'.repeat(1022) + '\x1b)0' + 'z'.repeat(200);
+    const nfChunks = splitConptyChunks(nfPayload);
+    expect(nfChunks.join('')).toBe(nfPayload);
+    expect(nfChunks.some(c => c.includes('\x1b(B'))).toBe(true);
+    expect(nfChunks.some(c => c.includes('\x1b)0'))).toBe(true);
+    for (const c of nfChunks) expect(Buffer.byteLength(c, 'utf8')).toBeLessThanOrEqual(CONPTY_WRITE_CHUNK_BYTES);
+
+    // Valid atomic escape sequence between 1025B and 4096B (e.g. 1505B OSC) must stay completely intact in its own chunk.
+    const validOsc1505 = `\x1b]0;${'t'.repeat(1500)}\x07`;
+    expect(Buffer.byteLength(validOsc1505, 'utf8')).toBe(1505);
+    const oscPayload = 'a'.repeat(1100) + validOsc1505;
+    const oscChunks = splitConptyChunks(oscPayload);
+    expect(oscChunks.join('')).toBe(oscPayload);
+    expect(oscChunks.map(c => Buffer.byteLength(c, 'utf8'))).toEqual([1024, 76, 1505]);
+    expect(oscChunks[2]).toBe(validOsc1505);
+
+    // Oversized (>4096B) single CSI or OSC sequence must still obey the chunk byte cap (never emit a >4096B chunk).
+    const giantCsi = `\x1b[${'1;'.repeat(2047)}m`;
+    const giantOsc = `\x1b]0;${'t'.repeat(4093)}\x07`;
+    for (const giant of [giantCsi, giantOsc]) {
+      expect(Buffer.byteLength(giant, 'utf8')).toBeGreaterThan(4096);
+      const gc = splitConptyChunks(giant);
+      expect(gc.join('')).toBe(giant);
+      expect(gc.length).toBeGreaterThanOrEqual(4);
+      for (const c of gc) expect(Buffer.byteLength(c, 'utf8')).toBeLessThanOrEqual(CONPTY_WRITE_CHUNK_BYTES);
+    }
+  });
+
+  it('paces >2048B deliver/interactive/input writes, protects against mid-paste Enter/errors/PermissionRequest/exit, and arms systemInjectedPending only at Enter', async () => {
+    vi.useFakeTimers();
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-conpty-chunk-'));
+    const writes: string[] = [];
+    let dataCb: (d: string) => void = () => {};
+    let exitCb: (e: { exitCode: number }) => void = () => {};
+    let failNextWrite = false;
+    vi.spyOn(pty, 'spawn').mockImplementation((() => ({
+      pid: 9020, cols: 120, rows: 36, process: 'agy', handleFlowControl: false,
+      onData: (cb: (d: string) => void) => { dataCb = cb; return { dispose() {} }; },
+      onExit: (cb: (e: { exitCode: number }) => void) => { exitCb = cb; return { dispose() {} }; },
+      write: (d: string) => {
+        if (failNextWrite) { failNextWrite = false; throw new Error('synthetic mid-chunk error'); }
+        writes.push(d);
+      },
+      resize() {}, kill() { exitCb({ exitCode: 0 }); },
+      pause() {}, resume() {}, clear() {},
+    })) as typeof pty.spawn);
+
+    const mgr = new SessionManager({ port: 47899, token: 't', stateDir: tmp, conptyChunking: true });
+    try {
+      const s = mgr.spawn({ taskId: 'tc', projectId: 'p1', agent: 'agy', cwd: tmp, prompt: '' });
+      dataCb('\x1b[?2004h');
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'SessionStart', at: Date.now(), payload: { conversationId: 'conv-1', workspacePaths: [tmp, path.join(tmp, 'agy-hooks')] } });
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-1', fullyIdle: true } });
+      await vi.advanceTimersByTimeAsync(2000);
+
+      // 1. 4097-byte system relay delivers 4 <=1024B body chunks + isolated PASTE_END (50ms pause) -> Enter after ENTER_DELAY_MS;
+      //    a late PreInvocation from a prior turn arriving BEFORE Enter must NOT steal systemInjectedPending!
+      const text4097 = 'x'.repeat(4097 - 12);
+      const expectedChunks = splitConptyChunks(`\x1b[200~${text4097}\x1b[201~`);
+      expect(expectedChunks).toHaveLength(5);
+      let delivered = false;
+      expect(mgr.enqueue(s.id, text4097, { system: true, onDelivered: () => { delivered = true; } })).toBe(true);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(writes).toHaveLength(1);
+      expect(writes[0].startsWith('\x1b[200~')).toBe(true);
+      expect(mgr.interactiveInput(s.id, { keys: ['enter'] })).toBe(false);
+      // Terminal focus/mouse reports arriving mid-paste must NOT be interleaved into the open paste!
+      mgr.input(s.id, '\x1b[I\x1b[<0;1;1M');
+      expect(writes).toHaveLength(1);
+
+      // Late PreInvocation before `\r` must NOT consume this delivery's systemInjected marker.
+      const lateHk = mgr.hook({ sessionId: s.id, agent: 'agy', event: 'PreInvocation', at: Date.now(), payload: { conversationId: 'conv-1' } });
+      expect(lateHk).toEqual({ userTurn: true });
+
+      // Advance through body chunks 1..3 (3 * CONPTY_WRITE_GAP_MS).
+      for (let idx = 1; idx < 4; idx++) {
+        await vi.advanceTimersByTimeAsync(CONPTY_WRITE_GAP_MS);
+        expect(writes).toHaveLength(idx + 1);
+      }
+      // Isolated PASTE_END waits CONPTY_PASTE_END_GAP_MS before firing.
+      await vi.advanceTimersByTimeAsync(CONPTY_PASTE_END_GAP_MS - 1);
+      expect(writes).toHaveLength(4);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(writes).toHaveLength(5);
+      expect(writes[4]).toBe('\x1b[201~');
+      expect(writes.join('')).toBe(`\x1b[200~${text4097}\x1b[201~`);
+      expect(delivered).toBe(false);
+
+      // Enter waits full ENTER_DELAY_MS AFTER PASTE_END was written.
+      await vi.advanceTimersByTimeAsync(250);
+      expect(writes).toHaveLength(5);
+      await vi.advanceTimersByTimeAsync(60);
+      expect(writes).toHaveLength(6);
+      expect(writes[5]).toBe('\r');
+      expect(delivered).toBe(true);
+      // Real PreInvocation after `\r` still gets systemInjected: true!
+      const realHk = mgr.hook({ sessionId: s.id, agent: 'agy', event: 'PreInvocation', at: Date.now(), payload: { conversationId: 'conv-1' } });
+      expect(realHk).toEqual({ userTurn: false, systemInjected: true });
+
+      // 2a. Mid-chunk user typing `'z'` closes open paste with `\x1b[201~`, marks uncertain + hasDraft, then writes `'z'`.
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-1', fullyIdle: true } });
+      await vi.advanceTimersByTimeAsync(2500);
+      writes.length = 0;
+      expect(mgr.enqueue(s.id, text4097, { immediate: true })).toBe(true);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(writes).toHaveLength(1);
+      mgr.input(s.id, 'z');
+      expect(writes).toEqual([writes[0], '\x1b[201~', 'z']);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(writes).toHaveLength(3);
+      expect(mgr.list().find(x => x.id === s.id)?.hasTerminalDraft).toBe(true);
+      expect(mgr.getPendingInputs(s.id).at(-1)).toMatchObject({ state: 'uncertain', reason: 'interrupted' });
+
+      // 2b. Mid-chunk user Enter (`\r`) closes open paste, keeps hasDraft = true, and NEVER writes `\r` (never submits truncated delivery!).
+      mgr.input(s.id, '\r');
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-1', fullyIdle: true } });
+      await vi.advanceTimersByTimeAsync(5500);
+      writes.length = 0;
+      expect(mgr.enqueue(s.id, text4097, { immediate: true })).toBe(true);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(writes).toHaveLength(1);
+      mgr.input(s.id, '\r');
+      expect(writes).toEqual([writes[0], '\x1b[201~']); // NO `\r` written!
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(writes).toHaveLength(2);
+      expect(mgr.list().find(x => x.id === s.id)?.hasTerminalDraft).toBe(true);
+      expect(mgr.getPendingInputs(s.id).at(-1)).toMatchObject({ state: 'uncertain', reason: 'interrupted' });
+
+      // 2c. Mid-chunk batched user input (`next\r`) closes open paste, strips `\r` (never submits truncated delivery!), forwards only `next`, and keeps hasDraft = true.
+      mgr.input(s.id, '\r');
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-1', fullyIdle: true } });
+      await vi.advanceTimersByTimeAsync(5500);
+      writes.length = 0;
+      expect(mgr.enqueue(s.id, text4097, { immediate: true })).toBe(true);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(writes).toHaveLength(1);
+      mgr.input(s.id, 'next\r');
+      expect(writes).toEqual([writes[0], '\x1b[201~', 'next']); // `\r` stripped!
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(writes).toHaveLength(3);
+      expect(mgr.list().find(x => x.id === s.id)?.hasTerminalDraft).toBe(true);
+      expect(mgr.getPendingInputs(s.id).at(-1)).toMatchObject({ state: 'uncertain', reason: 'interrupted' });
+
+      // 3. Mid-chunk PermissionRequest closes open paste with `\x1b[201~` and drops remaining chunks.
+      mgr.input(s.id, '\r');
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-1', fullyIdle: true } });
+      await vi.advanceTimersByTimeAsync(5500);
+      writes.length = 0;
+      expect(mgr.enqueue(s.id, text4097, { system: true })).toBe(true);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(writes).toHaveLength(1);
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'PermissionRequest', at: Date.now(), payload: { conversationId: 'conv-1' } });
+      expect(writes).toEqual([writes[0], '\x1b[201~']);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(writes).toHaveLength(2);
+      expect(mgr.list().find(x => x.id === s.id)?.hasTerminalDraft).toBe(true);
+
+      // 4. Recoverable mid-chunk write failure still closes open paste (`\x1b[201~`), marks failed/write-error + hasTerminalDraft, so subsequent sendDraft() submits cleanly!
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-1', fullyIdle: true } });
+      mgr.input(s.id, '\r');
+      await vi.advanceTimersByTimeAsync(5500);
+      writes.length = 0;
+      expect(mgr.enqueue(s.id, text4097, { immediate: true })).toBe(true);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(writes).toHaveLength(1);
+      failNextWrite = true; // only chunk 1 fails; PASTE_END recovery succeeds
+      await vi.advanceTimersByTimeAsync(CONPTY_WRITE_GAP_MS);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(writes).toEqual([writes[0], '\x1b[201~']);
+      expect(mgr.list().find(x => x.id === s.id)?.hasTerminalDraft).toBe(true);
+      expect(mgr.getPendingInputs(s.id).at(-1)).toMatchObject({ state: 'failed', reason: 'write-error' });
+      const draftSeq = mgr.list().find(x => x.id === s.id)!.terminalDraftSeq!;
+      expect(mgr.sendDraft(s.id, draftSeq)).toMatchObject({ ok: true });
+      expect(writes).toEqual([writes[0], '\x1b[201~', '\r']);
+
+      // 5. Large interactiveInput write-in (>2048B) paces chunks and closes paste on PermissionRequest abort.
+      await vi.advanceTimersByTimeAsync(200);
+      writes.length = 0;
+      const wiDone: Array<{ ok: boolean; reason?: string }> = [];
+      expect(mgr.interactiveInput(s.id, { text: text4097, submit: true }, r => wiDone.push(r))).toBe(true);
+      expect(writes).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(3 * CONPTY_WRITE_GAP_MS + CONPTY_PASTE_END_GAP_MS);
+      expect(writes).toHaveLength(5);
+      expect(writes[4]).toBe('\x1b[201~');
+      await vi.advanceTimersByTimeAsync(320);
+      expect(writes).toHaveLength(6);
+      expect(writes[5]).toBe('\r');
+      expect(wiDone).toEqual([{ ok: true }]);
+
+      writes.length = 0;
+      const wiAborted: Array<{ ok: boolean; reason?: string }> = [];
+      expect(mgr.interactiveInput(s.id, { text: text4097, submit: true }, r => wiAborted.push(r))).toBe(true);
+      expect(writes).toHaveLength(1);
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'PermissionRequest', at: Date.now(), payload: { conversationId: 'conv-1' } });
+      expect(writes).toEqual([writes[0], '\x1b[201~']);
+      expect(wiAborted).toEqual([{ ok: false, reason: 'blocked' }]);
+
+      // 6a. Terminal input() >2048B paste + immediate Enter keeps hasTerminalDraft locked until Enter actually writes, and preserves strict FIFO ordering.
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-1', fullyIdle: true } });
+      writes.length = 0;
+      const bigTermPaste = `\x1b[200~${text4097}\x1b[201~`;
+      mgr.input(s.id, bigTermPaste);
+      mgr.input(s.id, '\r');
+      expect(writes).toHaveLength(1);
+      expect(mgr.list().find(x => x.id === s.id)?.hasTerminalDraft).toBe(true); // NOT cleared prematurely!
+      await vi.advanceTimersByTimeAsync(3 * CONPTY_WRITE_GAP_MS + CONPTY_PASTE_END_GAP_MS + CONPTY_WRITE_GAP_MS);
+      expect(writes).toHaveLength(6);
+      expect(writes.slice(0, 5).join('')).toBe(bigTermPaste);
+      expect(writes[4]).toBe('\x1b[201~');
+      expect(writes[5]).toBe('\r');
+      expect(mgr.list().find(x => x.id === s.id)?.hasTerminalDraft).toBeUndefined();
+
+      // 6b. If PermissionRequest cancels a terminal paste with queued Enter before Enter writes, paste closes and hasTerminalDraft stays true (blocking next auto-delivery!).
+      writes.length = 0;
+      mgr.input(s.id, bigTermPaste);
+      mgr.input(s.id, '\r');
+      expect(writes).toHaveLength(1);
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'PermissionRequest', at: Date.now(), payload: { conversationId: 'conv-1' } });
+      expect(writes).toEqual([writes[0], '\x1b[201~']);
+      expect(mgr.list().find(x => x.id === s.id)?.hasTerminalDraft).toBe(true);
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-1', fullyIdle: true } });
+      expect(mgr.enqueue(s.id, 'must-not-collide-with-residual-draft', { system: true })).toBe(true);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(writes).toHaveLength(2); // blocked by hasTerminalDraft!
+
+      // 6c. Sequential `longPaste` -> `\r` -> `'z'` with UserPromptSubmit firing right after `\r` writes must STILL mark hasTerminalDraft = true when `'z'` writes (blocking next auto-delivery!).
+      mgr.input(s.id, '\x03');
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-1', fullyIdle: true } });
+      await vi.advanceTimersByTimeAsync(2000);
+      writes.length = 0;
+      mgr.input(s.id, bigTermPaste);
+      mgr.input(s.id, '\r');
+      mgr.input(s.id, 'z');
+      expect(writes).toHaveLength(1);
+      // Advance through bigTermPaste chunks + PASTE_END + `\r` (stopping right before `'z'` writes).
+      await vi.advanceTimersByTimeAsync(3 * CONPTY_WRITE_GAP_MS + CONPTY_PASTE_END_GAP_MS + CONPTY_WRITE_GAP_MS);
+      expect(writes).toHaveLength(6);
+      expect(writes[5]).toBe('\r');
+      // CLI handles `\r` and fires PreInvocation/UserPromptSubmit before `'z'` is written 20ms later.
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'PreInvocation', at: Date.now(), payload: { conversationId: 'conv-1' } });
+      expect(mgr.list().find(x => x.id === s.id)?.hasTerminalDraft).toBeUndefined();
+      // 20ms later `'z'` writes to PTY -> hasTerminalDraft MUST become true!
+      await vi.advanceTimersByTimeAsync(CONPTY_WRITE_GAP_MS);
+      expect(writes).toHaveLength(7);
+      expect(writes[6]).toBe('z');
+      expect(mgr.list().find(x => x.id === s.id)?.hasTerminalDraft).toBe(true);
+      // After turn stops + quiet period, queued delivery must NOT auto-submit on top of `'z'`!
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-1', fullyIdle: true } });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(writes).toHaveLength(7);
+
+      // 6d. Ctrl+C during terminal >2048B paste cancels remaining chunks, closes paste, clears draft, and writes Ctrl+C immediately.
+      writes.length = 0;
+      mgr.input(s.id, bigTermPaste);
+      expect(writes).toHaveLength(1);
+      mgr.input(s.id, '\x03');
+      expect(writes).toEqual([writes[0], '\x1b[201~', '\x03']);
+      expect(mgr.list().find(x => x.id === s.id)?.hasTerminalDraft).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(writes).toHaveLength(3);
+
+      // 7. Process exit mid-chunk cancels active pasteWriter cleanly with zero extra writes or throws.
+      writes.length = 0;
+      mgr.input(s.id, bigTermPaste);
+      expect(writes).toHaveLength(1);
+      exitCb({ exitCode: 0 });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(writes).toHaveLength(1);
+    } finally {
+      await mgr.killAll();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('conptyChunking: false preserves single-call synchronous write on non-Windows', async () => {
+    vi.useFakeTimers();
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-posix-write-'));
+    const writes: string[] = [];
+    let dataCb: (d: string) => void = () => {};
+    let exitCb: (e: { exitCode: number }) => void = () => {};
+    vi.spyOn(pty, 'spawn').mockImplementation((() => ({
+      pid: 9021, cols: 120, rows: 36, process: 'agy', handleFlowControl: false,
+      onData: (cb: (d: string) => void) => { dataCb = cb; return { dispose() {} }; },
+      onExit: (cb: (e: { exitCode: number }) => void) => { exitCb = cb; return { dispose() {} }; },
+      write: (d: string) => { writes.push(d); },
+      resize() {}, kill() { exitCb({ exitCode: 0 }); },
+      pause() {}, resume() {}, clear() {},
+    })) as typeof pty.spawn);
+
+    const mgr = new SessionManager({ port: 47899, token: 't', stateDir: tmp, conptyChunking: false });
+    try {
+      const s = mgr.spawn({ taskId: 'tp', projectId: 'p1', agent: 'agy', cwd: tmp, prompt: '' });
+      dataCb('\x1b[?2004h');
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'SessionStart', at: Date.now(), payload: { conversationId: 'conv-p', workspacePaths: [tmp, path.join(tmp, 'agy-hooks')] } });
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-p', fullyIdle: true } });
+      await vi.advanceTimersByTimeAsync(2000);
+      const text4097 = 'x'.repeat(4097 - 12);
+      expect(mgr.enqueue(s.id, text4097, { system: true })).toBe(true);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(writes).toEqual([`\x1b[200~${text4097}\x1b[201~`]);
+      await vi.advanceTimersByTimeAsync(320);
+      expect(writes).toEqual([`\x1b[200~${text4097}\x1b[201~`, '\r']);
+    } finally {
+      await mgr.killAll();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it.runIf(process.platform === 'win32')('real Windows ConPTY submits 4097B, 8193B, 20481B, 65537B pastes and 4094B-boundary CODEX_NEWLINE intact', async () => {
+    vi.restoreAllMocks();
+    const http = await import('node:http');
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-conpty-paste-'));
+    const submitted: string[] = [];
+    let mgrRef: SessionManager | null = null;
+    const hookSrv = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', c => { body += c; });
+      req.on('end', () => {
+        if (req.url === '/hook') {
+          try {
+            const parsed = JSON.parse(body);
+            mgrRef?.hook(parsed);
+            if (parsed.event === 'UserPromptSubmit' && typeof parsed.payload?.prompt === 'string') {
+              submitted.push(parsed.payload.prompt);
+            }
+          } catch { /* ignore */ }
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('{"ok":true}');
+      });
+    });
+    await new Promise<void>(r => hookSrv.listen(0, '127.0.0.1', () => r()));
+    const port = (hookSrv.address() as AddressInfo).port;
+    const mgr = new SessionManager({ port, token: 't', stateDir: tmp });
+    mgrRef = mgr;
+
+    const waitFor = async (pred: () => boolean, timeoutMs = 15_000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (!pred()) {
+        if (Date.now() > deadline) throw new Error('timed out waiting for real ConPTY bracketed paste submission');
+        await new Promise(r => setTimeout(r, 50));
+      }
+    };
+
+    const makeExactFrameMsg = (targetFrameBytes: number, prefix: string, suffix: string) => {
+      const pad = targetFrameBytes - 12 - Buffer.byteLength(prefix + suffix, 'utf8');
+      expect(pad).toBeGreaterThan(0);
+      const msg = prefix + 'a'.repeat(pad) + suffix;
+      expect(Buffer.byteLength(pasteFrame(msg, true), 'utf8')).toBe(targetFrameBytes);
+      return msg;
+    };
+
+    try {
+      const s = mgr.spawn({ taskId: 't-paste', projectId: 'p-paste', agent: 'fake', cwd: os.tmpdir(), prompt: '' });
+      await waitFor(() => mgr.list().find(x => x.id === s.id)?.status === 'idle');
+
+      // Test exact N*4096 + 1 boundaries where unchunked ConPTY tears `\x1b[201~` into literal `~`.
+      const cases = [
+        makeExactFrameMsg(4097, '评审结论：FAIL\n' + '中'.repeat(1300), '\n- 评审结束：`shoal done c98383bd`'),
+        makeExactFrameMsg(8193, '第2轮复核\n' + '文'.repeat(2650), '\n- 结束：`shoal done 8193`'),
+        makeExactFrameMsg(20481, '20KB 边界\n' + '测'.repeat(4000), '\n- 结束：`shoal done 20481`'),
+        makeExactFrameMsg(65537, '64KB 边界\n' + '验'.repeat(6000), '\n- 结束：`shoal done 65537`'),
+      ];
+      for (let i = 0; i < cases.length; i++) {
+        expect(mgr.enqueue(s.id, cases[i], { system: true })).toBe(true);
+        await waitFor(() => submitted.length >= i + 1);
+        expect(submitted[i]).toBe(cases[i]);
+        await waitFor(() => mgr.list().find(x => x.id === s.id)?.status === 'needs_you');
+      }
+
+      // Verify CODEX_NEWLINE straddling byte 4094/4095 arrives through real Windows ConPTY without leaking `[74;36;10`.
+      const codexProbe = `
+process.stdin.setRawMode(true);
+process.stdin.resume();
+let buf = '';
+process.stdout.write('READY\\n');
+process.stdin.on('data', chunk => {
+  buf += chunk.toString('utf8');
+  if (buf.includes('\\x04')) {
+    const body = buf.slice(0, buf.indexOf('\\x04'));
+    process.stdout.write('DONE ' + JSON.stringify({ hasLeak: body.includes('74;36;10'), tail: body.slice(-24) }) + '\\n');
+    process.exit(0);
+  }
+});`;
+      const rawProc = pty.spawn(process.execPath, ['-e', codexProbe], { cols: 120, rows: 36, cwd: os.tmpdir() });
+      try {
+        let probeOut = '';
+        const codexPayload = pasteFrame('x'.repeat(4088) + '\nEND', true, CODEX_NEWLINE);
+        const codexChunks = splitConptyChunks(codexPayload);
+        const result = await new Promise<{ hasLeak: boolean; tail: string }>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error('timed out waiting for CODEX_NEWLINE ConPTY probe')), 8000);
+          rawProc.onData(d => {
+            probeOut += d;
+            if (probeOut.includes('READY') && !(rawProc as unknown as { _sent?: boolean })._sent) {
+              (rawProc as unknown as { _sent?: boolean })._sent = true;
+              (async () => {
+                for (let idx = 0; idx < codexChunks.length; idx++) {
+                  rawProc.write(codexChunks[idx]);
+                  if (idx + 1 < codexChunks.length) {
+                    const gap = codexChunks[idx + 1] === '\x1b[201~' ? CONPTY_PASTE_END_GAP_MS : CONPTY_WRITE_GAP_MS;
+                    await new Promise(r => setTimeout(r, gap));
+                  }
+                }
+                await new Promise(r => setTimeout(r, 150));
+                rawProc.write('\r');
+                await new Promise(r => setTimeout(r, 100));
+                rawProc.write('\x04');
+              })();
+            }
+            const m = /DONE (\{.*\})/.exec(probeOut);
+            if (m) {
+              clearTimeout(timer);
+              resolve(JSON.parse(m[1]));
+            }
+          });
+        });
+        expect(result.hasLeak).toBe(false);
+        expect(result.tail).toContain('\nEND\x1b[201~\r');
+      } finally {
+        try { rawProc.kill(); } catch { /* ignore */ }
+      }
+    } finally {
+      await mgr.killAll();
+      await new Promise<void>(r => hookSrv.close(() => r()));
+      fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+    }
+  }, 45_000);
 });

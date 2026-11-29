@@ -54,6 +54,20 @@ const DELIVERY_INFLIGHT_MS = 8000; // lock queue until UserPromptSubmit/PreInvoc
 const SYSTEM_INJECT_TTL_MS = 15_000;
 const PASTE_START = '\x1b[200~';
 const PASTE_END = '\x1b[201~';
+// Windows inbox ConPTY (`conhost.exe` VtInputThread) reads its input pipe in 4096-byte ReadFile chunks and flushes
+// any incomplete ESC/CSI at each chunk boundary. A bracketed-paste end marker (`\x1b[201~`) or win32-input newline
+// (`CODEX_NEWLINE`) straddling N*4096 gets torn apart (e.g. `\x1b[201` dropped, leaving literal `~`), trapping the
+// CLI inside an unclosed bracketed paste so the following `\r` becomes a newline instead of submitting.
+// Payloads <= 2048B stay single-write (well below 4096B); larger payloads are split into <= 1024B UTF-8 chunks
+// (so even 3 coalesced chunks stay <= 3072B < 4096B) with a 20ms inter-chunk drain gap, an isolated `\x1b[201~`
+// final chunk preceded by a 50ms drain pause, and atomic escape sequences between 1025B and 4096B isolated intact
+// with 50ms drain pauses before and after them. (Windows + node-pty expose no write-side pipe-drain query, so pacing
+// + <=1024B chunks provides a wide margin over ConPTY's sub-ms VtInputThread ReadFile loop.)
+export const CONPTY_SINGLE_WRITE_MAX_BYTES = 2048;
+export const CONPTY_WRITE_CHUNK_BYTES = 1024;
+export const CONPTY_MAX_ATOMIC_TOKEN_BYTES = 4096;
+export const CONPTY_WRITE_GAP_MS = 20;
+export const CONPTY_PASTE_END_GAP_MS = 50;
 // Claude Code notes its PID when a fullscreen launch starts and clears it 10 s after the first frame. A process killed
 // before that counts as a crash, and two of them turn fullscreen (and with it mouse clicks on its menus) off for that version.
 const CLAUDE_HEALTHY_MS = 11_000;
@@ -121,6 +135,18 @@ interface InteractiveActive {
   onDone?: (result: InteractiveInputResult) => void;
 }
 
+interface PasteChunk {
+  data: string;
+  afterWrite?: () => void;
+}
+
+interface PasteWriter {
+  chunks: PasteChunk[];
+  timer: NodeJS.Timeout | null;
+  hasOpenPaste: boolean;
+  source: 'deliver' | 'interactive' | 'input';
+}
+
 interface QueuedMessage {
   id: string;
   text: string;
@@ -172,8 +198,9 @@ interface Live {
   // Bumped by every PTY output chunk: a prompt answer also needs the screen it was read from to still be the screen.
   outSeq: number;
   enterTimer: NodeJS.Timeout | null;
-  enterWasSystem: boolean;
+  enterSystemArmed: boolean;
   enteringInput: PendingUserInput | null;
+  pasteWriter: PasteWriter | null;
   systemInjectedPending: number;
   systemInjectedUntil: number;
   subagentWait: boolean; // true while agy main conversation waits for async subagents (intermediate-stop)
@@ -208,6 +235,7 @@ export interface SessionManagerConfig {
   port: number;
   token: string;
   stateDir: string;
+  conptyChunking?: boolean; // defaults to process.platform === 'win32'
 }
 
 export interface SpawnOptions {
@@ -327,6 +355,164 @@ export const CODEX_NEWLINE = '\x1b[74;36;10;1;8;1_\x1b[74;36;10;0;8;1_';
 export function pasteFrame(text: string, bracketed: boolean, newline = '\n'): string {
   const clean = sanitizePaste(text);
   return bracketed ? PASTE_START + clean.replaceAll('\n', newline) + PASTE_END : clean.replace(/\n+/g, ' ');
+}
+
+const CONPTY_CSI_RE = /\x1b\[[0-9:;<=>?]*[ -/]*[@-~]/y;
+const CONPTY_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/y;
+const CONPTY_ST_RE = /\x1b[PX^_][^\x1b]*\x1b\\/y;
+const CONPTY_SS3_RE = /\x1bO[\x20-\x7e]/y;
+const CONPTY_NF_RE = /\x1b[ -/]+[\x30-\x7e]/y;
+const CONPTY_ESC2_RE = /\x1b[\x30-\x7e]/y;
+
+function utf8CodePointBytes(cp: number): number {
+  if (cp <= 0x7f) return 1;
+  if (cp <= 0x7ff) return 2;
+  if (cp <= 0xffff) return 3;
+  return 4;
+}
+
+function nextEscapeTokenEnd(data: string, start: number): number {
+  if (data.startsWith(CODEX_NEWLINE, start)) return start + CODEX_NEWLINE.length;
+  for (const re of [CONPTY_CSI_RE, CONPTY_OSC_RE, CONPTY_ST_RE, CONPTY_SS3_RE, CONPTY_NF_RE, CONPTY_ESC2_RE]) {
+    re.lastIndex = start;
+    const m = re.exec(data);
+    if (m) return start + m[0].length;
+  }
+  return start + 1;
+}
+
+function pushHardSplit(chunks: string[], text: string, limit: number): void {
+  let start = 0;
+  let bytes = 0;
+  let i = 0;
+  while (i < text.length) {
+    const cp = text.codePointAt(i)!;
+    const step = cp > 0xffff ? 2 : 1;
+    const b = utf8CodePointBytes(cp);
+    if (bytes > 0 && bytes + b > limit) {
+      chunks.push(text.slice(start, i));
+      start = i;
+      bytes = 0;
+    }
+    bytes += b;
+    i += step;
+    if (bytes >= limit) {
+      chunks.push(text.slice(start, i));
+      start = i;
+      bytes = 0;
+    }
+  }
+  if (start < text.length) chunks.push(text.slice(start));
+}
+
+// Splits a PTY write into UTF-8 chunks bounded by `maxBytes` (default 1024B whenever total exceeds 2048B)
+// without ever splitting a UTF-16 surrogate pair, multi-byte character, CODEX_NEWLINE, or valid ECMA-48 escape
+// sequence that fits inside one 4096-byte ConPTY read block (`CONPTY_MAX_ATOMIC_TOKEN_BYTES`). Atomic escape tokens
+// between `maxBytes + 1` and 4096B are isolated intact into their own chunk; only malformed/oversized escape tokens
+// exceeding 4096B (or `maxBytes` when a custom small `maxBytes` is explicitly passed) are hard-split on UTF-8
+// code-point boundaries. Any bracketed-paste closing marker (`\x1b[201~`) is always isolated into its own chunk.
+export function splitConptyChunks(
+  data: string,
+  maxBytes = CONPTY_WRITE_CHUNK_BYTES,
+  fastPathMaxBytes = maxBytes === CONPTY_WRITE_CHUNK_BYTES ? CONPTY_SINGLE_WRITE_MAX_BYTES : maxBytes,
+): string[] {
+  if (!data) return [];
+  const limit = Math.max(1, Math.floor(maxBytes));
+  const fastLimit = Math.max(limit, Math.floor(fastPathMaxBytes));
+  const atomicLimit = maxBytes === CONPTY_WRITE_CHUNK_BYTES ? CONPTY_MAX_ATOMIC_TOKEN_BYTES : limit;
+  if (data.length * 3 <= fastLimit || Buffer.byteLength(data, 'utf8') <= fastLimit) return [data];
+
+  const chunks: string[] = [];
+  let chunkStart = 0;
+  let chunkEnd = 0;
+  let chunkBytes = 0;
+
+  const flush = () => {
+    if (chunkEnd > chunkStart) chunks.push(data.slice(chunkStart, chunkEnd));
+    chunkStart = chunkEnd;
+    chunkBytes = 0;
+  };
+
+  let i = 0;
+  while (i < data.length) {
+    let tokEnd: number;
+    let tokBytes: number;
+    let isPasteEnd = false;
+    if (data.charCodeAt(i) === 0x1b) {
+      tokEnd = nextEscapeTokenEnd(data, i);
+      const tok = data.slice(i, tokEnd);
+      isPasteEnd = tok === PASTE_END;
+      tokBytes = Buffer.byteLength(tok, 'utf8');
+    } else {
+      const cp = data.codePointAt(i)!;
+      tokEnd = i + (cp > 0xffff ? 2 : 1);
+      tokBytes = utf8CodePointBytes(cp);
+    }
+
+    if (isPasteEnd) {
+      flush();
+      chunks.push(PASTE_END);
+      chunkStart = chunkEnd = tokEnd;
+      chunkBytes = 0;
+      i = tokEnd;
+      continue;
+    }
+
+    if (tokBytes > atomicLimit) {
+      flush();
+      pushHardSplit(chunks, data.slice(i, tokEnd), limit);
+      chunkStart = chunkEnd = tokEnd;
+      chunkBytes = 0;
+      i = tokEnd;
+      continue;
+    }
+
+    if (tokBytes > limit) {
+      flush();
+      chunks.push(data.slice(i, tokEnd));
+      chunkStart = chunkEnd = tokEnd;
+      chunkBytes = 0;
+      i = tokEnd;
+      continue;
+    }
+
+    if (chunkBytes > 0 && chunkBytes + tokBytes > limit) flush();
+    if (chunkEnd === chunkStart) chunkStart = i;
+    chunkEnd = tokEnd;
+    chunkBytes += tokBytes;
+    if (chunkBytes >= limit) flush();
+    i = tokEnd;
+  }
+  flush();
+  return chunks;
+}
+
+function stripSubmitNewlines(d: string): string {
+  let out = '';
+  let inPaste = false;
+  for (let i = 0; i < d.length; ) {
+    if (!inPaste && d.startsWith(PASTE_START, i)) {
+      inPaste = true;
+      out += PASTE_START;
+      i += PASTE_START.length;
+    } else if (inPaste && d.startsWith(PASTE_END, i)) {
+      inPaste = false;
+      out += PASTE_END;
+      i += PASTE_END.length;
+    } else {
+      const ch = d[i++];
+      if (!inPaste && (ch === '\r' || ch === '\n')) continue;
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function nextOpenPaste(open: boolean, chunk: string): boolean {
+  const start = chunk.lastIndexOf(PASTE_START);
+  const end = chunk.lastIndexOf(PASTE_END);
+  if (start < 0 && end < 0) return open;
+  return start > end;
 }
 
 export interface DeliveryState {
@@ -645,7 +831,7 @@ export class SessionManager {
       queue: [], recentDeliveries: [], pendingSeq: 0, permBlocked: false, startupBlocked: false, firstTurnSeen: false, startupTail: '', codexTail: '', inputDisabledUntil: 0,
       hasDraft: false, draftLen: 0, draftComplex: false, draftTimer: null,
       interruptedByUser: false, lastInputAt: 0, lastDeliveryAt: 0, deliveringUntil: 0,
-      inputSeq: 0, pendingClearSeq: null, waitSeq: 0, outSeq: 0, enterTimer: null, enterWasSystem: false, enteringInput: null,
+      inputSeq: 0, pendingClearSeq: null, waitSeq: 0, outSeq: 0, enterTimer: null, enterSystemArmed: false, enteringInput: null, pasteWriter: null,
       systemInjectedPending: 0, systemInjectedUntil: 0, subagentWait: false,
       modes: new Map(), appCursorKeys: false, interactiveSteps: [], interactiveTimer: null, interactiveActive: null, tail: '', trimmed: false, scrollDirty: false, firstOutAt: 0, lastOutAt: 0,
       initialPromptPending: deep && Boolean(o.prompt && !o.resume),
@@ -674,7 +860,19 @@ export class SessionManager {
           s.startupBlocked = true;
           s.waitSeq++;
           this.abortInteractiveSteps(s, 'blocked');
-          if (this.syncBlocked(s) && !s.removed) this.emit({ t: 'session', session: s.info });
+          let stateChanged = false;
+          if (s.pasteWriter?.source === 'deliver') {
+            this.cancelPasteWriter(s, true);
+            this.stopEnter(s, 'uncertain', 'interrupted');
+            s.hasDraft = s.draftComplex = true;
+            this.syncDraft(s);
+            stateChanged = true;
+          } else if (s.pasteWriter) {
+            this.cancelPasteWriter(s, true);
+            s.hasDraft = s.draftComplex = true;
+            stateChanged = this.syncDraft(s);
+          }
+          if ((this.syncBlocked(s) || stateChanged) && !s.removed) this.emit({ t: 'session', session: s.info });
         }
       }
       if (s.info.agent === 'codex') {
@@ -706,6 +904,7 @@ export class SessionManager {
       if (s.peerToken) this.peerTokens.delete(s.peerToken);
       if (s.quiet) clearTimeout(s.quiet);
       this.abortInteractiveSteps(s, 'exited');
+      this.cancelPasteWriter(s, false);
       if (s.enterTimer) {
         clearTimeout(s.enterTimer);
         s.enterTimer = null;
@@ -853,6 +1052,17 @@ export class SessionManager {
       s.permBlocked = true;
       s.waitSeq++;
       this.abortInteractiveSteps(s, 'blocked');
+      if (s.pasteWriter?.source === 'deliver') {
+        this.cancelPasteWriter(s, true);
+        this.stopEnter(s, 'uncertain', 'interrupted');
+        s.hasDraft = s.draftComplex = true;
+        this.syncDraft(s);
+        changed = true;
+      } else if (s.pasteWriter) {
+        this.cancelPasteWriter(s, true);
+        s.hasDraft = s.draftComplex = true;
+        if (this.syncDraft(s)) changed = true;
+      }
     }
     else if (isStatusHook(body.event)) s.permBlocked = false;
     if (this.syncBlocked(s)) changed = true;
@@ -862,11 +1072,136 @@ export class SessionManager {
     return { userTurn, ...(systemInjected && { systemInjected: true }) };
   }
 
+  private conptyChunks(data: string): string[] {
+    if (!data) return [];
+    const enabled = this.cfg.conptyChunking ?? process.platform === 'win32';
+    return enabled ? splitConptyChunks(data, CONPTY_WRITE_CHUNK_BYTES) : [data];
+  }
+
+  private isPtyAlive(s: Live): boolean {
+    return !s.removed && s.info.status !== 'exited';
+  }
+
+  private cancelPasteWriter(s: Live, closePaste: boolean): void {
+    const pw = s.pasteWriter;
+    if (!pw) return;
+    if (pw.timer) clearTimeout(pw.timer);
+    pw.timer = null;
+    s.pasteWriter = null;
+    if (closePaste && pw.hasOpenPaste && this.isPtyAlive(s)) {
+      try {
+        s.proc.write(PASTE_END);
+      } catch { /* ignore closing write on broken pipe */ }
+    }
+  }
+
+  private writePaced(
+    s: Live,
+    chunks: string[],
+    source: PasteWriter['source'],
+    hooks: {
+      guard?: () => boolean;
+      onChunk?: (remainingChunks: number) => void;
+      onDone?: (finalWriteAt: number) => void;
+      onError?: (e: unknown, partialWritten: boolean) => void;
+    } = {},
+  ): boolean {
+    if (chunks.length === 0) {
+      hooks.onDone?.(Date.now());
+      return true;
+    }
+    const first = chunks[0];
+    const firstWriteAt = Date.now();
+    try {
+      s.proc.write(first);
+    } catch (e) {
+      hooks.onError?.(e, false);
+      return false;
+    }
+    if (chunks.length === 1) {
+      hooks.onDone?.(firstWriteAt);
+      return true;
+    }
+    const pw: PasteWriter = {
+      chunks: chunks.slice(1).map(data => ({ data })),
+      timer: null,
+      hasOpenPaste: nextOpenPaste(false, first),
+      source,
+    };
+    let prevLarge = Buffer.byteLength(first, 'utf8') > CONPTY_WRITE_CHUNK_BYTES;
+    s.pasteWriter = pw;
+    hooks.onChunk?.(pw.chunks.length);
+    const scheduleNext = () => {
+      const next = pw.chunks[0];
+      const nextLarge = next !== undefined && Buffer.byteLength(next.data, 'utf8') > CONPTY_WRITE_CHUNK_BYTES;
+      const delay = next?.data === PASTE_END || nextLarge || prevLarge ? CONPTY_PASTE_END_GAP_MS : CONPTY_WRITE_GAP_MS;
+      pw.timer = setTimeout(() => {
+        pw.timer = null;
+        if (s.pasteWriter !== pw) return;
+        if (hooks.guard && !hooks.guard()) return;
+        if (!this.isPtyAlive(s)) {
+          s.pasteWriter = null;
+          return;
+        }
+        const chunk = pw.chunks.shift();
+        if (chunk === undefined) {
+          s.pasteWriter = null;
+          hooks.onDone?.(Date.now());
+          return;
+        }
+        const writeAt = Date.now();
+        try {
+          s.proc.write(chunk.data);
+        } catch (e) {
+          s.pasteWriter = null;
+          if (pw.hasOpenPaste && this.isPtyAlive(s)) {
+            try {
+              s.proc.write(PASTE_END);
+            } catch { /* ignore closing write on broken pipe */ }
+          }
+          hooks.onError?.(e, true);
+          return;
+        }
+        pw.hasOpenPaste = nextOpenPaste(pw.hasOpenPaste, chunk.data);
+        prevLarge = Buffer.byteLength(chunk.data, 'utf8') > CONPTY_WRITE_CHUNK_BYTES;
+        if (this.isPtyAlive(s)) chunk.afterWrite?.();
+        if (s.pasteWriter !== pw) return;
+        if (pw.chunks.length === 0) {
+          s.pasteWriter = null;
+          hooks.onDone?.(writeAt);
+          return;
+        }
+        hooks.onChunk?.(pw.chunks.length);
+        scheduleNext();
+      }, delay);
+      pw.timer.unref?.();
+    };
+    scheduleNext();
+    return true;
+  }
+
+  private applyDraftInput(s: Live, d: string, paste: boolean, wasPermBlocked: boolean): void {
+    if (wasPermBlocked || s.startupBlocked || (s.info.status !== 'needs_you' && s.info.status !== 'idle' && s.info.status !== 'working')) return;
+    const cleaned = d.replaceAll(PASTE_START, '').replaceAll(PASTE_END, '');
+    if (/[^\x08\x7f\x20-\x7e\p{L}\p{N}\p{P}]/u.test(cleaned) || /[\p{Regional_Indicator}\p{Emoji_Modifier}\p{Format}\p{Mark}]/u.test(cleaned)) {
+      s.draftComplex = true;
+      if (paste || !cleaned.startsWith('\x1b') && /[^\x00-\x1f\x7f]/.test(cleaned)) s.hasDraft = true;
+    } else if (!s.draftComplex) {
+      for (const char of cleaned) {
+        if (char === '\x7f' || char === '\x08') s.draftLen = Math.max(0, s.draftLen - 1);
+        else s.draftLen++;
+      }
+      s.hasDraft = s.draftLen > 0;
+    } else if (/[^\x08\x7f]/.test(cleaned)) {
+      s.hasDraft = true;
+    }
+  }
+
   input(id: string, d: string, opts?: { fromMobile?: boolean }) {
     const s = this.live.get(id);
     if (!s || s.info.status === 'exited') return;
     if (isTerminalReportSequence(d)) {
-      s.proc.write(d);
+      if (!s.pasteWriter) s.proc.write(d);
       return;
     }
     this.abortInteractiveSteps(s, 'aborted');
@@ -877,44 +1212,93 @@ export class SessionManager {
     s.pendingClearSeq = null;
     s.waitSeq++;
     s.permBlocked = false;
-    const interrupted = s.enterTimer !== null;
+    const interruptedMidPaste = s.pasteWriter?.source === 'deliver';
+    const interrupted = s.enterTimer !== null || interruptedMidPaste;
     if (interrupted) {
+      this.cancelPasteWriter(s, true);
       this.stopEnter(s, 'uncertain', 'interrupted');
       s.hasDraft = true;
       s.draftComplex = true;
     }
+    if (interruptedMidPaste && !d.includes('\x03')) {
+      // Never submit a half-written delivery via standalone `\r` or batched `text\r`: strip bare CR/LF and keep partial text as draft.
+      d = stripSubmitNewlines(d);
+      if (!d) {
+        const blockedChanged = this.syncBlocked(s);
+        const draftChanged = this.syncDraft(s, true);
+        if (blockedChanged || draftChanged || interrupted) this.emit({ t: 'session', session: s.info });
+        return;
+      }
+    }
     const paste = d.includes(PASTE_START) || d.includes(PASTE_END);
+    const isSubmitEnter = !paste && (d === '\r' || d === '\n' || d === '\r\n');
+    const queuingBehindInputPaste = s.pasteWriter?.source === 'input' && !d.includes('\x03');
+    const chunks = this.conptyChunks(d);
     if (d.includes('\x03')) {
+      this.cancelPasteWriter(s, true);
       this.resetDraft(s);
       s.deliveringUntil = 0;
       if (s.queue.length > 0) s.interruptedByUser = true;
-    } else if (!paste && (d === '\r' || d === '\n' || d === '\r\n')) {
+    } else if (queuingBehindInputPaste) {
+      // Defer draft state transitions until each queued chunk actually reaches the PTY so mid-paste PermissionRequest
+      // or a UserPromptSubmit from an earlier queued Enter can never leave stale or missing draft flags.
+      const queued: PasteChunk[] = chunks.map(data => ({ data }));
+      if (queued.length > 0) {
+        if (isSubmitEnter) {
+          queued[queued.length - 1].afterWrite = () => {
+            this.resetDraft(s);
+            s.interruptedByUser = false;
+            s.startupBlocked = false;
+            s.initialPromptPending = false;
+            if (this.syncDraft(s)) this.emit({ t: 'session', session: s.info });
+          };
+        } else if (d === '\x15' || d === '\x1b') {
+          queued[queued.length - 1].afterWrite = () => {
+            this.resetDraft(s);
+            if (this.syncDraft(s)) this.emit({ t: 'session', session: s.info });
+          };
+        } else {
+          queued[0].afterWrite = () => {
+            this.applyDraftInput(s, d, paste, wasPermBlocked);
+            if (this.syncDraft(s)) this.emit({ t: 'session', session: s.info });
+          };
+          for (let i = 1; i < queued.length; i++) {
+            queued[i].afterWrite = () => {
+              if (!wasPermBlocked && !s.startupBlocked) {
+                s.hasDraft = true;
+                s.draftComplex = true;
+                if (this.syncDraft(s)) this.emit({ t: 'session', session: s.info });
+              }
+            };
+          }
+        }
+        s.pasteWriter!.chunks.push(...queued);
+      }
+    } else if (isSubmitEnter) {
       this.resetDraft(s);
       s.interruptedByUser = false;
       s.startupBlocked = false;
       s.initialPromptPending = false;
     } else if (d === '\x15' || d === '\x1b') {
       this.resetDraft(s);
-    } else if (!wasPermBlocked && !s.startupBlocked && (s.info.status === 'needs_you' || s.info.status === 'idle' || s.info.status === 'working')) {
-      const cleaned = d.replaceAll(PASTE_START, '').replaceAll(PASTE_END, '');
-      if (/[^\x08\x7f\x20-\x7e\p{L}\p{N}\p{P}]/u.test(cleaned) || /[\p{Regional_Indicator}\p{Emoji_Modifier}\p{Format}\p{Mark}]/u.test(cleaned)) {
-        s.draftComplex = true;
-        if (paste || !cleaned.startsWith('\x1b') && /[^\x00-\x1f\x7f]/.test(cleaned)) s.hasDraft = true;
-      } else if (!s.draftComplex) {
-        for (const char of cleaned) {
-          if (char === '\x7f' || char === '\x08') s.draftLen = Math.max(0, s.draftLen - 1);
-          else s.draftLen++;
-        }
-        s.hasDraft = s.draftLen > 0;
-      } else if (/[^\x08\x7f]/.test(cleaned)) {
-        s.hasDraft = true;
-      }
+    } else {
+      this.applyDraftInput(s, d, paste, wasPermBlocked);
     }
     const blockedChanged = this.syncBlocked(s);
     const draftChanged = this.syncDraft(s, true);
     const metaChanged = blockedChanged || draftChanged || interrupted;
     const prevStatus = s.info.status;
-    s.proc.write(d);
+    if (!queuingBehindInputPaste) {
+      this.writePaced(s, chunks, 'input', {
+        onError: (e, partialWritten) => {
+          console.warn('[input]', (e as Error).message);
+          if (partialWritten && this.isPtyAlive(s)) {
+            s.hasDraft = s.draftComplex = true;
+            if (this.syncDraft(s)) this.emit({ t: 'session', session: s.info });
+          }
+        },
+      });
+    }
     this.apply(s, { type: 'input', data: d });
     if (metaChanged && s.info.status === prevStatus) this.emit({ t: 'session', session: s.info });
   }
@@ -925,13 +1309,16 @@ export class SessionManager {
       clearTimeout(s.interactiveTimer);
       s.interactiveTimer = null;
     }
+    if (s.pasteWriter?.source === 'interactive') {
+      this.cancelPasteWriter(s, !result.ok);
+    }
     const active = s.interactiveActive;
     s.interactiveActive = null;
     active?.onDone?.(result);
   }
 
   private abortInteractiveSteps(s: Live, reason: InteractiveInputReason) {
-    if (!s.interactiveActive && s.interactiveSteps.length === 0 && !s.interactiveTimer) return;
+    if (!s.interactiveActive && s.interactiveSteps.length === 0 && !s.interactiveTimer && s.pasteWriter?.source !== 'interactive') return;
     this.finishInteractiveBatch(s, { ok: false, reason });
   }
 
@@ -942,6 +1329,7 @@ export class SessionManager {
       !active ||
       s.interactiveActive !== active ||
       s.enterTimer !== null ||
+      (s.pasteWriter !== null && s.pasteWriter.source !== 'interactive') ||
       s.pendingClearSeq !== null ||
       s.inputSeq !== active.inputSeq ||
       s.waitSeq !== active.waitSeq
@@ -952,7 +1340,7 @@ export class SessionManager {
   }
 
   private pumpInteractiveSteps(s: Live) {
-    if (s.interactiveTimer || s.interactiveSteps.length === 0) return;
+    if (s.interactiveTimer || s.pasteWriter?.source === 'interactive' || s.interactiveSteps.length === 0) return;
     const active = s.interactiveActive;
     const guardErr = this.interactiveGuardFailure(s, active);
     if (guardErr) {
@@ -965,8 +1353,70 @@ export class SessionManager {
       step.kind === 'key'
         ? encodeInteractiveKey(step.key, s.appCursorKeys)
         : pasteFrame(step.text, s.modes.get(2004) === true, s.info.agent === 'codex' && process.platform === 'win32' ? CODEX_NEWLINE : '\n');
-    // Capture injectAt BEFORE write() so even synchronous PTY echo satisfies `lastOutAt >= injectAt` for echo-quiet.
-    const injectAt = step.kind === 'text' ? Date.now() : 0;
+
+    if (step.kind === 'text') {
+      const chunks = this.conptyChunks(data);
+      this.writePaced(s, chunks, 'interactive', {
+        guard: () => {
+          const fail = this.interactiveGuardFailure(s, active);
+          if (fail) {
+            this.abortInteractiveSteps(s, fail);
+            return false;
+          }
+          return true;
+        },
+        onError: e => {
+          console.warn('[interactive-input]', (e as Error).message);
+          this.abortInteractiveSteps(s, 'aborted');
+        },
+        onDone: injectAt => {
+          const fail = this.interactiveGuardFailure(s, active);
+          if (fail) {
+            this.abortInteractiveSteps(s, fail);
+            return;
+          }
+          if (s.interactiveSteps.length === 0) {
+            this.finishInteractiveBatch(s, { ok: true });
+            return;
+          }
+          // Reuse regular delivery's enterReady() floor + PTY echo-quiet gate so Windows Codex (~120ms Enter suppression
+          // after paste bursts) and large write-in pastes never drop the trailing Enter while still replying ok: true.
+          const schedulePasteSettle = (delayMs: number) => {
+            s.interactiveTimer = setTimeout(() => {
+              s.interactiveTimer = null;
+              const err = this.interactiveGuardFailure(s, active);
+              if (err) {
+                this.abortInteractiveSteps(s, err);
+                return;
+              }
+              const r = enterReady({
+                agent: s.info.agent,
+                chars: step.cleanChars,
+                injectAt,
+                lastOutAt: s.lastOutAt,
+                now: Date.now(),
+              });
+              if (!r.ready) {
+                schedulePasteSettle(r.nextDelayMs);
+                return;
+              }
+              this.pumpInteractiveSteps(s);
+            }, delayMs);
+            s.interactiveTimer.unref?.();
+          };
+          const initial = enterReady({
+            agent: s.info.agent,
+            chars: step.cleanChars,
+            injectAt,
+            lastOutAt: s.lastOutAt,
+            now: injectAt,
+          });
+          schedulePasteSettle(initial.nextDelayMs);
+        },
+      });
+      return;
+    }
+
     try {
       s.proc.write(data);
     } catch (e) {
@@ -976,42 +1426,6 @@ export class SessionManager {
     }
     if (s.interactiveSteps.length === 0) {
       this.finishInteractiveBatch(s, { ok: true });
-      return;
-    }
-    if (step.kind === 'text') {
-      // Reuse regular delivery's enterReady() floor + PTY echo-quiet gate so Windows Codex (~120ms Enter suppression
-      // after paste bursts) and large write-in pastes never drop the trailing Enter while still replying ok: true.
-      const schedulePasteSettle = (delayMs: number) => {
-        s.interactiveTimer = setTimeout(() => {
-          s.interactiveTimer = null;
-          const fail = this.interactiveGuardFailure(s, active);
-          if (fail) {
-            this.abortInteractiveSteps(s, fail);
-            return;
-          }
-          const r = enterReady({
-            agent: s.info.agent,
-            chars: step.cleanChars,
-            injectAt,
-            lastOutAt: s.lastOutAt,
-            now: Date.now(),
-          });
-          if (!r.ready) {
-            schedulePasteSettle(r.nextDelayMs);
-            return;
-          }
-          this.pumpInteractiveSteps(s);
-        }, delayMs);
-        s.interactiveTimer.unref?.();
-      };
-      const initial = enterReady({
-        agent: s.info.agent,
-        chars: step.cleanChars,
-        injectAt,
-        lastOutAt: s.lastOutAt,
-        now: injectAt,
-      });
-      schedulePasteSettle(initial.nextDelayMs);
       return;
     }
     s.interactiveTimer = setTimeout(() => {
@@ -1035,7 +1449,7 @@ export class SessionManager {
     const s = this.live.get(id);
     if (!s || s.removed || s.info.status === 'exited') return reject('exited');
     if (s.permBlocked || s.startupBlocked) return reject('blocked');
-    if (s.enterTimer !== null || s.pendingClearSeq !== null || s.interactiveActive !== null || s.interactiveSteps.length > 0) {
+    if (s.enterTimer !== null || s.pasteWriter !== null || s.pendingClearSeq !== null || s.interactiveActive !== null || s.interactiveSteps.length > 0) {
       return reject('busy');
     }
     const steps: InteractiveStep[] = [];
@@ -1086,7 +1500,7 @@ export class SessionManager {
       return { ok: false, reason: 'stale', draftSeq };
     }
     if (s.permBlocked || s.startupBlocked) return { ok: false, reason: 'blocked', draftSeq };
-    if (s.enterTimer || s.interactiveActive) return { ok: false, reason: 'busy', draftSeq };
+    if (s.enterTimer || s.pasteWriter || s.interactiveActive) return { ok: false, reason: 'busy', draftSeq };
     if (!/^(?:[\x01\x05\x08\x0b\x15\x7f]|\x1b\[[ABCD])+$/.test(d)) return { ok: false, reason: 'error', draftSeq };
     s.pendingClearSeq = null;
     try {
@@ -1129,7 +1543,7 @@ export class SessionManager {
       return { ok: false, reason: 'stale', draftSeq };
     }
     if (s.permBlocked || s.startupBlocked) return { ok: false, reason: 'blocked', draftSeq };
-    if ((s.info.status !== 'idle' && s.info.status !== 'needs_you') || s.enterTimer || s.pendingClearSeq !== null || s.interactiveActive) return { ok: false, reason: 'busy', draftSeq };
+    if ((s.info.status !== 'idle' && s.info.status !== 'needs_you') || s.enterTimer || s.pasteWriter || s.pendingClearSeq !== null || s.interactiveActive) return { ok: false, reason: 'busy', draftSeq };
     try {
       s.proc.write('\r');
     } catch (e) {
@@ -1239,7 +1653,7 @@ export class SessionManager {
     for (const s of this.live.values()) {
       if (s.recentDeliveries.length) this.pruneDeliveries(s, now);
       if (!s.queue.length) continue;
-      if (deliverable({ ...s, status: s.info.status, statusSince: s.info.statusSince, enterPending: s.enterTimer !== null, interactivePending: s.interactiveActive !== null || s.interactiveSteps.length > 0 }, now)) {
+      if (deliverable({ ...s, status: s.info.status, statusSince: s.info.statusSince, enterPending: s.enterTimer !== null || s.pasteWriter !== null, interactivePending: s.interactiveActive !== null || s.interactiveSteps.length > 0 }, now)) {
         this.deliver(s, now);
       }
       if (s.queue.length) pending = true;
@@ -1251,11 +1665,12 @@ export class SessionManager {
   }
 
   private stopEnter(s: Live, state: 'failed' | 'uncertain', reason: 'write-error' | 'interrupted') {
+    if (s.pasteWriter?.source === 'deliver') this.cancelPasteWriter(s, false);
     if (s.enterTimer) clearTimeout(s.enterTimer);
     s.enterTimer = null;
     s.deliveringUntil = 0;
-    if (s.enterWasSystem && s.systemInjectedPending > 0) s.systemInjectedPending--;
-    s.enterWasSystem = false;
+    if (s.enterSystemArmed && s.systemInjectedPending > 0) s.systemInjectedPending--;
+    s.enterSystemArmed = false;
     if (s.enteringInput) {
       s.enteringInput.state = state;
       s.enteringInput.reason = reason;
@@ -1268,78 +1683,124 @@ export class SessionManager {
     const item = s.queue.shift()!;
     const { text, system, onDelivered } = item;
     const cleanChars = sanitizePaste(text).length;
-    const initial = enterReady({ agent: s.info.agent, chars: cleanChars, injectAt: now, lastOutAt: s.lastOutAt, now });
+    const frame = pasteFrame(text, s.modes.get(2004) === true, s.info.agent === 'codex' && process.platform === 'win32' ? CODEX_NEWLINE : '\n');
+    const chunks = this.conptyChunks(frame);
+    const estChunkMs = chunks.length > 1 ? (chunks.length - 1) * CONPTY_WRITE_GAP_MS + CONPTY_PASTE_END_GAP_MS : 0;
+    const initialEst = enterReady({ agent: s.info.agent, chars: cleanChars, injectAt: now, lastOutAt: s.lastOutAt, now });
     s.lastDeliveryAt = now;
-    s.deliveringUntil = now + initial.nextDelayMs + DELIVERY_INFLIGHT_MS;
+    s.deliveringUntil = now + estChunkMs + initialEst.nextDelayMs + DELIVERY_INFLIGHT_MS;
     s.permBlocked = false;
     s.waitSeq++;
     this.syncBlocked(s);
-    if (system) {
-      s.systemInjectedPending++;
-      s.systemInjectedUntil = now + initial.nextDelayMs + SYSTEM_INJECT_TTL_MS;
-    } else {
+    if (!system) {
       s.enteringInput = { id: item.id, text, at: now, state: 'sending' };
       s.recentDeliveries.push(s.enteringInput);
     }
-    s.enterWasSystem = system;
+    s.enterSystemArmed = false;
     const seq = s.inputSeq;
-    const frame = pasteFrame(text, s.modes.get(2004) === true, s.info.agent === 'codex' && process.platform === 'win32' ? CODEX_NEWLINE : '\n');
-    try {
-      s.proc.write(frame);
-    } catch (e) {
-      console.warn('[inject]', (e as Error).message);
-      this.stopEnter(s, 'failed', 'write-error');
-      this.emitQueue(s);
-      return;
-    }
-    const injectAt = now;
-    const scheduleEnter = (delayMs: number) => {
-      s.enterTimer = setTimeout(() => {
-        s.enterTimer = null;
+
+    const startEnterWait = (injectAt: number) => {
+      if (s.removed || s.info.status === 'exited' || s.inputSeq !== seq || s.permBlocked || s.startupBlocked) {
+        this.stopEnter(s, 'uncertain', 'interrupted');
+        if (!s.removed && s.info.status !== 'exited') {
+          s.hasDraft = s.draftComplex = true;
+          this.syncDraft(s);
+          this.emitQueue(s);
+        }
+        return;
+      }
+      const waitNow = Date.now();
+      const initial = enterReady({ agent: s.info.agent, chars: cleanChars, injectAt, lastOutAt: s.lastOutAt, now: waitNow });
+      s.lastDeliveryAt = waitNow;
+      s.deliveringUntil = waitNow + initial.nextDelayMs + DELIVERY_INFLIGHT_MS;
+      const scheduleEnter = (delayMs: number) => {
+        s.enterTimer = setTimeout(() => {
+          s.enterTimer = null;
+          if (s.removed || s.info.status === 'exited' || s.inputSeq !== seq || s.permBlocked || s.startupBlocked) {
+            this.stopEnter(s, 'uncertain', 'interrupted');
+            if (!s.removed && s.info.status !== 'exited') {
+              s.hasDraft = s.draftComplex = true;
+              this.syncDraft(s);
+              this.emitQueue(s);
+            }
+            return;
+          }
+          const pollNow = Date.now();
+          const r = enterReady({
+            agent: s.info.agent,
+            chars: cleanChars,
+            injectAt,
+            lastOutAt: s.lastOutAt,
+            now: pollNow,
+          });
+          if (!r.ready) {
+            s.deliveringUntil = pollNow + r.nextDelayMs + DELIVERY_INFLIGHT_MS;
+            scheduleEnter(r.nextDelayMs);
+            return;
+          }
+          s.lastDeliveryAt = pollNow;
+          s.deliveringUntil = pollNow + DELIVERY_INFLIGHT_MS;
+          // Arm systemInjectedPending only right before writing `\r` so a late hook from a prior turn
+          // arriving during chunking or enterReady() can never consume this delivery's system marker.
+          if (system) {
+            s.systemInjectedPending++;
+            s.systemInjectedUntil = pollNow + SYSTEM_INJECT_TTL_MS;
+            s.enterSystemArmed = true;
+          }
+          try {
+            s.proc.write('\r');
+          } catch (e) {
+            console.warn('[inject]', (e as Error).message);
+            this.stopEnter(s, 'failed', 'write-error');
+            s.hasDraft = s.draftComplex = true;
+            this.syncDraft(s);
+            this.emitQueue(s);
+            return;
+          }
+          s.enterSystemArmed = false;
+          s.enteringInput = null;
+          onDelivered?.();
+        }, delayMs);
+      };
+      scheduleEnter(initial.nextDelayMs);
+    };
+
+    const ok = this.writePaced(s, chunks, 'deliver', {
+      guard: () => {
         if (s.removed || s.info.status === 'exited' || s.inputSeq !== seq || s.permBlocked || s.startupBlocked) {
+          this.cancelPasteWriter(s, true);
           this.stopEnter(s, 'uncertain', 'interrupted');
           if (!s.removed && s.info.status !== 'exited') {
             s.hasDraft = s.draftComplex = true;
             this.syncDraft(s);
             this.emitQueue(s);
           }
-          return;
+          return false;
         }
-        const pollNow = Date.now();
-        const r = enterReady({
-          agent: s.info.agent,
-          chars: cleanChars,
-          injectAt,
-          lastOutAt: s.lastOutAt,
-          now: pollNow,
-        });
-        if (!r.ready) {
-          s.deliveringUntil = pollNow + r.nextDelayMs + DELIVERY_INFLIGHT_MS;
-          if (system) s.systemInjectedUntil = pollNow + r.nextDelayMs + SYSTEM_INJECT_TTL_MS;
-          scheduleEnter(r.nextDelayMs);
-          return;
-        }
-        s.lastDeliveryAt = pollNow;
-        s.deliveringUntil = pollNow + DELIVERY_INFLIGHT_MS;
-        if (system) s.systemInjectedUntil = pollNow + SYSTEM_INJECT_TTL_MS;
-        try {
-          s.proc.write('\r');
-        } catch (e) {
-          console.warn('[inject]', (e as Error).message);
-          this.stopEnter(s, 'failed', 'write-error');
+        return true;
+      },
+      onChunk: remaining => {
+        const t = Date.now();
+        const remMs = remaining * CONPTY_WRITE_GAP_MS + CONPTY_PASTE_END_GAP_MS + initialEst.nextDelayMs;
+        s.lastDeliveryAt = t;
+        s.deliveringUntil = t + remMs + DELIVERY_INFLIGHT_MS;
+      },
+      onError: (e, partialWritten) => {
+        console.warn('[inject]', (e as Error).message);
+        this.stopEnter(s, 'failed', 'write-error');
+        if (partialWritten && !s.removed && s.info.status !== 'exited') {
           s.hasDraft = s.draftComplex = true;
           this.syncDraft(s);
-          this.emitQueue(s);
-          return;
         }
-        s.enterWasSystem = false;
-        s.enteringInput = null;
-        onDelivered?.();
-      }, delayMs);
-    };
-    scheduleEnter(initial.nextDelayMs);
+        this.emitQueue(s);
+      },
+      onDone: finalWriteAt => {
+        startEnterWait(finalWriteAt);
+      },
+    });
+    if (!ok) return;
     this.emitQueue(s);
-    this.log({ kind: 'inject', sessionId: s.info.id, chars: text.length, system, at: now });
+    this.log({ kind: 'inject', sessionId: s.info.id, chars: text.length, system, ...(chunks.length > 1 ? { chunks: chunks.length } : {}), at: now });
   }
 
   private dropQueue(s: Live) {
@@ -1447,6 +1908,7 @@ export class SessionManager {
     this.dropQueue(s);
     this.clearDraftTimer(s);
     this.abortInteractiveSteps(s, 'exited');
+    this.cancelPasteWriter(s, false);
     if (s.quiet) clearTimeout(s.quiet);
     if (s.enterTimer) {
       clearTimeout(s.enterTimer);

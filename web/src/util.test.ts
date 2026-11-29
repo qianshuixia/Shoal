@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { AgentKind, SessionInfo, SessionStatus, Task, TaskPhase } from '../../shared/protocol.ts';
-import { needsList, nestDelegated, reviewList, sortProjectTasks, taskActivityAt } from './util.ts';
+import { activeFilterTasks, isActiveFilterTask, needsList, nestDelegated, reviewList, sortProjectTasks, taskActivityAt } from './util.ts';
 
 function mkTask(id: string, o: {
   agent?: AgentKind;
@@ -143,5 +143,80 @@ describe('needsList / reviewList', () => {
     ];
     expect(needsList({ tasks, sessions })).toEqual(['s-ask-early', 's-ask-late']);
     expect(reviewList({ tasks, sessions })).toEqual(['s-review-old', 's-review-new']);
+  });
+});
+
+describe('isActiveFilterTask / activeFilterTasks', () => {
+  const deleg = (id: string, parent: string, phase: TaskPhase, createdAt: number): Task => ({
+    ...mkTask(id, { createdAt, phase }),
+    delegation: { parentTaskId: parent, brief: id, round: 1, createdAt, ...(phase === 'archived' ? { outcome: 'accepted', settledAt: createdAt + 10 } : {}) },
+  });
+
+  it('keeps live active sessions and all review tasks (live or exited), while excluding approved, exited, and archived', () => {
+    const tasks = [
+      mkTask('starting', { createdAt: 1, phase: 'active' }),
+      mkTask('idle', { createdAt: 2, phase: 'active' }),
+      mkTask('working', { createdAt: 3, phase: 'active' }),
+      mkTask('needs', { createdAt: 4, phase: 'active' }),
+      mkTask('review-live', { createdAt: 5, phase: 'review' }),
+      mkTask('review-exited', { createdAt: 6, phase: 'review' }),
+      mkTask('review-nosess', { createdAt: 7, phase: 'review', sessionId: null }),
+      mkTask('approved-live', { createdAt: 8, phase: 'approved' }),
+      mkTask('approved-exited', { createdAt: 9, phase: 'approved' }),
+      mkTask('active-exited', { createdAt: 10, phase: 'active' }),
+      mkTask('active-nosess', { createdAt: 11, phase: 'active', sessionId: null }),
+      mkTask('archived-live', { createdAt: 12, phase: 'archived' }),
+    ];
+    const sessions = new Map<string, SessionInfo>([
+      ['s-starting', mkSession('s-starting', 'starting', { status: 'starting', startedAt: 1 })],
+      ['s-idle', mkSession('s-idle', 'idle', { status: 'idle', startedAt: 2 })],
+      ['s-working', mkSession('s-working', 'working', { status: 'working', startedAt: 3 })],
+      ['s-needs', mkSession('s-needs', 'needs', { status: 'needs_you', startedAt: 4 })],
+      ['s-review-live', mkSession('s-review-live', 'review-live', { status: 'needs_you', startedAt: 5 })],
+      ['s-review-exited', mkSession('s-review-exited', 'review-exited', { status: 'exited', startedAt: 6 })],
+      ['s-approved-live', mkSession('s-approved-live', 'approved-live', { status: 'needs_you', startedAt: 8 })],
+      ['s-approved-exited', mkSession('s-approved-exited', 'approved-exited', { status: 'exited', startedAt: 9 })],
+      ['s-active-exited', mkSession('s-active-exited', 'active-exited', { status: 'exited', startedAt: 10 })],
+      ['s-archived-live', mkSession('s-archived-live', 'archived-live', { status: 'working', startedAt: 12 })],
+    ]);
+
+    expect(tasks.filter((t) => isActiveFilterTask(t, sessions)).map((t) => t.id)).toEqual([
+      'starting',
+      'idle',
+      'working',
+      'needs',
+      'review-live',
+      'review-exited',
+      'review-nosess',
+    ]);
+  });
+
+  it('keeps parents with open delegated kids, strips closed delegated kids, and yields empty top for projects with only approved/exited work', () => {
+    const parentApprovedWithOpenKid = mkTask('parent-open-kid', { createdAt: 1, phase: 'approved' });
+    const openKid = deleg('kid-open', 'parent-open-kid', 'active', 100);
+    const closedKidOnOpen = deleg('kid-closed-1', 'parent-open-kid', 'archived', 90);
+    const parentLiveWithClosedKid = mkTask('parent-live', { createdAt: 2, phase: 'active' });
+    const closedKidOnLive = deleg('kid-closed-2', 'parent-live', 'archived', 80);
+    const approvedAlone = mkTask('approved-alone', { createdAt: 3, phase: 'approved' });
+    const exitedAlone = mkTask('exited-alone', { createdAt: 4, phase: 'active' });
+
+    const sessions = new Map<string, SessionInfo>([
+      ['s-parent-open-kid', mkSession('s-parent-open-kid', 'parent-open-kid', { status: 'needs_you', startedAt: 1 })],
+      ['s-kid-open', mkSession('s-kid-open', 'kid-open', { status: 'working', startedAt: 100 })],
+      ['s-parent-live', mkSession('s-parent-live', 'parent-live', { status: 'working', startedAt: 2 })],
+      ['s-approved-alone', mkSession('s-approved-alone', 'approved-alone', { status: 'needs_you', startedAt: 3 })],
+      ['s-exited-alone', mkSession('s-exited-alone', 'exited-alone', { status: 'exited', startedAt: 4 })],
+    ]);
+
+    const res = activeFilterTasks(
+      [parentApprovedWithOpenKid, openKid, closedKidOnOpen, parentLiveWithClosedKid, closedKidOnLive, approvedAlone, exitedAlone],
+      sessions,
+    );
+    expect(res.top.map((t) => t.id)).toEqual(['parent-open-kid', 'parent-live']);
+    expect(res.childrenOf.get('parent-open-kid')?.map((t) => t.id)).toEqual(['kid-open']);
+    expect(res.childrenOf.has('parent-live')).toBe(false);
+
+    // Project with only approved / exited tasks becomes empty in 活跃 mode.
+    expect(activeFilterTasks([approvedAlone, exitedAlone], sessions).top).toEqual([]);
   });
 });

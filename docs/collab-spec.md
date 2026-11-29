@@ -89,9 +89,10 @@
 
 | 命令 | 作用 |
 |---|---|
-| `shoal delegate <claude\|codex\|agy> [--review\|--plan] [--title] [-m\|--file\|--stdin]` | 新建子任务并启动对应 CLI，首条提示词是 `delegationPrompt`（只含任务说明，不带主对话历史）。立即返回，输出里写明「不要等待或轮询」。`--review` 派出只读评审者（`delegation.mode = 'review'`）：提示词要求不改文件，第一行给「结论：PASS/FAIL」，再列 BLOCKING / NON-BLOCKING，BLOCKING 只放后果严重、说得出怎么发生的问题；结果按评审结论送回主任务，界面标为「评审」。对评审者 `shoal rework` 时发的是复核说明：重申只读；上轮只提了问题的按补充信息完成评审，否则核对上轮意见和新改动，未解决的 BLOCKING 保留。`--plan` 派出只读方案顾问（`delegation.mode = 'plan'`），与 `--review` 互斥：提示词要求不改文件、不猜主任务倾向，交推荐方案和理由、其他做法和取舍、风险和未定问题，没核实的标「未验证」；brief 给了现有版本（例如界面文案）请它改进时，它在回复里给替代稿；结果按「独立方案」送回，下一步提示与主任务自己的方案对照合并，界面标为「方案」。对它 `shoal rework` 时发的是补充说明，重申只读，请它按追问修订方案。评审者和方案顾问的只读都只靠提示词约束：子任务继承主会话的权限模式、共用工作目录，Shoal 不在系统层面拦截写入；主任务在派出前后对照 `git status` / `git diff` 核对，同时有别的写入者时这样核对分不清是谁改的 |
-| `shoal status [--json]` | 列出自己派出的子任务：句柄、状态、轮次 |
-| `shoal rework <句柄> [-m\|--file\|--stdin]` | 把验收意见发回同一个子会话，`round + 1` |
+| `shoal quota [--json]` | 只读查询服务端采集的各 CLI 与 agy 分池（`gemini` / `3p` Claude & GPT 共享池）用量、重置时间与是否已过重置点（`expired`），并给出 `agyClaude` 建议（5h ≥ 90% 或 7d ≥ 95% 建议降级 Claude Code） |
+| `shoal delegate <claude\|codex\|agy> [--review\|--plan] [--model <slug>] [--title] [-m\|--file\|--stdin]` | 新建子任务并启动对应 CLI，首条提示词是 `delegationPrompt`（只含任务说明，不带主对话历史）。`--model <slug>` 仅 `agy` 支持（允许 Gemini 4 与 3p 池 `claude-*` 模型，拒绝已停用的 `3.8-flash*`），便于跨模型家族一跳直达 agy-Claude；支持同宿主异模型委派。`--review` 派出只读评审者（默认第一行「结论：PASS/FAIL」，若任务说明指定了 `VERDICT: PASS/FAIL` 或禁用工具则以任务说明为准）；`--plan` 派出只读方案顾问。委派子任务在服务端禁止再调用 `shoal delegate`、`shoal send` 与 `shoal ask`。 |
+| `shoal status [--json]` | 列出自己派出的子任务：句柄、模型（请求/实际观测）、状态、轮次 |
+| `shoal rework <句柄> [-m\|--file\|--stdin]` | 把验收意见发回同一个子会话，`round + 1`；子任务仍在执行中（`working` / `rework`）时返回 `409` 防止上一轮结果被错标为新轮次 |
 | `shoal done <句柄>` | 验收通过：结束子 CLI 进程并归档，`outcome = accepted`。只在 `review` 状态可用 |
 | `shoal cancel <句柄>` | 放弃：结束子 CLI 进程并归档，`outcome = canceled` |
 
@@ -99,7 +100,8 @@
 
 ### 4.3 流转
 
-- **结果回传**：子任务每一轮正常结束（`Stop`），`delegationResultText` 就排队投递给主任务当前的会话，带句柄和三条后续命令。不区分这一轮是系统注入的还是用户在子终端里手动输入的。被 `Esc` 取消或额度用完的一轮不回传。
+- **结果回传**：子任务每一轮正常结束（`Stop`），`delegationResultText`（附带请求/实际观测模型）就排队投递给主任务当前的会话，带句柄和后续命令。不区分这一轮是系统注入的还是用户在子终端里手动输入的。
+- **失败与限流回传**：子任务命中限流（`limit`）、`StopFailure` 或进程未交付结果即意外退出（`exited`）时，按每轮去重向主任务投递一次 `delegationFailedText`（附原因与 `shoal cancel` 释槽命令；若为 agy-Claude 评审/规划则附降级改派 Claude Code 提示）。
 - **主任务不锁定**：投递走第 2 节的排队护栏，主任务在忙就等它空闲，用户正在输入草稿就不打断。
 - **提问**：子任务需求不清楚时直接在回复里提问并结束本轮，问题随结果回到主任务，主任务用 `shoal rework` 补充。
 - **卡住**：子会话出现权限或启动确认弹窗时，界面显示「等你处理」，并给主任务投递一次 `delegationBlockedText`（每个子任务每轮一次）。主任务无法代为确认，只负责告知用户。
@@ -108,14 +110,14 @@
 
 ### 4.4 防失控
 
-- `MAX_DELEGATION_HOPS = 12`：从最近一次用户输入算起，主任务与子任务之间自动往返的跳数上限，超过后 `delegate` / `rework` 返回 `429`，结果回传停止，等用户介入。`send` / `ask` 仍然用 `MAX_AUTO_HOPS = 4`。
+- `MAX_DELEGATION_HOPS = 12`：从最近一次用户输入算起，主任务与子任务之间自动往返的跳数上限；子任务首轮 CLI 参数提示保留播种跳数不被清零，超过 12 跳后拒绝新的 `delegate` / `rework`（返回 `429`）；已完成子任务的结果在触及第 12 跳时仍可见回传给主任务并附跳数到达提示，不再静默丢弃。`send` / `ask` 仍然用 `MAX_AUTO_HOPS = 4`，且委派子任务禁止调用 `send` / `ask` / `delegate`。
 - `MAX_DELEGATION_ROUNDS = 4`：单个子任务最多 4 轮，再 `rework` 返回 `409`，提示主任务自己接手或请用户决定。
 - `MAX_OPEN_DELEGATIONS = 6`：一个主任务同时未关闭的子任务上限。
 - 鉴权沿用 Layer 3 的会话级 `WORKBENCH_PEER_TOKEN`；`rework` / `done` / `cancel` 只能作用于调用方自己派出的子任务。
 
 ### 4.5 主 agent 怎么知道可以委派
 
-设置项「允许主 agent 主动委派」（`Settings.autoDelegate`，默认开）打开时，非委派任务的会话在启动时得到 `DELEGATION_INSTRUCTIONS`（约 9 行）：
+设置项「允许主 agent 主动委派」（`Settings.autoDelegate`，默认开）打开时，非委派任务的会话在启动时得到 `DELEGATION_INSTRUCTIONS`（约 10 行）：
 
 - Claude Code：`--append-system-prompt`。
 - Codex：`-c developer_instructions=...`。用户自己的 `config.toml` 已经定义 `developer_instructions` 时不注入，避免覆盖。
@@ -127,7 +129,7 @@ Antigravity 子任务和其他 agy 会话一样，用交互模式 `agy --dangero
 
 关闭后 `shoal` 命令照常可用，只是 agent 不会主动想到它。
 
-实际注入的是 `composeDelegationInstructions()` 的结果：`DELEGATION_INSTRUCTIONS`，加一行“本会话是哪个 CLI、本机装了哪些 CLI（只能委派给这些）”，再加设置项「分工与评审规则」（`Settings.delegationRules`）。规则字段没有设置时用内置的 `DEFAULT_DELEGATION_RULES`；设为 `''` 时不注入规则；上限 `DELEGATION_RULES_MAX`（4000 字）；改动只对之后新启动的会话生效。默认规则写明：主会话负责拆解、验收和转述；各 CLI 的长处与弱项；委派的成本和值得派的活；大方案用 `--plan` 让另一家只拿用户原话独立出一份再合并，界面文案也用 `--plan` 请顾问改一遍；什么时候主动评审；只有后果严重、说得出怎么发生的意见才挡交付，同一评审对象最多首评加一次复核，之后交给用户决定；三方评审的步骤，另一家没装时降为两方；当 Claude Code 独立订阅额度暂时受限时，可利用 Antigravity 付费套餐（如 Google AI Ultra）自带的独立第三方 Claude 额度补位做评审与规划——在 `agy` 内通过支持指定模型的 `swarm` 派生单个只读 Claude worker（因 `invoke_subagent` 的 `Model` 仅接受档位枚举），其他 CLI 主会话可通过 `shoal delegate agy --review/--plan` 并在 brief 中说明启用，且汇报时须写明由 Antigravity 套餐自带额度补位。只派给与本会话不同家的 CLI，规则点名的那家就是本会话时自己做。服务端的 `MAX_DELEGATION_ROUNDS`（4 轮，定义在 `shared/protocol.ts`）是执行者、评审者和方案顾问共用的硬上限，规则里的两轮是评审的默认做法；到第 4 轮时回传的下一步不再给 `shoal rework`，再 rework 返回 409。只写能力，不写模型版本号，避免很快过时。资料来源：
+实际注入的是 `composeDelegationInstructions()` 的结果：`DELEGATION_INSTRUCTIONS`，加一行“本会话是哪个 CLI、本机装了哪些 CLI（只能委派给这些）”，再加设置项「分工与评审规则」（`Settings.delegationRules`）。规则字段没有设置时用内置的 `DEFAULT_DELEGATION_RULES`；设为 `''` 时不注入规则；上限 `DELEGATION_RULES_MAX`（4000 字）；改动只对之后新启动的会话生效。默认规则按「模型家族（Claude / OpenAI-Codex / Gemini）」与「CLI 宿主通道」解耦：三方评审要求 3 个独立模型家族各自评审；涉及 Claude 视角的只读评审、大方案与文案顾问**优先使用 Antigravity 自带 `3p` 共享池的 Claude 模型**（通过 `shoal quota --json` 核查非过期窗口，5h ≥ 90% 或 7d ≥ 95%、无可用模型或实测限流时才降级 Claude Code，严禁静默切回 Gemini），把 Claude Code 独立周额度留给重度编码、重构与前端视觉实现。各 CLI 内部工具细节留在各自的全局 overlay，不再挤占通用规则预算。常规评审默认首评加一次复核（不含纯补信息提问与限流失败），`review-loop` 最多 3 轮，公开发布门禁按 `agy-prepublish-review` 以最终待发文本 PASS 为准；服务端 `MAX_DELEGATION_ROUNDS = 4` 作防死循环硬熔断。资料来源：
 
 - Claude：[Models overview](https://platform.claude.com/docs/en/about-claude/models/overview)、[Claude Code model config](https://code.claude.com/docs/en/model-config)（2026-11 查阅）
 - Codex：[Codex models](https://learn.chatgpt.com/docs/models)、[Code review](https://learn.chatgpt.com/docs/code-review)、[Approvals & security](https://learn.chatgpt.com/docs/agent-approvals-security)、[Pricing](https://learn.chatgpt.com/docs/pricing)（2026-11 查阅）
