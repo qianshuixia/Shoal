@@ -13,7 +13,7 @@ import {
   type BackdropEffect,
   type BackdropIntensity,
 } from './backdrop.ts';
-import { BackdropEngine, type BackdropVariant } from './backdropEngine.ts';
+import { BackdropEngine, remainingFrameDelayMs, type BackdropVariant } from './backdropEngine.ts';
 import { setUiTheme, useUiTheme, type UiTheme } from './theme.ts';
 import { refreshAllTerminalCanvases } from './terms.ts';
 
@@ -179,15 +179,18 @@ export function BackdropCanvas({
     const shouldAnimate = !reducedMotion && document.visibilityState !== 'hidden';
     canvas.dataset.running = shouldAnimate ? 'true' : 'false';
 
-    const scheduleNext = () => {
-      if (stopped || reducedMotion || document.visibilityState === 'hidden') return;
+    const effectiveFps = () => {
       const baseFps = engine.recommendedFps();
-      if (baseFps <= 0) return;
-      const fps = variant === 'fullscreen' && !windowFocused ? Math.min(8, baseFps) : baseFps;
-      const intervalMs = 1000 / fps;
-      // Sleep off the rAF loop between throttled frames so Blink does not wake BeginMainFrame at 60-144Hz.
-      if (intervalMs >= 22) {
-        const waitMs = Math.max(4, Math.round(intervalMs - 14));
+      if (baseFps <= 0) return 0;
+      return variant === 'fullscreen' && !windowFocused ? Math.min(8, baseFps) : baseFps;
+    };
+
+    const scheduleAfter = (delayMs: number) => {
+      if (stopped || reducedMotion || document.visibilityState === 'hidden') return;
+      if (!Number.isFinite(delayMs)) return;
+      // Sleep off the rAF loop when waiting longer than a 60Hz frame so Blink stays idle between ticks.
+      if (delayMs >= 16) {
+        const waitMs = Math.max(4, Math.floor(delayMs - 6));
         timerId = window.setTimeout(() => {
           timerId = 0;
           if (!stopped && !rafId) rafId = requestAnimationFrame(tick);
@@ -197,6 +200,12 @@ export function BackdropCanvas({
       }
     };
 
+    const scheduleNext = () => {
+      const fps = effectiveFps();
+      if (fps <= 0) return;
+      scheduleAfter(1000 / fps);
+    };
+
     const tick = (ts: number) => {
       rafId = 0;
       if (stopped || document.visibilityState === 'hidden') {
@@ -204,7 +213,17 @@ export function BackdropCanvas({
         canvas.dataset.running = 'false';
         return;
       }
-      const dt = lastTs ? (ts - lastTs) / 1000 : 1 / 30;
+      const fps = effectiveFps();
+      if (fps <= 0) {
+        canvas.dataset.running = 'false';
+        return;
+      }
+      const remaining = remainingFrameDelayMs(ts, lastTs, fps);
+      if (remaining > 0) {
+        scheduleAfter(remaining);
+        return;
+      }
+      const dt = lastTs ? (ts - lastTs) / 1000 : 1 / fps;
       lastTs = ts;
       engine.step(dt);
       ctx.setTransform(scale, 0, 0, scale, 0, 0);
@@ -299,30 +318,53 @@ export const AmbientBackdrop = memo(function AmbientBackdrop() {
   const effect = useEffectiveBackdropEffect();
   const intensity = useBackdropIntensity();
   const theme = useUiTheme();
-  const prevEffectRef = useRef<BackdropEffect>(effect);
+  const hasFrame = effect !== 'none' && intensity !== 'subtle';
+  const prevStateRef = useRef<{ effect: BackdropEffect; hasFrame: boolean }>({ effect, hasFrame });
+  const flushRafRef = useRef<number>(0);
 
   useEffect(() => {
-    const prev = prevEffectRef.current;
-    prevEffectRef.current = effect;
-    if (prev !== 'none' && effect === 'none') {
-      // Clear any stale DirectComposition frame left on top of WebView2 xterm WebGL2 canvases.
-      const raf = requestAnimationFrame(() => refreshAllTerminalCanvases());
-      return () => cancelAnimationFrame(raf);
+    const prev = prevStateRef.current;
+    prevStateRef.current = { effect, hasFrame };
+    // Clear any stale DirectComposition frame left on top of WebView2 xterm WebGL2 canvases whenever an overlay layer unmounts.
+    // Keep any queued flush alive across subsequent rapid preset/tier switches until it executes or this component unmounts.
+    if (((prev.effect !== 'none' && effect === 'none') || (prev.hasFrame && !hasFrame)) && !flushRafRef.current) {
+      flushRafRef.current = requestAnimationFrame(() => {
+        flushRafRef.current = 0;
+        refreshAllTerminalCanvases();
+      });
     }
-  }, [effect]);
+  }, [effect, hasFrame]);
+
+  useEffect(() => () => {
+    if (flushRafRef.current) {
+      cancelAnimationFrame(flushRafRef.current);
+      flushRafRef.current = 0;
+    }
+  }, []);
 
   if (effect === 'none') return null;
 
   return (
-    <BackdropCanvas
-      effect={effect}
-      intensity={intensity}
-      theme={theme}
-      variant="fullscreen"
-      active
-      className="ambient-backdrop"
-      testId="ambient-backdrop"
-    />
+    <>
+      {hasFrame && (
+        <div
+          className="ambient-frame"
+          data-testid="ambient-frame"
+          data-effect={effect}
+          data-intensity={intensity}
+          aria-hidden="true"
+        />
+      )}
+      <BackdropCanvas
+        effect={effect}
+        intensity={intensity}
+        theme={theme}
+        variant="fullscreen"
+        active
+        className="ambient-backdrop"
+        testId="ambient-backdrop"
+      />
+    </>
   );
 });
 
@@ -345,11 +387,15 @@ function MiniWorkbenchPreview({
   mode?: 'term' | 'stream';
 }) {
   const meta = presetMetaOf(effect);
+  const intensityMeta = BACKDROP_INTENSITIES.find((x) => x.id === intensity) ?? BACKDROP_INTENSITIES[1];
+  const hasFrame = effect !== 'none' && intensity !== 'subtle';
   return (
     <div
       className={`bp-stage ${compact ? 'is-compact' : ''} is-${theme}`}
       data-testid={compact ? 'backdrop-popover-preview' : 'appearance-preview-stage'}
       data-preview-effect={effect}
+      data-stage-effect={effect}
+      data-stage-intensity={intensity}
     >
       <div className="bp-stage-chrome" aria-hidden="true">
         <div className="bp-stage-side">
@@ -401,12 +447,14 @@ function MiniWorkbenchPreview({
             <div className="bp-stage-stream">
               <div className="bp-chat-user">优化工作台背景氛围，既柔和又有存在感</div>
               <div className="bp-chat-ai">
-                <span className="bp-tok-ok">●</span> 已切换至「{meta.label}」，在保持高对比文字阅读的同时柔化大面积暗底。
+                <span className="bp-tok-ok">●</span> 已切换至「{meta.label} · {intensityMeta.label}」，{effect === 'none' ? '零额外开销，还原纯净暗色阅读面。' : meta.uiTrait}
               </div>
             </div>
           )}
         </div>
       </div>
+
+      {hasFrame && <div className="bp-stage-frame" aria-hidden="true" />}
 
       {effect !== 'none' && (
         <BackdropCanvas
@@ -424,7 +472,11 @@ function MiniWorkbenchPreview({
         <span className={`bp-stage-tag ${previewing ? 'is-preview' : ''}`}>
           {previewing ? `预览中 · ${meta.label}` : `当前 · ${meta.label}`}
         </span>
-        {!compact && <span className="bp-stage-mood">{meta.mood}</span>}
+        {!compact && (
+          <span className="bp-stage-mood">
+            {effect !== 'none' && intensity === 'vivid' ? meta.uiTrait : meta.mood}
+          </span>
+        )}
       </div>
     </div>
   );
@@ -691,9 +743,9 @@ export function AppearanceSettingsSection({ visible }: { visible: boolean }) {
 
         <div className="settings-item ap-intensity-item">
           <div className="settings-item-info">
-            <div className="settings-item-title">氛围存在感（强度）</div>
+            <div className="settings-item-title">氛围等级（低 / 中 / 高）</div>
             <span className="settings-item-desc">
-              默认「适中」按暗底阅读人因校准；偏爱极弱余光可选「轻柔」，明亮环境下可选「鲜明」
+              「低」保留清晰动态背景与最低消耗；「中」强化层次并轻融界面色温；「高」开启冰霜、凝露与光棱静态材质
             </span>
           </div>
           <div className="cli-perm-seg" role="radiogroup" aria-label="氛围存在感强度" data-testid="setting-backdrop-intensity">
@@ -718,8 +770,8 @@ export function AppearanceSettingsSection({ visible }: { visible: boolean }) {
         <div className="settings-card-foot ap-backdrop-foot">
           <span className="field-hint">
             {reducedMotion
-              ? '检测到系统已开启「减弱动态效果」：当前以低耗静态氛围定格呈现，不运行持续动画。'
-              : '窗口切至后台时自动暂停渲染以节省资源；也可随时通过顶栏快捷图标切换与预览。'}
+              ? '检测到系统已开启「减弱动态效果」：当前以低耗静态氛围与静态材质呈现，不运行持续动画。'
+              : '界面材质采用纯静态光影渲染（零持续重绘）；窗口切至后台时自动降帧或暂停以节省资源。'}
           </span>
         </div>
       </div>

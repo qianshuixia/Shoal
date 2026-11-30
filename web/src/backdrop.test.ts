@@ -16,7 +16,7 @@ import {
   setBackdropIntensity,
   setBackdropPreview,
 } from './backdrop.ts';
-import { BackdropEngine, focalAttenuation } from './backdropEngine.ts';
+import { BackdropEngine, focalAttenuation, remainingFrameDelayMs } from './backdropEngine.ts';
 
 function mockCtx() {
   const grad = { addColorStop: vi.fn() };
@@ -60,6 +60,9 @@ describe('backdrop state & persistence', () => {
     expect(parseBackdropIntensity('subtle')).toBe('subtle');
     expect(parseBackdropIntensity('vivid')).toBe('vivid');
     expect(parseBackdropIntensity('extreme')).toBe(DEFAULT_BACKDROP_INTENSITY);
+    expect(BACKDROP_INTENSITIES.map((i) => i.label)).toEqual(['低', '中', '高']);
+    // Low tier starts at the former max baseline (1.42) and climbs through medium and high.
+    expect(intensityMultiplier('subtle')).toBeGreaterThanOrEqual(1.4);
     expect(intensityMultiplier('subtle')).toBeLessThan(intensityMultiplier('balanced'));
     expect(intensityMultiplier('balanced')).toBeLessThan(intensityMultiplier('vivid'));
   });
@@ -152,8 +155,8 @@ describe('backdropEngine', () => {
     expect((ctx.fill as ReturnType<typeof vi.fn>).mock.calls.length).toBeGreaterThan(0);
   });
 
-  it('caps fullscreen DPR and adapts frame cadence per preset and meteor activity', () => {
-    const aurora = new BackdropEngine({ effect: 'aurora', intensity: 'balanced', theme: 'midnight', variant: 'fullscreen' });
+  it('caps fullscreen DPR and adapts frame cadence and particle density across subtle/balanced/vivid tiers', () => {
+    const aurora = new BackdropEngine({ effect: 'aurora', intensity: 'vivid', theme: 'midnight', variant: 'fullscreen' });
     expect(aurora.recommendedDpr(2)).toBeLessThan(1);
     expect(aurora.recommendedFps()).toBeLessThanOrEqual(20);
 
@@ -164,5 +167,94 @@ describe('backdropEngine', () => {
     expect(meteors.recommendedFps()).toBeLessThanOrEqual(15);
     for (let i = 0; i < 4; i++) meteors.step(0.15);
     expect(meteors.recommendedFps()).toBeGreaterThanOrEqual(30);
+
+    // Snow scales drawn particle count smoothly from low -> high while keeping FPS bounded.
+    const countDraws = (intensity: 'subtle' | 'balanced' | 'vivid') => {
+      const ctx = mockCtx();
+      const eng = new BackdropEngine({ effect: 'snow', intensity, theme: 'midnight', variant: 'fullscreen' });
+      eng.resize(1440, 900);
+      eng.step(0.05);
+      eng.render(ctx);
+      expect(eng.recommendedFps()).toBeLessThanOrEqual(26);
+      return (ctx.fill as ReturnType<typeof vi.fn>).mock.calls.length + (ctx.drawImage as ReturnType<typeof vi.fn>).mock.calls.length;
+    };
+    const lowDraws = countDraws('subtle');
+    const midDraws = countDraws('balanced');
+    const highDraws = countDraws('vivid');
+    expect(midDraws).toBeGreaterThan(lowDraws);
+    expect(highDraws).toBeGreaterThan(midDraws);
+    expect(highDraws).toBeLessThanOrEqual(220);
+
+    // Changing intensity via setConfig rebuilds scene immediately.
+    const live = new BackdropEngine({ effect: 'rain', intensity: 'subtle', theme: 'midnight', variant: 'fullscreen' });
+    live.resize(1440, 900);
+    const c1 = mockCtx();
+    live.render(c1);
+    const n1 = (c1.stroke as ReturnType<typeof vi.fn>).mock.calls.length + (c1.fill as ReturnType<typeof vi.fn>).mock.calls.length;
+    live.setConfig({ effect: 'rain', intensity: 'vivid', theme: 'midnight', variant: 'fullscreen' });
+    const c2 = mockCtx();
+    live.render(c2);
+    const n2 = (c2.stroke as ReturnType<typeof vi.fn>).mock.calls.length + (c2.fill as ReturnType<typeof vi.fn>).mock.calls.length;
+    expect(n2).toBeGreaterThan(n1);
+  });
+
+  it('draws active meteors with zero per-frame gradient allocations once sprites are baked', () => {
+    const prevDoc = globalThis.document;
+    // Stub a minimal offscreen canvas factory so buildSpriteBank populates the cached sprite bank.
+    (globalThis as { document?: unknown }).document = {
+      createElement: () => ({
+        width: 0,
+        height: 0,
+        getContext: () => ({
+          ...mockCtx(),
+          translate: vi.fn(),
+          rotate: vi.fn(),
+          globalCompositeOperation: 'source-over',
+        }),
+      }),
+    };
+    try {
+      const eng = new BackdropEngine({ effect: 'meteors', intensity: 'vivid', theme: 'midnight', variant: 'fullscreen' });
+      eng.resize(1440, 900);
+      // Advance until at least one shooting star is active.
+      for (let i = 0; i < 6; i++) eng.step(0.1);
+      const warmCtx = { ...mockCtx(), translate: vi.fn(), rotate: vi.fn() } as unknown as CanvasRenderingContext2D;
+      eng.render(warmCtx);
+
+      // Hot frame after sprite bank warmup must not allocate any CanvasGradient per meteor.
+      const hotCtx = { ...mockCtx(), translate: vi.fn(), rotate: vi.fn() } as unknown as CanvasRenderingContext2D;
+      eng.step(1 / 36);
+      eng.render(hotCtx);
+      expect((hotCtx.createLinearGradient as ReturnType<typeof vi.fn>).mock.calls.length).toBe(0);
+      expect((hotCtx.createRadialGradient as ReturnType<typeof vi.fn>).mock.calls.length).toBe(0);
+      expect((hotCtx.drawImage as ReturnType<typeof vi.fn>).mock.calls.length).toBeGreaterThan(20);
+    } finally {
+      if (prevDoc === undefined) delete (globalThis as { document?: unknown }).document;
+      else (globalThis as { document?: unknown }).document = prevDoc;
+    }
+  });
+
+  it('enforces configured FPS ceiling across 60Hz, 120Hz, 144Hz, and 240Hz refresh cadences', () => {
+    const simulateFpsOverSeconds = (displayHz: number, targetFps: number, seconds = 10) => {
+      const stepMs = 1000 / displayHz;
+      const totalFrames = Math.round(displayHz * seconds);
+      let lastRender = 0;
+      let rendered = 0;
+      for (let i = 1; i <= totalFrames; i++) {
+        const t = i * stepMs;
+        if (remainingFrameDelayMs(t, lastRender, targetFps) <= 0) {
+          rendered++;
+          lastRender = t;
+        }
+      }
+      return rendered / seconds;
+    };
+    for (const hz of [60, 120, 144, 240]) {
+      for (const fps of [12, 16, 18, 20, 24, 26, 28, 30, 32, 36, 38]) {
+        expect(simulateFpsOverSeconds(hz, fps)).toBeLessThanOrEqual(fps + 0.01);
+      }
+    }
+    expect(simulateFpsOverSeconds(60, 30)).toBeGreaterThanOrEqual(29.9);
+    expect(simulateFpsOverSeconds(120, 30)).toBeGreaterThanOrEqual(29.9);
   });
 });

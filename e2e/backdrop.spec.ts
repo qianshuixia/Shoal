@@ -90,17 +90,35 @@ test('default meteors backdrop renders subtly without blocking terminal input, a
   expect(stats1.running).toBe('true');
   expect(stats1.frames).toBeGreaterThan(2);
   expect(stats1.nonZero).toBeGreaterThan(20);
-  // Subtlety guardrail: mean alpha across viewport stays gentle (< 28/255 ≈ 11%) so text contrast is never washed out.
-  expect(stats1.meanAlpha).toBeLessThan(28);
+  // Subtlety guardrail: mean alpha across viewport stays gentle so terminal text contrast stays crisp.
+  expect(stats1.meanAlpha).toBeLessThan(48);
   await page.screenshot({ path: path.join(OUT, '01-work-meteors-midnight-t1.png') });
   await page.waitForTimeout(450);
   await page.screenshot({ path: path.join(OUT, '01-work-meteors-midnight-t2.png') });
+
+  // 1b. Static atmospheric frame mounts on balanced/vivid, unmounts completely on subtle (low), and never uses backdrop-filter or CSS animations.
+  const frame = page.getByTestId('ambient-frame');
+  await expect(frame).toBeVisible();
+  const frameStyle = await frame.evaluate((el) => {
+    const cs = getComputedStyle(el);
+    return { pointerEvents: cs.pointerEvents, backdropFilter: cs.backdropFilter, animationName: cs.animationName };
+  });
+  expect(frameStyle.pointerEvents).toBe('none');
+  expect(frameStyle.backdropFilter).toBe('none');
+  expect(frameStyle.animationName).toBe('none');
 
   // 2. Open topbar quick ambience popover: hover previews without persisting; leaving restores saved effect.
   await page.getByTestId('backdrop-toggle').click();
   const pop = page.getByTestId('backdrop-popover');
   await expect(pop).toBeVisible();
   await expect(pop.getByTestId('backdrop-popover-preview')).toHaveAttribute('data-preview-effect', 'meteors');
+
+  // Low ("subtle") tier unmounts ambient-frame for minimal overhead.
+  await pop.getByTestId('backdrop-quick-intensity-subtle').click();
+  await expect(canvas).toHaveAttribute('data-intensity', 'subtle');
+  await expect(frame).toHaveCount(0);
+  await pop.getByTestId('backdrop-quick-intensity-balanced').click();
+  await expect(frame).toBeVisible();
 
   await pop.getByTestId('backdrop-quick-snow').hover();
   await expect(pop.getByTestId('backdrop-popover-preview')).toHaveAttribute('data-preview-effect', 'snow');
@@ -127,10 +145,11 @@ test('default meteors backdrop renders subtly without blocking terminal input, a
   await expect(page.getByTestId('ambient-backdrop')).toHaveAttribute('data-effect', 'aurora');
   await expect(page.getByTestId('ambient-backdrop')).toHaveAttribute('data-intensity', 'vivid');
 
-  // 4. Turning off ("纯净") unmounts canvas completely (zero overhead) while terminal remains interactive.
+  // 4. Turning off ("纯净") unmounts both canvas and atmospheric frame completely (zero overhead) while terminal remains interactive.
   await page.getByTestId('backdrop-toggle').click();
   await page.getByTestId('backdrop-quick-none').click();
   await expect(page.getByTestId('ambient-backdrop')).toHaveCount(0);
+  await expect(page.getByTestId('ambient-frame')).toHaveCount(0);
   await expect(page.getByTestId('backdrop-quick-intensity-balanced')).toBeDisabled();
   await page.keyboard.press('Escape');
 
@@ -169,27 +188,53 @@ test('Settings 外观与氛围 tab previews all effects across Midnight & Obsidi
   await page.screenshot({ path: path.join(OUT, '03-settings-appearance-fireflies-stream.png') });
   await apSec.getByTestId('appearance-preview-mode-term').click();
 
-  // Apply and capture every curated effect in the real workbench view (balanced intensity) for visual review.
+  // Apply and capture Snow across Low / Mid / High tiers + every other effect at High (vivid) tier for visual review.
   await page.getByTestId('tab-work').click();
-  for (const fx of ['snow', 'aurora', 'fireflies', 'rain'] as const) {
-    await page.getByTestId('backdrop-toggle').click();
-    await page.getByTestId(`backdrop-quick-${fx}`).click();
+  await page.getByTestId('backdrop-toggle').click();
+  await page.getByTestId('backdrop-quick-snow').click();
+  for (const tier of ['subtle', 'balanced', 'vivid'] as const) {
+    await page.getByTestId(`backdrop-quick-intensity-${tier}`).click();
     await page.keyboard.press('Escape');
     await page.waitForTimeout(450);
     const st = await sampleCanvasStats(page, 'ambient-backdrop');
-    expect(st.nonZero).toBeGreaterThan(15);
-    expect(st.meanAlpha).toBeLessThan(34);
-    await page.screenshot({ path: path.join(OUT, `04-work-${fx}-midnight.png`) });
+    expect(st.nonZero).toBeGreaterThan(20);
+    expect(st.meanAlpha).toBeLessThan(68);
+    if (tier === 'subtle') {
+      await expect(page.getByTestId('ambient-frame')).toHaveCount(0);
+    } else {
+      await expect(page.getByTestId('ambient-frame')).toHaveAttribute('data-effect', 'snow');
+      await expect(page.getByTestId('ambient-frame')).toHaveAttribute('data-intensity', tier);
+    }
+    await page.screenshot({ path: path.join(OUT, `04-work-snow-${tier}-midnight.png`) });
+    if (tier !== 'vivid') await page.getByTestId('backdrop-toggle').click();
   }
 
-  // Obsidian theme check with meteors + aurora.
+  for (const fx of ['rain', 'aurora', 'fireflies', 'meteors'] as const) {
+    await page.getByTestId('backdrop-toggle').click();
+    await page.getByTestId(`backdrop-quick-${fx}`).click();
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(550);
+    const st = await sampleCanvasStats(page, 'ambient-backdrop');
+    expect(st.nonZero).toBeGreaterThan(15);
+    expect(st.meanAlpha).toBeLessThan(68);
+    await expect(page.getByTestId('ambient-frame')).toHaveAttribute('data-effect', fx);
+    await expect(page.getByTestId('ambient-frame')).toHaveAttribute('data-intensity', 'vivid');
+    await page.screenshot({ path: path.join(OUT, `05-work-${fx}-vivid-midnight.png`) });
+  }
+
+  // Obsidian theme check with snow (vivid) + meteors (vivid).
   await page.getByTestId('theme-toggle').click();
   await expect.poll(() => page.evaluate(() => document.documentElement.dataset.theme)).toBe('obsidian');
   await page.getByTestId('backdrop-toggle').click();
+  await page.getByTestId('backdrop-quick-snow').click();
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(450);
+  await page.screenshot({ path: path.join(OUT, '06-work-snow-vivid-obsidian.png') });
+  await page.getByTestId('backdrop-toggle').click();
   await page.getByTestId('backdrop-quick-meteors').click();
   await page.keyboard.press('Escape');
-  await page.waitForTimeout(850);
-  await page.screenshot({ path: path.join(OUT, '05-work-meteors-obsidian.png') });
+  await page.waitForTimeout(650);
+  await page.screenshot({ path: path.join(OUT, '06-work-meteors-vivid-obsidian.png') });
   await page.getByTestId('theme-toggle').click();
 
   // Minimum supported desktop width (800px): topbar controls including backdrop toggle stay inside viewport.

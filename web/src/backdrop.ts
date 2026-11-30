@@ -8,6 +8,7 @@ export interface BackdropPresetMeta {
   label: string;
   shortLabel: string;
   desc: string;
+  uiTrait: string;
   mood: string;
 }
 
@@ -16,6 +17,7 @@ export interface BackdropIntensityMeta {
   label: string;
   multiplier: number;
   desc: string;
+  uiSummary: string;
 }
 
 export const BACKDROP_PRESETS: readonly BackdropPresetMeta[] = [
@@ -23,50 +25,74 @@ export const BACKDROP_PRESETS: readonly BackdropPresetMeta[] = [
     id: 'none',
     label: '纯净底色',
     shortLabel: '纯净',
-    desc: '关闭全部动态背景，零渲染开销，回归纯粹暗色界面',
+    desc: '关闭全部动态背景与环境材质，零渲染开销，回归纯粹暗色界面',
+    uiTrait: '原生极简暗色界面',
     mood: '极致专注',
   },
   {
     id: 'meteors',
     label: '星夜流星',
     shortLabel: '流星',
-    desc: '细微深空星尘伴随疏落划过的流星尾迹，静谧而有呼吸感',
+    desc: '深空星云与闪烁星群伴随划空流星，高档融合星辉金属棱边与天穹弧光',
+    uiTrait: '星穹微光与冷银星棱',
     mood: '深邃诗意',
   },
   {
     id: 'snow',
     label: '静夜落雪',
     shortLabel: '落雪',
-    desc: '三层景深轻雪随缓风飘落，近景柔焦不刺眼，治愈舒缓',
-    mood: '冬夜静谧',
+    desc: '四层景深飞雪与旋转六角冰晶飘落，高档为界面凝结冰霜窗沿与雪晶高光',
+    uiTrait: '冰霜结晶与窗沿凝霜',
+    mood: '冬夜凝霜',
   },
   {
     id: 'aurora',
     label: '极光微幕',
     shortLabel: '极光',
-    desc: '视口上部低饱和丝绸光带极缓流转，柔化纯黑背景纵深',
-    mood: '空间氛围',
+    desc: '极地丝绸光带与垂幕光柱缓缓流转，高档折射冰川青翠与幽紫琉璃虹边',
+    uiTrait: '极光折影与琉璃虹棱',
+    mood: '极地光幕',
   },
   {
     id: 'fireflies',
     label: '林间流萤',
     shortLabel: '流萤',
-    desc: '暖金与浅翠微光缓慢游弋呼吸，柔和中和冷色代码界面',
+    desc: '暖琥珀与浅翠流萤呼吸游弋，高档点染夏夜暖金边棱与林间柔光',
+    uiTrait: '琥珀暖光与森夜柔韵',
     mood: '温润治愈',
   },
   {
     id: 'rain',
     label: '细雨微澜',
     shortLabel: '细雨',
-    desc: '斜向纤细微雨与底边轻淡涟漪，营造雨夜书房沉浸氛围',
+    desc: '三层斜向微雨、双环涟漪与玻璃滑滴，高档凝结雨夜水汽与湿润露光',
+    uiTrait: '雨夜凝露与湿润水膜',
     mood: '雨夜白噪',
   },
 ] as const;
 
 export const BACKDROP_INTENSITIES: readonly BackdropIntensityMeta[] = [
-  { id: 'subtle', label: '轻柔', multiplier: 0.62, desc: '极淡存在感，完全隐于余光' },
-  { id: 'balanced', label: '适中', multiplier: 1.0, desc: '推荐默认，兼顾氛围与阅读清晰度' },
-  { id: 'vivid', label: '鲜明', multiplier: 1.42, desc: '更清晰的氛围层次，适合高亮度环境' },
+  {
+    id: 'subtle',
+    label: '低',
+    multiplier: 1.42,
+    desc: '仅保留清晰动态背景与最低消耗，不叠加界面材质，适合极致省电与纯粹阅读',
+    uiSummary: '纯背景粒子 · 最低耗',
+  },
+  {
+    id: 'balanced',
+    label: '中',
+    multiplier: 1.85,
+    desc: '推荐默认：更饱满的氛围层次与轻度界面色温融合，兼顾沉浸感与清晰编码',
+    uiSummary: '丰富粒子 + 轻度 UI 融合',
+  },
+  {
+    id: 'vivid',
+    label: '高',
+    multiplier: 2.35,
+    desc: '最强沉浸：完整多层动态氛围 + 界面专属冰霜/凝露/光棱材质，静态渲染低开销',
+    uiSummary: '全层氛围 + 专属 UI 材质凝结',
+  },
 ] as const;
 
 export const DEFAULT_BACKDROP_EFFECT: BackdropEffect = 'meteors';
