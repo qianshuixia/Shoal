@@ -1,5 +1,5 @@
-// Verifies active-task title shimmer across idle -> working -> inline rename -> done,
-// truncated ellipsis rendering, dual-pane focus/unfocused contrast, Obsidian theme, and prefers-reduced-motion.
+// Verifies active-task full-header & title flowing-light shimmer across idle -> working -> inline rename -> done,
+// truncated ellipsis rendering, Obsidian theme, and prefers-reduced-motion.
 import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -14,7 +14,7 @@ test.beforeEach(async ({ request }) => {
   await removeAllTasks(request);
 });
 
-test('pane title shimmers while working, pauses cleanly while renaming, and stops once idle/done', async ({ page, request }) => {
+test('full pane header and title shimmer while working, pause cleanly on rename, and stop once idle/done', async ({ page, request }) => {
   await page.setViewportSize({ width: 1440, height: 860 });
   const project = await createProject(request, token('shimmer'));
   const title = '看看现在的进度，我们接下来要怎么进行推进';
@@ -27,56 +27,77 @@ test('pane title shimmers while working, pauses cleanly while renaming, and stop
   const paneHeader = pane(page, 0).getByTestId('pane-header');
   const paneTitle = pane(page, 0).getByTestId('pane-title');
 
-  // Idle: no shimmer animation, crisp solid title text.
+  // Idle: no header or title shimmer animation, crisp solid header & title text.
+  await expect(paneHeader).not.toHaveClass(/is-shimmer/);
   await expect(paneTitle).toHaveText(title);
   await expect(paneTitle).not.toHaveClass(/is-shimmer/);
-  const idleStyle = await paneTitle.evaluate((el) => {
-    const s = getComputedStyle(el);
-    return { animationName: s.animationName, bgImage: s.backgroundImage };
+  const idleStyle = await paneHeader.evaluate((el) => {
+    const titleEl = el.querySelector('[data-testid="pane-title"]')!;
+    return {
+      beforeContent: getComputedStyle(el, '::before').content,
+      afterContent: getComputedStyle(el, '::after').content,
+      titleAnim: getComputedStyle(titleEl).animationName,
+      titleBg: getComputedStyle(titleEl).backgroundImage,
+    };
   });
-  expect(idleStyle.animationName).toBe('none');
-  expect(idleStyle.bgImage).toBe('none');
+  expect(idleStyle.beforeContent).toBe('none');
+  expect(idleStyle.afterContent).toBe('none');
+  expect(idleStyle.titleAnim).toBe('none');
+  expect(idleStyle.titleBg).toBe('none');
   await paneHeader.screenshot({ path: path.join(OUT, '00-idle-midnight.png') });
 
-  // Trigger a running turn (`sleep 7`) -> working state activates flowing-light shimmer.
+  // Trigger a running turn (`sleep 7`) -> working state activates full-header & title flowing-light shimmer.
   await pane(page, 0).locator('.xterm-helper-textarea').focus();
   await page.keyboard.type('sleep 7\r');
   await expectStatus(page, session.id, 'working');
 
+  await expect(paneHeader).toHaveClass(/is-shimmer/);
   await expect(paneTitle).toHaveClass(/is-shimmer/);
-  const workingStyle = await paneTitle.evaluate((el) => {
-    const s = getComputedStyle(el);
+  const workingStyle = await paneHeader.evaluate((el) => {
+    const before = getComputedStyle(el, '::before');
+    const after = getComputedStyle(el, '::after');
+    const titleEl = el.querySelector('[data-testid="pane-title"]')!;
+    const ts = getComputedStyle(titleEl);
     return {
-      animationName: s.animationName,
-      bgClip: s.backgroundClip || s.webkitBackgroundClip,
-      textFill: s.webkitTextFillColor,
+      beforeAnim: before.animationName,
+      afterAnim: after.animationName,
+      titleAnim: ts.animationName,
+      bgImage: ts.backgroundImage,
+      willChange: ts.willChange,
     };
   });
-  expect(workingStyle.animationName).toBe('title-shimmer');
-  expect(workingStyle.bgClip).toBe('text');
-  expect(workingStyle.textFill).toBe('rgba(0, 0, 0, 0)');
+  expect(workingStyle.beforeAnim).toBe('header-shimmer');
+  expect(workingStyle.afterAnim).toBe('header-shimmer');
+  expect(workingStyle.titleAnim).toBe('title-shimmer');
+  // Composited-only title pulse (no per-frame background-clip: text repaint).
+  expect(workingStyle.bgImage).toBe('none');
+  expect(workingStyle.willChange).toContain('opacity');
 
-  // Capture key sweep frames across Midnight theme using Web Animations scrubbing.
-  for (const [label, ms] of [['01-sweep-left', 550], ['02-sweep-mid', 984], ['03-sweep-right', 1420], ['04-sweep-rest', 2150]] as const) {
-    await paneTitle.evaluate((el, t) => {
-      for (const a of el.getAnimations()) {
+  const scrubHeader = async (ms: number) => {
+    await paneHeader.evaluate((el, t) => {
+      for (const a of el.getAnimations({ subtree: true })) {
         a.pause();
         a.currentTime = t;
       }
     }, ms);
+  };
+
+  // Capture key sweep frames across the full header (left -> mid -> right -> rest) on Midnight theme.
+  for (const [label, ms] of [
+    ['01-sweep-left', 460],
+    ['02-sweep-mid', 924],
+    ['03-sweep-right', 1390],
+    ['04-sweep-rest', 2020],
+  ] as const) {
+    await scrubHeader(ms);
     await paneHeader.screenshot({ path: path.join(OUT, `${label}-midnight.png`) });
   }
 
-  // Obsidian theme check at peak sweep.
+  // Obsidian theme check at peak sweep across full header.
   await page.evaluate(() => {
     document.documentElement.dataset.theme = 'obsidian';
   });
-  await paneTitle.evaluate((el) => {
-    for (const a of el.getAnimations()) {
-      a.pause();
-      a.currentTime = 984;
-    }
-  });
+  await scrubHeader(924);
   await paneHeader.screenshot({ path: path.join(OUT, '05-sweep-mid-obsidian.png') });
   await page.evaluate(() => {
     delete document.documentElement.dataset.theme;
@@ -84,16 +105,11 @@ test('pane title shimmers while working, pauses cleanly while renaming, and stop
 
   // Narrow viewport truncation check: ellipsis must remain visible and layout must not overflow.
   await page.setViewportSize({ width: 760, height: 860 });
-  await paneTitle.evaluate((el) => {
-    for (const a of el.getAnimations()) {
-      a.pause();
-      a.currentTime = 984;
-    }
-  });
+  await scrubHeader(924);
   await paneHeader.screenshot({ path: path.join(OUT, '06-truncated-narrow.png') });
   await page.setViewportSize({ width: 1440, height: 860 });
-  await paneTitle.evaluate((el) => {
-    for (const a of el.getAnimations()) a.play();
+  await paneHeader.evaluate((el) => {
+    for (const a of el.getAnimations({ subtree: true })) a.play();
   });
 
   // Inline rename while working: input text stays solid and readable, no shimmer on input.
@@ -109,14 +125,21 @@ test('pane title shimmers while working, pauses cleanly while renaming, and stop
   await page.keyboard.press('Escape');
   await expect(paneTitle).toHaveClass(/is-shimmer/);
 
-  // Turn completes -> status leaves working and shimmer stops.
+  // Turn completes -> status leaves working and full-header & title shimmer stop.
   await expectStatus(page, session.id, 'needs_you', 15_000);
+  await expect(paneHeader).not.toHaveClass(/is-shimmer/);
   await expect(paneTitle).not.toHaveClass(/is-shimmer/);
-  const doneStyle = await paneTitle.evaluate((el) => getComputedStyle(el).animationName);
-  expect(doneStyle).toBe('none');
+  const doneStyle = await paneHeader.evaluate((el) => ({
+    beforeContent: getComputedStyle(el, '::before').content,
+    afterContent: getComputedStyle(el, '::after').content,
+    titleAnim: getComputedStyle(el.querySelector('[data-testid="pane-title"]')!).animationName,
+  }));
+  expect(doneStyle.beforeContent).toBe('none');
+  expect(doneStyle.afterContent).toBe('none');
+  expect(doneStyle.titleAnim).toBe('none');
 });
 
-test('prefers-reduced-motion disables shimmer animation and restores opaque text color', async ({ page, request }) => {
+test('prefers-reduced-motion disables header and title shimmer animations while restoring opaque text color', async ({ page, request }) => {
   await page.emulateMedia({ reducedMotion: 'reduce' });
   const project = await createProject(request, token('shimmer-rm'));
   const { session } = await createFakeTask(request, project.id, '减弱动态效果验证标题', 'sleep 5');
@@ -125,17 +148,29 @@ test('prefers-reduced-motion disables shimmer animation and restores opaque text
   await expectStatus(page, session.id, 'working');
   await row(page, session.id).click();
 
+  const paneHeader = pane(page, 0).getByTestId('pane-header');
   const paneTitle = pane(page, 0).getByTestId('pane-title');
+  await expect(paneHeader).toHaveClass(/is-shimmer/);
   await expect(paneTitle).toHaveClass(/is-shimmer/);
-  const rmStyle = await paneTitle.evaluate((el) => {
-    const s = getComputedStyle(el);
+  const rmStyle = await paneHeader.evaluate((el) => {
+    const before = getComputedStyle(el, '::before');
+    const after = getComputedStyle(el, '::after');
+    const ts = getComputedStyle(el.querySelector('[data-testid="pane-title"]')!);
     return {
-      animationName: s.animationName,
-      bgImage: s.backgroundImage,
-      textFill: s.webkitTextFillColor,
+      beforeDisplay: before.display,
+      afterDisplay: after.display,
+      beforeAnim: before.animationName,
+      afterAnim: after.animationName,
+      titleAnim: ts.animationName,
+      bgImage: ts.backgroundImage,
+      textFill: ts.webkitTextFillColor,
     };
   });
-  expect(rmStyle.animationName).toBe('none');
+  expect(rmStyle.beforeDisplay).toBe('none');
+  expect(rmStyle.afterDisplay).toBe('none');
+  expect(rmStyle.beforeAnim).toBe('none');
+  expect(rmStyle.afterAnim).toBe('none');
+  expect(rmStyle.titleAnim).toBe('none');
   expect(rmStyle.bgImage).toBe('none');
   expect(rmStyle.textFill).not.toBe('rgba(0, 0, 0, 0)');
 });

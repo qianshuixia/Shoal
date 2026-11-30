@@ -96,10 +96,43 @@ const PALETTES: Record<UiTheme, ThemePalette> = {
   },
 };
 
+function rgb(c: Rgb): string {
+  return `rgb(${c[0]},${c[1]},${c[2]})`;
+}
+
 function rgba(c: Rgb, a: number): string {
   const clamped = Math.max(0, Math.min(1, a));
   return `rgba(${c[0]},${c[1]},${c[2]},${clamped.toFixed(4)})`;
 }
+
+// Precomputed constant CSS rgb() strings per theme so hot render loops never allocate rgba() strings.
+interface PaletteStrings {
+  stars: readonly string[];
+  snow: readonly string[];
+  fireflies: readonly string[];
+  rainStreak: string;
+  rainHighlight: string;
+  rainRipple: string;
+}
+
+const PALETTE_STRINGS: Record<UiTheme, PaletteStrings> = {
+  midnight: {
+    stars: PALETTES.midnight.stars.map(rgb),
+    snow: PALETTES.midnight.snow.map(rgb),
+    fireflies: PALETTES.midnight.fireflies.map(rgb),
+    rainStreak: rgb(PALETTES.midnight.rainStreak),
+    rainHighlight: rgb(PALETTES.midnight.rainHighlight),
+    rainRipple: rgb(PALETTES.midnight.rainRipple),
+  },
+  obsidian: {
+    stars: PALETTES.obsidian.stars.map(rgb),
+    snow: PALETTES.obsidian.snow.map(rgb),
+    fireflies: PALETTES.obsidian.fireflies.map(rgb),
+    rainStreak: rgb(PALETTES.obsidian.rainStreak),
+    rainHighlight: rgb(PALETTES.obsidian.rainHighlight),
+    rainRipple: rgb(PALETTES.obsidian.rainRipple),
+  },
+};
 
 // Fast deterministic PRNG (Mulberry32) so particle layouts look balanced from frame 1.
 function mulberry32(seed: number): () => number {
@@ -135,6 +168,7 @@ interface StarParticle {
   y: number;
   r: number;
   baseAlpha: number;
+  atten: number;
   twinkleSpeed: number;
   phase: number;
   colorIdx: number;
@@ -218,10 +252,20 @@ interface RainRipple {
 
 interface SpriteBank {
   theme: UiTheme;
+  zenithWash: HTMLCanvasElement | null;
+  starDot: HTMLCanvasElement[];
+  starCross: HTMLCanvasElement[];
+  meteorHeadHalo: HTMLCanvasElement | null;
+  snowCrisp: HTMLCanvasElement[];
   snowSoft: HTMLCanvasElement[];
   fireflyGlow: HTMLCanvasElement[];
   auroraPuff: HTMLCanvasElement[];
+  rainFar: HTMLCanvasElement | null;
+  rainNear: HTMLCanvasElement | null;
 }
+
+// Shared sprite bank cache per theme across fullscreen + preview instances.
+const SHARED_SPRITES: Partial<Record<UiTheme, SpriteBank | null>> = {};
 
 function makeRadialSprite(size: number, stops: readonly [number, string][]): HTMLCanvasElement | null {
   if (typeof document === 'undefined') return null;
@@ -238,10 +282,100 @@ function makeRadialSprite(size: number, stops: readonly [number, string][]): HTM
   return c;
 }
 
+function makeStarCrossSprite(col: Rgb): HTMLCanvasElement | null {
+  if (typeof document === 'undefined') return null;
+  const size = 24;
+  const c = document.createElement('canvas');
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext('2d');
+  if (!ctx) return null;
+  const half = size / 2;
+  // Crisp star core
+  ctx.fillStyle = rgb(col);
+  ctx.beginPath();
+  ctx.arc(half, half, 3, 0, Math.PI * 2);
+  ctx.fill();
+  // Soft 4-point diffraction cross
+  ctx.strokeStyle = rgba(col, 0.38);
+  ctx.lineWidth = 1.6;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(2, half);
+  ctx.lineTo(size - 2, half);
+  ctx.moveTo(half, 2);
+  ctx.lineTo(half, size - 2);
+  ctx.stroke();
+  return c;
+}
+
+function makeRainStreakSprite(streakCol: Rgb, tipCol: Rgb, widthPx: number): HTMLCanvasElement | null {
+  if (typeof document === 'undefined') return null;
+  // Pre-bake the -0.19 diagonal slant so renderRain draws each streak with a single drawImage() instead of creating a LinearGradient per drop.
+  const w = 24;
+  const h = 64;
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext('2d');
+  if (!ctx) return null;
+  const x1 = w - 4;
+  const y1 = 2;
+  const len = h - 4;
+  const x2 = x1 + len * -0.19;
+  const y2 = y1 + len;
+  const grad = ctx.createLinearGradient(x1, y1, x2, y2);
+  grad.addColorStop(0, rgba(streakCol, 0));
+  grad.addColorStop(0.55, rgba(streakCol, 0.72));
+  grad.addColorStop(1, rgba(tipCol, 1));
+  ctx.strokeStyle = grad;
+  ctx.lineWidth = widthPx;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(x1, y1);
+  ctx.lineTo(x2, y2);
+  ctx.stroke();
+  return c;
+}
+
 function buildSpriteBank(theme: UiTheme): SpriteBank | null {
+  if (typeof document === 'undefined') return null;
   const pal = PALETTES[theme];
+
+  const zenithWash = makeRadialSprite(96, [
+    [0, rgba(pal.zenithGlow, 1)],
+    [0.55, rgba(pal.zenithGlow, 0.36)],
+    [1, rgba(pal.zenithGlow, 0)],
+  ]);
+
+  const starDot: HTMLCanvasElement[] = [];
+  const starCross: HTMLCanvasElement[] = [];
+  for (const col of pal.stars) {
+    const dot = makeRadialSprite(12, [
+      [0, rgba(col, 1)],
+      [0.55, rgba(col, 0.82)],
+      [1, rgba(col, 0)],
+    ]);
+    if (dot) starDot.push(dot);
+    const cross = makeStarCrossSprite(col);
+    if (cross) starCross.push(cross);
+  }
+
+  const meteorHeadHalo = makeRadialSprite(32, [
+    [0, rgba(pal.meteorHead, 0.92)],
+    [0.42, rgba(pal.meteorTail, 0.3)],
+    [1, rgba(pal.meteorTail, 0)],
+  ]);
+
+  const snowCrisp: HTMLCanvasElement[] = [];
   const snowSoft: HTMLCanvasElement[] = [];
   for (const col of pal.snow) {
+    const crisp = makeRadialSprite(12, [
+      [0, rgba(col, 1)],
+      [0.65, rgba(col, 0.85)],
+      [1, rgba(col, 0)],
+    ]);
+    if (crisp) snowCrisp.push(crisp);
     const s = makeRadialSprite(32, [
       [0, rgba(col, 0.96)],
       [0.36, rgba(col, 0.56)],
@@ -250,6 +384,7 @@ function buildSpriteBank(theme: UiTheme): SpriteBank | null {
     ]);
     if (s) snowSoft.push(s);
   }
+
   const fireflyGlow: HTMLCanvasElement[] = [];
   for (const col of pal.fireflies) {
     const s = makeRadialSprite(64, [
@@ -261,6 +396,7 @@ function buildSpriteBank(theme: UiTheme): SpriteBank | null {
     ]);
     if (s) fireflyGlow.push(s);
   }
+
   // Smooth Gaussian-like radial puff stamped along sinusoidal aurora paths for 100% hard-edge-free curtains.
   const auroraPuff: HTMLCanvasElement[] = [];
   for (const col of pal.auroraBands) {
@@ -273,8 +409,24 @@ function buildSpriteBank(theme: UiTheme): SpriteBank | null {
     ]);
     if (s) auroraPuff.push(s);
   }
+
+  const rainFar = makeRainStreakSprite(pal.rainStreak, pal.rainStreak, 1.5);
+  const rainNear = makeRainStreakSprite(pal.rainStreak, pal.rainHighlight, 2.1);
+
   if (!snowSoft.length || !fireflyGlow.length || !auroraPuff.length) return null;
-  return { theme, snowSoft, fireflyGlow, auroraPuff };
+  return {
+    theme,
+    zenithWash,
+    starDot,
+    starCross,
+    meteorHeadHalo,
+    snowCrisp,
+    snowSoft,
+    fireflyGlow,
+    auroraPuff,
+    rainFar,
+    rainNear,
+  };
 }
 
 export class BackdropEngine {
@@ -315,6 +467,34 @@ export class BackdropEngine {
     }
   }
 
+  // Adaptive internal canvas scale: keeps ambient layers soft and crisp while avoiding 4K/2x pixel overfill.
+  public recommendedDpr(deviceDpr: number): number {
+    const dpr = Math.max(1, deviceDpr || 1);
+    if (this.config.variant === 'preview') return Math.min(dpr, 1.5);
+    if (this.config.effect === 'aurora') return 0.4;
+    return 1;
+  }
+
+  // Adaptive frame cadence per preset: smooth during active sweeps, low-CPU during calm ambient intervals.
+  public recommendedFps(): number {
+    if (this.config.effect === 'none' || this.config.reducedMotion) return 0;
+    const isPreview = this.config.variant === 'preview';
+    switch (this.config.effect) {
+      case 'meteors':
+        // High fluidity while a shooting star is crossing; calm 12fps during twinkling-only lulls (~70% of the time).
+        if (this.meteors.length > 0 || this.nextMeteorIn <= 0.12) return 36;
+        return isPreview ? 24 : 12;
+      case 'aurora':
+        return isPreview ? 24 : 18;
+      case 'fireflies':
+        return isPreview ? 28 : 24;
+      case 'snow':
+        return isPreview ? 28 : 24;
+      case 'rain':
+        return 30;
+    }
+  }
+
   public resize(width: number, height: number): void {
     const w = Math.max(1, Math.round(width));
     const h = Math.max(1, Math.round(height));
@@ -337,7 +517,11 @@ export class BackdropEngine {
 
   private ensureSprites(): SpriteBank | null {
     if (!this.sprites || this.sprites.theme !== this.config.theme) {
-      this.sprites = buildSpriteBank(this.config.theme);
+      const theme = this.config.theme;
+      if (!(theme in SHARED_SPRITES)) {
+        SHARED_SPRITES[theme] = buildSpriteBank(theme);
+      }
+      this.sprites = SHARED_SPRITES[theme] ?? null;
     }
     return this.sprites;
   }
@@ -376,11 +560,14 @@ export class BackdropEngine {
         : clamp(Math.round(area / 16500), 54, 105);
       for (let i = 0; i < starCount; i++) {
         const bright = this.rng() < 0.16;
+        const sx = this.rng() * w;
+        const sy = this.rng() * h * (variant === 'preview' ? 1 : 0.94);
         this.stars.push({
-          x: this.rng() * w,
-          y: this.rng() * h * (variant === 'preview' ? 1 : 0.94),
+          x: sx,
+          y: sy,
           r: bright ? 1.15 + this.rng() * 0.5 : 0.6 + this.rng() * 0.68,
           baseAlpha: bright ? 0.36 + this.rng() * 0.18 : 0.16 + this.rng() * 0.2,
+          atten: focalAttenuation(sx, sy, w, h, variant),
           twinkleSpeed: 0.55 + this.rng() * 1.15,
           phase: this.rng() * Math.PI * 2,
           colorIdx: Math.floor(this.rng() * 4),
@@ -491,6 +678,7 @@ export class BackdropEngine {
           y: this.rng() * h * 0.72,
           r: 0.55 + this.rng() * 0.58,
           baseAlpha: 0.11 + this.rng() * 0.16,
+          atten: 1,
           twinkleSpeed: 0.45 + this.rng() * 0.8,
           phase: this.rng() * Math.PI * 2,
           colorIdx: Math.floor(this.rng() * 4),
@@ -622,7 +810,8 @@ export class BackdropEngine {
 
   public step(dtSec: number): void {
     if (this.config.effect === 'none' || this.config.reducedMotion) return;
-    const dt = clamp(dtSec, 0, 0.05);
+    // Allow up to 0.16s per step so throttled low-fps cadences (8-12fps) keep true real-time velocity.
+    const dt = clamp(dtSec, 0, 0.16);
     this.elapsed += dt;
     const w = this.width;
     const h = this.height;
@@ -630,7 +819,7 @@ export class BackdropEngine {
 
     if (this.config.effect === 'meteors') {
       this.nextMeteorIn -= dt;
-      const maxActive = isPreview ? 2 : 2;
+      const maxActive = 2;
       if (this.nextMeteorIn <= 0 && this.meteors.length < maxActive) {
         this.meteors.push(this.createMeteor(false));
         this.nextMeteorIn = isPreview
@@ -721,66 +910,97 @@ export class BackdropEngine {
     if (this.config.effect === 'none' || w <= 0 || h <= 0) return;
 
     const pal = PALETTES[this.config.theme];
+    const palStr = PALETTE_STRINGS[this.config.theme];
     const mult = intensityMultiplier(this.config.intensity) * (this.config.variant === 'preview' ? 1.15 : 1.0);
 
     switch (this.config.effect) {
       case 'meteors':
-        this.renderMeteors(ctx, pal, mult);
+        this.renderMeteors(ctx, pal, palStr, mult);
         break;
       case 'snow':
-        this.renderSnow(ctx, pal, mult);
+        this.renderSnow(ctx, palStr, mult);
         break;
       case 'aurora':
-        this.renderAurora(ctx, pal, mult);
+        this.renderAurora(ctx, pal, palStr, mult);
         break;
       case 'fireflies':
-        this.renderFireflies(ctx, pal, mult);
+        this.renderFireflies(ctx, palStr, mult);
         break;
       case 'rain':
-        this.renderRain(ctx, pal, mult);
+        this.renderRain(ctx, palStr, mult);
         break;
     }
+    ctx.globalAlpha = 1;
   }
 
-  private renderMeteors(ctx: CanvasRenderingContext2D, pal: ThemePalette, mult: number): void {
+  private renderMeteors(ctx: CanvasRenderingContext2D, pal: ThemePalette, palStr: PaletteStrings, mult: number): void {
     const w = this.width;
     const h = this.height;
     const variant = this.config.variant;
+    const bank = this.ensureSprites();
 
-    // Subtle atmospheric night-sky zenith wash at the top edge.
-    const wash = ctx.createRadialGradient(w * 0.62, -h * 0.18, 0, w * 0.62, -h * 0.18, Math.max(w, h) * 0.78);
-    wash.addColorStop(0, rgba(pal.zenithGlow, Math.min(0.11, 0.055 * mult)));
-    wash.addColorStop(0.55, rgba(pal.zenithGlow, Math.min(0.045, 0.02 * mult)));
-    wash.addColorStop(1, rgba(pal.zenithGlow, 0));
-    ctx.fillStyle = wash;
-    ctx.fillRect(0, 0, w, h);
+    // Subtle atmospheric night-sky zenith wash stamped from a tiny pre-baked radial sprite (zero per-frame gradient allocations).
+    const washAlpha = Math.min(0.11, 0.055 * mult);
+    const washR = Math.max(w, h) * 0.78;
+    const washCx = w * 0.62;
+    const washCy = -h * 0.18;
+    if (bank?.zenithWash) {
+      ctx.globalAlpha = washAlpha;
+      ctx.drawImage(bank.zenithWash, washCx - washR, washCy - washR, washR * 2, washR * 2);
+    } else {
+      const wash = ctx.createRadialGradient(washCx, washCy, 0, washCx, washCy, washR);
+      wash.addColorStop(0, rgba(pal.zenithGlow, washAlpha));
+      wash.addColorStop(0.55, rgba(pal.zenithGlow, Math.min(0.045, 0.02 * mult)));
+      wash.addColorStop(1, rgba(pal.zenithGlow, 0));
+      ctx.fillStyle = wash;
+      ctx.fillRect(0, 0, w, h);
+    }
 
-    // Subtle twinkling star field.
+    // Subtle twinkling star field using pre-baked sprites (or precomputed rgb() strings in headless mock fallback).
+    const t = this.elapsed;
+    const useStarSprites = !!(bank && bank.starDot.length > 0 && bank.starCross.length > 0);
     for (const s of this.stars) {
-      const tw = 0.66 + 0.34 * Math.sin(this.elapsed * s.twinkleSpeed + s.phase);
-      const atten = focalAttenuation(s.x, s.y, w, h, variant);
-      const a = Math.min(0.62, s.baseAlpha * tw * mult * atten);
+      const tw = 0.66 + 0.34 * Math.sin(t * s.twinkleSpeed + s.phase);
+      const a = Math.min(0.62, s.baseAlpha * tw * mult * s.atten);
       if (a <= 0.008) continue;
-      const col = pal.stars[s.colorIdx % pal.stars.length];
-      ctx.fillStyle = rgba(col, a);
-      ctx.beginPath();
-      ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
-      ctx.fill();
-
-      if (s.cross) {
-        const arm = s.r * 3.1;
-        ctx.strokeStyle = rgba(col, a * 0.35);
-        ctx.lineWidth = 0.7;
+      if (useStarSprites) {
+        ctx.globalAlpha = a;
+        if (s.cross) {
+          const sprite = bank!.starCross[s.colorIdx % bank!.starCross.length];
+          const size = s.r * 6.8;
+          ctx.drawImage(sprite, s.x - size * 0.5, s.y - size * 0.5, size, size);
+        } else {
+          const sprite = bank!.starDot[s.colorIdx % bank!.starDot.length];
+          const size = s.r * 2.8;
+          ctx.drawImage(sprite, s.x - size * 0.5, s.y - size * 0.5, size, size);
+        }
+      } else {
+        const colStr = palStr.stars[s.colorIdx % palStr.stars.length];
+        ctx.globalAlpha = a;
+        ctx.fillStyle = colStr;
         ctx.beginPath();
-        ctx.moveTo(s.x - arm, s.y);
-        ctx.lineTo(s.x + arm, s.y);
-        ctx.moveTo(s.x, s.y - arm);
-        ctx.lineTo(s.x, s.y + arm);
-        ctx.stroke();
+        ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+        ctx.fill();
+
+        if (s.cross) {
+          const arm = s.r * 3.1;
+          ctx.globalAlpha = a * 0.35;
+          ctx.strokeStyle = colStr;
+          ctx.lineWidth = 0.7;
+          ctx.beginPath();
+          ctx.moveTo(s.x - arm, s.y);
+          ctx.lineTo(s.x + arm, s.y);
+          ctx.moveTo(s.x, s.y - arm);
+          ctx.lineTo(s.x, s.y + arm);
+          ctx.stroke();
+        }
       }
     }
 
-    // Graceful shooting stars with needle-sharp core and fading silver-blue tail.
+    // Graceful shooting stars with needle-sharp core and fading silver-blue tail (at most 2 active).
+    if (this.meteors.length === 0) return;
+    ctx.globalAlpha = 1;
+    ctx.lineCap = 'round';
     for (const m of this.meteors) {
       const p = clamp(m.age / m.duration, 0, 1);
       const env = Math.pow(Math.sin(p * Math.PI), 0.68);
@@ -801,46 +1021,57 @@ export class BackdropEngine {
       grad.addColorStop(0.58, rgba(pal.meteorTail, alpha * 0.16));
       grad.addColorStop(1, rgba(pal.meteorTail, 0));
 
+      ctx.globalAlpha = 1;
       ctx.strokeStyle = grad;
       ctx.lineWidth = m.width;
-      ctx.lineCap = 'round';
       ctx.beginPath();
       ctx.moveTo(m.x, m.y);
       ctx.lineTo(tx, ty);
       ctx.stroke();
 
       // Tiny luminous head halo
-      const headHalo = ctx.createRadialGradient(m.x, m.y, 0, m.x, m.y, m.width * 4.2);
-      headHalo.addColorStop(0, rgba(pal.meteorHead, alpha * 0.88));
-      headHalo.addColorStop(0.42, rgba(pal.meteorTail, alpha * 0.28));
-      headHalo.addColorStop(1, rgba(pal.meteorTail, 0));
-      ctx.fillStyle = headHalo;
-      ctx.beginPath();
-      ctx.arc(m.x, m.y, m.width * 4.2, 0, Math.PI * 2);
-      ctx.fill();
+      const haloR = m.width * 4.2;
+      if (bank?.meteorHeadHalo) {
+        ctx.globalAlpha = alpha;
+        ctx.drawImage(bank.meteorHeadHalo, m.x - haloR, m.y - haloR, haloR * 2, haloR * 2);
+      } else {
+        const headHalo = ctx.createRadialGradient(m.x, m.y, 0, m.x, m.y, haloR);
+        headHalo.addColorStop(0, rgba(pal.meteorHead, alpha * 0.88));
+        headHalo.addColorStop(0.42, rgba(pal.meteorTail, alpha * 0.28));
+        headHalo.addColorStop(1, rgba(pal.meteorTail, 0));
+        ctx.fillStyle = headHalo;
+        ctx.beginPath();
+        ctx.arc(m.x, m.y, haloR, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
   }
 
-  private renderSnow(ctx: CanvasRenderingContext2D, pal: ThemePalette, mult: number): void {
+  private renderSnow(ctx: CanvasRenderingContext2D, palStr: PaletteStrings, mult: number): void {
     const w = this.width;
     const h = this.height;
     const variant = this.config.variant;
     const bank = this.ensureSprites();
+    const useSprites = !!(bank && bank.snowSoft.length > 0 && bank.snowCrisp.length > 0);
 
     for (const f of this.snow) {
       const atten = focalAttenuation(f.x, f.y, w, h, variant);
       const a = Math.min(0.65, f.alpha * mult * atten);
       if (a <= 0.008) continue;
 
-      if (f.layer === 2 && bank && bank.snowSoft.length > 0) {
-        const stamp = bank.snowSoft[f.colorIdx % bank.snowSoft.length];
-        const size = f.r * 3.1;
-        ctx.globalAlpha = a;
-        ctx.drawImage(stamp, f.x - size / 2, f.y - size / 2, size, size);
-        ctx.globalAlpha = 1;
+      ctx.globalAlpha = a;
+      if (useSprites) {
+        if (f.layer === 2) {
+          const stamp = bank!.snowSoft[f.colorIdx % bank!.snowSoft.length];
+          const size = f.r * 3.1;
+          ctx.drawImage(stamp, f.x - size * 0.5, f.y - size * 0.5, size, size);
+        } else {
+          const stamp = bank!.snowCrisp[f.colorIdx % bank!.snowCrisp.length];
+          const size = f.r * 2.5;
+          ctx.drawImage(stamp, f.x - size * 0.5, f.y - size * 0.5, size, size);
+        }
       } else {
-        const col = pal.snow[f.colorIdx % pal.snow.length];
-        ctx.fillStyle = rgba(col, a);
+        ctx.fillStyle = palStr.snow[f.colorIdx % palStr.snow.length];
         ctx.beginPath();
         ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
         ctx.fill();
@@ -848,28 +1079,34 @@ export class BackdropEngine {
     }
   }
 
-  private renderAurora(ctx: CanvasRenderingContext2D, pal: ThemePalette, mult: number): void {
+  private renderAurora(ctx: CanvasRenderingContext2D, pal: ThemePalette, palStr: PaletteStrings, mult: number): void {
     const w = this.width;
     const h = this.height;
     const t = this.elapsed;
     const scale = pal.auroraScale;
     const bank = this.ensureSprites();
+    const useStarSprites = !!(bank && bank.starDot.length > 0);
 
     // Sparse faint high-altitude star dust behind the curtains.
     for (const s of this.auroraStars) {
       const tw = 0.7 + 0.3 * Math.sin(t * s.twinkleSpeed + s.phase);
       const a = Math.min(0.36, s.baseAlpha * tw * mult);
       if (a <= 0.006) continue;
-      const col = pal.stars[s.colorIdx % pal.stars.length];
-      ctx.fillStyle = rgba(col, a);
-      ctx.beginPath();
-      ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.globalAlpha = a;
+      if (useStarSprites) {
+        const sprite = bank!.starDot[s.colorIdx % bank!.starDot.length];
+        const size = s.r * 2.8;
+        ctx.drawImage(sprite, s.x - size * 0.5, s.y - size * 0.5, size, size);
+      } else {
+        ctx.fillStyle = palStr.stars[s.colorIdx % palStr.stars.length];
+        ctx.beginPath();
+        ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
 
-    // Layered silk aurora curtains built from overlapping Gaussian radial puffs along drifting waves:
-    // completely free of polygon seams or clipped edges, with authentic vertical curtain sheen.
-    const nodesPerRibbon = this.config.variant === 'preview' ? 7 : 9;
+    // Layered silk aurora curtains built from overlapping Gaussian radial puffs along drifting waves.
+    const nodesPerRibbon = this.config.variant === 'preview' ? 7 : 8;
     for (const r of this.ribbons) {
       const col = pal.auroraBands[r.colorIdx % pal.auroraBands.length];
       const puff = bank?.auroraPuff[r.colorIdx % (bank.auroraPuff.length || 1)] ?? null;
@@ -904,9 +1141,9 @@ export class BackdropEngine {
         if (puff) {
           ctx.globalAlpha = nodeAlpha;
           ctx.drawImage(puff, cx - rx, cy - ry * 0.72, rx * 2, ry * 1.9);
-          ctx.globalAlpha = 1;
         } else {
           // Headless fallback for environments without offscreen canvas (e.g. unit test mocks).
+          ctx.globalAlpha = 1;
           const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, Math.max(rx, ry));
           grad.addColorStop(0, rgba(col, nodeAlpha));
           grad.addColorStop(1, rgba(col, 0));
@@ -917,29 +1154,29 @@ export class BackdropEngine {
     }
   }
 
-  private renderFireflies(ctx: CanvasRenderingContext2D, pal: ThemePalette, mult: number): void {
+  private renderFireflies(ctx: CanvasRenderingContext2D, palStr: PaletteStrings, mult: number): void {
     const w = this.width;
     const h = this.height;
     const variant = this.config.variant;
     const bank = this.ensureSprites();
+    const useSprites = !!(bank && bank.fireflyGlow.length > 0);
+    const t = this.elapsed;
 
     for (const orb of this.fireflies) {
-      const wave = 0.5 + 0.5 * Math.sin(this.elapsed * orb.pulseSpeed + orb.phase);
+      const wave = 0.5 + 0.5 * Math.sin(t * orb.pulseSpeed + orb.phase);
       // Smooth lantern breathing curve: lingers subtly dim, blooms gently warm.
       const pulse = 0.14 + 0.86 * wave * wave;
       const atten = focalAttenuation(orb.x, orb.y, w, h, variant);
       const a = Math.min(0.72, 0.52 * pulse * mult * atten);
       if (a <= 0.01) continue;
 
-      if (bank && bank.fireflyGlow.length > 0) {
-        const stamp = bank.fireflyGlow[orb.colorIdx % bank.fireflyGlow.length];
+      ctx.globalAlpha = a;
+      if (useSprites) {
+        const stamp = bank!.fireflyGlow[orb.colorIdx % bank!.fireflyGlow.length];
         const size = orb.glowR * (1.75 + 0.35 * wave);
-        ctx.globalAlpha = a;
-        ctx.drawImage(stamp, orb.x - size / 2, orb.y - size / 2, size, size);
-        ctx.globalAlpha = 1;
+        ctx.drawImage(stamp, orb.x - size * 0.5, orb.y - size * 0.5, size, size);
       } else {
-        const col = pal.fireflies[orb.colorIdx % pal.fireflies.length];
-        ctx.fillStyle = rgba(col, a);
+        ctx.fillStyle = palStr.fireflies[orb.colorIdx % palStr.fireflies.length];
         ctx.beginPath();
         ctx.arc(orb.x, orb.y, orb.r, 0, Math.PI * 2);
         ctx.fill();
@@ -947,46 +1184,62 @@ export class BackdropEngine {
     }
   }
 
-  private renderRain(ctx: CanvasRenderingContext2D, pal: ThemePalette, mult: number): void {
+  private renderRain(ctx: CanvasRenderingContext2D, palStr: PaletteStrings, mult: number): void {
     const w = this.width;
     const h = this.height;
     const variant = this.config.variant;
     const slope = -0.19;
+    const bank = this.ensureSprites();
+    const useRainSprites = !!(bank?.rainFar && bank?.rainNear);
 
-    ctx.lineCap = 'round';
-    for (const r of this.rain) {
-      const atten = focalAttenuation(r.x, r.y, w, h, variant);
-      const a = Math.min(0.42, r.alpha * mult * atten);
-      if (a <= 0.008) continue;
-
-      const x2 = r.x + r.len * slope;
-      const y2 = r.y + r.len;
-      const grad = ctx.createLinearGradient(r.x, r.y, x2, y2);
-      grad.addColorStop(0, rgba(pal.rainStreak, 0));
-      grad.addColorStop(0.55, rgba(pal.rainStreak, a * 0.72));
-      grad.addColorStop(1, rgba(r.layer === 1 ? pal.rainHighlight : pal.rainStreak, a));
-
-      ctx.strokeStyle = grad;
-      ctx.lineWidth = r.width;
-      ctx.beginPath();
-      ctx.moveTo(r.x, r.y);
-      ctx.lineTo(x2, y2);
-      ctx.stroke();
+    if (useRainSprites) {
+      const spriteFar = bank!.rainFar!;
+      const spriteNear = bank!.rainNear!;
+      const aspect = spriteFar.width / spriteFar.height;
+      for (const r of this.rain) {
+        const atten = focalAttenuation(r.x, r.y, w, h, variant);
+        const a = Math.min(0.42, r.alpha * mult * atten);
+        if (a <= 0.008) continue;
+        const dh = r.len * 1.08;
+        const dw = dh * aspect;
+        ctx.globalAlpha = a;
+        // Align sprite's top-right anchor (x1 = w - 4 ≈ 0.833 * w) with (r.x, r.y)
+        ctx.drawImage(r.layer === 1 ? spriteNear : spriteFar, r.x - dw * 0.83, r.y - dh * 0.03, dw, dh);
+      }
+    } else {
+      ctx.lineCap = 'round';
+      for (const r of this.rain) {
+        const atten = focalAttenuation(r.x, r.y, w, h, variant);
+        const a = Math.min(0.42, r.alpha * mult * atten);
+        if (a <= 0.008) continue;
+        const x2 = r.x + r.len * slope;
+        const y2 = r.y + r.len;
+        ctx.globalAlpha = a;
+        ctx.strokeStyle = r.layer === 1 ? palStr.rainHighlight : palStr.rainStreak;
+        ctx.lineWidth = r.width;
+        ctx.beginPath();
+        ctx.moveTo(r.x, r.y);
+        ctx.lineTo(x2, y2);
+        ctx.stroke();
+      }
     }
 
     // Soft elliptical water ripples near the bottom margin.
-    for (const rp of this.ripples) {
-      const p = clamp(rp.age / rp.duration, 0, 1);
-      const ease = 1 - (1 - p) * (1 - p);
-      const rx = 3 + rp.maxRx * ease;
-      const ry = rx * 0.28;
-      const a = Math.min(0.42, rp.alpha * (1 - p) * mult);
-      if (a <= 0.006) continue;
-      ctx.strokeStyle = rgba(pal.rainRipple, a);
+    if (this.ripples.length > 0) {
+      ctx.strokeStyle = palStr.rainRipple;
       ctx.lineWidth = 0.95;
-      ctx.beginPath();
-      ctx.ellipse(rp.x, rp.y, rx, ry, 0, 0, Math.PI * 2);
-      ctx.stroke();
+      for (const rp of this.ripples) {
+        const p = clamp(rp.age / rp.duration, 0, 1);
+        const ease = 1 - (1 - p) * (1 - p);
+        const rx = 3 + rp.maxRx * ease;
+        const ry = rx * 0.28;
+        const a = Math.min(0.42, rp.alpha * (1 - p) * mult);
+        if (a <= 0.006) continue;
+        ctx.globalAlpha = a;
+        ctx.beginPath();
+        ctx.ellipse(rp.x, rp.y, rx, ry, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      }
     }
   }
 }

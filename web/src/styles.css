@@ -41,10 +41,21 @@
   --deleg-flow-halo: rgba(120, 179, 255, .36);
   --deleg-flow-mid: #8ec5ff;
   --deleg-flow-core: #f0f8ff;
-  --title-shimmer-base: #8c98b8;
-  --title-shimmer-edge: #58b8ff;
-  --title-shimmer-core: #ffffff;
-  --title-shimmer-trail: #a69eff;
+  --title-shimmer-active: #e4eeff;
+  --header-shimmer-tint: rgba(78, 166, 255, .10);
+  --header-shimmer-edge: rgba(46, 174, 255, .24);
+  --header-shimmer-core: rgba(112, 206, 255, .36);
+  --header-shimmer-trail: rgba(154, 128, 255, .28);
+  --header-shimmer-sheen: rgba(164, 224, 255, .08);
+  --header-shimmer-sheen-core: rgba(235, 248, 255, .16);
+  --header-shimmer-beam-edge: rgba(68, 196, 255, .94);
+  --header-shimmer-beam-core: #ffffff;
+  --header-shimmer-beam-trail: rgba(176, 152, 255, .92);
+  --header-shimmer-glow: rgba(76, 188, 255, .48);
+  --header-shimmer-top-edge: rgba(88, 198, 255, .58);
+  --header-shimmer-top-core: rgba(240, 249, 255, .86);
+  --header-shimmer-top-trail: rgba(176, 154, 255, .56);
+  --header-shimmer-line: rgba(116, 186, 255, .36);
   --card-bg: #131726;
   --card-head: #181d30;
   --card-selected: rgba(96, 134, 224, .18);
@@ -99,10 +110,21 @@
   --deleg-flow-halo: rgba(125, 174, 232, .34);
   --deleg-flow-mid: #96c4f5;
   --deleg-flow-core: #f3f8ff;
-  --title-shimmer-base: #969ba8;
-  --title-shimmer-edge: #6eb8f5;
-  --title-shimmer-core: #ffffff;
-  --title-shimmer-trail: #a9b5f2;
+  --title-shimmer-active: #e8edf8;
+  --header-shimmer-tint: rgba(100, 176, 248, .09);
+  --header-shimmer-edge: rgba(74, 182, 255, .22);
+  --header-shimmer-core: rgba(132, 206, 255, .32);
+  --header-shimmer-trail: rgba(162, 152, 252, .25);
+  --header-shimmer-sheen: rgba(190, 228, 255, .075);
+  --header-shimmer-sheen-core: rgba(240, 248, 255, .14);
+  --header-shimmer-beam-edge: rgba(94, 194, 255, .92);
+  --header-shimmer-beam-core: #ffffff;
+  --header-shimmer-beam-trail: rgba(174, 168, 252, .88);
+  --header-shimmer-glow: rgba(102, 188, 255, .44);
+  --header-shimmer-top-edge: rgba(106, 196, 255, .52);
+  --header-shimmer-top-core: rgba(242, 249, 255, .80);
+  --header-shimmer-top-trail: rgba(174, 172, 252, .50);
+  --header-shimmer-line: rgba(128, 184, 242, .32);
   --card-bg: #101216;
   --card-head: #14171c;
   --card-selected: rgba(255, 255, 255, .075);
@@ -569,9 +591,22 @@ kbd {
 .row-glyph { flex: none; box-sizing: border-box; width: 0.4375rem; height: 0.4375rem; border-radius: 50%; }
 .row-glyph.g-needs { background: var(--signal); }
 .row-glyph.g-working { position: relative; background: var(--work); }
-/* A ring leaving the dot: a change of shape is seen from the corner of the eye, a change of opacity is not. */
-.row-glyph.g-working::after { content: ""; position: absolute; inset: 0; border-radius: 50%; box-shadow: 0 0 0 0 var(--ring); animation: ping 1.8s cubic-bezier(.2, .6, .3, 1) infinite; }
-@keyframes ping { 70%, 100% { box-shadow: 0 0 0 0.375rem transparent; } }
+/* A ring leaving the dot: composited transform + opacity (zero main-thread box-shadow repaints). */
+.row-glyph.g-working::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: var(--ring);
+  opacity: .85;
+  transform: scale(1);
+  will-change: transform, opacity;
+  animation: ping 1.8s cubic-bezier(.2, .6, .3, 1) infinite;
+}
+@keyframes ping {
+  0% { transform: scale(1); opacity: .85; }
+  70%, 100% { transform: scale(2.7); opacity: 0; }
+}
 .row-glyph.g-review { border: 1.5px solid var(--text-2); }
 .row-glyph.g-idle { background: var(--ok); }
 .row-glyph.g-approved {
@@ -670,14 +705,119 @@ kbd {
 }
 .pane.dual.focused { border-color: color-mix(in srgb, var(--c) 48%, var(--line-2)); }
 .pane-header {
+  position: relative; overflow: hidden; isolation: isolate;
   display: flex; align-items: center; gap: 0.4375rem; height: 2.1875rem; padding: 0 0.75rem; flex: none;
   container-type: inline-size;
   background: linear-gradient(90deg, color-mix(in srgb, var(--c) 9%, var(--card-head)) 0%, var(--card-head) 45%);
   border-bottom: 1px solid var(--line); color: var(--text-2);
-  transition: background-color .18s, color .18s;
+  transition: background-color .18s, border-color .18s, color .18s;
   animation: settle .5s ease-out;
 }
 .pane.dual:not(.focused) .pane-header { background: var(--card-bg); border-bottom-color: var(--line); color: var(--text-3); }
+/* Active task full-header flowing light: sweeps across the entire header bar (surface wave, specular sheen & luminous edge beam). */
+.pane-header.is-shimmer {
+  background:
+    linear-gradient(90deg, var(--header-shimmer-tint) 0%, transparent 40%, var(--header-shimmer-tint) 100%),
+    linear-gradient(90deg, color-mix(in srgb, var(--c) 12%, var(--card-head)) 0%, var(--card-head) 45%);
+  border-bottom-color: var(--header-shimmer-line);
+}
+.mob-header.is-shimmer {
+  background:
+    linear-gradient(90deg, var(--header-shimmer-tint) 0%, transparent 42%, var(--header-shimmer-tint) 100%),
+    var(--side);
+  border-bottom-color: var(--header-shimmer-line);
+}
+.pane.dual:not(.focused) .pane-header.is-shimmer {
+  background:
+    linear-gradient(90deg, color-mix(in srgb, var(--header-shimmer-tint) 65%, transparent) 0%, transparent 45%),
+    var(--card-bg);
+  border-bottom-color: color-mix(in srgb, var(--header-shimmer-line) 65%, var(--line));
+}
+.pane-header.is-shimmer > :not(.task-swatch),
+.mob-header.is-shimmer > * {
+  position: relative;
+  z-index: 1;
+}
+.pane-header.is-shimmer > .task-swatch { z-index: 3; }
+.pane-header.is-shimmer::before,
+.mob-header.is-shimmer::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background: linear-gradient(
+    105deg,
+    transparent 0%,
+    transparent 26%,
+    var(--header-shimmer-edge) 40%,
+    var(--header-shimmer-core) 50%,
+    var(--header-shimmer-trail) 60%,
+    transparent 74%,
+    transparent 100%
+  );
+  transform: translate3d(-78%, 0, 0);
+  animation: header-shimmer 2.2s linear infinite;
+  will-change: transform;
+}
+.pane-header.is-shimmer::after,
+.mob-header.is-shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  background-image:
+    linear-gradient(
+      90deg,
+      transparent 0%,
+      transparent 20%,
+      var(--header-shimmer-beam-edge) 39%,
+      var(--header-shimmer-beam-core) 50%,
+      var(--header-shimmer-beam-trail) 61%,
+      transparent 80%,
+      transparent 100%
+    ),
+    radial-gradient(
+      28% 100% at 50% 100%,
+      var(--header-shimmer-glow) 0%,
+      transparent 100%
+    ),
+    linear-gradient(
+      90deg,
+      transparent 0%,
+      transparent 24%,
+      var(--header-shimmer-top-edge) 41%,
+      var(--header-shimmer-top-core) 50%,
+      var(--header-shimmer-top-trail) 59%,
+      transparent 76%,
+      transparent 100%
+    ),
+    linear-gradient(
+      105deg,
+      transparent 0%,
+      transparent 40%,
+      var(--header-shimmer-sheen) 46.5%,
+      var(--header-shimmer-sheen-core) 50%,
+      var(--header-shimmer-sheen) 53.5%,
+      transparent 60%,
+      transparent 100%
+    );
+  background-size: 100% 2px, 100% 12px, 100% 1px, 100% 100%;
+  background-position: 0 100%, 0 100%, 0 0, 0 0;
+  background-repeat: no-repeat;
+  transform: translate3d(-78%, 0, 0);
+  animation: header-shimmer 2.2s linear infinite;
+  will-change: transform;
+}
+.pane.dual:not(.focused) .pane-header.is-shimmer::before,
+.pane.dual:not(.focused) .pane-header.is-shimmer::after {
+  opacity: .58;
+}
+@keyframes header-shimmer {
+  0% { transform: translate3d(-78%, 0, 0); }
+  84%, 100% { transform: translate3d(78%, 0, 0); }
+}
 /* The pane that is not taking keystrokes steps back. */
 .pane-body { transition: opacity .18s ease-out; }
 .pane.dual:not(.focused) .pane-body { opacity: .85; }
@@ -702,48 +842,36 @@ kbd {
 .pane.dual:not(.focused) .pane-title { color: var(--text-2); }
 .pane-title.is-shimmer:not(.title-input),
 .mob-title.is-shimmer {
-  color: var(--title-shimmer-base);
-  background-image: linear-gradient(
-    105deg,
-    var(--title-shimmer-base) 0%,
-    var(--title-shimmer-base) 35%,
-    var(--title-shimmer-edge) 42%,
-    var(--title-shimmer-core) 48.5%,
-    var(--title-shimmer-core) 51.5%,
-    var(--title-shimmer-trail) 58%,
-    var(--title-shimmer-base) 65%,
-    var(--title-shimmer-base) 100%
-  );
-  background-size: 300% 100%;
-  background-repeat: no-repeat;
-  background-clip: text;
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-  animation: title-shimmer 2.4s linear infinite;
+  color: var(--title-shimmer-active);
+  will-change: opacity;
+  animation: title-shimmer 2.2s ease-in-out infinite;
 }
 .mob-title.is-shimmer { align-self: flex-start; max-width: 100%; }
-.pane-title.is-shimmer:not(.title-input)::selection,
-.mob-title.is-shimmer::selection { -webkit-text-fill-color: var(--text); }
-.pane.dual:not(.focused) .pane-title.is-shimmer:not(.title-input) { opacity: .78; }
+.pane.dual:not(.focused) .pane-title.is-shimmer:not(.title-input) { opacity: .82; }
 @keyframes title-shimmer {
-  0% { background-position: 100% 0; }
-  82%, 100% { background-position: 0% 0; }
+  0%, 100% { opacity: .84; }
+  42% { opacity: 1; }
 }
 @media (prefers-reduced-motion: reduce) {
+  .pane-header.is-shimmer::before,
+  .pane-header.is-shimmer::after,
+  .mob-header.is-shimmer::before,
+  .mob-header.is-shimmer::after {
+    animation: none;
+    display: none;
+  }
   .pane-title.is-shimmer:not(.title-input),
   .mob-title.is-shimmer {
-    background-image: none;
-    background-clip: border-box;
-    -webkit-background-clip: border-box;
-    -webkit-text-fill-color: currentColor;
+    animation: none;
     color: var(--text);
+    opacity: 1;
   }
   .pane.dual:not(.focused) .pane-title.is-shimmer:not(.title-input) {
     color: var(--text-2);
     opacity: 1;
   }
 }
-.pane-header .title-input { flex: 0 1 20rem; }
+.pane-header .title-input { position: relative; z-index: 3; flex: 0 1 20rem; }
 .pane-rename { width: 1.25rem; height: 1.25rem; opacity: 0; }
 .pane-header:hover .pane-rename, .pane-rename:focus-visible { opacity: 1; }
 .pane-rename:hover:not(:disabled) { color: var(--text); background: var(--active); }
@@ -1822,8 +1950,11 @@ kbd {
   position: relative; display: flex; flex-direction: column; gap: 0.0625rem;
   margin: 0 0 0.1875rem; padding-left: 2.625rem;
 }
-.deleg-link-svg {
+.deleg-link-layer {
   position: absolute; inset: 0; pointer-events: none; z-index: 2; overflow: visible;
+}
+.deleg-link-svg {
+  position: absolute; inset: 0; pointer-events: none; overflow: visible; display: block;
 }
 .deleg-rail-stroke {
   fill: none; stroke-width: 1.5; stroke-linecap: butt; stroke-linejoin: round;
@@ -1840,41 +1971,66 @@ kbd {
 .deleg-origin-dot.tone-needs { fill: var(--deleg-rail-needs); }
 .deleg-origin-dot.tone-failed { fill: var(--deleg-rail-failed); }
 .deleg-origin-dot.tone-closed { fill: var(--deleg-rail-closed); }
+.deleg-flow-layer {
+  position: absolute; inset: 0; pointer-events: none; overflow: visible;
+}
+.deleg-flow-branch {
+  position: absolute; inset: 0; pointer-events: none;
+}
 .deleg-origin-halo {
-  fill: var(--deleg-flow-halo);
+  position: absolute;
+  width: 8.4px;
+  height: 8.4px;
+  border-radius: 50%;
+  transform: translate3d(-50%, -50%, 0);
+  background: var(--deleg-flow-halo);
+  will-change: opacity;
   animation: deleg-origin-pulse 2.2s ease-in-out infinite;
 }
 @keyframes deleg-origin-pulse {
   0%, 100% { opacity: .35; }
   50% { opacity: .9; }
 }
-.deleg-flow-stroke {
-  fill: none; stroke-linecap: round; stroke-linejoin: round;
+.deleg-flow-comet {
+  position: absolute;
+  top: 0;
+  left: 0;
+  height: 2.4px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, transparent 0%, var(--deleg-flow-mid) 45%, var(--deleg-flow-core) 85%, transparent 100%);
+  box-shadow: 0 0 5px 1px var(--deleg-flow-halo);
+  offset-rotate: auto;
+  offset-anchor: 50% 50%;
+  offset-distance: 0%;
   opacity: 0;
+  will-change: offset-distance, opacity;
   animation-name: deleg-beam-flow;
   animation-timing-function: cubic-bezier(.37, .08, .25, 1);
   animation-iteration-count: infinite;
 }
-.deleg-flow-halo { stroke: var(--deleg-flow-halo); stroke-width: 4.5; }
-.deleg-flow-mid { stroke: var(--deleg-flow-mid); stroke-width: 2.1; }
-.deleg-flow-core { stroke: var(--deleg-flow-core); stroke-width: 1.35; }
 .deleg-tip-dot {
-  fill: var(--deleg-flow-mid);
+  position: absolute;
+  width: 3.3px;
+  height: 3.3px;
+  border-radius: 50%;
+  transform: translate3d(-50%, -50%, 0);
+  background: var(--deleg-flow-mid);
+  will-change: opacity;
   animation: deleg-origin-pulse 1.8s ease-in-out infinite;
 }
 @keyframes deleg-beam-flow {
   0% {
-    stroke-dashoffset: var(--flow-from);
+    offset-distance: 0%;
     opacity: 0;
   }
-  6% {
-    opacity: var(--flow-alpha);
+  8% {
+    opacity: 1;
   }
-  90% {
-    opacity: var(--flow-alpha);
+  88% {
+    opacity: 1;
   }
   98%, 100% {
-    stroke-dashoffset: var(--flow-to);
+    offset-distance: 100%;
     opacity: 0;
   }
 }
@@ -2552,16 +2708,13 @@ kbd {
   color: var(--text-3);
 }
 .sv-shimmer-text {
-  background: linear-gradient(90deg, var(--text-3) 0%, var(--text) 50%, var(--text-3) 100%);
-  background-size: 200% 100%;
-  background-clip: text;
-  -webkit-background-clip: text;
-  color: transparent;
-  animation: sv-shimmer 2s linear infinite;
+  color: var(--text-2);
+  will-change: opacity;
+  animation: sv-shimmer 2s ease-in-out infinite;
 }
 @keyframes sv-shimmer {
-  0% { background-position: 100% 0; }
-  100% { background-position: -100% 0; }
+  0%, 100% { opacity: .52; }
+  50% { opacity: 1; }
 }
 
 .sv-live-answer-wrap { display: flex; flex-direction: column; gap: 0.625rem; }
@@ -3914,12 +4067,21 @@ button.sv-msg-chip:hover { background: rgba(255, 255, 255, .09); border-color: v
 .sv-jump-btn.has-new {
   border-color: color-mix(in srgb, var(--signal) 58%, var(--line-2));
   color: var(--text);
-  box-shadow: 0 4px 16px rgba(0, 0, 0, .35), 0 0 0 3px color-mix(in srgb, var(--signal) 16%, transparent);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, .35), 0 0 0 2px color-mix(in srgb, var(--signal) 16%, transparent);
+}
+.sv-jump-btn.has-new::after {
+  content: "";
+  position: absolute;
+  inset: -4px;
+  border-radius: 999px;
+  border: 2px solid color-mix(in srgb, var(--signal) 36%, transparent);
+  pointer-events: none;
+  will-change: opacity, transform;
   animation: sv-new-glow 2.2s ease-in-out infinite;
 }
 @keyframes sv-new-glow {
-  0%, 100% { box-shadow: 0 4px 16px rgba(0, 0, 0, .35), 0 0 0 2px color-mix(in srgb, var(--signal) 12%, transparent); }
-  50% { box-shadow: 0 4px 16px rgba(0, 0, 0, .35), 0 0 0 5px color-mix(in srgb, var(--signal) 22%, transparent); }
+  0%, 100% { opacity: .3; transform: scale(.98); }
+  50% { opacity: .9; transform: scale(1.03); }
 }
 
 /* Subagent / delegation rows: last-activity note */
@@ -3927,7 +4089,7 @@ button.sv-msg-chip:hover { background: rgba(255, 255, 255, .09); border-color: v
 .sv-sub-note.is-stale { color: #e3c17a; }
 
 @media (prefers-reduced-motion: reduce) {
-  .sv-jump-btn.has-new, .sv-user-status-dot, .sv-step-group-body { animation: none !important; }
+  .sv-jump-btn.has-new::after, .sv-user-status-dot, .sv-step-group-body { animation: none !important; }
 }
 
 /* Live Todo Checklist Card (update_steps / TodoWrite / update_plan) */
@@ -4916,6 +5078,8 @@ button.sv-msg-chip:hover { background: rgba(255, 255, 255, .09); border-color: v
   pointer-events: none;
   z-index: 35;
   display: block;
+  contain: strict;
+  will-change: transform;
 }
 
 .backdrop-ico {

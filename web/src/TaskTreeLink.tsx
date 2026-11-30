@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import type { DelegationState } from '../../shared/protocol.ts';
 
 export type BranchTone = 'live' | 'open' | 'needs' | 'failed' | 'closed';
@@ -192,15 +192,16 @@ function measureFamily(el: HTMLElement): FamilyLinkLayout | null {
     if (node.classList.contains('task-row')) {
       const glyph = node.querySelector<HTMLElement>('.row-glyph');
       const mark = node.querySelector<HTMLElement>('.agent-mark');
-      const targetRect = (glyph ?? mark ?? node).getBoundingClientRect();
-      if (targetRect.height <= 0) continue;
+      // Read each rect at most once to avoid duplicate synchronous layout reads.
+      const glyphRect = glyph?.getBoundingClientRect() ?? null;
+      const markRectChild = mark?.getBoundingClientRect() ?? null;
       const rowRect = node.getBoundingClientRect();
+      const targetRect = glyphRect ?? markRectChild ?? rowRect;
+      if (targetRect.height <= 0) continue;
       const inPane = node.classList.contains('in-pane');
-      const leadLefts = [mark, glyph]
-        .map((candidate) => candidate?.getBoundingClientRect())
-        .filter((r): r is DOMRect => !!r && r.width > 0)
-        .map((r) => r.left);
-      const leadLeft = leadLefts.length ? Math.min(...leadLefts) : rowRect.left;
+      let leadLeft = rowRect.left;
+      if (markRectChild && markRectChild.width > 0) leadLeft = markRectChild.left;
+      if (glyphRect && glyphRect.width > 0) leadLeft = Math.min(leadLeft, glyphRect.left);
       const y = Math.round(targetRect.top + targetRect.height / 2 - familyRect.top) + 0.5;
       // When the child row is open in a pane, plug straight into the card's left edge/swatch;
       // otherwise terminate cleanly 3px before the leftmost leading icon/glyph so the line never crosses it.
@@ -244,7 +245,7 @@ function measureFamily(el: HTMLElement): FamilyLinkLayout | null {
 }
 
 // Wraps a main task row and its visible delegated children in one coordinate space, overlaying a continuous
-// parent-to-child tree connector with flowing luminous beams for running children and calm static lines for stopped ones.
+// parent-to-child tree connector with GPU-composited flowing beams for running children and calm static rails for stopped ones.
 export function TaskFamily({
   parentTaskId,
   stateSig,
@@ -259,23 +260,40 @@ export function TaskFamily({
   const familyRef = useRef<HTMLDivElement>(null);
   const [layout, setLayout] = useState<FamilyLinkLayout | null>(null);
 
+  // Measure synchronously when tree membership/state changes.
   useLayoutEffect(() => {
     const el = familyRef.current;
     if (!el) return;
-    const sync = () => {
-      const next = measureFamily(el);
-      setLayout((prev) => (sameLayout(prev, next) ? prev : next));
+    const next = measureFamily(el);
+    setLayout((prev) => (sameLayout(prev, next) ? prev : next));
+  }, [stateSig]);
+
+  // Keep a single ResizeObserver across the component's lifetime and coalesce bursts via rAF.
+  useEffect(() => {
+    const el = familyRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    let rafId = 0;
+    const scheduleSync = () => {
+      if (rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        const cur = familyRef.current;
+        if (!cur) return;
+        const next = measureFamily(cur);
+        setLayout((prev) => (sameLayout(prev, next) ? prev : next));
+      });
     };
-    sync();
-    if (typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(sync);
+    const ro = new ResizeObserver(scheduleSync);
     ro.observe(el);
     const parentRow = el.querySelector<HTMLElement>(':scope > .task-row');
     const kidsWrap = el.querySelector<HTMLElement>(':scope > .task-kids');
     if (parentRow) ro.observe(parentRow);
     if (kidsWrap) ro.observe(kidsWrap);
-    return () => ro.disconnect();
-  }, [stateSig]);
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      ro.disconnect();
+    };
+  }, []);
 
   const segments = layout ? buildTrunkSegments(layout.x0, layout.y0, layout.branches) : [];
   const rootTone: BranchTone = segments[0]?.tone ?? layout?.branches[0]?.tone ?? 'open';
@@ -291,99 +309,90 @@ export function TaskFamily({
     >
       {children}
       {layout && (
-        <svg
-          className="deleg-link-svg"
+        <div
+          className="deleg-link-layer"
           data-testid="delegation-links"
           data-flowing={flowingBranches.length > 0 ? 'true' : 'false'}
-          width={layout.width}
-          height={layout.height}
-          viewBox={`0 0 ${layout.width} ${layout.height}`}
-          fill="none"
+          style={{ width: layout.width, height: layout.height }}
           aria-hidden="true"
         >
-          {/* Base connected tree: always unbroken from parent icon to every child, whether running or stopped. */}
-          <g className="deleg-rail-base">
-            {segments.map((seg, i) => (
-              <line
-                key={`trunk-${i}`}
-                className={`deleg-rail-stroke tone-${seg.tone}`}
-                x1={layout.x0}
-                y1={seg.yStart}
-                x2={layout.x0}
-                y2={seg.yEnd}
-              />
-            ))}
-            {layout.branches.map((b) => {
-              const { d } = buildElbowPath(layout.x0, layout.y0, b.xEnd, b.y);
-              return (
-                <path
-                  key={`elbow-${b.key}`}
-                  className={`deleg-rail-stroke deleg-elbow-stroke tone-${b.tone}`}
-                  data-testid="delegation-branch"
-                  data-child-key={b.key}
-                  data-flowing={b.flowing ? 'true' : 'false'}
-                  data-tone={b.tone}
-                  d={d}
+          {/* Static SVG rail: painted once per layout change, zero per-frame main-thread SVG repaints. */}
+          <svg
+            className="deleg-link-svg"
+            width={layout.width}
+            height={layout.height}
+            viewBox={`0 0 ${layout.width} ${layout.height}`}
+            fill="none"
+          >
+            <g className="deleg-rail-base">
+              {segments.map((seg, i) => (
+                <line
+                  key={`trunk-${i}`}
+                  className={`deleg-rail-stroke tone-${seg.tone}`}
+                  x1={layout.x0}
+                  y1={seg.yStart}
+                  x2={layout.x0}
+                  y2={seg.yEnd}
                 />
-              );
-            })}
-          </g>
-
-          {/* Origin anchor tucked onto the bottom edge of the parent icon badge. */}
-          {flowingBranches.length > 0 && (
+              ))}
+              {layout.branches.map((b) => {
+                const { d } = buildElbowPath(layout.x0, layout.y0, b.xEnd, b.y);
+                return (
+                  <path
+                    key={`elbow-${b.key}`}
+                    className={`deleg-rail-stroke deleg-elbow-stroke tone-${b.tone}`}
+                    data-testid="delegation-branch"
+                    data-child-key={b.key}
+                    data-flowing={b.flowing ? 'true' : 'false'}
+                    data-tone={b.tone}
+                    d={d}
+                  />
+                );
+              })}
+            </g>
             <circle
-              className="deleg-origin-halo"
+              className={`deleg-origin-dot tone-${rootTone}`}
               cx={layout.x0}
               cy={layout.y0 + 0.5}
-              r={4.2}
+              r={flowingBranches.length > 0 ? 2.1 : 1.65}
             />
-          )}
-          <circle
-            className={`deleg-origin-dot tone-${rootTone}`}
-            cx={layout.x0}
-            cy={layout.y0 + 0.5}
-            r={flowingBranches.length > 0 ? 2.1 : 1.65}
-          />
+          </svg>
 
-          {/* Flowing luminous comet beams: mounted ONLY for actively running children (working / rework). */}
+          {/* GPU-composited flowing comet layer: mounted ONLY for actively running children (working / rework). */}
           {flowingBranches.length > 0 && (
-            <g className="deleg-flow-layer" data-testid="delegation-flow-layer">
+            <div className="deleg-flow-layer" data-testid="delegation-flow-layer">
+              <span
+                className="deleg-origin-halo"
+                style={{ left: layout.x0, top: layout.y0 + 0.5 }}
+              />
               {flowingBranches.map((b, activeIdx) => {
                 const { d, length } = buildBranchPath(layout.x0, layout.y0, b.xEnd, b.y);
                 const L = Math.max(24, Math.ceil(length));
-                const haloLen = Math.min(34, Math.max(20, Math.round(L * 0.44)));
-                const midLen = Math.max(12, Math.round(haloLen * 0.62));
-                const coreLen = Math.max(6, Math.round(haloLen * 0.25));
-                const travel = L + haloLen;
-                const gap = travel + 28;
+                const cometLen = Math.min(11, Math.max(8, Math.round(L * 0.14)));
                 const duration = Math.min(2.2, Math.max(1.45, 1.15 + L * 0.0055));
                 const delay = -(activeIdx * 0.55);
-                const mkStyle = (dashLen: number, alpha: number): CSSProperties => ({
-                  strokeDasharray: `${dashLen} ${gap}`,
-                  '--flow-from': `${dashLen}`,
-                  '--flow-to': `${dashLen - travel}`,
-                  '--flow-alpha': String(alpha),
+                const cometStyle = {
+                  width: `${cometLen}px`,
+                  offsetPath: `path("${d}")`,
                   animationDuration: `${duration.toFixed(2)}s`,
                   animationDelay: `${delay.toFixed(2)}s`,
-                } as CSSProperties);
+                } as CSSProperties;
 
                 return (
-                  <g
+                  <div
                     key={`flow-${b.key}`}
                     className="deleg-flow-branch"
                     data-testid="delegation-flow"
                     data-child-key={b.key}
                   >
-                    <path className="deleg-flow-stroke deleg-flow-halo" d={d} style={mkStyle(haloLen, 0.34)} />
-                    <path className="deleg-flow-stroke deleg-flow-mid" d={d} style={mkStyle(midLen, 0.88)} />
-                    <path className="deleg-flow-stroke deleg-flow-core" d={d} style={mkStyle(coreLen, 1)} />
-                    <circle className="deleg-tip-dot" cx={b.xEnd} cy={b.y} r={1.65} />
-                  </g>
+                    <span className="deleg-flow-comet deleg-flow-core" style={cometStyle} />
+                    <span className="deleg-tip-dot" style={{ left: b.xEnd, top: b.y }} />
+                  </div>
                 );
               })}
-            </g>
+            </div>
           )}
-        </svg>
+        </div>
       )}
     </div>
   );

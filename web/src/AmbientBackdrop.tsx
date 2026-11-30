@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import {
   BACKDROP_INTENSITIES,
   BACKDROP_PRESETS,
@@ -131,7 +131,7 @@ export function BackdropCanvas({
 
     let cssW = 0;
     let cssH = 0;
-    let dpr = 1;
+    let scale = 1;
 
     const syncSize = () => {
       const rect = variant === 'fullscreen'
@@ -139,14 +139,14 @@ export function BackdropCanvas({
         : canvas.getBoundingClientRect();
       const nextW = Math.max(1, Math.round(rect.width));
       const nextH = Math.max(1, Math.round(rect.height));
-      const nextDpr = Math.min(window.devicePixelRatio || 1, 2);
-      if (nextW === cssW && nextH === cssH && nextDpr === dpr) return;
+      const nextScale = engine.recommendedDpr(window.devicePixelRatio || 1);
+      if (nextW === cssW && nextH === cssH && nextScale === scale) return;
       cssW = nextW;
       cssH = nextH;
-      dpr = nextDpr;
-      canvas.width = Math.max(1, Math.round(cssW * dpr));
-      canvas.height = Math.max(1, Math.round(cssH * dpr));
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      scale = nextScale;
+      canvas.width = Math.max(1, Math.round(cssW * scale));
+      canvas.height = Math.max(1, Math.round(cssH * scale));
+      ctx.setTransform(scale, 0, 0, scale, 0, 0);
       engine.resize(cssW, cssH);
       engine.render(ctx);
     };
@@ -154,11 +154,14 @@ export function BackdropCanvas({
     syncSize();
 
     let rafId = 0;
+    let timerId = 0;
     let lastTs = 0;
     let frames = 0;
+    let windowFocused = true;
+    let stopped = false;
 
     const renderOnce = () => {
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.setTransform(scale, 0, 0, scale, 0, 0);
       engine.render(ctx);
       frames++;
       canvas.dataset.frames = String(frames);
@@ -176,31 +179,53 @@ export function BackdropCanvas({
     const shouldAnimate = !reducedMotion && document.visibilityState !== 'hidden';
     canvas.dataset.running = shouldAnimate ? 'true' : 'false';
 
+    const scheduleNext = () => {
+      if (stopped || reducedMotion || document.visibilityState === 'hidden') return;
+      const baseFps = engine.recommendedFps();
+      if (baseFps <= 0) return;
+      const fps = variant === 'fullscreen' && !windowFocused ? Math.min(8, baseFps) : baseFps;
+      const intervalMs = 1000 / fps;
+      // Sleep off the rAF loop between throttled frames so Blink does not wake BeginMainFrame at 60-144Hz.
+      if (intervalMs >= 22) {
+        const waitMs = Math.max(4, Math.round(intervalMs - 14));
+        timerId = window.setTimeout(() => {
+          timerId = 0;
+          if (!stopped && !rafId) rafId = requestAnimationFrame(tick);
+        }, waitMs);
+      } else {
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+
     const tick = (ts: number) => {
       rafId = 0;
-      if (document.visibilityState === 'hidden') {
+      if (stopped || document.visibilityState === 'hidden') {
         lastTs = 0;
         canvas.dataset.running = 'false';
         return;
       }
-      const dt = lastTs ? (ts - lastTs) / 1000 : 1 / 60;
+      const dt = lastTs ? (ts - lastTs) / 1000 : 1 / 30;
       lastTs = ts;
       engine.step(dt);
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.setTransform(scale, 0, 0, scale, 0, 0);
       engine.render(ctx);
       frames++;
-      if (frames <= 6 || frames % 12 === 0) canvas.dataset.frames = String(frames);
-      rafId = requestAnimationFrame(tick);
+      if (frames <= 6 || frames % 8 === 0) canvas.dataset.frames = String(frames);
+      scheduleNext();
     };
 
     const start = () => {
-      if (reducedMotion || document.visibilityState === 'hidden' || rafId) return;
+      if (stopped || reducedMotion || document.visibilityState === 'hidden' || rafId || timerId) return;
       lastTs = 0;
       canvas.dataset.running = 'true';
       rafId = requestAnimationFrame(tick);
     };
 
     const stop = () => {
+      if (timerId) {
+        clearTimeout(timerId);
+        timerId = 0;
+      }
       if (rafId) {
         cancelAnimationFrame(rafId);
         rafId = 0;
@@ -216,6 +241,19 @@ export function BackdropCanvas({
       }
     };
 
+    const onBlur = () => { windowFocused = false; };
+    const onFocus = () => {
+      const wasBlurred = !windowFocused;
+      windowFocused = true;
+      if (wasBlurred && timerId) {
+        clearTimeout(timerId);
+        timerId = 0;
+        if (!stopped && !rafId && !reducedMotion && document.visibilityState !== 'hidden') {
+          rafId = requestAnimationFrame(tick);
+        }
+      }
+    };
+
     const onResize = () => {
       syncSize();
     };
@@ -226,15 +264,20 @@ export function BackdropCanvas({
       ro.observe(canvas);
     } else {
       window.addEventListener('resize', onResize, { passive: true });
+      window.addEventListener('blur', onBlur);
+      window.addEventListener('focus', onFocus);
     }
     document.addEventListener('visibilitychange', onVisibility);
 
     if (shouldAnimate) start();
 
     return () => {
+      stopped = true;
       stop();
       ro?.disconnect();
       window.removeEventListener('resize', onResize);
+      window.removeEventListener('blur', onBlur);
+      window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [effect, intensity, theme, variant, active, reducedMotion]);
@@ -252,7 +295,7 @@ export function BackdropCanvas({
 }
 
 // Full-viewport ambient layer; unmounts completely when effect is "none" and flushes live WebGL2 terminals once.
-export function AmbientBackdrop() {
+export const AmbientBackdrop = memo(function AmbientBackdrop() {
   const effect = useEffectiveBackdropEffect();
   const intensity = useBackdropIntensity();
   const theme = useUiTheme();
@@ -281,7 +324,7 @@ export function AmbientBackdrop() {
       testId="ambient-backdrop"
     />
   );
-}
+});
 
 // Compact mini-workbench preview used inside both the topbar popover and the Settings Appearance tab.
 function MiniWorkbenchPreview({

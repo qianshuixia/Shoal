@@ -391,7 +391,7 @@ export function MobileTaskView({
 
   return (
     <div className="mob-root" data-testid="mobile-task-view">
-      <header className="mob-header">
+      <header className={titleShimmer ? 'mob-header is-shimmer' : 'mob-header'}>
         <button type="button" className="mob-btn compact ghost" data-testid="mobile-back-btn" onClick={onBack}>
           ←
         </button>

@@ -11,6 +11,7 @@
 .mob-privacy input[data-private]:focus, .mob-privacy textarea[data-private]:focus { filter: none; }
 
 .mob-header {
+  position: relative; overflow: hidden; isolation: isolate;
   flex: none; display: flex; align-items: center; gap: 0.5rem;
   min-height: 3.125rem;
   padding: calc(0.375rem + env(safe-area-inset-top)) 0.75rem 0.375rem;

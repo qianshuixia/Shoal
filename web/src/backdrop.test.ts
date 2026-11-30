@@ -151,4 +151,18 @@ describe('backdropEngine', () => {
     expect((ctx.stroke as ReturnType<typeof vi.fn>).mock.calls.length).toBeGreaterThan(0);
     expect((ctx.fill as ReturnType<typeof vi.fn>).mock.calls.length).toBeGreaterThan(0);
   });
+
+  it('caps fullscreen DPR and adapts frame cadence per preset and meteor activity', () => {
+    const aurora = new BackdropEngine({ effect: 'aurora', intensity: 'balanced', theme: 'midnight', variant: 'fullscreen' });
+    expect(aurora.recommendedDpr(2)).toBeLessThan(1);
+    expect(aurora.recommendedFps()).toBeLessThanOrEqual(20);
+
+    const meteors = new BackdropEngine({ effect: 'meteors', intensity: 'balanced', theme: 'midnight', variant: 'fullscreen' });
+    meteors.resize(1440, 900);
+    expect(meteors.recommendedDpr(2)).toBe(1);
+    // Calm lull before first meteor spawns runs at low fps, then ramps up once a meteor crosses.
+    expect(meteors.recommendedFps()).toBeLessThanOrEqual(15);
+    for (let i = 0; i < 4; i++) meteors.step(0.15);
+    expect(meteors.recommendedFps()).toBeGreaterThanOrEqual(30);
+  });
 });

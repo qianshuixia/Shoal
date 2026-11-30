@@ -645,7 +645,7 @@ export function Pane({ index, sessionId, session, task, project, focused, dual, 
       }}
     >
       {sessionId && (
-        <div className="pane-header" data-testid="pane-header" key={sessionId}>
+        <div className={titleShimmer ? 'pane-header is-shimmer' : 'pane-header'} data-testid="pane-header" key={sessionId}>
           <span className="task-swatch" />
           <AgentIcon agent={paneAgent ?? 'fake'} fallbackAgent={paneAgent ? quotaVendorOf(paneAgent, cliTools) : undefined} />
           <span className="pane-project" data-testid="pane-project" data-private="" title={privacy ? undefined : project?.path}>

@@ -2086,7 +2086,8 @@ function ProjectGroup({ project, tasks, sessionsById, activityById, contextById,
       ...visibleKids.map((k) => {
         const ses = k.sessionId ? sessionsById.get(k.sessionId) : undefined;
         const act = k.sessionId ? activityById[k.sessionId] : undefined;
-        return `${k.id}:${delegationState(k, ses) ?? ''}:${k.phase}:${k.sessionId && visibleIds.includes(k.sessionId) ? 1 : 0}:${act?.stepCount ?? 0}:${act?.phase ?? ''}`;
+        const hasLiveLine = k.phase === 'active' && ses?.status === 'working' && !!act && (act.stepCount > 0 || act.phase !== 'thinking');
+        return `${k.id}:${delegationState(k, ses) ?? ''}:${k.phase}:${k.sessionId && visibleIds.includes(k.sessionId) ? 1 : 0}:${hasLiveLine ? 1 : 0}`;
       }),
     ].join('|');
     return [
