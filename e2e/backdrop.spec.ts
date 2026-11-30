@@ -63,7 +63,7 @@ test.afterEach(async ({ page }) => {
   }).catch(() => {});
 });
 
-test('default meteors backdrop renders subtly without blocking terminal input, and quick popover hover previews cleanly', async ({ page, request }) => {
+test('default none backdrop has zero overhead, hover previews cleanly, and enabling meteors renders without blocking terminal input', async ({ page, request }) => {
   await page.setViewportSize({ width: 1440, height: 860 });
   const project = await createProject(request, token('bd'));
   const { session } = await createFakeTask(request, project.id, '氛围背景视觉验证任务', '');
@@ -77,48 +77,20 @@ test('default meteors backdrop renders subtly without blocking terminal input, a
   await page.keyboard.type('hello\r');
   await expectStatus(page, session.id, 'needs_you', 10_000);
 
-  // 1. Default effect is meteors with balanced intensity, animated and pointer-events: none.
+  // 1. Default effect is "none" (pure dark background, zero canvas/frame overhead) with default intensity "balanced".
   const canvas = page.getByTestId('ambient-backdrop');
-  await expect(canvas).toBeVisible();
-  await expect(canvas).toHaveAttribute('data-effect', 'meteors');
-  await expect(canvas).toHaveAttribute('data-intensity', 'balanced');
-
-  // Wait ~850ms so the opening meteor sweeps into view and multiple animation frames render.
-  await page.waitForTimeout(850);
-  const stats1 = await sampleCanvasStats(page, 'ambient-backdrop');
-  expect(stats1.pointerEvents).toBe('none');
-  expect(stats1.running).toBe('true');
-  expect(stats1.frames).toBeGreaterThan(2);
-  expect(stats1.nonZero).toBeGreaterThan(20);
-  // Subtlety guardrail: mean alpha across viewport stays gentle so terminal text contrast stays crisp.
-  expect(stats1.meanAlpha).toBeLessThan(48);
-  await page.screenshot({ path: path.join(OUT, '01-work-meteors-midnight-t1.png') });
-  await page.waitForTimeout(450);
-  await page.screenshot({ path: path.join(OUT, '01-work-meteors-midnight-t2.png') });
-
-  // 1b. Static atmospheric frame mounts on balanced/vivid, unmounts completely on subtle (low), and never uses backdrop-filter or CSS animations.
   const frame = page.getByTestId('ambient-frame');
-  await expect(frame).toBeVisible();
-  const frameStyle = await frame.evaluate((el) => {
-    const cs = getComputedStyle(el);
-    return { pointerEvents: cs.pointerEvents, backdropFilter: cs.backdropFilter, animationName: cs.animationName };
-  });
-  expect(frameStyle.pointerEvents).toBe('none');
-  expect(frameStyle.backdropFilter).toBe('none');
-  expect(frameStyle.animationName).toBe('none');
+  await expect(canvas).toHaveCount(0);
+  await expect(frame).toHaveCount(0);
+  expect(await page.evaluate(() => document.documentElement.dataset.backdrop)).toBe('none');
+  expect(await page.evaluate(() => document.documentElement.dataset.backdropIntensity)).toBe('balanced');
 
-  // 2. Open topbar quick ambience popover: hover previews without persisting; leaving restores saved effect.
+  // 2. Open topbar quick ambience popover: hover previews snow live without persisting; Escape reverts to none.
   await page.getByTestId('backdrop-toggle').click();
   const pop = page.getByTestId('backdrop-popover');
   await expect(pop).toBeVisible();
-  await expect(pop.getByTestId('backdrop-popover-preview')).toHaveAttribute('data-preview-effect', 'meteors');
-
-  // Low ("subtle") tier unmounts ambient-frame for minimal overhead.
-  await pop.getByTestId('backdrop-quick-intensity-subtle').click();
-  await expect(canvas).toHaveAttribute('data-intensity', 'subtle');
-  await expect(frame).toHaveCount(0);
-  await pop.getByTestId('backdrop-quick-intensity-balanced').click();
-  await expect(frame).toBeVisible();
+  await expect(pop.getByTestId('backdrop-popover-preview')).toHaveAttribute('data-preview-effect', 'none');
+  await expect(pop.getByTestId('backdrop-quick-intensity-balanced')).toBeDisabled();
 
   await pop.getByTestId('backdrop-quick-snow').hover();
   await expect(pop.getByTestId('backdrop-popover-preview')).toHaveAttribute('data-preview-effect', 'snow');
@@ -128,10 +100,46 @@ test('default meteors backdrop renders subtly without blocking terminal input, a
   await page.waitForTimeout(350);
   await page.screenshot({ path: path.join(OUT, '02-popover-hover-snow.png') });
 
-  // Escape closes popover and reverts live backdrop back to meteors.
+  // Escape closes popover and reverts live backdrop back to none (unmounted).
   await page.keyboard.press('Escape');
   await expect(pop).toHaveCount(0);
+  await expect(canvas).toHaveCount(0);
+
+  // 2b. Enable meteors (defaults to balanced intensity), verify animation, subtlety, and static frame safety.
+  await page.getByTestId('backdrop-toggle').click();
+  await expect(pop).toBeVisible();
+  await pop.getByTestId('backdrop-quick-meteors').click();
+  await expect(canvas).toBeVisible();
   await expect(canvas).toHaveAttribute('data-effect', 'meteors');
+  await expect(canvas).toHaveAttribute('data-intensity', 'balanced');
+
+  // Low ("subtle") tier unmounts ambient-frame for minimal overhead; balanced restores it.
+  await pop.getByTestId('backdrop-quick-intensity-subtle').click();
+  await expect(canvas).toHaveAttribute('data-intensity', 'subtle');
+  await expect(frame).toHaveCount(0);
+  await pop.getByTestId('backdrop-quick-intensity-balanced').click();
+  await expect(frame).toBeVisible();
+  await page.keyboard.press('Escape');
+
+  // Wait ~850ms so the opening meteor sweeps into view and multiple animation frames render.
+  await page.waitForTimeout(850);
+  const stats1 = await sampleCanvasStats(page, 'ambient-backdrop');
+  expect(stats1.pointerEvents).toBe('none');
+  expect(stats1.running).toBe('true');
+  expect(stats1.frames).toBeGreaterThan(2);
+  expect(stats1.nonZero).toBeGreaterThan(20);
+  expect(stats1.meanAlpha).toBeLessThan(48);
+  await page.screenshot({ path: path.join(OUT, '01-work-meteors-midnight-t1.png') });
+  await page.waitForTimeout(450);
+  await page.screenshot({ path: path.join(OUT, '01-work-meteors-midnight-t2.png') });
+
+  const frameStyle = await frame.evaluate((el) => {
+    const cs = getComputedStyle(el);
+    return { pointerEvents: cs.pointerEvents, backdropFilter: cs.backdropFilter, animationName: cs.animationName };
+  });
+  expect(frameStyle.pointerEvents).toBe('none');
+  expect(frameStyle.backdropFilter).toBe('none');
+  expect(frameStyle.animationName).toBe('none');
 
   // 3. Select aurora + vivid via quick popover and verify persistence across reload.
   await page.getByTestId('backdrop-toggle').click();
@@ -161,6 +169,8 @@ test('default meteors backdrop renders subtly without blocking terminal input, a
 test('Settings 外观与氛围 tab previews all effects across Midnight & Obsidian themes and handles reduced motion & 800px width', async ({ page, request }) => {
   await page.setViewportSize({ width: 1440, height: 860 });
   const project = await createProject(request, token('bd-set'));
+  await createProject(request, token('bd-card2'));
+  await createProject(request, token('bd-card3'));
   const { session } = await createFakeTask(request, project.id, '多特效实景验收', '');
 
   await page.goto('/');

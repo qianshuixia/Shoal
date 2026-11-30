@@ -5095,99 +5095,60 @@ button.sv-msg-chip:hover { background: rgba(255, 255, 255, .09); border-color: v
   contain: strict;
 }
 
-/* --- SNOW: Mid-tier cool frost touch & Vivid-tier crystalline frost + window condensation --- */
+/* --- SNOW: Concrete winter snowdrifts, roof snow caps, hanging translucent icicles & crisp corner frost --- */
 :root[data-backdrop="snow"][data-backdrop-intensity="balanced"] {
   --amb-line: rgba(178, 218, 255, .17);
-  --amb-line-2: rgba(196, 230, 255, .26);
+  --amb-line-2: rgba(196, 230, 255, .28);
   --amb-topbar-bg: radial-gradient(56rem 10rem at 50% -4.5rem, rgba(168, 220, 255, .14), transparent 72%);
-  --amb-top-rim: linear-gradient(90deg, transparent 4%, rgba(212, 238, 255, .22) 28%, rgba(238, 248, 255, .32) 50%, rgba(212, 238, 255, .22) 72%, transparent 96%);
-  --amb-card-glow: inset 0 1px 0 rgba(220, 242, 255, .18), inset 0 10px 18px -14px rgba(178, 224, 255, .22);
-  --amb-capsule-border: rgba(194, 228, 255, .26);
-  --amb-capsule-glow: inset 0 1px 0 rgba(232, 246, 255, .24), 0 1px 10px rgba(84, 152, 224, .14);
-  --amb-sidebar-bg: linear-gradient(180deg, rgba(168, 218, 255, .045) 0%, transparent 26%, rgba(154, 210, 255, .03) 100%);
-  --amb-head-tint: linear-gradient(180deg, rgba(206, 236, 255, .075) 0%, transparent 100%);
-  --amb-selected-border: rgba(186, 226, 255, .42);
-  --amb-selected-glow: inset 0 1px 0 rgba(236, 248, 255, .22);
-  --amb-pane-corner:
-    radial-gradient(11rem 5rem at 0% 0%, rgba(198, 232, 255, .085), transparent 74%),
-    radial-gradient(11rem 5rem at 100% 0%, rgba(198, 232, 255, .085), transparent 74%);
+  --amb-top-rim: linear-gradient(90deg, transparent 4%, rgba(212, 238, 255, .24) 28%, rgba(242, 250, 255, .38) 50%, rgba(212, 238, 255, .24) 72%, transparent 96%);
+  --amb-card-glow: inset 0 1px 0 rgba(226, 244, 255, .22), inset 0 8px 16px -14px rgba(178, 224, 255, .20);
+  --amb-capsule-border: rgba(194, 228, 255, .28);
+  --amb-capsule-glow: inset 0 1px 0 rgba(236, 248, 255, .28), 0 1px 10px rgba(84, 152, 224, .14);
+  --amb-sidebar-bg: linear-gradient(180deg, rgba(168, 218, 255, .04) 0%, transparent 24%);
+  --amb-head-tint: linear-gradient(180deg, rgba(210, 238, 255, .08) 0%, transparent 100%);
+  --amb-selected-border: rgba(186, 226, 255, .44);
+  --amb-selected-glow: inset 0 1px 0 rgba(236, 248, 255, .24);
+  --amb-pane-corner: none;
 }
 
 :root[data-backdrop="snow"][data-backdrop-intensity="vivid"] {
-  --amb-line: rgba(188, 228, 255, .26);
-  --amb-line-2: rgba(212, 240, 255, .40);
+  --amb-line: rgba(190, 228, 255, .26);
+  --amb-line-2: rgba(216, 242, 255, .44);
   --amb-topbar-bg:
-    radial-gradient(20rem 6rem at 0% 0%, rgba(214, 240, 255, .20), transparent 72%),
-    radial-gradient(20rem 6rem at 100% 0%, rgba(214, 240, 255, .20), transparent 72%),
-    radial-gradient(62rem 12rem at 50% -4.5rem, rgba(176, 226, 255, .24), transparent 74%);
-  --amb-top-rim: linear-gradient(90deg, rgba(218, 242, 255, .34) 0%, rgba(242, 250, 255, .62) 20%, rgba(214, 238, 255, .42) 50%, rgba(244, 251, 255, .66) 80%, rgba(218, 242, 255, .34) 100%);
-  --amb-card-cap: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='14' viewBox='0 0 240 14'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0' stop-color='%23f2f9ff' stop-opacity='.58'/%3E%3Cstop offset='.42' stop-color='%23cbe8ff' stop-opacity='.28'/%3E%3Cstop offset='.82' stop-color='%23a6d6ff' stop-opacity='.06'/%3E%3Cstop offset='1' stop-color='%23a6d6ff' stop-opacity='0'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath d='M0 0H240V4.6C228 6.8 214 2.4 196 5.2C178 8.0 162 2.8 144 5.8C126 8.4 110 2.6 92 5.4C74 8.2 56 2.8 38 5.6C22 7.8 10 3.2 0 4.6Z' fill='url(%23g)'/%3E%3Cpath d='M0 0H240V2.2C222 3.4 206 1.2 186 2.8C166 4.2 148 1.5 128 3.0C108 4.4 90 1.4 70 2.9C50 4.2 28 1.4 0 2.2Z' fill='%23ffffff' fill-opacity='.34'/%3E%3Cg fill='%23ffffff'%3E%3Ccircle cx='24' cy='2.4' r='.95' fill-opacity='.62'/%3E%3Ccircle cx='58' cy='3.6' r='.7' fill-opacity='.45'/%3E%3Ccircle cx='96' cy='2.6' r='1.05' fill-opacity='.58'/%3E%3Ccircle cx='142' cy='3.8' r='.75' fill-opacity='.48'/%3E%3Ccircle cx='182' cy='2.2' r='1.1' fill-opacity='.64'/%3E%3Ccircle cx='216' cy='3.4' r='.75' fill-opacity='.46'/%3E%3C/g%3E%3C/svg%3E");
-  --amb-card-cap-size: 240px 14px;
+    linear-gradient(180deg, rgba(236, 247, 255, .14) 0%, rgba(176, 224, 255, .04) 44%, transparent 100%);
+  --amb-top-rim: linear-gradient(90deg, rgba(226, 244, 255, .44) 0%, rgba(250, 253, 255, .82) 22%, rgba(226, 244, 255, .58) 50%, rgba(250, 253, 255, .86) 78%, rgba(226, 244, 255, .44) 100%);
+  /* 1:1 tiled pillowy 3D snow cap + delicate translucent hanging icicles (repeat-x, never stretched) */
+  --amb-card-cap: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='18' viewBox='0 0 240 18'%3E%3Cdefs%3E%3ClinearGradient id='sn' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0' stop-color='%23ffffff' stop-opacity='.92'/%3E%3Cstop offset='.54' stop-color='%23e2f2ff' stop-opacity='.82'/%3E%3Cstop offset='1' stop-color='%23a6d0f5' stop-opacity='.52'/%3E%3C/linearGradient%3E%3ClinearGradient id='ic' x1='0' y1='0' x2='0' y2='1'%3E%3Cstop offset='0' stop-color='%23e8f6ff' stop-opacity='.72'/%3E%3Cstop offset='.55' stop-color='%23b2dcff' stop-opacity='.46'/%3E%3Cstop offset='1' stop-color='%2388c8ff' stop-opacity='.10'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cg fill='url(%23ic)'%3E%3Cpath d='M32 4.8L35.8 4.8L34.1 13.8C33.9 14.4 33.5 14.4 33.3 13.8Z'/%3E%3Cpath d='M33.5 5.6L34.2 5.6L33.8 12.0Z' fill='%23ffffff' fill-opacity='.58'/%3E%3Cpath d='M98 4.4L102.2 4.4L100.3 16.0C100.1 16.7 99.6 16.7 99.4 16.0Z'/%3E%3Cpath d='M99.6 5.4L100.4 5.4L100.0 13.8Z' fill='%23ffffff' fill-opacity='.62'/%3E%3Cpath d='M104 4.8L106.5 4.8L105.3 10.6Z' opacity='.72'/%3E%3Cpath d='M164 4.6L168.0 4.6L166.2 14.6C166.0 15.2 165.6 15.2 165.4 14.6Z'/%3E%3Cpath d='M165.4 5.4L166.1 5.4L165.8 12.6Z' fill='%23ffffff' fill-opacity='.58'/%3E%3Cpath d='M214 4.4L217.2 4.4L215.7 11.8Z' opacity='.78'/%3E%3C/g%3E%3Cpath d='M0 0H240V4.6C226 7.4 214 2.8 196 5.6C178 8.2 164 3.0 146 5.5C128 8.0 112 2.8 94 5.6C76 8.2 60 3.0 42 5.8C24 8.0 12 3.4 0 4.6Z' fill='url(%23sn)' stroke='%2310243c' stroke-opacity='.38' stroke-width='.65'/%3E%3Cpath d='M0 .4H240V1.9C222 2.9 204 1.1 184 2.3C164 3.5 146 1.2 126 2.5C106 3.5 88 1.1 68 2.3C48 3.4 26 1.2 0 1.9Z' fill='%23ffffff' fill-opacity='.60'/%3E%3C/svg%3E");
+  --amb-card-cap-size: 240px 18px;
   --amb-card-cap-repeat: repeat-x;
-  --amb-card-glow: inset 0 1px 0 rgba(242, 250, 255, .48), inset 0 16px 26px -14px rgba(192, 234, 255, .46), inset 0 -1px 0 rgba(154, 212, 255, .16), 0 4px 18px rgba(8, 22, 42, .34);
-  --amb-capsule-border: rgba(212, 240, 255, .44);
-  --amb-capsule-glow: inset 0 1px 0 rgba(246, 252, 255, .48), inset 0 8px 14px -10px rgba(188, 232, 255, .36), 0 0 16px rgba(140, 206, 255, .18);
-  --amb-sidebar-bg:
-    radial-gradient(18rem 12rem at 0% 0%, rgba(196, 232, 255, .13), transparent 72%),
-    radial-gradient(16rem 11rem at 0% 100%, rgba(176, 222, 255, .11), transparent 72%),
-    linear-gradient(180deg, rgba(182, 226, 255, .075) 0%, transparent 28%, rgba(164, 216, 255, .055) 100%);
-  --amb-head-tint:
-    radial-gradient(10rem 3.5rem at 0% 0%, rgba(220, 242, 255, .16), transparent 75%),
-    radial-gradient(10rem 3.5rem at 100% 0%, rgba(220, 242, 255, .16), transparent 75%),
-    linear-gradient(180deg, rgba(216, 241, 255, .14) 0%, rgba(178, 224, 255, .035) 68%, transparent 100%);
-  --amb-selected-border: rgba(204, 236, 255, .58);
-  --amb-selected-glow: inset 0 1px 0 rgba(244, 251, 255, .42), inset 0 10px 18px -14px rgba(190, 232, 255, .36);
-  --amb-pane-corner:
-    radial-gradient(15rem 6.5rem at 0% 0%, rgba(214, 240, 255, .17), transparent 74%),
-    radial-gradient(15rem 6.5rem at 100% 0%, rgba(214, 240, 255, .17), transparent 74%),
-    radial-gradient(13rem 5.5rem at 0% 100%, rgba(182, 224, 255, .11), transparent 74%),
-    radial-gradient(13rem 5.5rem at 100% 100%, rgba(182, 224, 255, .11), transparent 74%);
+  --amb-card-cap-h: 1.125rem;
+  --amb-card-glow: inset 0 1px 0 rgba(248, 252, 255, .64), inset 0 -1px 0 rgba(154, 212, 255, .18), 0 4px 16px rgba(6, 18, 34, .34);
+  --amb-capsule-border: rgba(214, 240, 255, .48);
+  --amb-capsule-glow: inset 0 2px 0 rgba(248, 252, 255, .58), inset 0 6px 10px -8px rgba(196, 234, 255, .45), 0 0 14px rgba(140, 206, 255, .16);
+  --amb-sidebar-bg: linear-gradient(180deg, rgba(194, 232, 255, .055) 0%, transparent 22%, rgba(164, 216, 255, .04) 100%);
+  --amb-head-tint: linear-gradient(180deg, rgba(224, 244, 255, .13) 0%, rgba(178, 224, 255, .03) 65%, transparent 100%);
+  --amb-selected-border: rgba(208, 238, 255, .58);
+  --amb-selected-glow: inset 0 1px 0 rgba(246, 252, 255, .46);
+  --amb-pane-corner: none;
 }
 
 .ambient-frame[data-effect="snow"][data-intensity="balanced"] {
-  background:
-    radial-gradient(22rem 12rem at 0% 0%, rgba(194, 232, 255, .09), transparent 72%),
-    radial-gradient(22rem 12rem at 100% 0%, rgba(194, 232, 255, .09), transparent 72%),
-    radial-gradient(18rem 10rem at 0% 100%, rgba(176, 222, 255, .065), transparent 72%),
-    radial-gradient(18rem 10rem at 100% 100%, rgba(176, 222, 255, .065), transparent 72%);
-  box-shadow: inset 0 0 18px rgba(176, 224, 255, .07);
+  box-shadow: inset 0 0 0 1px rgba(192, 230, 255, .12);
 }
 
 .ambient-frame[data-effect="snow"][data-intensity="vivid"] {
+  /* Clean, crisp frozen window-corner crystal frost without muddy gray smudges; bottom edge pairs with Canvas snowdrift. */
   background-image:
-    /* Top-left organic frosted glass rime cloud + micro-crystalline ice dust (no harsh straight cobweb lines) */
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='260' height='220' viewBox='0 0 260 220'%3E%3Cdefs%3E%3CradialGradient id='f1' cx='0' cy='0' r='1'%3E%3Cstop offset='0' stop-color='%23edf7ff' stop-opacity='.34'/%3E%3Cstop offset='.38' stop-color='%23c4e4ff' stop-opacity='.16'/%3E%3Cstop offset='.72' stop-color='%239ed0ff' stop-opacity='.04'/%3E%3Cstop offset='1' stop-color='%239ed0ff' stop-opacity='0'/%3E%3C/radialGradient%3E%3CradialGradient id='f2' cx='.2' cy='.15' r='.75'%3E%3Cstop offset='0' stop-color='%23f5fbff' stop-opacity='.24'/%3E%3Cstop offset='.55' stop-color='%23bfe2ff' stop-opacity='.07'/%3E%3Cstop offset='1' stop-color='%23bfe2ff' stop-opacity='0'/%3E%3C/radialGradient%3E%3C/defs%3E%3Cpath d='M0 0H210C172 16 146 6 118 28C92 48 98 66 64 86C36 102 44 128 18 156C8 168 4 182 0 198Z' fill='url(%23f1)'/%3E%3Cpath d='M0 0H142C116 20 88 18 68 42C48 64 52 84 26 106C12 118 6 130 0 144Z' fill='url(%23f2)'/%3E%3Cg fill='none' stroke='%23e8f6ff' stroke-linecap='round'%3E%3Cpath d='M6 4C22 14 36 22 58 24M24 14C34 8 44 6 54 6M14 28C28 32 42 40 52 54M8 46C18 54 24 68 24 84' stroke-width='.9' stroke-opacity='.26'/%3E%3Cpath d='M42 18C52 26 64 30 78 30M26 52C36 58 42 68 44 80' stroke-width='.75' stroke-opacity='.18'/%3E%3C/g%3E%3Cg fill='%23f4faff'%3E%3Ccircle cx='14' cy='10' r='1.5' fill-opacity='.52'/%3E%3Ccircle cx='34' cy='16' r='1.1' fill-opacity='.44'/%3E%3Ccircle cx='56' cy='12' r='1.3' fill-opacity='.40'/%3E%3Ccircle cx='88' cy='14' r='.95' fill-opacity='.34'/%3E%3Ccircle cx='124' cy='9' r='1.1' fill-opacity='.28'/%3E%3Ccircle cx='164' cy='7' r='.85' fill-opacity='.24'/%3E%3Ccircle cx='20' cy='36' r='1.2' fill-opacity='.42'/%3E%3Ccircle cx='44' cy='38' r='.9' fill-opacity='.34'/%3E%3Ccircle cx='72' cy='28' r='.85' fill-opacity='.28'/%3E%3Ccircle cx='12' cy='68' r='1.3' fill-opacity='.38'/%3E%3Ccircle cx='32' cy='64' r='.85' fill-opacity='.30'/%3E%3Ccircle cx='16' cy='102' r='1.0' fill-opacity='.30'/%3E%3Ccircle cx='9' cy='136' r='.9' fill-opacity='.24'/%3E%3C/g%3E%3C/svg%3E"),
-    /* Top-right mirrored organic frost condensation */
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='260' height='220' viewBox='0 0 260 220'%3E%3Cdefs%3E%3CradialGradient id='f1' cx='1' cy='0' r='1'%3E%3Cstop offset='0' stop-color='%23edf7ff' stop-opacity='.34'/%3E%3Cstop offset='.38' stop-color='%23c4e4ff' stop-opacity='.16'/%3E%3Cstop offset='.72' stop-color='%239ed0ff' stop-opacity='.04'/%3E%3Cstop offset='1' stop-color='%239ed0ff' stop-opacity='0'/%3E%3C/radialGradient%3E%3CradialGradient id='f2' cx='.8' cy='.15' r='.75'%3E%3Cstop offset='0' stop-color='%23f5fbff' stop-opacity='.24'/%3E%3Cstop offset='.55' stop-color='%23bfe2ff' stop-opacity='.07'/%3E%3Cstop offset='1' stop-color='%23bfe2ff' stop-opacity='0'/%3E%3C/radialGradient%3E%3C/defs%3E%3Cpath d='M260 0H50C88 16 114 6 142 28C168 48 162 66 196 86C224 102 216 128 242 156C252 168 256 182 260 198Z' fill='url(%23f1)'/%3E%3Cpath d='M260 0H118C144 20 172 18 192 42C212 64 208 84 234 106C248 118 254 130 260 144Z' fill='url(%23f2)'/%3E%3Cg fill='none' stroke='%23e8f6ff' stroke-linecap='round'%3E%3Cpath d='M254 4C238 14 224 22 202 24M236 14C226 8 216 6 206 6M246 28C232 32 218 40 208 54M252 46C242 54 236 68 236 84' stroke-width='.9' stroke-opacity='.26'/%3E%3Cpath d='M218 18C208 26 196 30 182 30M234 52C224 58 218 68 216 80' stroke-width='.75' stroke-opacity='.18'/%3E%3C/g%3E%3Cg fill='%23f4faff'%3E%3Ccircle cx='246' cy='10' r='1.5' fill-opacity='.52'/%3E%3Ccircle cx='226' cy='16' r='1.1' fill-opacity='.44'/%3E%3Ccircle cx='204' cy='12' r='1.3' fill-opacity='.40'/%3E%3Ccircle cx='172' cy='14' r='.95' fill-opacity='.34'/%3E%3Ccircle cx='136' cy='9' r='1.1' fill-opacity='.28'/%3E%3Ccircle cx='96' cy='7' r='.85' fill-opacity='.24'/%3E%3Ccircle cx='240' cy='36' r='1.2' fill-opacity='.42'/%3E%3Ccircle cx='216' cy='38' r='.9' fill-opacity='.34'/%3E%3Ccircle cx='188' cy='28' r='.85' fill-opacity='.28'/%3E%3Ccircle cx='248' cy='68' r='1.3' fill-opacity='.38'/%3E%3Ccircle cx='228' cy='64' r='.85' fill-opacity='.30'/%3E%3Ccircle cx='244' cy='102' r='1.0' fill-opacity='.30'/%3E%3Ccircle cx='251' cy='136' r='.9' fill-opacity='.24'/%3E%3C/g%3E%3C/svg%3E"),
-    /* Bottom-left soft rime frost condensation */
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='190' viewBox='0 0 220 190'%3E%3Cdefs%3E%3CradialGradient id='fb' cx='0' cy='1' r='1'%3E%3Cstop offset='0' stop-color='%23e4f4ff' stop-opacity='.30'/%3E%3Cstop offset='.42' stop-color='%23b8defc' stop-opacity='.13'/%3E%3Cstop offset='.78' stop-color='%2392c8f8' stop-opacity='.03'/%3E%3Cstop offset='1' stop-color='%2392c8f8' stop-opacity='0'/%3E%3C/radialGradient%3E%3C/defs%3E%3Cpath d='M0 190H188C152 174 128 180 100 160C74 142 78 124 46 106C24 94 14 70 0 46Z' fill='url(%23fb)'/%3E%3Cg fill='%23f0f8ff'%3E%3Ccircle cx='16' cy='178' r='1.4' fill-opacity='.46'/%3E%3Ccircle cx='42' cy='176' r='1.1' fill-opacity='.38'/%3E%3Ccircle cx='74' cy='180' r='1.0' fill-opacity='.32'/%3E%3Ccircle cx='112' cy='183' r='.85' fill-opacity='.26'/%3E%3Ccircle cx='18' cy='150' r='1.1' fill-opacity='.36'/%3E%3Ccircle cx='38' cy='156' r='.85' fill-opacity='.28'/%3E%3Ccircle cx='12' cy='118' r='1.0' fill-opacity='.28'/%3E%3C/g%3E%3C/svg%3E"),
-    /* Bottom-right soft rime frost condensation */
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='190' viewBox='0 0 220 190'%3E%3Cdefs%3E%3CradialGradient id='fb' cx='1' cy='1' r='1'%3E%3Cstop offset='0' stop-color='%23e4f4ff' stop-opacity='.30'/%3E%3Cstop offset='.42' stop-color='%23b8defc' stop-opacity='.13'/%3E%3Cstop offset='.78' stop-color='%2392c8f8' stop-opacity='.03'/%3E%3Cstop offset='1' stop-color='%2392c8f8' stop-opacity='0'/%3E%3C/radialGradient%3E%3C/defs%3E%3Cpath d='M220 190H32C68 174 92 180 120 160C146 142 142 124 174 106C196 94 206 70 220 46Z' fill='url(%23fb)'/%3E%3Cg fill='%23f0f8ff'%3E%3Ccircle cx='204' cy='178' r='1.4' fill-opacity='.46'/%3E%3Ccircle cx='178' cy='176' r='1.1' fill-opacity='.38'/%3E%3Ccircle cx='146' cy='180' r='1.0' fill-opacity='.32'/%3E%3Ccircle cx='108' cy='183' r='.85' fill-opacity='.26'/%3E%3Ccircle cx='202' cy='150' r='1.1' fill-opacity='.36'/%3E%3Ccircle cx='182' cy='156' r='.85' fill-opacity='.28'/%3E%3Ccircle cx='208' cy='118' r='1.0' fill-opacity='.28'/%3E%3C/g%3E%3C/svg%3E"),
-    /* Soft frost condensation corner vignette & cold winter edge mist */
-    radial-gradient(28rem 15rem at 0% 0%, rgba(216, 242, 255, .22), rgba(164, 214, 255, .075) 48%, transparent 76%),
-    radial-gradient(28rem 15rem at 100% 0%, rgba(216, 242, 255, .22), rgba(164, 214, 255, .075) 48%, transparent 76%),
-    radial-gradient(25rem 14rem at 0% 100%, rgba(196, 232, 255, .19), rgba(154, 208, 255, .06) 48%, transparent 76%),
-    radial-gradient(25rem 14rem at 100% 100%, rgba(196, 232, 255, .19), rgba(154, 208, 255, .06) 48%, transparent 76%),
-    linear-gradient(180deg, rgba(220, 243, 255, .11) 0%, transparent 4.4rem),
-    linear-gradient(0deg, rgba(194, 232, 255, .095) 0%, transparent 3.6rem);
-  background-position:
-    top left,
-    top right,
-    bottom left,
-    bottom right,
-    0 0,
-    0 0,
-    0 0,
-    0 0,
-    0 0,
-    0 0;
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120' viewBox='0 0 120 120'%3E%3Cdefs%3E%3ClinearGradient id='fr' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%23f2f9ff' stop-opacity='.58'/%3E%3Cstop offset='.55' stop-color='%23bde2ff' stop-opacity='.22'/%3E%3Cstop offset='1' stop-color='%239ad0ff' stop-opacity='0'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath d='M0 0H92C70 9 54 10 38 24C24 36 22 52 10 72C4 82 2 92 0 102Z' fill='url(%23fr)'/%3E%3Cg stroke='%23eef8ff' stroke-linecap='round' fill='none'%3E%3Cpath d='M3 3L38 22M18 11L28 4M18 11L22 22M3 3L22 38M11 18L4 28M11 18L22 22' stroke-width='1' stroke-opacity='.52'/%3E%3Cpath d='M4 4L56 12M30 8L40 2M4 4L12 56M8 30L2 40' stroke-width='.8' stroke-opacity='.34'/%3E%3C/g%3E%3Cg fill='%23ffffff'%3E%3Ccircle cx='12' cy='8' r='1.3' fill-opacity='.72'/%3E%3Ccircle cx='28' cy='14' r='1' fill-opacity='.56'/%3E%3Ccircle cx='48' cy='8' r='.9' fill-opacity='.44'/%3E%3Ccircle cx='10' cy='28' r='1.1' fill-opacity='.58'/%3E%3Ccircle cx='8' cy='52' r='.9' fill-opacity='.42'/%3E%3C/g%3E%3C/svg%3E"),
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120' viewBox='0 0 120 120'%3E%3Cdefs%3E%3ClinearGradient id='fr' x1='1' y1='0' x2='0' y2='1'%3E%3Cstop offset='0' stop-color='%23f2f9ff' stop-opacity='.58'/%3E%3Cstop offset='.55' stop-color='%23bde2ff' stop-opacity='.22'/%3E%3Cstop offset='1' stop-color='%239ad0ff' stop-opacity='0'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath d='M120 0H28C50 9 66 10 82 24C96 36 98 52 110 72C116 82 118 92 120 102Z' fill='url(%23fr)'/%3E%3Cg stroke='%23eef8ff' stroke-linecap='round' fill='none'%3E%3Cpath d='M117 3L82 22M102 11L92 4M102 11L98 22M117 3L98 38M109 18L116 28M109 18L98 22' stroke-width='1' stroke-opacity='.52'/%3E%3Cpath d='M116 4L64 12M90 8L80 2M116 4L108 56M112 30L118 40' stroke-width='.8' stroke-opacity='.34'/%3E%3C/g%3E%3Cg fill='%23ffffff'%3E%3Ccircle cx='108' cy='8' r='1.3' fill-opacity='.72'/%3E%3Ccircle cx='92' cy='14' r='1' fill-opacity='.56'/%3E%3Ccircle cx='72' cy='8' r='.9' fill-opacity='.44'/%3E%3Ccircle cx='110' cy='28' r='1.1' fill-opacity='.58'/%3E%3Ccircle cx='112' cy='52' r='.9' fill-opacity='.42'/%3E%3C/g%3E%3C/svg%3E");
+  background-position: top left, top right;
   background-repeat: no-repeat;
   box-shadow:
-    inset 0 0 0 1px rgba(224, 244, 255, .26),
-    inset 0 0 38px rgba(176, 224, 255, .17);
+    inset 0 0 0 1px rgba(224, 244, 255, .34),
+    inset 0 0 16px rgba(176, 224, 255, .10);
 }
 
-/* --- RAIN: Wet night glass sheen, cyan-slate condensation mist & micro-droplets --- */
+/* --- RAIN: Hanging glossy eave teardrops, glass beads & wet puddle reflection horizon --- */
 :root[data-backdrop="rain"][data-backdrop-intensity="balanced"] {
   --amb-line: rgba(138, 196, 242, .16);
   --amb-line-2: rgba(156, 210, 250, .25);
@@ -5200,66 +5161,48 @@ button.sv-msg-chip:hover { background: rgba(255, 255, 255, .09); border-color: v
   --amb-head-tint: linear-gradient(180deg, rgba(162, 214, 252, .065) 0%, transparent 100%);
   --amb-selected-border: rgba(146, 206, 250, .42);
   --amb-selected-glow: inset 0 1px 0 rgba(206, 236, 255, .18);
-  --amb-pane-corner:
-    radial-gradient(12rem 5rem at 0% 100%, rgba(114, 182, 240, .09), transparent 74%),
-    radial-gradient(12rem 5rem at 100% 100%, rgba(114, 182, 240, .09), transparent 74%);
+  --amb-pane-corner: none;
 }
 
 :root[data-backdrop="rain"][data-backdrop-intensity="vivid"] {
-  --amb-line: rgba(142, 202, 246, .25);
-  --amb-line-2: rgba(168, 220, 255, .38);
-  --amb-topbar-bg:
-    radial-gradient(22rem 5rem at 18% 0%, rgba(138, 200, 250, .18), transparent 72%),
-    radial-gradient(24rem 5rem at 82% 0%, rgba(124, 192, 246, .16), transparent 72%),
-    linear-gradient(180deg, rgba(128, 194, 248, .12) 0%, transparent 100%);
-  --amb-top-rim: linear-gradient(90deg, transparent 2%, rgba(164, 218, 252, .32) 16%, rgba(224, 244, 255, .52) 26%, rgba(154, 210, 248, .22) 48%, rgba(220, 242, 255, .48) 72%, rgba(158, 212, 250, .28) 88%, transparent 98%);
-  --amb-card-cap: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='12' viewBox='0 0 220 12'%3E%3Ccircle cx='34' cy='3.6' r='1.7' fill='%238cc8f8' fill-opacity='.22' stroke='%23d8f0ff' stroke-opacity='.52' stroke-width='.7'/%3E%3Ccircle cx='33.4' cy='2.9' r='.55' fill='%23fff' fill-opacity='.78'/%3E%3Ccircle cx='112' cy='3.0' r='1.35' fill='%238cc8f8' fill-opacity='.20' stroke='%23d8f0ff' stroke-opacity='.44' stroke-width='.65'/%3E%3Ccircle cx='111.5' cy='2.5' r='.45' fill='%23fff' fill-opacity='.70'/%3E%3Ccircle cx='178' cy='3.8' r='1.85' fill='%238cc8f8' fill-opacity='.24' stroke='%23d8f0ff' stroke-opacity='.54' stroke-width='.7'/%3E%3Ccircle cx='177.3' cy='3.0' r='.6' fill='%23fff' fill-opacity='.80'/%3E%3C/svg%3E");
-  --amb-card-cap-size: 220px 12px;
+  --amb-line: rgba(142, 202, 246, .26);
+  --amb-line-2: rgba(172, 222, 255, .40);
+  --amb-topbar-bg: linear-gradient(180deg, rgba(132, 198, 250, .13) 0%, transparent 100%);
+  --amb-top-rim: linear-gradient(90deg, rgba(156, 214, 252, .32) 0%, rgba(224, 244, 255, .64) 24%, rgba(154, 210, 248, .28) 50%, rgba(222, 242, 255, .60) 76%, rgba(158, 212, 250, .32) 100%);
+  /* 1:1 tiled glossy wet eave film + hanging teardrop raindrops */
+  --amb-card-cap: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='240' height='16' viewBox='0 0 240 16'%3E%3Cdefs%3E%3CradialGradient id='dp' cx='.42' cy='.35' r='.65'%3E%3Cstop offset='0' stop-color='%23ffffff' stop-opacity='.88'/%3E%3Cstop offset='.45' stop-color='%23a6d8ff' stop-opacity='.52'/%3E%3Cstop offset='1' stop-color='%236cb4ee' stop-opacity='.18'/%3E%3C/radialGradient%3E%3C/defs%3E%3Crect x='0' y='0' width='240' height='2.2' fill='%23b8e0ff' fill-opacity='.28'/%3E%3Cg%3E%3Cpath d='M30 2C31.2 4.6 33.4 6.6 33.4 8.6C33.4 10.6 31.9 12.1 30 12.1C28.1 12.1 26.6 10.6 26.6 8.6C26.6 6.6 28.8 4.6 30 2Z' fill='url(%23dp)' stroke='%23d8f0ff' stroke-opacity='.55' stroke-width='.65'/%3E%3Ccircle cx='28.9' cy='7.8' r='.85' fill='%23ffffff' fill-opacity='.88'/%3E%3Cpath d='M96 2C96.9 4.0 98.4 5.5 98.4 7.0C98.4 8.4 97.3 9.5 96 9.5C94.7 9.5 93.6 8.4 93.6 7.0C93.6 5.5 95.1 4.0 96 2Z' fill='url(%23dp)' stroke='%23d8f0ff' stroke-opacity='.50' stroke-width='.6'/%3E%3Ccircle cx='95.2' cy='6.4' r='.65' fill='%23ffffff' fill-opacity='.84'/%3E%3Cpath d='M162 2C163.4 5.0 165.8 7.2 165.8 9.6C165.8 11.8 164.1 13.5 162 13.5C159.9 13.5 158.2 11.8 158.2 9.6C158.2 7.2 160.6 5.0 162 2Z' fill='url(%23dp)' stroke='%23d8f0ff' stroke-opacity='.58' stroke-width='.68'/%3E%3Ccircle cx='160.8' cy='8.6' r='.95' fill='%23ffffff' fill-opacity='.90'/%3E%3Cpath d='M214 2C214.9 4.2 216.6 5.8 216.6 7.4C216.6 8.9 215.4 10.1 214 10.1C212.6 10.1 211.4 8.9 211.4 7.4C211.4 5.8 213.1 4.2 214 2Z' fill='url(%23dp)' stroke='%23d8f0ff' stroke-opacity='.50' stroke-width='.6'/%3E%3Ccircle cx='213.1' cy='6.7' r='.7' fill='%23ffffff' fill-opacity='.84'/%3E%3C/g%3E%3C/svg%3E");
+  --amb-card-cap-size: 240px 16px;
   --amb-card-cap-repeat: repeat-x;
-  --amb-card-glow: inset 0 1px 0 rgba(206, 236, 255, .34), inset 0 10px 18px -14px rgba(132, 198, 248, .32), inset 0 -12px 20px -15px rgba(90, 160, 224, .32), 0 4px 18px rgba(4, 16, 30, .36);
-  --amb-capsule-border: rgba(164, 218, 255, .42);
-  --amb-capsule-glow: inset 0 1px 0 rgba(226, 244, 255, .40), inset 0 -1px 0 rgba(124, 192, 244, .22), 0 0 14px rgba(94, 168, 232, .18);
-  --amb-sidebar-bg:
-    radial-gradient(18rem 14rem at 0% 100%, rgba(108, 178, 238, .15), transparent 72%),
-    linear-gradient(180deg, rgba(132, 196, 248, .06) 0%, transparent 40%, rgba(96, 168, 232, .085) 100%);
-  --amb-head-tint: linear-gradient(180deg, rgba(164, 218, 252, .115) 0%, rgba(114, 182, 238, .03) 70%, transparent 100%);
+  --amb-card-cap-h: 1rem;
+  --amb-card-glow: inset 0 1px 0 rgba(212, 238, 255, .38), inset 0 -10px 18px -14px rgba(90, 160, 224, .34), 0 4px 16px rgba(4, 16, 30, .36);
+  --amb-capsule-border: rgba(164, 218, 255, .44);
+  --amb-capsule-glow: inset 0 1px 0 rgba(226, 244, 255, .44), inset 0 -1px 0 rgba(124, 192, 244, .24), 0 0 14px rgba(94, 168, 232, .18);
+  --amb-sidebar-bg: linear-gradient(180deg, rgba(132, 196, 248, .05) 0%, transparent 45%, rgba(96, 168, 232, .08) 100%);
+  --amb-head-tint: linear-gradient(180deg, rgba(164, 218, 252, .11) 0%, transparent 100%);
   --amb-selected-border: rgba(158, 216, 255, .54);
-  --amb-selected-glow: inset 0 1px 0 rgba(226, 244, 255, .32), inset 0 -8px 16px -14px rgba(106, 178, 238, .32);
-  --amb-pane-corner:
-    radial-gradient(14rem 5rem at 0% 0%, rgba(152, 210, 252, .12), transparent 72%),
-    radial-gradient(14rem 5rem at 100% 0%, rgba(152, 210, 252, .12), transparent 72%),
-    radial-gradient(18rem 7rem at 0% 100%, rgba(110, 180, 240, .16), transparent 74%),
-    radial-gradient(18rem 7rem at 100% 100%, rgba(110, 180, 240, .16), transparent 74%);
+  --amb-selected-glow: inset 0 1px 0 rgba(226, 244, 255, .32), inset 0 -6px 14px -12px rgba(106, 178, 238, .30);
+  --amb-pane-corner: linear-gradient(0deg, rgba(96, 168, 234, .11) 0%, transparent 2.2rem);
 }
 
 .ambient-frame[data-effect="rain"][data-intensity="balanced"] {
-  background:
-    radial-gradient(24rem 12rem at 0% 100%, rgba(104, 174, 236, .09), transparent 74%),
-    radial-gradient(24rem 12rem at 100% 100%, rgba(104, 174, 236, .09), transparent 74%),
-    linear-gradient(0deg, rgba(96, 166, 228, .06) 0%, transparent 4rem);
-  box-shadow: inset 0 0 18px rgba(106, 176, 238, .07);
+  background: linear-gradient(0deg, rgba(96, 166, 228, .07) 0%, transparent 2.5rem);
+  box-shadow: inset 0 0 0 1px rgba(138, 196, 242, .12);
 }
 
 .ambient-frame[data-effect="rain"][data-intensity="vivid"] {
   background-image:
-    /* Top-left glass condensation droplets */
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180' viewBox='0 0 180 180'%3E%3Cg%3E%3Cellipse cx='18' cy='24' rx='3.4' ry='4.6' fill='%238cc8f8' fill-opacity='.14' stroke='%23cfeaff' stroke-opacity='.42' stroke-width='.9'/%3E%3Ccircle cx='16.8' cy='22.2' r='.9' fill='%23fff' fill-opacity='.68'/%3E%3Cellipse cx='42' cy='15' rx='2.4' ry='3.1' fill='%238cc8f8' fill-opacity='.12' stroke='%23cfeaff' stroke-opacity='.34' stroke-width='.8'/%3E%3Ccircle cx='41.2' cy='13.8' r='.7' fill='%23fff' fill-opacity='.62'/%3E%3Cellipse cx='14' cy='62' rx='2.8' ry='3.8' fill='%238cc8f8' fill-opacity='.12' stroke='%23cfeaff' stroke-opacity='.36' stroke-width='.8'/%3E%3Ccircle cx='13' cy='60.5' r='.75' fill='%23fff' fill-opacity='.62'/%3E%3Cellipse cx='28' cy='96' rx='2.1' ry='2.8' fill='%238cc8f8' fill-opacity='.10' stroke='%23cfeaff' stroke-opacity='.28' stroke-width='.75'/%3E%3Cellipse cx='72' cy='20' rx='2.0' ry='2.5' fill='%238cc8f8' fill-opacity='.10' stroke='%23cfeaff' stroke-opacity='.26' stroke-width='.7'/%3E%3C/g%3E%3C/svg%3E"),
-    /* Top-right glass condensation droplets */
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180' viewBox='0 0 180 180'%3E%3Cg%3E%3Cellipse cx='160' cy='28' rx='3.6' ry='4.8' fill='%238cc8f8' fill-opacity='.14' stroke='%23cfeaff' stroke-opacity='.42' stroke-width='.9'/%3E%3Ccircle cx='158.8' cy='26.2' r='.95' fill='%23fff' fill-opacity='.68'/%3E%3Cellipse cx='134' cy='18' rx='2.3' ry='3.0' fill='%238cc8f8' fill-opacity='.12' stroke='%23cfeaff' stroke-opacity='.34' stroke-width='.8'/%3E%3Ccircle cx='133.2' cy='16.8' r='.7' fill='%23fff' fill-opacity='.60'/%3E%3Cellipse cx='166' cy='70' rx='2.6' ry='3.6' fill='%238cc8f8' fill-opacity='.12' stroke='%23cfeaff' stroke-opacity='.34' stroke-width='.8'/%3E%3Cellipse cx='150' cy='102' rx='2.0' ry='2.7' fill='%238cc8f8' fill-opacity='.10' stroke='%23cfeaff' stroke-opacity='.26' stroke-width='.75'/%3E%3C/g%3E%3C/svg%3E"),
-    /* Humid rainy-night edge mist */
-    radial-gradient(24rem 12rem at 0% 0%, rgba(122, 188, 246, .14), transparent 72%),
-    radial-gradient(24rem 12rem at 100% 0%, rgba(122, 188, 246, .14), transparent 72%),
-    radial-gradient(30rem 15rem at 0% 100%, rgba(98, 170, 236, .18), rgba(84, 154, 224, .06) 50%, transparent 76%),
-    radial-gradient(30rem 15rem at 100% 100%, rgba(98, 170, 236, .18), rgba(84, 154, 224, .06) 50%, transparent 76%),
-    linear-gradient(0deg, rgba(102, 174, 238, .12) 0%, transparent 5.2rem);
-  background-position: top left, top right, 0 0, 0 0, 0 0, 0 0, 0 0;
+    /* Crisp top-left & top-right window glass droplets (no muddy gray corner blobs) */
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160' viewBox='0 0 160 160'%3E%3Cg%3E%3Cellipse cx='16' cy='24' rx='3.4' ry='4.6' fill='%238cc8f8' fill-opacity='.18' stroke='%23d8f0ff' stroke-opacity='.52' stroke-width='.9'/%3E%3Ccircle cx='14.8' cy='22.2' r='.95' fill='%23fff' fill-opacity='.82'/%3E%3Cellipse cx='38' cy='15' rx='2.4' ry='3.1' fill='%238cc8f8' fill-opacity='.15' stroke='%23d8f0ff' stroke-opacity='.42' stroke-width='.8'/%3E%3Ccircle cx='37.2' cy='13.8' r='.7' fill='%23fff' fill-opacity='.72'/%3E%3Cellipse cx='13' cy='60' rx='2.8' ry='3.8' fill='%238cc8f8' fill-opacity='.15' stroke='%23d8f0ff' stroke-opacity='.44' stroke-width='.8'/%3E%3Ccircle cx='12' cy='58.5' r='.8' fill='%23fff' fill-opacity='.74'/%3E%3Cellipse cx='26' cy='96' rx='2.0' ry='2.7' fill='%238cc8f8' fill-opacity='.12' stroke='%23d8f0ff' stroke-opacity='.34' stroke-width='.75'/%3E%3C/g%3E%3C/svg%3E"),
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160' viewBox='0 0 160 160'%3E%3Cg%3E%3Cellipse cx='144' cy='28' rx='3.6' ry='4.8' fill='%238cc8f8' fill-opacity='.18' stroke='%23d8f0ff' stroke-opacity='.52' stroke-width='.9'/%3E%3Ccircle cx='142.8' cy='26.2' r='.95' fill='%23fff' fill-opacity='.82'/%3E%3Cellipse cx='120' cy='18' rx='2.3' ry='3.0' fill='%238cc8f8' fill-opacity='.15' stroke='%23d8f0ff' stroke-opacity='.42' stroke-width='.8'/%3E%3Ccircle cx='119.2' cy='16.8' r='.7' fill='%23fff' fill-opacity='.72'/%3E%3Cellipse cx='146' cy='70' rx='2.6' ry='3.6' fill='%238cc8f8' fill-opacity='.15' stroke='%23d8f0ff' stroke-opacity='.42' stroke-width='.8'/%3E%3Ccircle cx='145' cy='68.5' r='.75' fill='%23fff' fill-opacity='.72'/%3E%3C/g%3E%3C/svg%3E"),
+    linear-gradient(0deg, rgba(96, 170, 236, .16) 0%, rgba(96, 170, 236, .04) 2.6rem, transparent 4.2rem);
+  background-position: top left, top right, 0 0;
   background-repeat: no-repeat;
   box-shadow:
-    inset 0 0 0 1px rgba(164, 218, 255, .20),
-    inset 0 0 32px rgba(96, 168, 234, .14);
+    inset 0 0 0 1px rgba(164, 218, 255, .24),
+    inset 0 -2px 0 rgba(182, 228, 255, .26);
 }
 
-/* --- METEORS: Deep-space starlight bevels, subtle indigo-violet nebula & celestial arcs --- */
+/* --- METEORS: Observatory distant mountain skyline, celestial star-chart arcs & starlight bevels --- */
 :root[data-backdrop="meteors"][data-backdrop-intensity="balanced"] {
   --amb-line: rgba(154, 178, 248, .16);
   --amb-line-2: rgba(176, 194, 255, .25);
@@ -5272,53 +5215,47 @@ button.sv-msg-chip:hover { background: rgba(255, 255, 255, .09); border-color: v
   --amb-head-tint: linear-gradient(90deg, rgba(132, 160, 252, .065) 0%, rgba(164, 138, 252, .045) 55%, transparent 100%);
   --amb-selected-border: rgba(162, 188, 255, .44);
   --amb-selected-glow: inset 0 1px 0 rgba(226, 236, 255, .20);
-  --amb-pane-corner: radial-gradient(14rem 5rem at 100% 0%, rgba(142, 164, 255, .09), transparent 74%);
+  --amb-pane-corner: none;
 }
 
 :root[data-backdrop="meteors"][data-backdrop-intensity="vivid"] {
   --amb-line: rgba(160, 184, 252, .24);
   --amb-line-2: rgba(192, 206, 255, .38);
   --amb-topbar-bg:
-    radial-gradient(28rem 8rem at 22% -2rem, rgba(108, 146, 255, .22), transparent 72%),
-    radial-gradient(30rem 8rem at 76% -2rem, rgba(160, 128, 252, .20), transparent 72%);
-  --amb-top-rim: linear-gradient(90deg, transparent 4%, rgba(146, 186, 255, .32) 30%, rgba(242, 248, 255, .64) 50%, rgba(182, 156, 255, .36) 70%, transparent 96%);
-  --amb-card-cap: radial-gradient(64% 100% at 50% 0%, rgba(212, 228, 255, .22), rgba(154, 142, 255, .08) 54%, transparent 100%);
-  --amb-card-glow: inset 0 1px 0 rgba(216, 230, 255, .32), inset 0 12px 20px -16px rgba(138, 164, 255, .34), 0 4px 18px rgba(10, 12, 34, .38);
-  --amb-capsule-border: rgba(182, 200, 255, .40);
-  --amb-capsule-glow: inset 0 1px 0 rgba(236, 244, 255, .38), 0 0 16px rgba(124, 148, 255, .20);
-  --amb-sidebar-bg:
-    radial-gradient(18rem 12rem at 0% 0%, rgba(120, 148, 252, .12), transparent 72%),
-    radial-gradient(16rem 12rem at 0% 100%, rgba(156, 124, 248, .10), transparent 72%);
+    radial-gradient(28rem 8rem at 22% -2rem, rgba(108, 146, 255, .20), transparent 72%),
+    radial-gradient(30rem 8rem at 76% -2rem, rgba(160, 128, 252, .18), transparent 72%);
+  --amb-top-rim: linear-gradient(90deg, transparent 4%, rgba(146, 186, 255, .34) 30%, rgba(242, 248, 255, .68) 50%, rgba(182, 156, 255, .38) 70%, transparent 96%);
+  --amb-card-cap: radial-gradient(56% 100% at 50% 0%, rgba(222, 236, 255, .24), rgba(154, 142, 255, .07) 56%, transparent 100%);
+  --amb-card-cap-size: 100% 0.875rem;
+  --amb-card-cap-repeat: no-repeat;
+  --amb-card-cap-h: 0.875rem;
+  --amb-card-glow: inset 0 1px 0 rgba(216, 230, 255, .34), inset 0 10px 18px -14px rgba(138, 164, 255, .30), 0 4px 16px rgba(10, 12, 34, .36);
+  --amb-capsule-border: rgba(182, 200, 255, .42);
+  --amb-capsule-glow: inset 0 1px 0 rgba(236, 244, 255, .40), 0 0 16px rgba(124, 148, 255, .20);
+  --amb-sidebar-bg: linear-gradient(180deg, rgba(120, 148, 252, .06) 0%, transparent 34%, rgba(156, 124, 248, .05) 100%);
   --amb-head-tint: linear-gradient(90deg, rgba(124, 158, 255, .12) 0%, rgba(168, 138, 252, .08) 52%, transparent 100%);
   --amb-selected-border: rgba(180, 198, 255, .56);
   --amb-selected-glow: inset 0 1px 0 rgba(236, 244, 255, .34), 0 0 12px rgba(128, 156, 255, .16);
-  --amb-pane-corner:
-    radial-gradient(18rem 6.5rem at 82% 0%, rgba(150, 174, 255, .15), transparent 74%),
-    radial-gradient(14rem 5.5rem at 12% 100%, rgba(158, 128, 252, .11), transparent 74%);
+  --amb-pane-corner: none;
 }
 
 .ambient-frame[data-effect="meteors"][data-intensity="balanced"] {
-  background:
-    radial-gradient(30rem 12rem at 78% 0%, rgba(112, 148, 252, .09), transparent 72%),
-    radial-gradient(24rem 12rem at 12% 100%, rgba(146, 124, 248, .065), transparent 74%);
+  box-shadow: inset 0 0 0 1px rgba(160, 184, 252, .12);
 }
 
 .ambient-frame[data-effect="meteors"][data-intensity="vivid"] {
   background-image:
     /* Top-right celestial observatory star-arc & 4-point star */
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='220' viewBox='0 0 220 220'%3E%3Cg fill='none' stroke='%23cadbff'%3E%3Cpath d='M92 0A128 128 0 0 0 220 128' stroke-opacity='.18' stroke-width='.9'/%3E%3Cpath d='M138 0A82 82 0 0 0 220 82' stroke-opacity='.24' stroke-width='.8' stroke-dasharray='3 5'/%3E%3Cpath d='M178 28V40M172 34H184' stroke-opacity='.52' stroke-width='1.1' stroke-linecap='round'/%3E%3Cpath d='M146 66V74M142 70H150' stroke-opacity='.34' stroke-width='.9' stroke-linecap='round'/%3E%3C/g%3E%3C/svg%3E"),
-    /* Bottom-left subtle counter-arc */
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180' viewBox='0 0 180 180'%3E%3Cg fill='none' stroke='%23c4b8ff'%3E%3Cpath d='M0 78A102 102 0 0 1 102 180' stroke-opacity='.16' stroke-width='.9'/%3E%3Cpath d='M36 142V150M32 146H40' stroke-opacity='.38' stroke-width='.95' stroke-linecap='round'/%3E%3C/g%3E%3C/svg%3E"),
-    radial-gradient(38rem 16rem at 76% 0%, rgba(116, 152, 255, .15), rgba(154, 126, 252, .06) 52%, transparent 76%),
-    radial-gradient(28rem 14rem at 10% 100%, rgba(148, 122, 252, .12), transparent 74%);
-  background-position: top right, bottom left, 0 0, 0 0;
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='220' viewBox='0 0 220 220'%3E%3Cg fill='none' stroke='%23cadbff'%3E%3Cpath d='M92 0A128 128 0 0 0 220 128' stroke-opacity='.20' stroke-width='.9'/%3E%3Cpath d='M138 0A82 82 0 0 0 220 82' stroke-opacity='.28' stroke-width='.8' stroke-dasharray='3 5'/%3E%3Cpath d='M178 28V40M172 34H184' stroke-opacity='.58' stroke-width='1.1' stroke-linecap='round'/%3E%3Cpath d='M146 66V74M142 70H150' stroke-opacity='.38' stroke-width='.9' stroke-linecap='round'/%3E%3C/g%3E%3C/svg%3E"),
+    /* Bottom starry horizon ridge silhouette (kept low over left sidebar dock, rising gently toward right horizon) */
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='1440' height='44' viewBox='0 0 1440 44' preserveAspectRatio='none'%3E%3Cpath d='M0 44V37L140 39L280 36L390 28L470 35L620 39L820 38L970 33L1100 24L1204 12L1284 22L1364 9L1440 18V44Z' fill='%23080d1e' fill-opacity='.78'/%3E%3Cpath d='M0 37L140 39L280 36L390 28L470 35L620 39L820 38L970 33L1100 24L1204 12L1284 22L1364 9L1440 18' fill='none' stroke='%239ebcff' stroke-opacity='.28' stroke-width='1'/%3E%3C/svg%3E");
+  background-position: top right, bottom center;
+  background-size: 220px 220px, 100% 44px;
   background-repeat: no-repeat;
-  box-shadow:
-    inset 0 0 0 1px rgba(176, 198, 255, .18),
-    inset 0 0 28px rgba(110, 140, 248, .10);
+  box-shadow: inset 0 0 0 1px rgba(176, 198, 255, .20);
 }
 
-/* --- AURORA: Boreal emerald-cyan-violet iridescent glass rims & top curtain glow --- */
+/* --- AURORA: Boreal snow-peak & spruce skyline silhouette + iridescent glass rims --- */
 :root[data-backdrop="aurora"][data-backdrop-intensity="balanced"] {
   --amb-line: rgba(116, 212, 224, .16);
   --amb-line-2: rgba(132, 224, 226, .25);
@@ -5333,56 +5270,48 @@ button.sv-msg-chip:hover { background: rgba(255, 255, 255, .09); border-color: v
   --amb-head-tint: linear-gradient(90deg, rgba(52, 222, 162, .07) 0%, rgba(56, 198, 248, .065) 50%, rgba(138, 136, 252, .06) 100%);
   --amb-selected-border: rgba(96, 220, 226, .42);
   --amb-selected-glow: inset 0 1px 0 rgba(168, 246, 238, .22);
-  --amb-pane-corner:
-    radial-gradient(16rem 5.5rem at 25% 0%, rgba(52, 222, 162, .09), transparent 74%),
-    radial-gradient(16rem 5.5rem at 75% 0%, rgba(138, 136, 252, .09), transparent 74%);
+  --amb-pane-corner: none;
 }
 
 :root[data-backdrop="aurora"][data-backdrop-intensity="vivid"] {
   --amb-line: rgba(114, 218, 228, .24);
   --amb-line-2: rgba(144, 232, 236, .38);
   --amb-topbar-bg:
-    radial-gradient(28rem 9rem at 18% -3rem, rgba(52, 222, 162, .22), transparent 72%),
-    radial-gradient(32rem 9rem at 52% -3rem, rgba(56, 198, 248, .22), transparent 72%),
-    radial-gradient(28rem 9rem at 86% -3rem, rgba(142, 132, 252, .22), transparent 72%);
-  --amb-top-rim: linear-gradient(90deg, rgba(52, 222, 162, .24) 0%, rgba(52, 226, 174, .56) 24%, rgba(68, 208, 252, .60) 50%, rgba(148, 136, 255, .54) 76%, rgba(142, 132, 252, .22) 100%);
-  --amb-card-cap: linear-gradient(180deg, rgba(72, 216, 236, .16) 0%, rgba(124, 152, 252, .06) 55%, transparent 100%);
-  --amb-card-glow: inset 0 1px 0 rgba(146, 242, 238, .36), inset 0 14px 22px -15px rgba(56, 206, 232, .36), 0 4px 18px rgba(6, 22, 34, .36);
+    radial-gradient(28rem 9rem at 18% -3rem, rgba(52, 222, 162, .20), transparent 72%),
+    radial-gradient(32rem 9rem at 52% -3rem, rgba(56, 198, 248, .20), transparent 72%),
+    radial-gradient(28rem 9rem at 86% -3rem, rgba(142, 132, 252, .20), transparent 72%);
+  --amb-top-rim: linear-gradient(90deg, rgba(52, 222, 162, .28) 0%, rgba(52, 232, 178, .64) 24%, rgba(68, 212, 252, .66) 50%, rgba(148, 136, 255, .58) 76%, rgba(142, 132, 252, .26) 100%);
+  --amb-card-cap: linear-gradient(180deg, rgba(72, 224, 226, .16) 0%, rgba(124, 152, 252, .06) 55%, transparent 100%);
+  --amb-card-cap-size: 100% 0.875rem;
+  --amb-card-cap-repeat: no-repeat;
+  --amb-card-cap-h: 0.875rem;
+  --amb-card-glow: inset 0 1px 0 rgba(146, 242, 238, .38), inset 0 12px 20px -15px rgba(56, 206, 232, .32), 0 4px 16px rgba(6, 22, 34, .36);
   --amb-capsule-border: rgba(118, 228, 236, .44);
-  --amb-capsule-glow: inset 0 1px 0 rgba(186, 248, 244, .40), 0 0 16px rgba(56, 206, 228, .20);
-  --amb-sidebar-bg:
-    radial-gradient(18rem 14rem at 0% 0%, rgba(52, 222, 162, .12), transparent 72%),
-    radial-gradient(16rem 12rem at 0% 44%, rgba(56, 198, 248, .08), transparent 72%),
-    radial-gradient(16rem 12rem at 0% 100%, rgba(138, 136, 252, .10), transparent 72%);
+  --amb-capsule-glow: inset 0 1px 0 rgba(186, 248, 244, .42), 0 0 16px rgba(56, 206, 228, .20);
+  --amb-sidebar-bg: linear-gradient(180deg, rgba(52, 222, 162, .06) 0%, rgba(56, 198, 248, .03) 40%, rgba(138, 136, 252, .05) 100%);
   --amb-head-tint: linear-gradient(90deg, rgba(52, 222, 162, .13) 0%, rgba(56, 198, 248, .12) 48%, rgba(142, 134, 252, .11) 100%);
   --amb-selected-border: rgba(116, 232, 232, .56);
   --amb-selected-glow: inset 0 1px 0 rgba(186, 248, 244, .36), 0 0 12px rgba(56, 206, 228, .18);
-  --amb-pane-corner:
-    radial-gradient(20rem 6.5rem at 18% 0%, rgba(52, 222, 162, .16), transparent 74%),
-    radial-gradient(20rem 6.5rem at 52% 0%, rgba(56, 198, 248, .14), transparent 74%),
-    radial-gradient(20rem 6.5rem at 86% 0%, rgba(142, 134, 252, .16), transparent 74%);
+  --amb-pane-corner: none;
 }
 
 .ambient-frame[data-effect="aurora"][data-intensity="balanced"] {
-  background:
-    radial-gradient(34rem 12rem at 26% 0%, rgba(52, 222, 162, .085), transparent 72%),
-    radial-gradient(34rem 12rem at 76% 0%, rgba(138, 136, 252, .085), transparent 72%);
+  box-shadow: inset 0 1px 0 rgba(96, 228, 224, .22);
 }
 
 .ambient-frame[data-effect="aurora"][data-intensity="vivid"] {
-  background:
-    radial-gradient(36rem 14rem at 18% 0%, rgba(52, 222, 162, .15), transparent 74%),
-    radial-gradient(40rem 14rem at 52% 0%, rgba(56, 198, 248, .14), transparent 74%),
-    radial-gradient(36rem 14rem at 86% 0%, rgba(142, 132, 252, .15), transparent 74%),
-    radial-gradient(20rem 10rem at 0% 100%, rgba(52, 211, 153, .08), transparent 72%),
-    radial-gradient(20rem 10rem at 100% 100%, rgba(138, 136, 252, .09), transparent 72%);
+  /* Arctic mountain peaks & spruce silhouettes flanking the frozen lake horizon (kept low at left dock so status bar stays unobstructed) */
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='1440' height='60' viewBox='0 0 1440 60' preserveAspectRatio='none'%3E%3Cdefs%3E%3ClinearGradient id='ar' x1='0' y1='0' x2='1' y2='0'%3E%3Cstop offset='0' stop-color='%2334e8a8' stop-opacity='.48'/%3E%3Cstop offset='.5' stop-color='%2338cef8' stop-opacity='.44'/%3E%3Cstop offset='1' stop-color='%238e84fc' stop-opacity='.56'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath d='M0 60V50L120 53L260 51L350 32L418 46L486 38L580 51L880 52L1060 44L1158 22L1220 36L1292 8L1354 30L1402 16L1440 26V60Z' fill='%23070e1c' fill-opacity='.82'/%3E%3Cpath d='M0 50L120 53L260 51L350 32L418 46L486 38L580 51L880 52L1060 44L1158 22L1220 36L1292 8L1354 30L1402 16L1440 26' fill='none' stroke='url(%23ar)' stroke-width='1.2'/%3E%3Cg fill='%23050a14' fill-opacity='.88'%3E%3Cpath d='M310 60L317 42L324 60ZM328 60L335 38L342 60ZM1240 60L1247 41L1254 60ZM1374 60L1382 34L1390 60ZM1394 60L1401 40L1408 60Z'/%3E%3C/g%3E%3C/svg%3E");
+  background-position: bottom center;
+  background-size: 100% 60px;
+  background-repeat: no-repeat;
   box-shadow:
-    inset 0 1px 0 rgba(126, 238, 234, .32),
-    inset 0 0 0 1px rgba(108, 214, 228, .16),
-    inset 0 0 32px rgba(56, 198, 228, .11);
+    inset 0 1px 0 rgba(126, 238, 234, .36),
+    inset 0 0 0 1px rgba(108, 214, 228, .18);
 }
 
-/* --- FIREFLIES: Warm amber-gold & emerald forest dusk accents --- */
+/* --- FIREFLIES: Summer night meadow reeds & foliage corner silhouettes + warm amber glow --- */
 :root[data-backdrop="fireflies"][data-backdrop-intensity="balanced"] {
   --amb-line: rgba(232, 200, 128, .15);
   --amb-line-2: rgba(244, 212, 136, .24);
@@ -5395,54 +5324,47 @@ button.sv-msg-chip:hover { background: rgba(255, 255, 255, .09); border-color: v
   --amb-head-tint: linear-gradient(90deg, rgba(248, 206, 102, .065) 0%, rgba(126, 214, 168, .04) 60%, transparent 100%);
   --amb-selected-border: rgba(246, 208, 118, .42);
   --amb-selected-glow: inset 0 1px 0 rgba(254, 238, 176, .22);
-  --amb-pane-corner:
-    radial-gradient(13rem 5rem at 0% 100%, rgba(244, 196, 86, .085), transparent 74%),
-    radial-gradient(13rem 5rem at 100% 100%, rgba(96, 196, 148, .08), transparent 74%);
+  --amb-pane-corner: none;
 }
 
 :root[data-backdrop="fireflies"][data-backdrop-intensity="vivid"] {
-  --amb-line: rgba(238, 204, 124, .23);
-  --amb-line-2: rgba(252, 220, 142, .36);
+  --amb-line: rgba(238, 204, 124, .24);
+  --amb-line-2: rgba(252, 220, 142, .38);
   --amb-topbar-bg:
-    radial-gradient(26rem 7rem at 24% -2rem, rgba(248, 200, 88, .19), transparent 72%),
-    radial-gradient(26rem 7rem at 78% -2rem, rgba(102, 206, 154, .16), transparent 72%);
-  --amb-top-rim: linear-gradient(90deg, transparent 4%, rgba(252, 206, 94, .34) 24%, rgba(255, 242, 186, .58) 48%, rgba(152, 236, 188, .42) 74%, transparent 96%);
+    radial-gradient(26rem 7rem at 24% -2rem, rgba(248, 200, 88, .18), transparent 72%),
+    radial-gradient(26rem 7rem at 78% -2rem, rgba(102, 206, 154, .15), transparent 72%);
+  --amb-top-rim: linear-gradient(90deg, transparent 4%, rgba(252, 206, 94, .36) 24%, rgba(255, 242, 186, .62) 48%, rgba(152, 236, 188, .44) 74%, transparent 96%);
   --amb-card-cap: linear-gradient(180deg, rgba(254, 224, 132, .16) 0%, rgba(132, 224, 176, .06) 56%, transparent 100%);
-  --amb-card-glow: inset 0 1px 0 rgba(254, 234, 162, .34), inset 0 12px 20px -15px rgba(246, 198, 88, .32), 0 4px 18px rgba(18, 16, 8, .36);
+  --amb-card-cap-size: 100% 0.875rem;
+  --amb-card-cap-repeat: no-repeat;
+  --amb-card-cap-h: 0.875rem;
+  --amb-card-glow: inset 0 1px 0 rgba(254, 234, 162, .36), inset 0 10px 18px -14px rgba(246, 198, 88, .30), 0 4px 16px rgba(18, 16, 8, .36);
   --amb-capsule-border: rgba(248, 214, 132, .42);
-  --amb-capsule-glow: inset 0 1px 0 rgba(255, 242, 188, .38), 0 0 16px rgba(238, 184, 72, .18);
-  --amb-sidebar-bg:
-    radial-gradient(18rem 12rem at 0% 100%, rgba(244, 192, 78, .13), transparent 72%),
-    radial-gradient(16rem 12rem at 0% 0%, rgba(96, 194, 146, .10), transparent 72%);
+  --amb-capsule-glow: inset 0 1px 0 rgba(255, 242, 188, .40), 0 0 16px rgba(238, 184, 72, .18);
+  --amb-sidebar-bg: linear-gradient(180deg, rgba(96, 194, 146, .05) 0%, transparent 45%, rgba(244, 192, 78, .06) 100%);
   --amb-head-tint: linear-gradient(90deg, rgba(250, 208, 102, .12) 0%, rgba(124, 214, 166, .08) 58%, transparent 100%);
   --amb-selected-border: rgba(252, 218, 132, .56);
   --amb-selected-glow: inset 0 1px 0 rgba(255, 244, 196, .34), 0 0 12px rgba(242, 190, 76, .16);
-  --amb-pane-corner:
-    radial-gradient(16rem 6rem at 12% 0%, rgba(248, 204, 92, .12), transparent 74%),
-    radial-gradient(18rem 7rem at 0% 100%, rgba(244, 192, 78, .14), transparent 74%),
-    radial-gradient(18rem 7rem at 100% 100%, rgba(92, 196, 146, .13), transparent 74%);
+  --amb-pane-corner: none;
 }
 
 .ambient-frame[data-effect="fireflies"][data-intensity="balanced"] {
-  background:
-    radial-gradient(24rem 13rem at 0% 100%, rgba(244, 192, 78, .085), transparent 74%),
-    radial-gradient(24rem 13rem at 100% 100%, rgba(86, 192, 142, .08), transparent 74%);
+  box-shadow: inset 0 0 0 1px rgba(238, 204, 124, .12);
 }
 
 .ambient-frame[data-effect="fireflies"][data-intensity="vivid"] {
-  background:
-    radial-gradient(28rem 15rem at 0% 100%, rgba(246, 194, 76, .16), rgba(246, 194, 76, .05) 50%, transparent 76%),
-    radial-gradient(28rem 15rem at 100% 100%, rgba(82, 192, 140, .15), rgba(82, 192, 140, .045) 50%, transparent 76%),
-    radial-gradient(22rem 10rem at 0% 0%, rgba(96, 196, 148, .10), transparent 72%),
-    radial-gradient(22rem 10rem at 100% 0%, rgba(246, 202, 92, .11), transparent 72%);
-  box-shadow:
-    inset 0 0 0 1px rgba(248, 214, 134, .18),
-    inset 0 0 32px rgba(232, 178, 68, .10);
+  /* Delicate meadow reed & grass blade silhouettes tucked at bottom-right and outer bottom-left corner (keeps sidebar dock clear) */
+  background-image:
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='64' viewBox='0 0 120 64'%3E%3Cg fill='%23081612' fill-opacity='.78' stroke='%23fcd676' stroke-opacity='.28' stroke-width='.7'%3E%3Cpath d='M0 64C6 44 10 26 20 10C14 30 12 46 11 64Z'/%3E%3Cpath d='M10 64C18 46 28 34 44 22C30 38 24 50 22 64Z'/%3E%3Cpath d='M28 64C36 52 48 44 64 38C50 48 42 56 38 64Z'/%3E%3C/g%3E%3Cg fill='%23fde68a'%3E%3Ccircle cx='21' cy='11' r='1.4' fill-opacity='.60'/%3E%3Ccircle cx='45' cy='23' r='1.1' fill-opacity='.48'/%3E%3C/g%3E%3C/svg%3E"),
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='260' height='88' viewBox='0 0 260 88'%3E%3Cg fill='%23081612' fill-opacity='.84' stroke='%239ee6be' stroke-opacity='.26' stroke-width='.7'%3E%3Cpath d='M260 88C252 56 244 32 228 10C238 36 242 58 244 88Z'/%3E%3Cpath d='M244 88C232 60 216 42 192 24C212 46 222 66 226 88Z'/%3E%3Cpath d='M218 88C206 66 188 52 164 42C186 58 196 72 202 88Z'/%3E%3Cpath d='M182 88C168 72 150 64 126 58C148 68 160 78 166 88Z'/%3E%3Cpath d='M136 88C122 78 102 74 78 72C100 78 112 82 118 88Z'/%3E%3Cpath d='M260 88C256 64 258 44 250 22C252 46 250 66 248 88Z'/%3E%3C/g%3E%3Cg fill='%23a7f3d0'%3E%3Ccircle cx='227' cy='11' r='1.6' fill-opacity='.60'/%3E%3Ccircle cx='191' cy='25' r='1.3' fill-opacity='.48'/%3E%3Ccircle cx='163' cy='43' r='1.1' fill-opacity='.40'/%3E%3C/g%3E%3C/svg%3E");
+  background-position: bottom left, bottom right;
+  background-repeat: no-repeat;
+  box-shadow: inset 0 0 0 1px rgba(248, 214, 134, .20);
 }
 
-/* Obsidian theme keeps pure-black crispness by gently moderating frame wash opacity. */
+/* Obsidian theme keeps pure-black crispness by gently moderating frame overlay opacity. */
 :root[data-theme="obsidian"] .ambient-frame {
-  opacity: .84;
+  opacity: .88;
 }
 
 /* Shared application of per-atmosphere UI material tokens (active only on balanced & vivid tiers when effect != none).
@@ -5461,6 +5383,18 @@ button.sv-msg-chip:hover { background: rgba(255, 255, 255, .09); border-color: v
   height: 1px;
   pointer-events: none;
   background: var(--amb-top-rim, none);
+}
+:where(:root[data-backdrop="snow"][data-backdrop-intensity="vivid"]) .topbar::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 0.3125rem;
+  pointer-events: none;
+  z-index: 2;
+  background: var(--amb-card-cap, none) 0 0 / var(--amb-card-cap-size, 240px 18px) repeat-x;
+  opacity: .72;
 }
 :where(:root[data-backdrop]:not([data-backdrop="none"]):is([data-backdrop-intensity="balanced"], [data-backdrop-intensity="vivid"])) .top-capsule {
   border-color: var(--amb-capsule-border, var(--capsule-line));
@@ -5491,7 +5425,7 @@ button.sv-msg-chip:hover { background: rgba(255, 255, 255, .09); border-color: v
   background: var(--amb-top-rim, none);
 }
 :where(:root[data-backdrop]:not([data-backdrop="none"])[data-backdrop-intensity="vivid"]) .group::before {
-  height: 0.875rem;
+  height: var(--amb-card-cap-h, 1rem);
   background:
     var(--amb-top-rim, none) 0 0 / 100% 1px no-repeat,
     var(--amb-card-cap, none) 0 0 / var(--amb-card-cap-size, 100% 100%) var(--amb-card-cap-repeat, no-repeat);
@@ -5832,20 +5766,15 @@ button.sv-msg-chip:hover { background: rgba(255, 255, 255, .09); border-color: v
 .bp-stage[data-stage-effect="snow"][data-stage-intensity="vivid"] .bp-stage-side,
 .bp-stage[data-stage-effect="snow"][data-stage-intensity="vivid"] .bp-stage-main,
 .bp-stage[data-stage-effect="snow"][data-stage-intensity="vivid"] .bp-skel-card {
-  border-color: rgba(196, 232, 255, .34);
-  box-shadow: inset 0 1px 0 rgba(242, 250, 255, .42), inset 0 7px 12px -9px rgba(188, 232, 255, .38);
+  border-color: rgba(206, 236, 255, .44);
+  box-shadow: inset 0 2px 0 rgba(250, 253, 255, .74), inset 0 5px 8px -6px rgba(188, 232, 255, .42);
 }
 .bp-stage[data-stage-effect="snow"][data-stage-intensity="vivid"] .bp-stage-pane-head {
-  background-image: linear-gradient(180deg, rgba(218, 242, 255, .18) 0%, transparent 100%);
-  border-bottom-color: rgba(196, 232, 255, .28);
+  background-image: linear-gradient(180deg, rgba(232, 246, 255, .24) 0%, transparent 100%);
+  border-bottom-color: rgba(196, 232, 255, .32);
 }
 .bp-stage[data-stage-effect="snow"][data-stage-intensity="vivid"] .bp-stage-frame {
-  background:
-    radial-gradient(6.5rem 3.5rem at 0% 0%, rgba(218, 242, 255, .24), transparent 76%),
-    radial-gradient(6.5rem 3.5rem at 100% 0%, rgba(218, 242, 255, .24), transparent 76%),
-    radial-gradient(5.5rem 3rem at 0% 100%, rgba(192, 230, 255, .18), transparent 76%),
-    radial-gradient(5.5rem 3rem at 100% 100%, rgba(192, 230, 255, .18), transparent 76%);
-  box-shadow: inset 0 0 0 1px rgba(226, 244, 255, .30), inset 0 0 18px rgba(180, 226, 255, .20);
+  box-shadow: inset 0 0 0 1px rgba(226, 244, 255, .36), inset 0 0 10px rgba(180, 226, 255, .14);
 }
 
 .bp-stage[data-stage-effect="rain"][data-stage-intensity="balanced"] .bp-stage-frame {

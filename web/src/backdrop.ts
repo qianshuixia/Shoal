@@ -33,40 +33,40 @@ export const BACKDROP_PRESETS: readonly BackdropPresetMeta[] = [
     id: 'meteors',
     label: '星夜流星',
     shortLabel: '流星',
-    desc: '深空星云与闪烁星群伴随划空流星，高档融合星辉金属棱边与天穹弧光',
-    uiTrait: '星穹微光与冷银星棱',
+    desc: '深空星座连线、银河星尘与烧蚀碎烬流星，高档呈现天文台远山与星轨刻度弧',
+    uiTrait: '星座连线与天文远山',
     mood: '深邃诗意',
   },
   {
     id: 'snow',
     label: '静夜落雪',
     shortLabel: '落雪',
-    desc: '四层景深飞雪与旋转六角冰晶飘落，高档为界面凝结冰霜窗沿与雪晶高光',
-    uiTrait: '冰霜结晶与窗沿凝霜',
-    mood: '冬夜凝霜',
+    desc: '四层飞雪落向底边积起真实雪堆与窗檐融雪，高档为卡片和顶栏披上立体雪帽与晶莹冰棱',
+    uiTrait: '屋檐雪帽、冰棱与地面雪堆',
+    mood: '冬夜积雪',
   },
   {
     id: 'aurora',
     label: '极光微幕',
     shortLabel: '极光',
-    desc: '极地丝绸光带与垂幕光柱缓缓流转，高档折射冰川青翠与幽紫琉璃虹边',
-    uiTrait: '极光折影与琉璃虹棱',
+    desc: '极地亮裙光幕与垂帘光柱流转，高档映出北境雪峰冷杉剪影与冰湖波光倒影',
+    uiTrait: '北境山林剪影与冰湖倒影',
     mood: '极地光幕',
   },
   {
     id: 'fireflies',
     label: '林间流萤',
     shortLabel: '流萤',
-    desc: '暖琥珀与浅翠流萤呼吸游弋，高档点染夏夜暖金边棱与林间柔光',
-    uiTrait: '琥珀暖光与森夜柔韵',
+    desc: '暖金流萤划出微光弧线并偶停于窗沿呼吸闪烁，高档呈现夏夜苇草剪影与暖灯微棱',
+    uiTrait: '夏夜苇草剪影与栖息流萤',
     mood: '温润治愈',
   },
   {
     id: 'rain',
     label: '细雨微澜',
     shortLabel: '细雨',
-    desc: '三层斜向微雨、双环涟漪与玻璃滑滴，高档凝结雨夜水汽与湿润露光',
-    uiTrait: '雨夜凝露与湿润水膜',
+    desc: '三层斜雨敲打卡片檐口溅起水花并落入底边积水涟漪，高档配玻璃滑滴流痕与垂挂雨珠',
+    uiTrait: '檐口水花、挂珠与积水倒影',
     mood: '雨夜白噪',
   },
 ] as const;
@@ -95,7 +95,7 @@ export const BACKDROP_INTENSITIES: readonly BackdropIntensityMeta[] = [
   },
 ] as const;
 
-export const DEFAULT_BACKDROP_EFFECT: BackdropEffect = 'meteors';
+export const DEFAULT_BACKDROP_EFFECT: BackdropEffect = 'none';
 export const DEFAULT_BACKDROP_INTENSITY: BackdropIntensity = 'balanced';
 
 const EFFECT_KEY = 'wb.backdrop';

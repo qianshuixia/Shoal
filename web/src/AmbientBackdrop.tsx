@@ -13,7 +13,7 @@ import {
   type BackdropEffect,
   type BackdropIntensity,
 } from './backdrop.ts';
-import { BackdropEngine, remainingFrameDelayMs, type BackdropVariant } from './backdropEngine.ts';
+import { BackdropEngine, remainingFrameDelayMs, type BackdropLedge, type BackdropVariant } from './backdropEngine.ts';
 import { setUiTheme, useUiTheme, type UiTheme } from './theme.ts';
 import { refreshAllTerminalCanvases } from './terms.ts';
 
@@ -100,6 +100,40 @@ interface BackdropCanvasProps {
   testId?: string;
 }
 
+// Samples stable horizontal UI ledges (topbar sill, pane roofs, visible project card tops) strictly outside rAF loops.
+function collectUiLedges(): BackdropLedge[] {
+  if (typeof document === 'undefined') return [];
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const out: BackdropLedge[] = [];
+
+  const topbar = document.querySelector<HTMLElement>('.topbar');
+  if (topbar) {
+    const r = topbar.getBoundingClientRect();
+    if (r.height > 0 && r.bottom > 8 && r.bottom < vh) {
+      out.push({ left: Math.max(0, r.left), right: Math.min(vw, r.right), y: r.bottom });
+    }
+  }
+
+  for (const el of document.querySelectorAll<HTMLElement>('.pane, .inspector')) {
+    const r = el.getBoundingClientRect();
+    if (r.width > 40 && r.height > 40 && r.top > 8 && r.top < vh - 20) {
+      out.push({ left: Math.max(0, r.left), right: Math.min(vw, r.right), y: r.top });
+    }
+  }
+
+  let cardCount = 0;
+  for (const el of document.querySelectorAll<HTMLElement>('.side-list .group')) {
+    if (cardCount >= 5) break;
+    const r = el.getBoundingClientRect();
+    if (r.width > 40 && r.height > 20 && r.top > 44 && r.top < vh - 36) {
+      out.push({ left: Math.max(0, r.left), right: Math.min(vw, r.right), y: r.top });
+      cardCount++;
+    }
+  }
+  return out;
+}
+
 export function BackdropCanvas({
   effect,
   intensity,
@@ -133,6 +167,26 @@ export function BackdropCanvas({
     let cssH = 0;
     let scale = 1;
 
+    const needsLedges =
+      active &&
+      intensity !== 'subtle' &&
+      (effect === 'snow' || effect === 'rain' || effect === 'fireflies');
+
+    const syncLedges = () => {
+      if (!needsLedges) {
+        engine.setLedges([]);
+        return;
+      }
+      if (variant === 'preview') {
+        engine.setLedges([
+          { left: cssW * 0.31, right: cssW * 0.96, y: cssH * 0.08 },
+          { left: cssW * 0.03, right: cssW * 0.28, y: cssH * 0.32 },
+        ]);
+      } else {
+        engine.setLedges(collectUiLedges());
+      }
+    };
+
     const syncSize = () => {
       const rect = variant === 'fullscreen'
         ? { width: window.innerWidth, height: window.innerHeight }
@@ -147,11 +201,13 @@ export function BackdropCanvas({
       canvas.width = Math.max(1, Math.round(cssW * scale));
       canvas.height = Math.max(1, Math.round(cssH * scale));
       ctx.setTransform(scale, 0, 0, scale, 0, 0);
+      syncLedges();
       engine.resize(cssW, cssH);
       engine.render(ctx);
     };
 
     syncSize();
+    syncLedges();
 
     let rafId = 0;
     let timerId = 0;
@@ -278,6 +334,16 @@ export function BackdropCanvas({
     };
 
     let ro: ResizeObserver | null = null;
+    let ledgeTimer = 0;
+    let scrollThrottle = 0;
+    const onSideScroll = () => {
+      if (!needsLedges || scrollThrottle) return;
+      scrollThrottle = window.setTimeout(() => {
+        scrollThrottle = 0;
+        if (!stopped && document.visibilityState !== 'hidden') syncLedges();
+      }, 240);
+    };
+    const sideList = variant === 'fullscreen' && needsLedges ? document.querySelector('.side-list') : null;
     if (variant === 'preview' && typeof ResizeObserver !== 'undefined') {
       ro = new ResizeObserver(onResize);
       ro.observe(canvas);
@@ -285,6 +351,12 @@ export function BackdropCanvas({
       window.addEventListener('resize', onResize, { passive: true });
       window.addEventListener('blur', onBlur);
       window.addEventListener('focus', onFocus);
+      sideList?.addEventListener('scroll', onSideScroll, { passive: true });
+      if (needsLedges) {
+        ledgeTimer = window.setInterval(() => {
+          if (!stopped && document.visibilityState !== 'hidden') syncLedges();
+        }, 3000);
+      }
     }
     document.addEventListener('visibilitychange', onVisibility);
 
@@ -293,7 +365,10 @@ export function BackdropCanvas({
     return () => {
       stopped = true;
       stop();
+      if (ledgeTimer) clearInterval(ledgeTimer);
+      if (scrollThrottle) clearTimeout(scrollThrottle);
       ro?.disconnect();
+      sideList?.removeEventListener('scroll', onSideScroll);
       window.removeEventListener('resize', onResize);
       window.removeEventListener('blur', onBlur);
       window.removeEventListener('focus', onFocus);

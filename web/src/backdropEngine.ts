@@ -4,6 +4,12 @@ import type { UiTheme } from './theme.ts';
 
 export type BackdropVariant = 'fullscreen' | 'preview';
 
+export interface BackdropLedge {
+  left: number;
+  right: number;
+  y: number;
+}
+
 export interface BackdropRenderConfig {
   effect: BackdropEffect;
   intensity: BackdropIntensity;
@@ -26,19 +32,22 @@ interface ThemePalette {
   nebulaPrimary: Rgb;
   nebulaSecondary: Rgb;
   stars: readonly Rgb[];
+  constellationLine: Rgb;
   meteorHead: Rgb;
   meteorTail: Rgb;
   snow: readonly Rgb[];
-  snowMist: Rgb;
+  snowDriftTop: Rgb;
+  snowDriftMid: Rgb;
+  snowDriftShadow: Rgb;
   auroraBands: readonly Rgb[];
+  auroraSkirt: Rgb;
   auroraScale: number;
   fireflies: readonly Rgb[];
-  fireflyMistWarm: Rgb;
-  fireflyMistForest: Rgb;
+  fireflyTrail: Rgb;
   rainStreak: Rgb;
   rainHighlight: Rgb;
   rainRipple: Rgb;
-  rainMist: Rgb;
+  rainPuddle: Rgb;
 }
 
 const PALETTES: Record<UiTheme, ThemePalette> = {
@@ -47,38 +56,41 @@ const PALETTES: Record<UiTheme, ThemePalette> = {
     nebulaPrimary: [96, 132, 248],
     nebulaSecondary: [152, 118, 248],
     stars: [
-      [224, 238, 255],
-      [186, 216, 255],
-      [232, 238, 248],
+      [226, 240, 255],
+      [186, 218, 255],
+      [236, 240, 250],
       [204, 188, 255],
     ],
+    constellationLine: [164, 198, 255],
     meteorHead: [248, 252, 255],
     meteorTail: [148, 200, 255],
     snow: [
-      [232, 244, 255],
-      [198, 226, 255],
-      [246, 251, 255],
+      [238, 247, 255],
+      [206, 232, 255],
+      [250, 253, 255],
     ],
-    snowMist: [164, 212, 255],
+    snowDriftTop: [244, 250, 255],
+    snowDriftMid: [192, 222, 248],
+    snowDriftShadow: [78, 116, 162],
     auroraBands: [
-      [56, 198, 248],  // glacier cyan
-      [52, 222, 162],  // boreal emerald
-      [138, 136, 252], // deep indigo-violet
+      [56, 206, 248],  // glacier cyan
+      [48, 232, 168],  // boreal emerald
+      [142, 132, 252], // deep indigo-violet
       [104, 174, 255], // midnight sky blue
     ],
+    auroraSkirt: [110, 252, 196],
     auroraScale: 1.0,
     fireflies: [
-      [253, 230, 138], // soft amber
+      [254, 232, 140], // soft amber
       [252, 208, 72],  // warm gold
       [167, 243, 208], // pale mint
-      [254, 244, 204], // moon cream
+      [255, 246, 208], // moon cream
     ],
-    fireflyMistWarm: [245, 190, 82],
-    fireflyMistForest: [74, 176, 136],
+    fireflyTrail: [252, 216, 108],
     rainStreak: [162, 208, 252],
-    rainHighlight: [224, 242, 255],
-    rainRipple: [150, 200, 250],
-    rainMist: [110, 168, 226],
+    rainHighlight: [228, 244, 255],
+    rainRipple: [156, 206, 252],
+    rainPuddle: [96, 164, 228],
   },
   obsidian: {
     zenithGlow: [148, 163, 184],
@@ -87,36 +99,39 @@ const PALETTES: Record<UiTheme, ThemePalette> = {
     stars: [
       [244, 247, 252],
       [206, 216, 228],
-      [228, 234, 242],
+      [230, 236, 244],
       [194, 204, 226],
     ],
+    constellationLine: [182, 198, 224],
     meteorHead: [250, 252, 255],
     meteorTail: [192, 210, 232],
     snow: [
-      [240, 245, 250],
-      [212, 224, 238],
-      [248, 251, 255],
+      [242, 247, 252],
+      [216, 228, 242],
+      [250, 253, 255],
     ],
-    snowMist: [182, 208, 232],
+    snowDriftTop: [242, 247, 252],
+    snowDriftMid: [188, 206, 226],
+    snowDriftShadow: [78, 94, 118],
     auroraBands: [
       [94, 234, 212],  // muted mist teal
       [147, 197, 253], // silver blue
       [172, 180, 252], // faint slate violet
       [148, 174, 204], // moonlit haze
     ],
-    auroraScale: 0.9,
+    auroraSkirt: [132, 244, 212],
+    auroraScale: 0.92,
     fireflies: [
       [254, 240, 138], // champagne gold
       [251, 191, 36],  // muted amber
       [187, 247, 208], // soft sage
       [248, 246, 240], // warm pearl
     ],
-    fireflyMistWarm: [232, 184, 88],
-    fireflyMistForest: [92, 168, 138],
+    fireflyTrail: [244, 206, 102],
     rainStreak: [188, 206, 226],
-    rainHighlight: [236, 242, 250],
-    rainRipple: [176, 196, 218],
-    rainMist: [132, 160, 192],
+    rainHighlight: [238, 244, 252],
+    rainRipple: [178, 198, 220],
+    rainPuddle: [120, 152, 186],
   },
 };
 
@@ -132,29 +147,53 @@ function rgba(c: Rgb, a: number): string {
 // Precomputed constant CSS rgb() strings per theme so hot render loops never allocate rgba() strings.
 interface PaletteStrings {
   stars: readonly string[];
+  constellationLine: string;
+  meteorHead: string;
+  meteorTail: string;
   snow: readonly string[];
+  snowDriftRim: string;
+  snowDriftFill: string;
   fireflies: readonly string[];
+  fireflyTrail: string;
   rainStreak: string;
   rainHighlight: string;
   rainRipple: string;
+  rainPuddle: string;
+  auroraSkirt: string;
 }
 
 const PALETTE_STRINGS: Record<UiTheme, PaletteStrings> = {
   midnight: {
     stars: PALETTES.midnight.stars.map(rgb),
+    constellationLine: rgb(PALETTES.midnight.constellationLine),
+    meteorHead: rgb(PALETTES.midnight.meteorHead),
+    meteorTail: rgb(PALETTES.midnight.meteorTail),
     snow: PALETTES.midnight.snow.map(rgb),
+    snowDriftRim: rgb(PALETTES.midnight.snowDriftTop),
+    snowDriftFill: rgb(PALETTES.midnight.snowDriftMid),
     fireflies: PALETTES.midnight.fireflies.map(rgb),
+    fireflyTrail: rgb(PALETTES.midnight.fireflyTrail),
     rainStreak: rgb(PALETTES.midnight.rainStreak),
     rainHighlight: rgb(PALETTES.midnight.rainHighlight),
     rainRipple: rgb(PALETTES.midnight.rainRipple),
+    rainPuddle: rgb(PALETTES.midnight.rainPuddle),
+    auroraSkirt: rgb(PALETTES.midnight.auroraSkirt),
   },
   obsidian: {
     stars: PALETTES.obsidian.stars.map(rgb),
+    constellationLine: rgb(PALETTES.obsidian.constellationLine),
+    meteorHead: rgb(PALETTES.obsidian.meteorHead),
+    meteorTail: rgb(PALETTES.obsidian.meteorTail),
     snow: PALETTES.obsidian.snow.map(rgb),
+    snowDriftRim: rgb(PALETTES.obsidian.snowDriftTop),
+    snowDriftFill: rgb(PALETTES.obsidian.snowDriftMid),
     fireflies: PALETTES.obsidian.fireflies.map(rgb),
+    fireflyTrail: rgb(PALETTES.obsidian.fireflyTrail),
     rainStreak: rgb(PALETTES.obsidian.rainStreak),
     rainHighlight: rgb(PALETTES.obsidian.rainHighlight),
     rainRipple: rgb(PALETTES.obsidian.rainRipple),
+    rainPuddle: rgb(PALETTES.obsidian.rainPuddle),
+    auroraSkirt: rgb(PALETTES.obsidian.auroraSkirt),
   },
 };
 
@@ -186,14 +225,13 @@ export function remainingFrameDelayMs(nowMs: number, lastRenderMs: number, targe
 }
 
 // Gentle focal softening in fullscreen mode: keeps the center reading region slightly calmer
-// while letting margins, headers, and idle corners breathe — never a hard cutout.
+// while letting margins, headers, ledges, and ground scenes read clearly — never a hard cutout.
 export function focalAttenuation(x: number, y: number, w: number, h: number, variant: BackdropVariant): number {
   if (variant === 'preview' || w <= 0 || h <= 0) return 1;
   const nx = (x / w - 0.56) / 0.42;
   const ny = (y / h - 0.52) / 0.44;
   const d2 = nx * nx + ny * ny;
   if (d2 >= 1) return 1;
-  // Smooth cosine falloff: center reads at 0.78, edges stay at 1.00.
   const t = 1 - d2;
   return 1 - 0.22 * t * t;
 }
@@ -210,6 +248,12 @@ interface StarParticle {
   cross: boolean;
 }
 
+interface Constellation {
+  nodes: readonly { x: number; y: number; r: number }[];
+  edges: readonly [number, number][];
+  phase: number;
+}
+
 interface MeteorBolt {
   x: number;
   y: number;
@@ -220,13 +264,25 @@ interface MeteorBolt {
   age: number;
   duration: number;
   peakAlpha: number;
-  sparklePhase: number;
+  sparkTimer: number;
+}
+
+interface MeteorSpark {
+  active: boolean;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  age: number;
+  duration: number;
+  size: number;
+  alpha: number;
 }
 
 interface SnowFlake {
   x: number;
   y: number;
-  // 0: distant fine snow, 1: mid snow dot, 2: rotating hex ice crystal, 3: near foreground bokeh flake
+  // 0: distant fine snow, 1: mid snow flake, 2: rotating hex ice crystal, 3: near foreground bokeh flake
   layer: 0 | 1 | 2 | 3;
   r: number;
   vy: number;
@@ -237,6 +293,16 @@ interface SnowFlake {
   rotSpeed: number;
   alpha: number;
   colorIdx: number;
+}
+
+interface SettledSnowFlake {
+  active: boolean;
+  x: number;
+  y: number;
+  r: number;
+  age: number;
+  duration: number;
+  alpha: number;
 }
 
 interface AuroraRibbon {
@@ -259,8 +325,6 @@ interface AuroraRibbon {
 interface FireflyOrb {
   x: number;
   y: number;
-  prevX: number;
-  prevY: number;
   vx: number;
   vy: number;
   angle: number;
@@ -272,6 +336,16 @@ interface FireflyOrb {
   phase: number;
   colorIdx: number;
   near: boolean;
+  // Short ring buffer for smooth luminous flight arc (zero allocations)
+  trailX: Float32Array;
+  trailY: Float32Array;
+  trailHead: number;
+  trailCount: number;
+  trailSampleAcc: number;
+  // Perching behavior on UI ledges / bottom foliage
+  perchTimer: number;
+  perchCooldown: number;
+  perched: boolean;
 }
 
 interface RainStreak {
@@ -281,6 +355,18 @@ interface RainStreak {
   len: number;
   speed: number;
   width: number;
+  alpha: number;
+}
+
+interface RainSplash {
+  active: boolean;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  age: number;
+  duration: number;
+  size: number;
   alpha: number;
 }
 
@@ -303,6 +389,10 @@ interface GlassDroplet {
   slideTimer: number;
   sliding: boolean;
   wobblePhase: number;
+  trailX: Float32Array;
+  trailY: Float32Array;
+  trailCount: number;
+  trailAcc: number;
 }
 
 interface SpriteBank {
@@ -318,17 +408,16 @@ interface SpriteBank {
   snowSoft: HTMLCanvasElement[];
   snowCrystal: HTMLCanvasElement[];
   snowBokeh: HTMLCanvasElement[];
-  snowMist: HTMLCanvasElement | null;
+  snowSettled: HTMLCanvasElement | null;
   fireflyGlow: HTMLCanvasElement[];
-  fireflyMistWarm: HTMLCanvasElement | null;
-  fireflyMistForest: HTMLCanvasElement | null;
   auroraPuff: HTMLCanvasElement[];
   auroraRay: HTMLCanvasElement[];
+  auroraSkirtRay: HTMLCanvasElement | null;
   rainFar: HTMLCanvasElement | null;
   rainNear: HTMLCanvasElement | null;
   rainHero: HTMLCanvasElement | null;
   rainDroplet: HTMLCanvasElement | null;
-  rainMist: HTMLCanvasElement | null;
+  rainPuddleSheen: HTMLCanvasElement | null;
 }
 
 // Shared sprite bank cache per theme across fullscreen + preview instances.
@@ -358,19 +447,16 @@ function makeStarCrossSprite(col: Rgb): HTMLCanvasElement | null {
   const ctx = c.getContext('2d');
   if (!ctx) return null;
   const half = size / 2;
-  // Soft inner glow
   const glow = ctx.createRadialGradient(half, half, 0, half, half, half * 0.72);
   glow.addColorStop(0, rgba(col, 0.95));
   glow.addColorStop(0.32, rgba(col, 0.34));
   glow.addColorStop(1, rgba(col, 0));
   ctx.fillStyle = glow;
   ctx.fillRect(0, 0, size, size);
-  // Crisp star core
   ctx.fillStyle = rgb(col);
   ctx.beginPath();
   ctx.arc(half, half, 2.7, 0, Math.PI * 2);
   ctx.fill();
-  // Soft 4-point diffraction cross
   ctx.strokeStyle = rgba(col, 0.48);
   ctx.lineWidth = 1.5;
   ctx.lineCap = 'round';
@@ -396,8 +482,8 @@ function makeMeteorTailSprite(headCol: Rgb, tailCol: Rgb): HTMLCanvasElement | n
   const midY = h / 2;
   const grad = ctx.createLinearGradient(w - 2, midY, 2, midY);
   grad.addColorStop(0, rgba(headCol, 1));
-  grad.addColorStop(0.18, rgba(tailCol, 0.7));
-  grad.addColorStop(0.58, rgba(tailCol, 0.22));
+  grad.addColorStop(0.18, rgba(tailCol, 0.72));
+  grad.addColorStop(0.58, rgba(tailCol, 0.24));
   grad.addColorStop(1, rgba(tailCol, 0));
   ctx.strokeStyle = grad;
   ctx.lineWidth = 3.2;
@@ -421,7 +507,6 @@ function makeSnowCrystalSprite(col: Rgb): HTMLCanvasElement | null {
   const half = size / 2;
   const arm = half - 4;
 
-  // Frosty radial halo behind the crystal so it reads as soft falling snow rather than a sharp sticker.
   const halo = ctx.createRadialGradient(half, half, 0, half, half, half);
   halo.addColorStop(0, rgba(col, 0.64));
   halo.addColorStop(0.42, rgba(col, 0.28));
@@ -441,12 +526,10 @@ function makeSnowCrystalSprite(col: Rgb): HTMLCanvasElement | null {
     ctx.beginPath();
     ctx.moveTo(0, 0);
     ctx.lineTo(0, -arm);
-    // Outer twin crystalline branches
     ctx.moveTo(0, -arm * 0.56);
     ctx.lineTo(-arm * 0.28, -arm * 0.78);
     ctx.moveTo(0, -arm * 0.56);
     ctx.lineTo(arm * 0.28, -arm * 0.78);
-    // Inner tiny crystalline barb
     ctx.moveTo(0, -arm * 0.30);
     ctx.lineTo(-arm * 0.16, -arm * 0.44);
     ctx.moveTo(0, -arm * 0.30);
@@ -462,34 +545,55 @@ function makeSnowCrystalSprite(col: Rgb): HTMLCanvasElement | null {
   return c;
 }
 
-// Pre-baked vertical boreal curtain light beam stamped softly along aurora ribbons.
-function makeAuroraRaySprite(col: Rgb): HTMLCanvasElement | null {
+// Pre-baked flattened pillowy snow dab for flakes resting and melting on UI window ledges & card roofs.
+function makeSettledSnowSprite(topCol: Rgb, shadowCol: Rgb): HTMLCanvasElement | null {
+  if (typeof document === 'undefined') return null;
+  const w = 28;
+  const h = 14;
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext('2d');
+  if (!ctx) return null;
+  const grad = ctx.createRadialGradient(w * 0.5, h * 0.45, 1, w * 0.5, h * 0.6, w * 0.48);
+  grad.addColorStop(0, rgba(topCol, 0.96));
+  grad.addColorStop(0.55, rgba(shadowCol, 0.62));
+  grad.addColorStop(1, rgba(shadowCol, 0));
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.ellipse(w * 0.5, h * 0.65, w * 0.46, h * 0.42, 0, Math.PI, Math.PI * 2);
+  ctx.ellipse(w * 0.5, h * 0.65, w * 0.46, h * 0.22, 0, 0, Math.PI);
+  ctx.fill();
+  return c;
+}
+
+// Pre-baked vertical boreal curtain light beam with crisp lower luminous skirt (authentic aurora emission profile).
+function makeAuroraRaySprite(col: Rgb, skirtCol?: Rgb): HTMLCanvasElement | null {
   if (typeof document === 'undefined') return null;
   const w = 48;
-  const h = 144;
+  const h = 156;
   const c = document.createElement('canvas');
   c.width = w;
   c.height = h;
   const ctx = c.getContext('2d');
   if (!ctx) return null;
 
-  // Vertical curtain luminescence: bright crisp lower-mid skirt fading gently up and down.
   const vGrad = ctx.createLinearGradient(0, 0, 0, h);
   vGrad.addColorStop(0, rgba(col, 0));
-  vGrad.addColorStop(0.24, rgba(col, 0.22));
-  vGrad.addColorStop(0.62, rgba(col, 0.78));
-  vGrad.addColorStop(0.84, rgba(col, 0.38));
+  vGrad.addColorStop(0.22, rgba(col, 0.22));
+  vGrad.addColorStop(0.58, rgba(col, 0.64));
+  vGrad.addColorStop(0.76, rgba(skirtCol ?? col, 0.94));
+  vGrad.addColorStop(0.88, rgba(skirtCol ?? col, 0.34));
   vGrad.addColorStop(1, rgba(col, 0));
   ctx.fillStyle = vGrad;
   ctx.fillRect(0, 0, w, h);
 
-  // Horizontal Gaussian mask so rays have zero vertical seam edges.
   ctx.globalCompositeOperation = 'destination-in';
   const hGrad = ctx.createLinearGradient(0, 0, w, 0);
   hGrad.addColorStop(0, 'rgba(0,0,0,0)');
-  hGrad.addColorStop(0.32, 'rgba(0,0,0,0.68)');
+  hGrad.addColorStop(0.28, 'rgba(0,0,0,0.62)');
   hGrad.addColorStop(0.5, 'rgba(0,0,0,1)');
-  hGrad.addColorStop(0.68, 'rgba(0,0,0,0.68)');
+  hGrad.addColorStop(0.72, 'rgba(0,0,0,0.62)');
   hGrad.addColorStop(1, 'rgba(0,0,0,0)');
   ctx.fillStyle = hGrad;
   ctx.fillRect(0, 0, w, h);
@@ -498,7 +602,6 @@ function makeAuroraRaySprite(col: Rgb): HTMLCanvasElement | null {
 
 function makeRainStreakSprite(streakCol: Rgb, tipCol: Rgb, widthPx: number, w = 24, h = 64): HTMLCanvasElement | null {
   if (typeof document === 'undefined') return null;
-  // Pre-bake the -0.19 diagonal slant so renderRain draws each streak with a single drawImage().
   const c = document.createElement('canvas');
   c.width = w;
   c.height = h;
@@ -525,7 +628,7 @@ function makeRainStreakSprite(streakCol: Rgb, tipCol: Rgb, widthPx: number, w = 
   return c;
 }
 
-// Pre-baked translucent glass condensation raindrop with rim refraction and crisp specular pinpoint.
+// Pre-baked translucent glass condensation raindrop with dark upper rim, bright lower meniscus & specular pinpoint.
 function makeRainDropletSprite(col: Rgb, hi: Rgb): HTMLCanvasElement | null {
   if (typeof document === 'undefined') return null;
   const w = 24;
@@ -540,29 +643,52 @@ function makeRainDropletSprite(col: Rgb, hi: Rgb): HTMLCanvasElement | null {
   const rx = 6.2;
   const ry = 8.4;
 
-  // Soft outer wet halo
   const body = ctx.createRadialGradient(cx, cy + 1.5, 1, cx, cy, ry * 1.15);
-  body.addColorStop(0, rgba(col, 0.14));
-  body.addColorStop(0.68, rgba(col, 0.28));
-  body.addColorStop(0.92, rgba(hi, 0.62));
+  body.addColorStop(0, rgba(col, 0.16));
+  body.addColorStop(0.68, rgba(col, 0.30));
+  body.addColorStop(0.92, rgba(hi, 0.68));
   body.addColorStop(1, rgba(hi, 0));
   ctx.fillStyle = body;
   ctx.beginPath();
   ctx.ellipse(cx, cy, rx * 1.12, ry * 1.08, 0, 0, Math.PI * 2);
   ctx.fill();
 
-  // Lower meniscus bright arc
-  ctx.strokeStyle = rgba(hi, 0.88);
-  ctx.lineWidth = 1.25;
+  ctx.strokeStyle = rgba(hi, 0.92);
+  ctx.lineWidth = 1.3;
   ctx.beginPath();
   ctx.ellipse(cx, cy + 0.5, rx * 0.78, ry * 0.76, 0, Math.PI * 0.18, Math.PI * 0.82);
   ctx.stroke();
 
-  // Crisp upper-left specular pinpoint
-  ctx.fillStyle = 'rgba(255,255,255,0.92)';
+  ctx.fillStyle = 'rgba(255,255,255,0.95)';
   ctx.beginPath();
-  ctx.arc(cx - 2.1, cy - 2.8, 1.35, 0, Math.PI * 2);
+  ctx.arc(cx - 2.1, cy - 2.8, 1.4, 0, Math.PI * 2);
   ctx.fill();
+  return c;
+}
+
+// Pre-baked horizontal wet puddle sheen band stretched at bottom edge during rain.
+function makeRainPuddleSprite(col: Rgb, hi: Rgb): HTMLCanvasElement | null {
+  if (typeof document === 'undefined') return null;
+  const w = 256;
+  const h = 48;
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const ctx = c.getContext('2d');
+  if (!ctx) return null;
+  const g = ctx.createLinearGradient(0, 0, 0, h);
+  g.addColorStop(0, rgba(col, 0));
+  g.addColorStop(0.35, rgba(col, 0.12));
+  g.addColorStop(0.75, rgba(col, 0.30));
+  g.addColorStop(1, rgba(hi, 0.44));
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, w, h);
+
+  // Subtle horizontal wet reflection streaks on the water surface
+  ctx.fillStyle = rgba(hi, 0.24);
+  ctx.fillRect(24, h * 0.62, 54, 1.2);
+  ctx.fillRect(118, h * 0.74, 72, 1.2);
+  ctx.fillRect(198, h * 0.58, 38, 1);
   return c;
 }
 
@@ -639,12 +765,7 @@ function buildSpriteBank(theme: UiTheme): SpriteBank | null {
     ]);
     if (bokeh) snowBokeh.push(bokeh);
   }
-  const snowMist = makeRadialSprite(128, [
-    [0, rgba(pal.snowMist, 0.88)],
-    [0.45, rgba(pal.snowMist, 0.36)],
-    [0.8, rgba(pal.snowMist, 0.08)],
-    [1, rgba(pal.snowMist, 0)],
-  ]);
+  const snowSettled = makeSettledSnowSprite(pal.snowDriftTop, pal.snowDriftMid);
 
   const fireflyGlow: HTMLCanvasElement[] = [];
   for (const col of pal.fireflies) {
@@ -657,18 +778,7 @@ function buildSpriteBank(theme: UiTheme): SpriteBank | null {
     ]);
     if (s) fireflyGlow.push(s);
   }
-  const fireflyMistWarm = makeRadialSprite(128, [
-    [0, rgba(pal.fireflyMistWarm, 0.82)],
-    [0.48, rgba(pal.fireflyMistWarm, 0.28)],
-    [1, rgba(pal.fireflyMistWarm, 0)],
-  ]);
-  const fireflyMistForest = makeRadialSprite(128, [
-    [0, rgba(pal.fireflyMistForest, 0.78)],
-    [0.5, rgba(pal.fireflyMistForest, 0.24)],
-    [1, rgba(pal.fireflyMistForest, 0)],
-  ]);
 
-  // Smooth Gaussian-like radial puff + vertical curtain rays for hard-edge-free aurora.
   const auroraPuff: HTMLCanvasElement[] = [];
   const auroraRay: HTMLCanvasElement[] = [];
   for (const col of pal.auroraBands) {
@@ -680,20 +790,16 @@ function buildSpriteBank(theme: UiTheme): SpriteBank | null {
       [1, rgba(col, 0)],
     ]);
     if (s) auroraPuff.push(s);
-    const ray = makeAuroraRaySprite(col);
+    const ray = makeAuroraRaySprite(col, pal.auroraSkirt);
     if (ray) auroraRay.push(ray);
   }
+  const auroraSkirtRay = makeAuroraRaySprite(pal.auroraSkirt, pal.auroraSkirt);
 
   const rainFar = makeRainStreakSprite(pal.rainStreak, pal.rainStreak, 1.5, 24, 64);
   const rainNear = makeRainStreakSprite(pal.rainStreak, pal.rainHighlight, 2.2, 28, 84);
   const rainHero = makeRainStreakSprite(pal.rainHighlight, [242, 249, 255], 2.7, 34, 112);
   const rainDroplet = makeRainDropletSprite(pal.rainStreak, pal.rainHighlight);
-  const rainMist = makeRadialSprite(128, [
-    [0, rgba(pal.rainMist, 0.84)],
-    [0.46, rgba(pal.rainMist, 0.34)],
-    [0.82, rgba(pal.rainMist, 0.07)],
-    [1, rgba(pal.rainMist, 0)],
-  ]);
+  const rainPuddleSheen = makeRainPuddleSprite(pal.rainPuddle, pal.rainHighlight);
 
   if (!snowSoft.length || !fireflyGlow.length || !auroraPuff.length) return null;
   return {
@@ -709,19 +815,25 @@ function buildSpriteBank(theme: UiTheme): SpriteBank | null {
     snowSoft,
     snowCrystal,
     snowBokeh,
-    snowMist,
+    snowSettled,
     fireflyGlow,
-    fireflyMistWarm,
-    fireflyMistForest,
     auroraPuff,
     auroraRay,
+    auroraSkirtRay,
     rainFar,
     rainNear,
     rainHero,
     rainDroplet,
-    rainMist,
+    rainPuddleSheen,
   };
 }
+
+const SNOW_BUCKET_PX = 14;
+const MAX_SETTLED_SNOW = 38;
+const MAX_RAIN_SPLASHES = 48;
+const MAX_METEOR_SPARKS = 28;
+const FIREFLY_TRAIL_LEN = 6;
+const DROPLET_TRAIL_LEN = 8;
 
 export class BackdropEngine {
   private width = 0;
@@ -731,24 +843,63 @@ export class BackdropEngine {
   private rng = mulberry32(0x5a7f319d);
   private sprites: SpriteBank | null = null;
 
+  // Cached UI horizontal ledges (topbar edge, pane tops, visible project card roofs) for physical landing/splash/perching.
+  private ledges: BackdropLedge[] = [];
+
+  // Meteors state
   private stars: StarParticle[] = [];
+  private constellations: Constellation[] = [];
   private meteors: MeteorBolt[] = [];
+  private meteorSparks: MeteorSpark[] = [];
   private nextMeteorIn = 0.6;
+
+  // Snow state + live ground snowdrift heightmap + ledge-settled snow pool
   private snow: SnowFlake[] = [];
+  private snowDrift: Float32Array = new Float32Array(0);
+  private snowDriftCap: Float32Array = new Float32Array(0);
+  private settledSnow: SettledSnowFlake[] = [];
+  private cachedSnowDriftGrad: CanvasGradient | null = null;
+  private cachedSnowDriftCtx: CanvasRenderingContext2D | null = null;
+  private cachedSnowDriftH = 0;
+  private cachedSnowDriftTheme: UiTheme | null = null;
+
+  // Aurora state
   private ribbons: AuroraRibbon[] = [];
   private auroraStars: StarParticle[] = [];
+
+  // Fireflies state
   private fireflies: FireflyOrb[] = [];
+
+  // Rain state + ledge/ground splash pool + sliding glass droplets with trails
   private rain: RainStreak[] = [];
   private ripples: RainRipple[] = [];
+  private splashes: RainSplash[] = [];
   private droplets: GlassDroplet[] = [];
   private nextRippleIn = 0.4;
 
   constructor(initial: BackdropRenderConfig) {
     this.config = { ...initial };
+    this.initPools();
+  }
+
+  private initPools(): void {
+    this.settledSnow = Array.from({ length: MAX_SETTLED_SNOW }, () => ({
+      active: false, x: 0, y: 0, r: 0, age: 0, duration: 1, alpha: 0,
+    }));
+    this.splashes = Array.from({ length: MAX_RAIN_SPLASHES }, () => ({
+      active: false, x: 0, y: 0, vx: 0, vy: 0, age: 0, duration: 0.4, size: 1, alpha: 0,
+    }));
+    this.meteorSparks = Array.from({ length: MAX_METEOR_SPARKS }, () => ({
+      active: false, x: 0, y: 0, vx: 0, vy: 0, age: 0, duration: 0.4, size: 1, alpha: 0,
+    }));
   }
 
   public getConfig(): BackdropRenderConfig {
     return this.config;
+  }
+
+  public setLedges(ledges: readonly BackdropLedge[]): void {
+    this.ledges = ledges.slice(0, 10);
   }
 
   public setConfig(next: BackdropRenderConfig): void {
@@ -758,7 +909,10 @@ export class BackdropEngine {
     const themeChanged = next.theme !== this.config.theme;
     const rmChanged = Boolean(next.reducedMotion) !== Boolean(this.config.reducedMotion);
     this.config = { ...next };
-    if (themeChanged) this.sprites = null;
+    if (themeChanged) {
+      this.sprites = null;
+      this.cachedSnowDriftGrad = null;
+    }
     if ((effectChanged || intensityChanged || variantChanged || rmChanged) && this.width > 0 && this.height > 0) {
       this.rebuildScene();
     }
@@ -779,7 +933,6 @@ export class BackdropEngine {
     const tier = intensityTier(this.config.intensity);
     switch (this.config.effect) {
       case 'meteors':
-        // High fluidity while a shooting star is crossing; calm low-fps during twinkling-only lulls.
         if (this.meteors.length > 0 || this.nextMeteorIn <= 0.12) {
           return tier === 0 ? 32 : tier === 1 ? 36 : 38;
         }
@@ -801,6 +954,7 @@ export class BackdropEngine {
     if (w === this.width && h === this.height && this.hasSceneForCurrentEffect()) return;
     this.width = w;
     this.height = h;
+    this.cachedSnowDriftGrad = null;
     this.rebuildScene();
   }
 
@@ -827,13 +981,149 @@ export class BackdropEngine {
     return this.sprites;
   }
 
+  private buildConstellations(w: number, h: number, tier: IntensityTier, variant: BackdropVariant): Constellation[] {
+    if (tier === 0) return [];
+    const list: Constellation[] = [];
+    // Curated Cassiopeia-inspired W arc in upper-right sky
+    const c1Nodes = [
+      { x: w * 0.72, y: h * 0.15, r: 2.1 },
+      { x: w * 0.77, y: h * 0.21, r: 2.4 },
+      { x: w * 0.82, y: h * 0.16, r: 2.0 },
+      { x: w * 0.87, y: h * 0.23, r: 2.5 },
+      { x: w * 0.92, y: h * 0.17, r: 2.2 },
+    ];
+    list.push({
+      nodes: c1Nodes,
+      edges: [[0, 1], [1, 2], [2, 3], [3, 4]],
+      phase: 0.6,
+    });
+
+    if (tier === 2 && variant === 'fullscreen') {
+      // Big Dipper / Northern Crown inspired constellation along lower-right sky margin
+      const c2Nodes = [
+        { x: w * 0.76, y: h * 0.68, r: 2.0 },
+        { x: w * 0.81, y: h * 0.72, r: 2.2 },
+        { x: w * 0.86, y: h * 0.71, r: 1.9 },
+        { x: w * 0.90, y: h * 0.76, r: 2.4 },
+        { x: w * 0.94, y: h * 0.73, r: 2.0 },
+        { x: w * 0.92, y: h * 0.82, r: 2.2 },
+        { x: w * 0.87, y: h * 0.81, r: 1.9 },
+      ];
+      list.push({
+        nodes: c2Nodes,
+        edges: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 6], [6, 3]],
+        phase: 2.4,
+      });
+
+      // Small delicate triangle asterism over upper-left sidebar header zone
+      const c3Nodes = [
+        { x: w * 0.08, y: h * 0.14, r: 1.9 },
+        { x: w * 0.14, y: h * 0.11, r: 2.2 },
+        { x: w * 0.16, y: h * 0.19, r: 1.8 },
+      ];
+      list.push({
+        nodes: c3Nodes,
+        edges: [[0, 1], [1, 2], [2, 0]],
+        phase: 4.1,
+      });
+    }
+    return list;
+  }
+
+  private initSnowDrift(w: number, h: number, tier: IntensityTier, variant: BackdropVariant): void {
+    if (tier === 0) {
+      this.snowDrift = new Float32Array(0);
+      this.snowDriftCap = new Float32Array(0);
+      return;
+    }
+    const cols = Math.max(8, Math.ceil(w / SNOW_BUCKET_PX) + 1);
+    this.snowDrift = new Float32Array(cols);
+    this.snowDriftCap = new Float32Array(cols);
+    const isPrev = variant === 'preview';
+    const scale = isPrev ? 0.45 : 1;
+    for (let i = 0; i < cols; i++) {
+      const u = cols > 1 ? i / (cols - 1) : 0.5;
+      // Keep bottom-left sidebar dock area (u < 0.22) low & crisp so status icons stay clear; build fuller natural drifts across center-right & right corner.
+      const leftDockZone = !isPrev && u < 0.22;
+      const rightCornerBias = Math.pow(clamp((u - 0.35) / 0.65, 0, 1), 1.9);
+      const leftCornerBias = Math.pow(clamp((0.28 - u) / 0.28, 0, 1), 2.1);
+      const edgeBias = leftDockZone ? leftCornerBias * 0.28 : rightCornerBias + leftCornerBias * 0.45;
+      const wave =
+        Math.sin(u * Math.PI * 3.4 + 0.4) * (leftDockZone ? 0.9 : 2.6) +
+        Math.sin(u * Math.PI * 7.8 + 1.8) * (leftDockZone ? 0.4 : 1.2);
+      const base = tier === 2
+        ? (leftDockZone ? 3.5 + edgeBias * 5.0 + wave : 6.0 + edgeBias * 22.0 + wave) * scale
+        : (leftDockZone ? 2.0 + edgeBias * 2.5 : 3.0 + edgeBias * 8.0 + wave * 0.55) * scale;
+      const cap = tier === 2
+        ? (leftDockZone ? 7.5 + edgeBias * 4.5 : 14.0 + edgeBias * 26.0 + wave) * scale
+        : (leftDockZone ? 4.5 + edgeBias * 3.0 : 6.5 + edgeBias * 12.0 + wave * 0.6) * scale;
+      const maxAllow = h * (isPrev ? 0.16 : 0.065);
+      this.snowDrift[i] = clamp(base, 1.5 * scale, maxAllow);
+      this.snowDriftCap[i] = clamp(cap, this.snowDrift[i] + 1.5 * scale, maxAllow * 1.25);
+    }
+  }
+
+  private spawnSettledSnow(x: number, y: number, r: number): void {
+    for (let i = 0; i < this.settledSnow.length; i++) {
+      const slot = this.settledSnow[i];
+      if (!slot.active) {
+        slot.active = true;
+        slot.x = x;
+        slot.y = y;
+        slot.r = clamp(r * 1.55, 2.2, 6.5);
+        slot.age = 0;
+        slot.duration = 2.6 + this.rng() * 3.4;
+        slot.alpha = 0.62 + this.rng() * 0.28;
+        return;
+      }
+    }
+  }
+
+  private spawnRainSplash(x: number, y: number, count: number, strength = 1): void {
+    let spawned = 0;
+    for (let i = 0; i < this.splashes.length && spawned < count; i++) {
+      const sp = this.splashes[i];
+      if (!sp.active) {
+        const angle = -Math.PI * (0.16 + this.rng() * 0.68); // upward fan
+        const speed = (38 + this.rng() * 68) * strength;
+        sp.active = true;
+        sp.x = x + (this.rng() - 0.5) * 3;
+        sp.y = y;
+        sp.vx = Math.cos(angle) * speed;
+        sp.vy = Math.sin(angle) * speed;
+        sp.age = 0;
+        sp.duration = 0.24 + this.rng() * 0.22;
+        sp.size = (0.9 + this.rng() * 1.15) * (strength > 0.9 ? 1 : 0.82);
+        sp.alpha = 0.55 + this.rng() * 0.35;
+        spawned++;
+      }
+    }
+  }
+
+  private spawnMeteorSpark(x: number, y: number, vx: number, vy: number): void {
+    for (let i = 0; i < this.meteorSparks.length; i++) {
+      const sp = this.meteorSparks[i];
+      if (!sp.active) {
+        sp.active = true;
+        sp.x = x;
+        sp.y = y;
+        sp.vx = vx * 0.14 + (this.rng() - 0.5) * 44;
+        sp.vy = vy * 0.14 + (this.rng() - 0.5) * 44 + 14;
+        sp.age = 0;
+        sp.duration = 0.28 + this.rng() * 0.34;
+        sp.size = 1.6 + this.rng() * 2.1;
+        sp.alpha = 0.55 + this.rng() * 0.35;
+        return;
+      }
+    }
+  }
+
   private rebuildScene(): void {
     const { effect, variant, intensity } = this.config;
     const tier = intensityTier(intensity);
     const w = this.width;
     const h = this.height;
     const area = w * h;
-    // Stable seed per effect + variant so previews look curated immediately.
     const seedMap: Record<BackdropEffect, number> = {
       none: 1,
       meteors: 0x1e7e0a11,
@@ -846,6 +1136,7 @@ export class BackdropEngine {
     this.elapsed = 0;
 
     this.stars = [];
+    this.constellations = [];
     this.meteors = [];
     this.snow = [];
     this.ribbons = [];
@@ -854,6 +1145,11 @@ export class BackdropEngine {
     this.rain = [];
     this.ripples = [];
     this.droplets = [];
+    this.snowDrift = new Float32Array(0);
+    this.snowDriftCap = new Float32Array(0);
+    for (const s of this.settledSnow) s.active = false;
+    for (const sp of this.splashes) sp.active = false;
+    for (const ms of this.meteorSparks) ms.active = false;
 
     if (effect === 'none') return;
 
@@ -867,7 +1163,7 @@ export class BackdropEngine {
       for (let i = 0; i < starCount; i++) {
         const bright = this.rng() < brightRate;
         const sx = this.rng() * w;
-        const sy = this.rng() * h * (variant === 'preview' ? 1 : 0.95);
+        const sy = this.rng() * h * (variant === 'preview' ? 1 : 0.94);
         this.stars.push({
           x: sx,
           y: sy,
@@ -880,17 +1176,18 @@ export class BackdropEngine {
           cross: bright && this.rng() < (tier === 2 ? 0.74 : 0.62),
         });
       }
+      this.constellations = this.buildConstellations(w, h, tier, variant);
       if (this.config.reducedMotion) {
         this.meteors.push(this.createMeteor(true, 0));
         if (tier >= 1) this.meteors.push(this.createMeteor(true, 1));
       } else {
-        this.nextMeteorIn = variant === 'preview' ? 0.14 : tier === 2 ? 0.26 : 0.42;
+        this.nextMeteorIn = variant === 'preview' ? 0.14 : tier === 2 ? 0.24 : 0.42;
       }
       return;
     }
 
     if (effect === 'snow') {
-      // Tier 0 preserves former maximum density; Tier 1 & 2 layer crisp crystals and foreground bokeh snow.
+      this.initSnowDrift(w, h, tier, variant);
       const baseCount = variant === 'preview'
         ? clamp(Math.round(area / 1950), 32, 72)
         : clamp(Math.round(area / 14000), 60, 102);
@@ -912,15 +1209,15 @@ export class BackdropEngine {
           : layer === 1
             ? (1.85 + this.rng() * 1.15) * scale
             : layer === 2
-              ? (3.1 + this.rng() * 2.3) * scale // crisp rotating dendrite crystal with varied natural scale
-              : (4.0 + this.rng() * 2.8) * scale; // near soft bokeh puff
+              ? (3.1 + this.rng() * 2.3) * scale
+              : (4.0 + this.rng() * 2.8) * scale;
         const vy = layer === 0
-          ? 15 + this.rng() * 10
+          ? 16 + this.rng() * 10
           : layer === 1
-            ? 26 + this.rng() * 13
+            ? 28 + this.rng() * 13
             : layer === 2
-              ? 28 + this.rng() * 14
-              : 40 + this.rng() * 16;
+              ? 30 + this.rng() * 14
+              : 42 + this.rng() * 16;
         const alpha = layer === 0
           ? 0.24 + this.rng() * 0.16
           : layer === 1
@@ -943,6 +1240,16 @@ export class BackdropEngine {
           colorIdx: Math.floor(this.rng() * 3),
         });
       }
+      // Seed a few initial resting flakes on known ledges so even frame 1 / reducedMotion looks lived-in.
+      if (tier >= 1 && this.ledges.length > 0) {
+        const seedCount = tier === 2 ? 14 : 6;
+        for (let i = 0; i < seedCount; i++) {
+          const lg = this.ledges[i % this.ledges.length];
+          if (lg.right - lg.left < 24) continue;
+          const sx = lg.left + 10 + this.rng() * (lg.right - lg.left - 20);
+          this.spawnSettledSnow(sx, lg.y, 1.8 + this.rng() * 1.4);
+        }
+      }
       return;
     }
 
@@ -958,7 +1265,7 @@ export class BackdropEngine {
           speed2: -0.11,
           phase1: 0.4,
           phase2: 1.9,
-          alpha: 0.062,
+          alpha: 0.065,
           colorIdx: 0,
           xCenter: 0.32,
           xSpan: 0.76,
@@ -974,7 +1281,7 @@ export class BackdropEngine {
           speed2: 0.10,
           phase1: 2.1,
           phase2: 0.7,
-          alpha: 0.056,
+          alpha: 0.058,
           colorIdx: 1,
           xCenter: 0.68,
           xSpan: 0.72,
@@ -990,7 +1297,7 @@ export class BackdropEngine {
           speed2: 0.16,
           phase1: 4.0,
           phase2: 3.1,
-          alpha: 0.050,
+          alpha: 0.052,
           colorIdx: 2,
           xCenter: 0.52,
           xSpan: 0.86,
@@ -999,7 +1306,7 @@ export class BackdropEngine {
       ];
       if (tier >= 1) {
         this.ribbons.push({
-          yRatio: 0.28,
+          yRatio: 0.27,
           heightRatio: 0.36,
           ampRatio: 0.055,
           freq1: 1.5,
@@ -1008,7 +1315,7 @@ export class BackdropEngine {
           speed2: -0.14,
           phase1: 1.1,
           phase2: 4.4,
-          alpha: 0.044,
+          alpha: 0.046,
           colorIdx: 3,
           xCenter: 0.46,
           xSpan: 0.82,
@@ -1027,7 +1334,7 @@ export class BackdropEngine {
           twinkleSpeed: 0.45 + this.rng() * 0.85,
           phase: this.rng() * Math.PI * 2,
           colorIdx: Math.floor(this.rng() * 4),
-          cross: tier === 2 && this.rng() < 0.12,
+          cross: tier === 2 && this.rng() < 0.14,
         });
       }
       return;
@@ -1040,34 +1347,45 @@ export class BackdropEngine {
       const densityScale = tier === 0 ? 1.0 : tier === 1 ? 1.45 : 1.98;
       const count = Math.min(variant === 'preview' ? 48 : 92, Math.round(baseCount * densityScale));
       for (let i = 0; i < count; i++) {
-        const near = tier >= 1 && this.rng() < (tier === 2 ? 0.22 : 0.12);
+        const near = tier >= 1 && this.rng() < (tier === 2 ? 0.20 : 0.12);
         let x = this.rng() * w;
         let y = this.rng() * h;
+        // Bias toward bottom meadow & side edges so fireflies feel rising from grass and forest margins.
         if (variant === 'fullscreen' && (near || i % 3 !== 0)) {
           const edge = this.rng();
-          if (edge < 0.38) x = this.rng() < 0.5 ? this.rng() * w * 0.3 : w * (0.7 + this.rng() * 0.3);
-          else if (edge < 0.76) y = this.rng() < 0.5 ? this.rng() * h * 0.32 : h * (0.68 + this.rng() * 0.32);
+          if (edge < 0.42) y = h * (0.64 + this.rng() * 0.34);
+          else if (edge < 0.76) x = this.rng() < 0.5 ? this.rng() * w * 0.28 : w * (0.72 + this.rng() * 0.28);
         }
         const angle = this.rng() * Math.PI * 2;
-        const speed = (variant === 'preview' ? 11 : 13) + this.rng() * (near ? 10 : 15);
+        const speed = (variant === 'preview' ? 11 : 14) + this.rng() * (near ? 10 : 16);
         const baseR = (variant === 'preview' ? 1.25 : 1.5) + this.rng() * 1.0;
-        const r = near ? baseR * 1.45 : baseR;
+        const r = near ? baseR * 1.42 : baseR;
+        const trailX = new Float32Array(FIREFLY_TRAIL_LEN);
+        const trailY = new Float32Array(FIREFLY_TRAIL_LEN);
+        trailX.fill(x);
+        trailY.fill(y);
         this.fireflies.push({
           x,
           y,
-          prevX: x,
-          prevY: y,
           vx: Math.cos(angle) * speed,
           vy: Math.sin(angle) * speed,
           angle,
           turnSpeed: (this.rng() - 0.5) * 0.9,
           speed,
           r,
-          glowR: r * (near ? 7.4 + this.rng() * 3.0 : 5.8 + this.rng() * 2.8),
+          glowR: r * (near ? 7.2 + this.rng() * 2.8 : 5.8 + this.rng() * 2.8),
           pulseSpeed: 0.72 + this.rng() * 0.95,
           phase: this.rng() * Math.PI * 2,
           colorIdx: Math.floor(this.rng() * 4),
           near,
+          trailX,
+          trailY,
+          trailHead: 0,
+          trailCount: 1,
+          trailSampleAcc: 0,
+          perchTimer: 0,
+          perchCooldown: 1.5 + this.rng() * 5.0,
+          perched: false,
         });
       }
       return;
@@ -1095,42 +1413,52 @@ export class BackdropEngine {
         });
       }
 
-      // Edge glass condensation droplets for medium/high tiers (kept strictly near margins so center text stays clear).
       if (tier >= 1) {
-        const dropCount = variant === 'preview' ? (tier === 2 ? 7 : 4) : (tier === 2 ? 14 : 7);
+        const dropCount = variant === 'preview' ? (tier === 2 ? 7 : 4) : (tier === 2 ? 15 : 7);
         for (let i = 0; i < dropCount; i++) {
           const leftSide = i % 2 === 0;
-          const margin = variant === 'preview' ? 0.18 : 0.11;
+          const margin = variant === 'preview' ? 0.18 : 0.10;
           const dx = leftSide
-            ? w * (0.012 + this.rng() * margin)
-            : w * (1 - 0.012 - this.rng() * margin);
-          const dy = h * (0.06 + this.rng() * 0.84);
+            ? w * (0.01 + this.rng() * margin)
+            : w * (1 - 0.01 - this.rng() * margin);
+          const dy = h * (0.06 + this.rng() * 0.82);
+          const trailX = new Float32Array(DROPLET_TRAIL_LEN);
+          const trailY = new Float32Array(DROPLET_TRAIL_LEN);
+          trailX[0] = dx;
+          trailY[0] = dy;
           this.droplets.push({
             x: dx,
             y: dy,
             r: (variant === 'preview' ? 2.4 : 3.2) + this.rng() * (tier === 2 ? 3.2 : 1.8),
-            alpha: 0.28 + this.rng() * 0.28,
-            slideSpeed: 18 + this.rng() * 28,
-            slideTimer: 1.4 + this.rng() * 4.5,
-            sliding: tier === 2 && i % 4 === 0,
+            alpha: 0.34 + this.rng() * 0.30,
+            slideSpeed: 22 + this.rng() * 34,
+            slideTimer: 1.0 + this.rng() * 3.8,
+            sliding: tier === 2 && i % 3 === 0,
             wobblePhase: this.rng() * Math.PI * 2,
+            trailX,
+            trailY,
+            trailCount: 1,
+            trailAcc: 0,
           });
         }
       }
 
-      const seedRipples = tier === 2 ? 4 : 2;
+      const seedRipples = tier === 2 ? 5 : 2;
       for (let i = 0; i < seedRipples; i++) {
+        const rx = w * (0.10 + (i / Math.max(1, seedRipples)) * 0.80 + this.rng() * 0.06);
+        const ry = h - (variant === 'preview' ? 6 + this.rng() * 12 : 8 + this.rng() * 24);
         this.ripples.push({
-          x: w * (0.14 + (i / Math.max(1, seedRipples)) * 0.72 + this.rng() * 0.08),
-          y: h * (0.78 + this.rng() * 0.17),
-          age: 0.15 + this.rng() * 0.55,
-          duration: 1.15 + this.rng() * 0.4,
-          maxRx: variant === 'preview' ? 13 + this.rng() * 6 : 22 + this.rng() * 14,
-          alpha: 0.28 + this.rng() * 0.08,
+          x: rx,
+          y: ry,
+          age: 0.14 + this.rng() * 0.55,
+          duration: 1.1 + this.rng() * 0.45,
+          maxRx: variant === 'preview' ? 13 + this.rng() * 7 : 22 + this.rng() * 18,
+          alpha: 0.32 + this.rng() * 0.10,
           doubleRing: tier >= 1,
         });
+        if (tier >= 1) this.spawnRainSplash(rx, ry, 2, 0.85);
       }
-      this.nextRippleIn = tier === 2 ? 0.14 : 0.22;
+      this.nextRippleIn = tier === 2 ? 0.12 : 0.22;
     }
   }
 
@@ -1139,7 +1467,6 @@ export class BackdropEngine {
     const h = this.height;
     const isPreview = this.config.variant === 'preview';
     const tier = intensityTier(this.config.intensity);
-    // Diagonal 24°..35° top-right toward bottom-left for graceful eye sweep.
     const angleDeg = 24 + this.rng() * 11;
     const rad = (angleDeg * Math.PI) / 180;
     const speed = isPreview ? 235 + this.rng() * 120 : 450 + this.rng() * 220;
@@ -1165,13 +1492,12 @@ export class BackdropEngine {
       age,
       duration,
       peakAlpha: 0.68 + this.rng() * 0.22,
-      sparklePhase: this.rng() * Math.PI * 2,
+      sparkTimer: 0.04,
     };
   }
 
   public step(dtSec: number): void {
     if (this.config.effect === 'none' || this.config.reducedMotion) return;
-    // Allow up to 0.16s per step so throttled low-fps cadences keep true real-time velocity.
     const dt = clamp(dtSec, 0, 0.16);
     this.elapsed += dt;
     const w = this.width;
@@ -1184,7 +1510,6 @@ export class BackdropEngine {
       const maxActive = tier === 0 ? 2 : tier === 1 ? 3 : 4;
       if (this.nextMeteorIn <= 0 && this.meteors.length < maxActive) {
         this.meteors.push(this.createMeteor(false));
-        // Vivid tier occasionally triggers a twin meteor pair for a poetic shower feel.
         if (tier === 2 && this.meteors.length < maxActive && this.rng() < 0.28) {
           this.meteors.push(this.createMeteor(false));
         }
@@ -1197,83 +1522,264 @@ export class BackdropEngine {
         m.age += dt;
         m.x += m.vx * dt;
         m.y += m.vy * dt;
+        if (tier >= 1) {
+          m.sparkTimer -= dt;
+          if (m.sparkTimer <= 0) {
+            m.sparkTimer = tier === 2 ? 0.055 : 0.095;
+            this.spawnMeteorSpark(m.x, m.y, m.vx, m.vy);
+          }
+        }
         if (m.age >= m.duration || m.x < -m.length - 40 || m.y > h + m.length + 40) {
           this.meteors.splice(i, 1);
         }
+      }
+      for (const sp of this.meteorSparks) {
+        if (!sp.active) continue;
+        sp.age += dt;
+        if (sp.age >= sp.duration) {
+          sp.active = false;
+          continue;
+        }
+        sp.x += sp.vx * dt;
+        sp.y += sp.vy * dt;
+        sp.vx *= 0.96;
+        sp.vy *= 0.96;
       }
       return;
     }
 
     if (this.config.effect === 'snow') {
-      // Gentle winter breeze with soft gusts at medium/high tiers so snowfall feels truly alive.
       const gust = tier === 2 ? Math.sin(this.elapsed * 0.34) * 11 : tier === 1 ? Math.sin(this.elapsed * 0.26) * 8 : 0;
       const globalWind = (tier === 2 ? 12 : 8) + Math.sin(this.elapsed * 0.18) * 6 + gust;
+      const hasDrift = this.snowDrift.length > 1;
+      const ledges = tier >= 1 ? this.ledges : [];
+
       for (const f of this.snow) {
+        const prevY = f.y;
         const layerWind = f.layer === 0 ? 0.55 : f.layer === 1 ? 0.92 : f.layer === 2 ? 1.08 : 1.32;
         const sway = Math.sin(this.elapsed * f.driftFreq + f.phase) * f.driftAmp * 0.48;
         f.x += (globalWind * layerWind + sway) * dt;
         f.y += f.vy * dt;
         if (f.layer === 2) f.rot += f.rotSpeed * dt;
+
+        // Check physical landing on UI window ledges / card roofs (probabilistic so snow passes over most panels naturally).
+        let landed = false;
+        if (ledges.length > 0 && f.layer >= 1 && f.layer <= 2) {
+          for (let li = 0; li < ledges.length; li++) {
+            const lg = ledges[li];
+            if (prevY <= lg.y && f.y >= lg.y && f.x >= lg.left + 8 && f.x <= lg.right - 8) {
+              if (this.rng() < (tier === 2 ? 0.24 : 0.12)) {
+                this.spawnSettledSnow(f.x, lg.y, f.r);
+                landed = true;
+                break;
+              }
+            }
+          }
+        }
+
+        // Check landing on bottom snowdrift heightmap -> gently raises local drift with natural slope relaxation.
+        if (!landed && hasDrift) {
+          const col = clamp(Math.floor(f.x / SNOW_BUCKET_PX), 0, this.snowDrift.length - 1);
+          const surfaceY = h - this.snowDrift[col];
+          if (f.y >= surfaceY) {
+            const gain = (f.layer === 0 ? 0.12 : f.layer === 1 ? 0.24 : 0.34) * (isPreview ? 0.6 : 1);
+            this.snowDrift[col] = Math.min(this.snowDriftCap[col], this.snowDrift[col] + gain);
+            // Smooth avalanche relaxation with immediate neighbors so drifts remain pillowy & organic.
+            if (col > 0) {
+              const diff = this.snowDrift[col] - this.snowDrift[col - 1];
+              if (diff > 2.2) {
+                this.snowDrift[col] -= diff * 0.25;
+                this.snowDrift[col - 1] = Math.min(this.snowDriftCap[col - 1], this.snowDrift[col - 1] + diff * 0.25);
+              }
+            }
+            if (col + 1 < this.snowDrift.length) {
+              const diff = this.snowDrift[col] - this.snowDrift[col + 1];
+              if (diff > 2.2) {
+                this.snowDrift[col] -= diff * 0.25;
+                this.snowDrift[col + 1] = Math.min(this.snowDriftCap[col + 1], this.snowDrift[col + 1] + diff * 0.25);
+              }
+            }
+            landed = true;
+          }
+        }
+
         const pad = f.r * 2.4 + 6;
-        if (f.y > h + pad) {
+        if (landed || f.y > h + pad) {
           f.y = -pad;
           f.x = this.rng() * w;
         }
         if (f.x > w + pad) f.x = -pad;
         else if (f.x < -pad) f.x = w + pad;
       }
+
+      // Advance ledge-settled snow dabs (rest gently then melt away).
+      for (const s of this.settledSnow) {
+        if (!s.active) continue;
+        s.age += dt;
+        if (s.age >= s.duration) s.active = false;
+      }
       return;
     }
 
     if (this.config.effect === 'fireflies') {
       const pad = 32;
+      const ledges = tier === 2 ? this.ledges : [];
       for (const orb of this.fireflies) {
-        orb.prevX = orb.x;
-        orb.prevY = orb.y;
+        if (orb.perched) {
+          orb.perchTimer -= dt;
+          if (orb.perchTimer <= 0) {
+            orb.perched = false;
+            orb.perchCooldown = 4.0 + this.rng() * 7.0;
+            // Lift gently upward when taking off from a card ledge or bottom blade.
+            orb.angle = -Math.PI * (0.2 + this.rng() * 0.6);
+          }
+          continue;
+        }
+
+        if (orb.perchCooldown > 0) orb.perchCooldown -= dt;
         orb.turnSpeed += (this.rng() - 0.5) * 1.15 * dt;
         orb.turnSpeed = clamp(orb.turnSpeed, -0.78, 0.78);
         orb.angle += orb.turnSpeed * dt;
         orb.vx = Math.cos(orb.angle) * orb.speed;
         orb.vy = Math.sin(orb.angle) * orb.speed;
+        const prevY = orb.y;
         orb.x += orb.vx * dt;
         orb.y += orb.vy * dt;
-        if (orb.x < -pad) { orb.x = w + pad; orb.prevX = orb.x; }
-        else if (orb.x > w + pad) { orb.x = -pad; orb.prevX = orb.x; }
-        if (orb.y < -pad) { orb.y = h + pad; orb.prevY = orb.y; }
-        else if (orb.y > h + pad) { orb.y = -pad; orb.prevY = orb.y; }
+
+        // Record smooth luminous arc trail samples (ring buffer, zero allocation).
+        orb.trailSampleAcc += dt;
+        if (orb.trailSampleAcc >= 0.045) {
+          orb.trailSampleAcc = 0;
+          orb.trailHead = (orb.trailHead + 1) % FIREFLY_TRAIL_LEN;
+          orb.trailX[orb.trailHead] = orb.x;
+          orb.trailY[orb.trailHead] = orb.y;
+          if (orb.trailCount < FIREFLY_TRAIL_LEN) orb.trailCount++;
+        }
+
+        // Occasionally perch on a UI card roof or bottom grass rim on vivid tier.
+        if (tier === 2 && !orb.near && orb.perchCooldown <= 0) {
+          let landedOnLedge = false;
+          for (let li = 0; li < ledges.length; li++) {
+            const lg = ledges[li];
+            if (Math.abs(orb.y - lg.y) <= 5 && prevY <= lg.y + 5 && orb.x >= lg.left + 12 && orb.x <= lg.right - 12) {
+              if (this.rng() < 0.22) {
+                orb.y = lg.y - 1.5;
+                orb.perched = true;
+                orb.perchTimer = 2.2 + this.rng() * 3.2;
+                orb.trailCount = 1;
+                landedOnLedge = true;
+                break;
+              }
+            }
+          }
+          if (!landedOnLedge && orb.y >= h - 18 && orb.y <= h - 6 && this.rng() < 0.08) {
+            orb.perched = true;
+            orb.perchTimer = 2.0 + this.rng() * 3.0;
+            orb.trailCount = 1;
+          }
+        }
+
+        if (orb.x < -pad) { orb.x = w + pad; orb.trailCount = 1; }
+        else if (orb.x > w + pad) { orb.x = -pad; orb.trailCount = 1; }
+        if (orb.y < -pad) { orb.y = h + pad; orb.trailCount = 1; }
+        else if (orb.y > h + pad) { orb.y = -pad; orb.trailCount = 1; }
       }
       return;
     }
 
     if (this.config.effect === 'rain') {
-      const slope = -0.19; // ~11 deg diagonal left slant
+      const slope = -0.19;
+      const ledges = tier >= 1 ? this.ledges : [];
+      const puddleY = h - (isPreview ? 7 : 12);
       for (const r of this.rain) {
+        const prevY = r.y;
         r.x += r.speed * slope * dt;
         r.y += r.speed * dt;
-        if (r.y - r.len > h + 8 || r.x < -34) {
+        const tipX = r.x + r.len * slope;
+        const tipY = r.y + r.len;
+
+        // Rain hitting UI ledges (topbar / card roofs / pane tops) kicks up crisp upward micro-splashes.
+        let hit = false;
+        if (ledges.length > 0 && r.layer >= 1) {
+          for (let li = 0; li < ledges.length; li++) {
+            const lg = ledges[li];
+            if (prevY + r.len <= lg.y && tipY >= lg.y && tipX >= lg.left + 6 && tipX <= lg.right - 6) {
+              if (this.rng() < (tier === 2 ? 0.22 : 0.10)) {
+                this.spawnRainSplash(tipX, lg.y, tier === 2 ? 3 : 2, 0.82);
+                hit = true;
+                break;
+              }
+            }
+          }
+        }
+
+        // Rain hitting bottom puddle surface triggers micro-splash + expanding double-ring ripple.
+        if (!hit && tipY >= puddleY) {
+          if (tier >= 1 && r.layer >= 1 && this.rng() < (tier === 2 ? 0.30 : 0.16)) {
+            this.spawnRainSplash(tipX, puddleY, tier === 2 ? 3 : 2, 1.0);
+          }
+          if (tipY - r.len > h + 8) hit = true;
+        }
+
+        if (hit || r.y - r.len > h + 8 || r.x < -34) {
           r.y = -r.len - this.rng() * (h * 0.18);
           r.x = this.rng() * (w + h * 0.24);
         }
       }
 
-      // Gently animate edge glass droplets (stationary condensation + occasional slow vertical slide).
+      // Update upward splash droplets with gravity.
+      for (const sp of this.splashes) {
+        if (!sp.active) continue;
+        sp.age += dt;
+        if (sp.age >= sp.duration) {
+          sp.active = false;
+          continue;
+        }
+        sp.vy += 320 * dt;
+        sp.x += sp.vx * dt;
+        sp.y += sp.vy * dt;
+      }
+
+      // Sliding glass condensation droplets leaving realistic curving wet water trails.
       for (const d of this.droplets) {
         d.slideTimer -= dt;
         if (d.sliding) {
           d.y += d.slideSpeed * dt;
-          d.x += Math.sin(this.elapsed * 3.2 + d.wobblePhase) * 4 * dt;
+          d.x += Math.sin(this.elapsed * 3.6 + d.wobblePhase) * 6.5 * dt;
+          d.trailAcc += dt;
+          if (d.trailAcc >= 0.055) {
+            d.trailAcc = 0;
+            if (d.trailCount < DROPLET_TRAIL_LEN) {
+              d.trailX[d.trailCount] = d.x;
+              d.trailY[d.trailCount] = d.y;
+              d.trailCount++;
+            } else {
+              for (let k = 0; k < DROPLET_TRAIL_LEN - 1; k++) {
+                d.trailX[k] = d.trailX[k + 1];
+                d.trailY[k] = d.trailY[k + 1];
+              }
+              d.trailX[DROPLET_TRAIL_LEN - 1] = d.x;
+              d.trailY[DROPLET_TRAIL_LEN - 1] = d.y;
+            }
+          }
           if (d.slideTimer <= 0) {
             d.sliding = false;
-            d.slideTimer = 2.0 + this.rng() * 4.5;
+            d.slideTimer = 1.8 + this.rng() * 4.2;
           }
           if (d.y > h + 12) {
             d.y = -8;
             d.sliding = false;
-            d.slideTimer = 1.6 + this.rng() * 3.8;
+            d.slideTimer = 1.4 + this.rng() * 3.4;
+            d.trailX[0] = d.x;
+            d.trailY[0] = d.y;
+            d.trailCount = 1;
           }
         } else if (d.slideTimer <= 0) {
           d.sliding = true;
-          d.slideTimer = 0.65 + this.rng() * 1.4;
+          d.slideTimer = 0.75 + this.rng() * 1.5;
+          d.trailX[0] = d.x;
+          d.trailY[0] = d.y;
+          d.trailCount = 1;
         }
       }
 
@@ -1282,16 +1788,16 @@ export class BackdropEngine {
       if (this.nextRippleIn <= 0 && this.ripples.length < maxRipples) {
         this.ripples.push({
           x: w * (0.05 + this.rng() * 0.90),
-          y: h * (0.72 + this.rng() * 0.25),
+          y: h - (isPreview ? 4 + this.rng() * 14 : 6 + this.rng() * 26),
           age: 0,
           duration: 1.0 + this.rng() * 0.65,
-          maxRx: isPreview ? 12 + this.rng() * 10 : 20 + this.rng() * 18,
-          alpha: 0.26 + this.rng() * 0.12,
+          maxRx: isPreview ? 12 + this.rng() * 10 : 22 + this.rng() * 20,
+          alpha: 0.30 + this.rng() * 0.14,
           doubleRing: tier >= 1,
         });
         this.nextRippleIn = isPreview
-          ? (tier === 2 ? 0.15 : 0.22) + this.rng() * 0.24
-          : (tier === 0 ? 0.26 : tier === 1 ? 0.20 : 0.14) + this.rng() * 0.34;
+          ? (tier === 2 ? 0.14 : 0.22) + this.rng() * 0.22
+          : (tier === 0 ? 0.26 : tier === 1 ? 0.19 : 0.12) + this.rng() * 0.30;
       }
       for (let i = this.ripples.length - 1; i >= 0; i--) {
         const rp = this.ripples[i];
@@ -1343,8 +1849,9 @@ export class BackdropEngine {
     const h = this.height;
     const variant = this.config.variant;
     const bank = this.ensureSprites();
+    const t = this.elapsed;
 
-    // Atmospheric night-sky zenith wash (pre-baked sprite, zero per-frame gradient allocations).
+    // Atmospheric night-sky zenith wash.
     const washAlpha = Math.min(0.16, 0.058 * mult);
     const washR = Math.max(w, h) * 0.78;
     const washCx = w * 0.62;
@@ -1361,17 +1868,52 @@ export class BackdropEngine {
       ctx.fillRect(0, 0, w, h);
     }
 
-    // Subtle diagonal Milky Way nebula veil on medium & high tiers (2 static pre-baked sprites).
+    // Diagonal Milky Way dust clouds on medium/high tiers (pre-baked sprites).
     if (tier >= 1 && bank?.nebulaPrimary && bank?.nebulaSecondary) {
-      const nebA = tier === 2 ? 0.11 : 0.065;
+      const nebA = tier === 2 ? 0.115 : 0.065;
       ctx.globalAlpha = nebA;
-      ctx.drawImage(bank.nebulaPrimary, w * 0.44 - w * 0.42, -h * 0.12, w * 0.92, h * 0.68);
+      ctx.drawImage(bank.nebulaPrimary, w * 0.34, -h * 0.14, w * 0.76, h * 0.62);
       ctx.globalAlpha = nebA * 0.82;
-      ctx.drawImage(bank.nebulaSecondary, -w * 0.12, h * 0.24, w * 0.66, h * 0.64);
+      ctx.drawImage(bank.nebulaSecondary, -w * 0.10, h * 0.30, w * 0.62, h * 0.58);
+    }
+
+    // Curated constellations with delicate breathing star-chart lines & anchored bright stars.
+    if (this.constellations.length > 0) {
+      const lineAlpha = tier === 2 ? 0.24 : 0.14;
+      ctx.strokeStyle = palStr.constellationLine;
+      ctx.lineWidth = 0.85;
+      for (const c of this.constellations) {
+        const breathe = 0.72 + 0.28 * Math.sin(t * 0.55 + c.phase);
+        ctx.globalAlpha = lineAlpha * breathe;
+        ctx.beginPath();
+        for (const [aIdx, bIdx] of c.edges) {
+          const na = c.nodes[aIdx];
+          const nb = c.nodes[bIdx];
+          ctx.moveTo(na.x, na.y);
+          ctx.lineTo(nb.x, nb.y);
+        }
+        ctx.stroke();
+
+        // Anchor constellation stars
+        for (let ni = 0; ni < c.nodes.length; ni++) {
+          const nd = c.nodes[ni];
+          const starA = Math.min(0.88, (tier === 2 ? 0.68 : 0.48) * (0.78 + 0.22 * Math.sin(t * 1.1 + c.phase + ni)));
+          ctx.globalAlpha = starA;
+          if (bank && bank.starCross.length > 0) {
+            const spr = bank.starCross[ni % bank.starCross.length];
+            const sz = nd.r * 5.8;
+            ctx.drawImage(spr, nd.x - sz * 0.5, nd.y - sz * 0.5, sz, sz);
+          } else {
+            ctx.fillStyle = palStr.stars[0];
+            ctx.beginPath();
+            ctx.arc(nd.x, nd.y, nd.r, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+      }
     }
 
     // Multi-scale twinkling star field.
-    const t = this.elapsed;
     const useStarSprites = !!(bank && bank.starDot.length > 0 && bank.starCross.length > 0);
     const starAlphaCap = tier === 2 ? 0.84 : tier === 1 ? 0.74 : 0.62;
     for (const s of this.stars) {
@@ -1396,96 +1938,103 @@ export class BackdropEngine {
         ctx.beginPath();
         ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
         ctx.fill();
+      }
+    }
 
-        if (s.cross) {
-          const arm = s.r * 3.1;
-          ctx.globalAlpha = a * 0.38;
-          ctx.strokeStyle = colStr;
-          ctx.lineWidth = 0.7;
+    // Shooting stars (zero per-frame gradient allocations via pre-baked horizontal tail sprite).
+    if (this.meteors.length > 0) {
+      ctx.lineCap = 'round';
+      const meteorCap = tier === 2 ? 0.96 : 0.88;
+      for (const m of this.meteors) {
+        const p = clamp(m.age / m.duration, 0, 1);
+        const env = Math.pow(Math.sin(p * Math.PI), 0.65);
+        const atten = focalAttenuation(m.x, m.y, w, h, variant);
+        const alpha = Math.min(meteorCap, m.peakAlpha * env * mult * (0.86 + 0.14 * atten));
+        if (alpha <= 0.01) continue;
+
+        const speed = Math.hypot(m.vx, m.vy) || 1;
+        const dx = m.vx / speed;
+        const dy = m.vy / speed;
+        const tailLen = m.length * (0.55 + 0.45 * env);
+
+        if (bank?.meteorTail) {
+          const drawH = Math.max(4, m.width * 3.6);
+          ctx.save();
+          ctx.translate(m.x, m.y);
+          ctx.rotate(Math.atan2(dy, dx));
+          ctx.globalAlpha = alpha;
+          ctx.drawImage(bank.meteorTail, -tailLen, -drawH * 0.5, tailLen, drawH);
+          ctx.restore();
+        } else {
+          const tx = m.x - dx * tailLen;
+          const ty = m.y - dy * tailLen;
+          const grad = ctx.createLinearGradient(m.x, m.y, tx, ty);
+          grad.addColorStop(0, rgba(pal.meteorHead, alpha));
+          grad.addColorStop(0.18, rgba(pal.meteorTail, alpha * 0.68));
+          grad.addColorStop(0.58, rgba(pal.meteorTail, alpha * 0.20));
+          grad.addColorStop(1, rgba(pal.meteorTail, 0));
+          ctx.globalAlpha = 1;
+          ctx.strokeStyle = grad;
+          ctx.lineWidth = m.width;
           ctx.beginPath();
-          ctx.moveTo(s.x - arm, s.y);
-          ctx.lineTo(s.x + arm, s.y);
-          ctx.moveTo(s.x, s.y - arm);
-          ctx.lineTo(s.x, s.y + arm);
+          ctx.moveTo(m.x, m.y);
+          ctx.lineTo(tx, ty);
           ctx.stroke();
         }
-      }
-    }
 
-    // Graceful shooting stars with needle-sharp core, fading tail, and faint stardust trail on vivid tier.
-    if (this.meteors.length === 0) return;
-    ctx.globalAlpha = 1;
-    ctx.lineCap = 'round';
-    const meteorCap = tier === 2 ? 0.96 : 0.88;
-    for (const m of this.meteors) {
-      const p = clamp(m.age / m.duration, 0, 1);
-      const env = Math.pow(Math.sin(p * Math.PI), 0.65);
-      const atten = focalAttenuation(m.x, m.y, w, h, variant);
-      const alpha = Math.min(meteorCap, m.peakAlpha * env * mult * (0.86 + 0.14 * atten));
-      if (alpha <= 0.01) continue;
-
-      const speed = Math.hypot(m.vx, m.vy) || 1;
-      const dx = m.vx / speed;
-      const dy = m.vy / speed;
-      const tailLen = m.length * (0.55 + 0.45 * env);
-
-      if (bank?.meteorTail) {
-        // Zero per-frame CanvasGradient / rgba() allocations: orient the pre-baked tail sprite from head to tail.
-        const drawH = Math.max(4, m.width * 3.6);
-        ctx.save();
-        ctx.translate(m.x, m.y);
-        ctx.rotate(Math.atan2(dy, dx));
-        ctx.globalAlpha = alpha;
-        ctx.drawImage(bank.meteorTail, -tailLen, -drawH * 0.5, tailLen, drawH);
-        ctx.restore();
-      } else {
-        const tx = m.x - dx * tailLen;
-        const ty = m.y - dy * tailLen;
-        const grad = ctx.createLinearGradient(m.x, m.y, tx, ty);
-        grad.addColorStop(0, rgba(pal.meteorHead, alpha));
-        grad.addColorStop(0.18, rgba(pal.meteorTail, alpha * 0.68));
-        grad.addColorStop(0.58, rgba(pal.meteorTail, alpha * 0.20));
-        grad.addColorStop(1, rgba(pal.meteorTail, 0));
-
-        ctx.globalAlpha = 1;
-        ctx.strokeStyle = grad;
-        ctx.lineWidth = m.width;
-        ctx.beginPath();
-        ctx.moveTo(m.x, m.y);
-        ctx.lineTo(tx, ty);
-        ctx.stroke();
-      }
-
-      // Tiny luminous head halo
-      const haloR = m.width * (tier === 2 ? 5.2 : 4.2);
-      if (bank?.meteorHeadHalo) {
-        ctx.globalAlpha = alpha;
-        ctx.drawImage(bank.meteorHeadHalo, m.x - haloR, m.y - haloR, haloR * 2, haloR * 2);
-      } else {
-        const headHalo = ctx.createRadialGradient(m.x, m.y, 0, m.x, m.y, haloR);
-        headHalo.addColorStop(0, rgba(pal.meteorHead, alpha * 0.88));
-        headHalo.addColorStop(0.42, rgba(pal.meteorTail, alpha * 0.28));
-        headHalo.addColorStop(1, rgba(pal.meteorTail, 0));
-        ctx.fillStyle = headHalo;
-        ctx.beginPath();
-        ctx.arc(m.x, m.y, haloR, 0, Math.PI * 2);
-        ctx.fill();
-      }
-
-      // Faint trailing stardust embers on vivid tier (3 tiny stamped dots, negligible cost).
-      if (tier === 2 && bank && bank.starDot.length > 0) {
-        const dot = bank.starDot[0];
-        for (let k = 1; k <= 3; k++) {
-          const frac = k * 0.22;
-          const jitter = Math.sin(m.sparklePhase + k * 2.4 + t * 14) * 2.2;
-          const ex = m.x - dx * tailLen * frac - dy * jitter;
-          const ey = m.y - dy * tailLen * frac + dx * jitter;
-          ctx.globalAlpha = alpha * (0.42 - k * 0.1);
-          const sz = 4.6 - k * 0.7;
-          ctx.drawImage(dot, ex - sz * 0.5, ey - sz * 0.5, sz, sz);
+        const haloR = m.width * (tier === 2 ? 5.2 : 4.2);
+        if (bank?.meteorHeadHalo) {
+          ctx.globalAlpha = alpha;
+          ctx.drawImage(bank.meteorHeadHalo, m.x - haloR, m.y - haloR, haloR * 2, haloR * 2);
+        } else {
+          ctx.globalAlpha = alpha * 0.8;
+          ctx.fillStyle = palStr.meteorHead;
+          ctx.beginPath();
+          ctx.arc(m.x, m.y, m.width * 1.4, 0, Math.PI * 2);
+          ctx.fill();
         }
       }
     }
+
+    // Trailing atmospheric ablation sparks detached behind shooting stars.
+    const sparkSprite = bank?.starDot[0] ?? null;
+    for (const sp of this.meteorSparks) {
+      if (!sp.active) continue;
+      const life = 1 - sp.age / sp.duration;
+      const a = sp.alpha * life * life;
+      if (a <= 0.01) continue;
+      ctx.globalAlpha = a;
+      if (sparkSprite) {
+        const sz = sp.size * 2.4;
+        ctx.drawImage(sparkSprite, sp.x - sz * 0.5, sp.y - sz * 0.5, sz, sz);
+      } else {
+        ctx.fillStyle = palStr.meteorTail;
+        ctx.beginPath();
+        ctx.arc(sp.x, sp.y, sp.size * 0.55, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+
+  private getSnowDriftGradient(ctx: CanvasRenderingContext2D, pal: ThemePalette, h: number): CanvasGradient {
+    if (
+      this.cachedSnowDriftGrad &&
+      this.cachedSnowDriftCtx === ctx &&
+      this.cachedSnowDriftH === h &&
+      this.cachedSnowDriftTheme === this.config.theme
+    ) {
+      return this.cachedSnowDriftGrad;
+    }
+    const maxBand = this.config.variant === 'preview' ? 26 : 42;
+    const grad = ctx.createLinearGradient(0, h - maxBand, 0, h);
+    grad.addColorStop(0, rgba(pal.snowDriftTop, 0.92));
+    grad.addColorStop(0.36, rgba(pal.snowDriftMid, 0.78));
+    grad.addColorStop(1, rgba(pal.snowDriftShadow, 0.58));
+    this.cachedSnowDriftGrad = grad;
+    this.cachedSnowDriftCtx = ctx;
+    this.cachedSnowDriftH = h;
+    this.cachedSnowDriftTheme = this.config.theme;
+    return grad;
   }
 
   private renderSnow(
@@ -1501,20 +2050,8 @@ export class BackdropEngine {
     const bank = this.ensureSprites();
     const useSprites = !!(bank && bank.snowSoft.length > 0 && bank.snowCrisp.length > 0);
 
-    // Cold winter air haze along top & bottom corners on medium/high tiers (pre-baked sprite).
-    if (tier >= 1 && bank?.snowMist) {
-      const mistA = tier === 2 ? 0.12 : 0.055;
-      ctx.globalAlpha = mistA;
-      ctx.drawImage(bank.snowMist, -w * 0.12, -h * 0.30, w * 0.68, h * 0.54);
-      ctx.drawImage(bank.snowMist, w * 0.44, -h * 0.28, w * 0.68, h * 0.52);
-      if (tier === 2) {
-        ctx.globalAlpha = mistA * 0.85;
-        ctx.drawImage(bank.snowMist, -w * 0.08, h * 0.72, w * 0.52, h * 0.44);
-        ctx.drawImage(bank.snowMist, w * 0.56, h * 0.72, w * 0.52, h * 0.44);
-      }
-    }
-
-    const alphaCap = tier === 2 ? 0.86 : tier === 1 ? 0.76 : 0.65;
+    // 1. Falling multi-depth snow flakes (far fine -> mid -> rotating 6-point crystal -> near bokeh).
+    const alphaCap = tier === 2 ? 0.88 : tier === 1 ? 0.78 : 0.65;
     for (const f of this.snow) {
       const atten = focalAttenuation(f.x, f.y, w, h, variant);
       const a = Math.min(alphaCap, f.alpha * mult * atten);
@@ -1523,7 +2060,6 @@ export class BackdropEngine {
       ctx.globalAlpha = a;
       if (useSprites) {
         if (f.layer === 2 && bank!.snowCrystal.length > 0) {
-          // Rotating 6-pointed dendrite ice crystal
           const stamp = bank!.snowCrystal[f.colorIdx % bank!.snowCrystal.length];
           const size = f.r * 3.15;
           ctx.save();
@@ -1532,7 +2068,6 @@ export class BackdropEngine {
           ctx.drawImage(stamp, -size * 0.5, -size * 0.5, size, size);
           ctx.restore();
         } else if (f.layer === 3 && bank!.snowBokeh.length > 0) {
-          // Soft foreground bokeh flake sweeping close to lens
           const stamp = bank!.snowBokeh[f.colorIdx % bank!.snowBokeh.length];
           const size = f.r * 3.6;
           ctx.drawImage(stamp, f.x - size * 0.5, f.y - size * 0.5, size, size);
@@ -1552,8 +2087,68 @@ export class BackdropEngine {
         ctx.fill();
       }
     }
-    // Keep unused pal reference satisfied if fallback never hits it
-    void pal;
+
+    // 2. Freshly landed snowflakes resting & slowly melting along UI window ledges / card roofs.
+    for (const s of this.settledSnow) {
+      if (!s.active) continue;
+      const p = clamp(s.age / s.duration, 0, 1);
+      const env = p < 0.14 ? p / 0.14 : p > 0.72 ? (1 - p) / 0.28 : 1;
+      const a = s.alpha * env;
+      if (a <= 0.01) continue;
+      ctx.globalAlpha = a;
+      if (bank?.snowSettled) {
+        const dw = s.r * 3.2;
+        const dh = s.r * 1.5;
+        ctx.drawImage(bank.snowSettled, s.x - dw * 0.5, s.y - dh * 0.85, dw, dh);
+      } else {
+        ctx.fillStyle = palStr.snowDriftRim;
+        ctx.beginPath();
+        ctx.ellipse(s.x, s.y - 1, s.r * 1.2, s.r * 0.5, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // 3. Organic pillowy ground snowdrift accumulating along the bottom sill (medium & high tiers).
+    if (this.snowDrift.length > 1) {
+      const cols = this.snowDrift.length;
+      ctx.beginPath();
+      ctx.moveTo(0, h);
+      const y0 = h - this.snowDrift[0];
+      ctx.lineTo(0, y0);
+      for (let i = 1; i < cols; i++) {
+        const prevX = (i - 1) * SNOW_BUCKET_PX;
+        const prevY = h - this.snowDrift[i - 1];
+        const currX = Math.min(w, i * SNOW_BUCKET_PX);
+        const currY = h - this.snowDrift[i];
+        const midX = (prevX + currX) * 0.5;
+        const midY = (prevY + currY) * 0.5;
+        ctx.quadraticCurveTo(prevX, prevY, midX, midY);
+      }
+      const lastY = h - this.snowDrift[cols - 1];
+      ctx.lineTo(w, lastY);
+      ctx.lineTo(w, h);
+      ctx.closePath();
+
+      ctx.globalAlpha = tier === 2 ? 0.92 : 0.62;
+      ctx.fillStyle = this.getSnowDriftGradient(ctx, pal, h);
+      ctx.fill();
+
+      // Crisp moonlit ridge highlight along top crest of the accumulated snowbank.
+      ctx.beginPath();
+      ctx.moveTo(0, y0);
+      for (let i = 1; i < cols; i++) {
+        const prevX = (i - 1) * SNOW_BUCKET_PX;
+        const prevY = h - this.snowDrift[i - 1];
+        const currX = Math.min(w, i * SNOW_BUCKET_PX);
+        const currY = h - this.snowDrift[i];
+        ctx.quadraticCurveTo(prevX, prevY, (prevX + currX) * 0.5, (prevY + currY) * 0.5);
+      }
+      ctx.lineTo(w, lastY);
+      ctx.globalAlpha = tier === 2 ? 0.78 : 0.42;
+      ctx.strokeStyle = palStr.snowDriftRim;
+      ctx.lineWidth = tier === 2 ? 1.6 : 1.0;
+      ctx.stroke();
+    }
   }
 
   private renderAurora(
@@ -1570,8 +2165,8 @@ export class BackdropEngine {
     const bank = this.ensureSprites();
     const useStarSprites = !!(bank && bank.starDot.length > 0);
 
-    // High-altitude polar star dust behind the curtains.
-    const starCap = tier === 2 ? 0.58 : tier === 1 ? 0.48 : 0.36;
+    // High-altitude polar stars.
+    const starCap = tier === 2 ? 0.60 : tier === 1 ? 0.48 : 0.36;
     for (const s of this.auroraStars) {
       const tw = 0.66 + 0.34 * Math.sin(t * s.twinkleSpeed + s.phase);
       const a = Math.min(starCap, s.baseAlpha * tw * mult);
@@ -1591,9 +2186,9 @@ export class BackdropEngine {
       }
     }
 
-    // Layered silk aurora curtains + vertical luminous rays at medium/high tiers.
+    // Layered silk aurora curtains + crisp luminous lower emission skirts + vertical magnetic rays.
     const nodesPerRibbon = this.config.variant === 'preview' ? 7 : tier === 2 ? 10 : 8;
-    const ribbonCap = tier === 2 ? 0.24 : tier === 1 ? 0.19 : 0.14;
+    const ribbonCap = tier === 2 ? 0.25 : tier === 1 ? 0.19 : 0.14;
     for (const r of this.ribbons) {
       const col = pal.auroraBands[r.colorIdx % pal.auroraBands.length];
       const puff = bank?.auroraPuff[r.colorIdx % (bank.auroraPuff.length || 1)] ?? null;
@@ -1628,12 +2223,11 @@ export class BackdropEngine {
         if (puff) {
           ctx.globalAlpha = nodeAlpha;
           ctx.drawImage(puff, cx - rx, cy - ry * 0.72, rx * 2, ry * 1.9);
-          // Vertical curtain shimmer pillar overlaid on key wave crests
           if (ray) {
-            const shimmer = 0.55 + 0.45 * Math.sin(t * 0.65 + i * 1.3 + r.phase2);
-            const rayW = rx * 0.88;
-            const rayH = ry * (tier === 2 ? 2.15 : 1.75);
-            ctx.globalAlpha = nodeAlpha * (tier === 2 ? 0.92 : 0.62) * shimmer;
+            const shimmer = 0.52 + 0.48 * Math.sin(t * 0.72 + i * 1.35 + r.phase2);
+            const rayW = rx * 0.82;
+            const rayH = ry * (tier === 2 ? 2.2 : 1.75);
+            ctx.globalAlpha = nodeAlpha * (tier === 2 ? 0.98 : 0.65) * shimmer;
             ctx.drawImage(ray, cx - rayW * 0.5, cy - rayH * 0.56, rayW, rayH);
           }
         } else {
@@ -1644,6 +2238,32 @@ export class BackdropEngine {
           ctx.fillStyle = grad;
           ctx.fillRect(cx - rx, cy - ry, rx * 2, ry * 2);
         }
+      }
+    }
+
+    // Bottom frozen-lake aurora reflection shimmer on vivid tier (mirrors live aurora sway at bottom edge).
+    if (tier === 2 && bank && bank.auroraPuff.length > 0) {
+      const reflY = h - (this.config.variant === 'preview' ? 10 : 18);
+      const reflH = this.config.variant === 'preview' ? 14 : 26;
+      for (let i = 0; i < 3; i++) {
+        const puff = bank.auroraPuff[i % bank.auroraPuff.length];
+        const cx = w * (0.22 + i * 0.28 + Math.sin(t * 0.16 + i * 1.9) * 0.08);
+        const rw = w * 0.28;
+        ctx.globalAlpha = 0.12 + 0.05 * Math.sin(t * 0.5 + i);
+        ctx.drawImage(puff, cx - rw * 0.5, reflY - reflH * 0.35, rw, reflH);
+      }
+      // Crisp horizontal ice-water specular ripple glints
+      ctx.strokeStyle = palStr.auroraSkirt;
+      ctx.lineWidth = 1;
+      for (let k = 0; k < 5; k++) {
+        const gx = w * (0.14 + k * 0.18 + Math.sin(t * 0.4 + k * 2.1) * 0.04);
+        const gy = h - 4 - (k % 3) * 4.5;
+        const gl = 26 + 18 * Math.sin(t * 0.8 + k * 1.7);
+        ctx.globalAlpha = 0.14 + 0.08 * Math.sin(t * 1.1 + k);
+        ctx.beginPath();
+        ctx.moveTo(gx - gl * 0.5, gy);
+        ctx.lineTo(gx + gl * 0.5, gy);
+        ctx.stroke();
       }
     }
   }
@@ -1662,36 +2282,46 @@ export class BackdropEngine {
     const useSprites = !!(bank && bank.fireflyGlow.length > 0);
     const t = this.elapsed;
 
-    // Warm forest night edge glow on medium/high tiers (2 pre-baked sprites).
-    if (tier >= 1 && bank?.fireflyMistWarm && bank?.fireflyMistForest) {
-      const mA = tier === 2 ? 0.105 : 0.048;
-      ctx.globalAlpha = mA;
-      ctx.drawImage(bank.fireflyMistWarm, -w * 0.14, h * 0.56, w * 0.56, h * 0.58);
-      ctx.drawImage(bank.fireflyMistForest, w * 0.56, h * 0.52, w * 0.56, h * 0.62);
+    const alphaCap = tier === 2 ? 0.94 : tier === 1 ? 0.82 : 0.72;
+
+    // 1. Delicate warm flight arc trails behind active hero fireflies on vivid tier.
+    if (tier === 2) {
+      ctx.strokeStyle = palStr.fireflyTrail;
+      ctx.lineCap = 'round';
+      for (const orb of this.fireflies) {
+        if (orb.near || orb.perched || orb.trailCount < 3) continue;
+        const wave = 0.5 + 0.5 * Math.sin(t * orb.pulseSpeed + orb.phase);
+        const pulse = 0.16 + 0.84 * wave * wave;
+        const trailA = Math.min(0.28, 0.26 * pulse * focalAttenuation(orb.x, orb.y, w, h, variant));
+        if (trailA <= 0.025) continue;
+        ctx.globalAlpha = trailA;
+        ctx.lineWidth = Math.max(0.9, orb.r * 0.72);
+        ctx.beginPath();
+        const oldest = (orb.trailHead - orb.trailCount + 1 + FIREFLY_TRAIL_LEN) % FIREFLY_TRAIL_LEN;
+        ctx.moveTo(orb.trailX[oldest], orb.trailY[oldest]);
+        for (let k = 1; k < orb.trailCount; k++) {
+          const idx = (oldest + k) % FIREFLY_TRAIL_LEN;
+          ctx.lineTo(orb.trailX[idx], orb.trailY[idx]);
+        }
+        ctx.lineTo(orb.x, orb.y);
+        ctx.stroke();
+      }
     }
 
-    const alphaCap = tier === 2 ? 0.92 : tier === 1 ? 0.82 : 0.72;
+    // 2. Fireflies (flying & perched on UI ledges/foliage with warm lantern glow).
     for (const orb of this.fireflies) {
-      const wave = 0.5 + 0.5 * Math.sin(t * orb.pulseSpeed + orb.phase);
-      // Smooth lantern breathing curve: lingers subtly dim, blooms gently warm.
-      const pulse = 0.16 + 0.84 * wave * wave;
-      const atten = focalAttenuation(orb.x, orb.y, w, h, variant);
-      const a = Math.min(alphaCap, (orb.near ? 0.44 : 0.56) * pulse * mult * atten);
+      const wave = 0.5 + 0.5 * Math.sin(t * (orb.perched ? orb.pulseSpeed * 1.45 : orb.pulseSpeed) + orb.phase);
+      const pulse = orb.perched ? 0.35 + 0.65 * wave * wave : 0.16 + 0.84 * wave * wave;
+      const atten = orb.perched ? 1 : focalAttenuation(orb.x, orb.y, w, h, variant);
+      const a = Math.min(alphaCap, (orb.near ? 0.44 : 0.60) * pulse * mult * atten);
       if (a <= 0.01) continue;
 
+      ctx.globalAlpha = a;
       if (useSprites) {
         const stamp = bank!.fireflyGlow[orb.colorIdx % bank!.fireflyGlow.length];
-        const size = orb.glowR * (1.85 + 0.42 * wave);
-        // Subtle warm afterimage trail on vivid tier for living forest motion.
-        if (tier === 2 && !orb.near && pulse > 0.35) {
-          const trailSz = size * 0.62;
-          ctx.globalAlpha = a * 0.28;
-          ctx.drawImage(stamp, orb.prevX - orb.vx * 0.045 - trailSz * 0.5, orb.prevY - orb.vy * 0.045 - trailSz * 0.5, trailSz, trailSz);
-        }
-        ctx.globalAlpha = a;
+        const size = orb.glowR * (1.85 + 0.44 * wave);
         ctx.drawImage(stamp, orb.x - size * 0.5, orb.y - size * 0.5, size, size);
       } else {
-        ctx.globalAlpha = a;
         ctx.fillStyle = palStr.fireflies[orb.colorIdx % palStr.fireflies.length];
         ctx.beginPath();
         ctx.arc(orb.x, orb.y, orb.r, 0, Math.PI * 2);
@@ -1715,14 +2345,20 @@ export class BackdropEngine {
     const bank = this.ensureSprites();
     const useRainSprites = !!(bank?.rainFar && bank?.rainNear);
 
-    // Rainy night damp bottom mist on medium & high tiers.
-    if (tier >= 1 && bank?.rainMist) {
-      const mA = tier === 2 ? 0.13 : 0.06;
-      ctx.globalAlpha = mA;
-      ctx.drawImage(bank.rainMist, -w * 0.08, h * 0.64, w * 0.66, h * 0.52);
-      ctx.drawImage(bank.rainMist, w * 0.44, h * 0.64, w * 0.66, h * 0.52);
+    // 1. Wet reflective puddle sheen along the bottom ground plane on medium/high tiers.
+    if (tier >= 1) {
+      const puddleH = variant === 'preview' ? 18 : tier === 2 ? 34 : 22;
+      if (bank?.rainPuddleSheen) {
+        ctx.globalAlpha = tier === 2 ? 0.68 : 0.36;
+        ctx.drawImage(bank.rainPuddleSheen, 0, h - puddleH, w, puddleH);
+      } else {
+        ctx.globalAlpha = tier === 2 ? 0.22 : 0.12;
+        ctx.fillStyle = palStr.rainPuddle;
+        ctx.fillRect(0, h - puddleH, w, puddleH);
+      }
     }
 
+    // 2. Three-layer angled rain streaks.
     const streakCap = tier === 2 ? 0.62 : tier === 1 ? 0.52 : 0.42;
     if (useRainSprites) {
       const spriteFar = bank!.rainFar!;
@@ -1756,25 +2392,41 @@ export class BackdropEngine {
       }
     }
 
-    // Marginal glass condensation droplets (medium/high tiers).
+    // 3. Upward micro-splashes bouncing off UI card ledges & bottom puddle surface.
+    ctx.fillStyle = palStr.rainHighlight;
+    for (const sp of this.splashes) {
+      if (!sp.active) continue;
+      const life = 1 - sp.age / sp.duration;
+      const a = sp.alpha * life;
+      if (a <= 0.01) continue;
+      ctx.globalAlpha = a;
+      ctx.beginPath();
+      ctx.arc(sp.x, sp.y, sp.size, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 4. Marginal glass condensation droplets + realistic curving wet trails when sliding.
     if (this.droplets.length > 0) {
+      ctx.lineCap = 'round';
+      ctx.strokeStyle = palStr.rainHighlight;
       for (const d of this.droplets) {
-        const da = Math.min(0.72, d.alpha * (tier === 2 ? 1.15 : 0.78));
+        const da = Math.min(0.76, d.alpha * (tier === 2 ? 1.18 : 0.78));
         if (da <= 0.01) continue;
-        if (bank?.rainDroplet) {
-          // Subtle faint wet streak behind sliding droplet on vivid tier
-          if (d.sliding && tier === 2) {
-            ctx.globalAlpha = da * 0.22;
-            ctx.strokeStyle = palStr.rainHighlight;
-            ctx.lineWidth = Math.max(0.8, d.r * 0.28);
-            ctx.beginPath();
-            ctx.moveTo(d.x, d.y - d.r * 1.2);
-            ctx.lineTo(d.x, d.y - d.r * 6.5);
-            ctx.stroke();
+        if (tier === 2 && d.trailCount > 1) {
+          ctx.globalAlpha = da * 0.24;
+          ctx.lineWidth = Math.max(1.0, d.r * 0.42);
+          ctx.beginPath();
+          ctx.moveTo(d.trailX[0], d.trailY[0]);
+          for (let k = 1; k < d.trailCount; k++) {
+            ctx.lineTo(d.trailX[k], d.trailY[k]);
           }
+          ctx.lineTo(d.x, d.y);
+          ctx.stroke();
+        }
+        if (bank?.rainDroplet) {
           ctx.globalAlpha = da;
-          const dw = d.r * 2.4;
-          const dh = d.r * 3.0;
+          const dw = d.r * 2.45;
+          const dh = d.r * 3.05;
           ctx.drawImage(bank.rainDroplet, d.x - dw * 0.5, d.y - dh * 0.5, dw, dh);
         } else {
           ctx.globalAlpha = da;
@@ -1786,16 +2438,16 @@ export class BackdropEngine {
       }
     }
 
-    // Soft elliptical water ripples near the bottom margin (double ring on medium/high tiers).
+    // 5. Perspective elliptical water ripples across the bottom wet surface.
     if (this.ripples.length > 0) {
       ctx.strokeStyle = palStr.rainRipple;
-      ctx.lineWidth = 1.0;
-      const rippleCap = tier === 2 ? 0.62 : tier === 1 ? 0.52 : 0.42;
+      ctx.lineWidth = 1.05;
+      const rippleCap = tier === 2 ? 0.68 : tier === 1 ? 0.54 : 0.42;
       for (const rp of this.ripples) {
         const p = clamp(rp.age / rp.duration, 0, 1);
         const ease = 1 - (1 - p) * (1 - p);
         const rx = 3 + rp.maxRx * ease;
-        const ry = rx * 0.28;
+        const ry = rx * 0.26;
         const a = Math.min(rippleCap, rp.alpha * (1 - p) * mult);
         if (a <= 0.006) continue;
         ctx.globalAlpha = a;
@@ -1807,8 +2459,8 @@ export class BackdropEngine {
           const p2 = clamp((p - 0.18) / 0.82, 0, 1);
           const ease2 = 1 - (1 - p2) * (1 - p2);
           const rx2 = 2 + rp.maxRx * 0.68 * ease2;
-          const ry2 = rx2 * 0.28;
-          ctx.globalAlpha = a * 0.58;
+          const ry2 = rx2 * 0.26;
+          ctx.globalAlpha = a * 0.62;
           ctx.beginPath();
           ctx.ellipse(rp.x, rp.y, rx2, ry2, 0, 0, Math.PI * 2);
           ctx.stroke();

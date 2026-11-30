@@ -27,6 +27,7 @@ function mockCtx() {
     closePath: vi.fn(),
     moveTo: vi.fn(),
     lineTo: vi.fn(),
+    quadraticCurveTo: vi.fn(),
     arc: vi.fn(),
     ellipse: vi.fn(),
     fill: vi.fn(),
@@ -52,6 +53,8 @@ describe('backdrop state & persistence', () => {
   });
 
   it('validates effect and intensity inputs with safe defaults', () => {
+    expect(DEFAULT_BACKDROP_EFFECT).toBe('none');
+    expect(DEFAULT_BACKDROP_INTENSITY).toBe('balanced');
     expect(parseBackdropEffect('snow')).toBe('snow');
     expect(parseBackdropEffect('none')).toBe('none');
     expect(parseBackdropEffect('invalid-fx')).toBe(DEFAULT_BACKDROP_EFFECT);
@@ -183,7 +186,29 @@ describe('backdropEngine', () => {
     const highDraws = countDraws('vivid');
     expect(midDraws).toBeGreaterThan(lowDraws);
     expect(highDraws).toBeGreaterThan(midDraws);
-    expect(highDraws).toBeLessThanOrEqual(220);
+    expect(highDraws).toBeLessThanOrEqual(250);
+
+    // Snow accumulates along bottom snowdrift and settles flakes on supplied UI ledges without per-frame gradient churn.
+    const snow = new BackdropEngine({ effect: 'snow', intensity: 'vivid', theme: 'midnight', variant: 'fullscreen' });
+    snow.setLedges([{ left: 20, right: 260, y: 120 }, { left: 280, right: 1400, y: 48 }]);
+    snow.resize(1440, 900);
+    for (let i = 0; i < 120; i++) snow.step(1 / 24);
+    const sCtx1 = mockCtx();
+    snow.render(sCtx1);
+    expect((sCtx1.quadraticCurveTo as ReturnType<typeof vi.fn>).mock.calls.length).toBeGreaterThan(20);
+    // Repeated render on the same context reuses the cached snowdrift gradient (0 extra createLinearGradient calls).
+    (sCtx1.createLinearGradient as ReturnType<typeof vi.fn>).mockClear();
+    snow.render(sCtx1);
+    expect((sCtx1.createLinearGradient as ReturnType<typeof vi.fn>).mock.calls.length).toBe(0);
+
+    // Rain striking supplied UI ledges spawns splash particles.
+    const rain = new BackdropEngine({ effect: 'rain', intensity: 'vivid', theme: 'midnight', variant: 'fullscreen' });
+    rain.setLedges([{ left: 0, right: 1440, y: 200 }]);
+    rain.resize(1440, 900);
+    for (let i = 0; i < 60; i++) rain.step(1 / 30);
+    const rCtx = mockCtx();
+    rain.render(rCtx);
+    expect((rCtx.arc as ReturnType<typeof vi.fn>).mock.calls.length).toBeGreaterThan(0);
 
     // Changing intensity via setConfig rebuilds scene immediately.
     const live = new BackdropEngine({ effect: 'rain', intensity: 'subtle', theme: 'midnight', variant: 'fullscreen' });
