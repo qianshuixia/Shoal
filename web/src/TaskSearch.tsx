@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { Project, SessionInfo, Task } from '../../shared/protocol.ts';
+import type { CliToolInfo, Project, SessionInfo, Task } from '../../shared/protocol.ts';
+import { quotaVendorOf } from '../../shared/protocol.ts';
 import { AgentIcon } from './agentIcons.tsx';
 import { STATUS_LABEL, taskActivityAt } from './util.ts';
 
@@ -9,10 +10,11 @@ const MAX_RESULTS = 50;
 const rank = (t: Task, s?: SessionInfo) => (t.phase === 'archived' ? 2 : !s || s.status === 'exited' ? 1 : 0);
 
 // Alt+K palette: type to filter tasks by title or project name, ↑/↓ to move, Enter to open, Esc to close.
-export function TaskSearch({ tasks, projects, sessionsById, onPick, onClose }: {
+export function TaskSearch({ tasks, projects, sessionsById, cliTools, onPick, onClose }: {
   tasks: Task[];
   projects: Project[];
   sessionsById: Map<string, SessionInfo>;
+  cliTools?: CliToolInfo[];
   onPick(task: Task): void;
   onClose(): void;
 }) {
@@ -82,7 +84,9 @@ export function TaskSearch({ tasks, projects, sessionsById, onPick, onClose }: {
                 onMouseMove={() => i !== sel && setSel(i)}
                 onClick={() => onPick(t)}
               >
-                <span className="agent-mark"><AgentIcon agent={t.agent} /></span>
+                <span className="agent-mark">
+                  <AgentIcon agent={s?.agent ?? t.agent} fallbackAgent={quotaVendorOf(s?.agent ?? t.agent, cliTools)} />
+                </span>
                 <span className="search-title" data-private="">{t.title}</span>
                 <span className="search-project" data-private="">{names.get(t.projectId) ?? ''}</span>
                 <span className="search-state">{state}</span>

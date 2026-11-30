@@ -162,7 +162,7 @@ export function MobileHome({
                   >
                     <div className="mob-task-top">
                       <span className="mob-swatch" style={{ background: task.color }} />
-                      <AgentIcon agent={session?.agent ?? task.agent} className="agent-icon" />
+                      <AgentIcon agent={session?.agent ?? task.agent} fallbackAgent={quotaVendorOf(session?.agent ?? task.agent, state.cliTools)} className="agent-icon" />
                       <span className="mob-task-name" data-private="">{task.title}</span>
                       <span className="mob-pill is-warn">{need}</span>
                     </div>
@@ -219,7 +219,7 @@ export function MobileHome({
                         >
                           <div className="mob-task-top">
                             <span className="mob-swatch" style={{ background: task.color }} />
-                            <AgentIcon agent={session?.agent ?? task.agent} className="agent-icon" />
+                            <AgentIcon agent={session?.agent ?? task.agent} fallbackAgent={quotaVendorOf(session?.agent ?? task.agent, state.cliTools)} className="agent-icon" />
                             <span className="mob-task-name" data-private="">{task.title}</span>
                             <span className="mob-pill">
                               {task.phase === 'approved' ? '已通过' : task.phase === 'review' ? '待验收' : stLabel}
@@ -265,7 +265,7 @@ export function MobileHome({
                   >
                     <div className="mob-task-top">
                       <span className="mob-swatch" style={{ background: task.color }} />
-                      <AgentIcon agent={task.agent} className="agent-icon" />
+                      <AgentIcon agent={task.agent} fallbackAgent={quotaVendorOf(task.agent, state.cliTools)} className="agent-icon" />
                       <span className="mob-task-name" data-private="">{task.title}</span>
                       <span className="mob-pill">已归档</span>
                     </div>

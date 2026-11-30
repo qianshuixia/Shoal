@@ -1,16 +1,15 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { CSSProperties, DragEvent, RefObject } from 'react';
-import type { ActivityPhase, Card, CliToolInfo, PaneViewMode, Project, QuotaInfo, SessionActivity, SessionContext, SessionInfo, SessionStreamState, Task, TaskMetrics } from '../../shared/protocol.ts';
-import { agentLabel, DELEGATION_LABEL, DELEGATION_MODE_LABEL, canResume, delegationState, isDeepAgent } from '../../shared/protocol.ts';
+import type { ActivityPhase, Card, CliToolInfo, PaneViewMode, Project, SessionActivity, SessionContext, SessionInfo, SessionStreamState, Task, TaskMetrics } from '../../shared/protocol.ts';
+import { agentLabel, DELEGATION_LABEL, DELEGATION_MODE_LABEL, canResume, delegationState, isDeepAgent, quotaVendorOf } from '../../shared/protocol.ts';
 import { extractPtyPromptState } from '../../shared/ptyLive.ts';
 import { attach, detach, fitEntry, focusOnly, isReplayEmpty, readTermLiveSnapshot, refreshTerminalCanvas, requestReplay, subscribeReplayEmpty, subscribeTermOutput } from './terms.ts';
 import { send } from './ws.ts';
-import { EditableTitle, PencilIcon, QuotaPill, StatusTag, TelemetryPill } from './bits.tsx';
+import { EditableTitle, PencilIcon, StatusTag, TelemetryPill } from './bits.tsx';
 import { ContextMiniBar } from './QuotaPanel.tsx';
 import { AgentIcon } from './agentIcons.tsx';
 import { usePrivacy } from './privacy.ts';
-import { liveWindows, type QuotaDisplayMode } from './quota.ts';
-import { fmtClock } from './util.ts';
+import { fmtClock, isTitleShimmering, splitModelEffort } from './util.ts';
 import { DelegationHud, hudVisibleBox, type DelegateView } from './DelegationHud.tsx';
 import { StreamView, type StreamSendOpts } from './StreamView.tsx';
 import { hasStreamDraft, subscribeStreamDrafts } from './streamDrafts.ts';
@@ -30,9 +29,6 @@ interface Props {
   streamState?: SessionStreamState | null;
   onSendMessage?(text: string, attachments?: string[], opts?: StreamSendOpts): Promise<void>;
   onAnswerPrompt?(fingerprint: string, waitSeq: number, data: string): Promise<void>;
-  quota?: QuotaInfo;
-  quotaMode?: QuotaDisplayMode;
-  onOpenQuotaPopover?(): void;
   context?: SessionContext;
   onOpenOverview?(): void;
   metrics?: TaskMetrics;
@@ -477,7 +473,7 @@ function FolderIcon() {
   );
 }
 
-export function Pane({ index, sessionId, session, task, project, focused, dual, now, connected = true, viewMode = 'term', onViewModeChange, streamState, onSendMessage, onAnswerPrompt, quota, quotaMode = 'remaining', onOpenQuotaPopover, context, onOpenOverview, metrics, activity, onInterrupt, onInspectFile, onFocus, onRename, onResume, card, onApprove, onFeedback, onSwitch, onForward, handoff, onDropSession, delegates, onOpenDelegate, parentTask, onOpenParent, onOpenPath, cliTools }: Props) {
+export function Pane({ index, sessionId, session, task, project, focused, dual, now, connected = true, viewMode = 'term', onViewModeChange, streamState, onSendMessage, onAnswerPrompt, context, onOpenOverview, metrics, activity, onInterrupt, onInspectFile, onFocus, onRename, onResume, card, onApprove, onFeedback, onSwitch, onForward, handoff, onDropSession, delegates, onOpenDelegate, parentTask, onOpenParent, onOpenPath, cliTools }: Props) {
   const bodyRef = useRef<HTMLDivElement>(null);
   const mountedSessionRef = useRef<string | null>(null);
   const repaintFrameRef = useRef(0);
@@ -492,7 +488,8 @@ export function Pane({ index, sessionId, session, task, project, focused, dual, 
   const paneAgent = task?.agent ?? session?.agent;
   const canStream = !!sessionId && !!paneAgent && isDeepAgent(paneAgent);
   const effectiveMode: PaneViewMode = canStream && viewMode === 'stream' ? 'stream' : 'term';
-  const paneWindows = paneAgent ? liveWindows(quota, now) : [];
+  const paneModelRaw = activity?.model || context?.model || task?.model || '';
+  const paneModel = splitModelEffort(paneModelRaw);
   // Stable reference: StreamView is memoized and must not re-render for the per-second `now` tick.
   const switchToTerminal = useCallback(() => onViewModeChange?.('term'), [onViewModeChange]);
 
@@ -612,6 +609,7 @@ export function Pane({ index, sessionId, session, task, project, focused, dual, 
   }, [sessionId, queued, reviewOpen, hasActivity, hasDelegation, effectiveMode, dual, focused, repaintPane]);
 
   const privacy = usePrivacy();
+  const titleShimmer = isTitleShimmering(task, session);
   const [dropOver, setDropOver] = useState(false);
   const style = { '--c': task?.color ?? 'var(--text-3)' } as CSSProperties;
   const wantsSession = (e: DragEvent) => !!onDropSession && e.dataTransfer.types.includes(SESSION_DRAG_TYPE);
@@ -649,13 +647,13 @@ export function Pane({ index, sessionId, session, task, project, focused, dual, 
       {sessionId && (
         <div className="pane-header" data-testid="pane-header" key={sessionId}>
           <span className="task-swatch" />
-          <AgentIcon agent={task?.agent ?? session?.agent ?? 'fake'} />
+          <AgentIcon agent={paneAgent ?? 'fake'} fallbackAgent={paneAgent ? quotaVendorOf(paneAgent, cliTools) : undefined} />
           <span className="pane-project" data-testid="pane-project" data-private="" title={privacy ? undefined : project?.path}>
             <FolderIcon />
             <span className="pane-project-name">{project?.name ?? '?'}</span>
           </span>
           <span className="pane-crumb-sep" aria-hidden="true">/</span>
-          {task ? <EditableTitle className="pane-title" testId="pane-title" title={task.title} onSave={onRename} editing={editing} onEditingChange={setEditing} /> : <span className="pane-title">?</span>}
+          {task ? <EditableTitle className={titleShimmer && !editing ? 'pane-title is-shimmer' : 'pane-title'} testId="pane-title" title={task.title} onSave={onRename} editing={editing} onEditingChange={setEditing} /> : <span className="pane-title">?</span>}
           {task && !editing && (
             <button className="icon-btn pane-rename" data-testid="pane-rename" title="改名（也可以双击标题）" onClick={() => setEditing(true)}>
               <PencilIcon />
@@ -687,11 +685,18 @@ export function Pane({ index, sessionId, session, task, project, focused, dual, 
             </button>
           )}
           <span className="pane-spacer" aria-hidden="true" />
+          {paneModel.name && (
+            <span
+              className="pane-model"
+              data-testid="pane-model"
+              title={paneAgent ? `${agentLabel(paneAgent, cliTools)} · ${paneModelRaw}` : paneModelRaw}
+            >
+              <span className="pane-model-name">{paneModel.name}</span>
+              {paneModel.effort && <span className="pane-model-effort">{paneModel.effort}</span>}
+            </span>
+          )}
           {context && <ContextMiniBar context={context} onClick={onOpenOverview} />}
           {metrics && <TelemetryPill counts={metrics} tps={metrics.tps} label="本任务累计用量" compact testId="pane-metrics" />}
-          {paneAgent && quota && paneWindows.length > 0 && (
-            <QuotaPill agent={paneAgent} cliTools={cliTools} quota={quota} windows={paneWindows} now={now} compact mode={quotaMode} onClick={onOpenQuotaPopover} />
-          )}
           {session && !((task?.phase === 'approved' || task?.phase === 'review') && session.status === 'needs_you') && <StatusTag status={session.status} since={session.statusSince} now={now} />}
           {reviewing && (
             <span className="review-split">
@@ -808,6 +813,7 @@ export function Pane({ index, sessionId, session, task, project, focused, dual, 
               <DelegationHud
                 key={sessionId}
                 delegates={delegates}
+                cliTools={cliTools}
                 now={now}
                 suspended={effectiveMode === 'stream'}
                 onOpen={onOpenDelegate}

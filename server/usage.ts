@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AgentKind, Project, SessionContext, SessionInfo, Task, TaskMetrics, TelemetrySummary, UsageCounts, UsageReport, UsageRow } from '../shared/protocol.ts';
+import type { AgentKind, DelegationMode, Project, SessionContext, SessionInfo, Task, TaskMetrics, TelemetrySummary, UsageCounts, UsageReport, UsageRow } from '../shared/protocol.ts';
 import { AGENT_LABEL, usageTotal, vendorOf } from '../shared/protocol.ts';
 import { inferContextWindowSize } from './quota.ts';
 
@@ -13,6 +13,45 @@ import { inferContextWindowSize } from './quota.ts';
 // Which files belong to which session (and when the session ran) comes from events.jsonl and the store. Files are read
 // incrementally by byte offset; per-hour totals are kept in <stateDir>/usage.json, so they survive deleted tasks and
 // transcripts the CLIs clean up later.
+
+export interface UsageTaskSessionMeta {
+  id: string;
+  agent: AgentKind;
+  taskId: string;
+  start: number;
+  end: number; // effective runEnd(id, s, live)
+  lastAt: number;
+  models: [number, string][];
+  primaryFile?: string;
+  files: Array<{ path: string; isSubagent: boolean }>;
+}
+
+export interface UsageTaskSnapshot {
+  taskId: string;
+  exists: boolean;
+  title: string;
+  projectId: string;
+  project: string;
+  deleted: boolean;
+  liveSessionId: string | null;
+  bucketTotal: UsageCounts;
+  agentsFromBuckets: AgentKind[];
+  modelsFromBuckets: string[];
+  sessions: UsageTaskSessionMeta[];
+  // For each file referenced by this task, all sessions (possibly from other tasks/runs) that also touch it,
+  // so detail parsing applies the exact same owner() attribution window as scan().
+  fileOwners: Record<string, Array<{ id: string; taskId?: string; start: number; end: number; agent: AgentKind; models: [number, string][] }>>;
+  relatedTasks: Array<{
+    taskId: string;
+    relation: 'parent' | 'child';
+    title: string;
+    agents: AgentKind[];
+    mode?: DelegationMode;
+    totalTokens: number;
+    requests: number;
+    deleted: boolean;
+  }>;
+}
 
 export interface UsageSource {
   sessions(): SessionInfo[];
@@ -540,7 +579,172 @@ export function createUsage(o: { stateDir: string; source: UsageSource; now?: ()
     return out;
   }
 
-  return { scan, report, telemetry, contexts };
+  function taskSnapshot(taskId: string, from: number | null, to: number | null): UsageTaskSnapshot {
+    if (now() - lastScan >= SCAN_MIN_MS) scan();
+    const allTasks = o.source.tasks();
+    const tasksById = new Map(allTasks.map(t => [t.id, t]));
+    const projectsById = new Map(o.source.projects().map(p => [p.id, p]));
+    const liveSessions = o.source.sessions();
+    const liveIds = new Set(liveSessions.filter(s => s.status !== 'exited').map(s => s.id));
+
+    const liveTask = tasksById.get(taskId);
+    const snapTask = st.tasks[taskId];
+
+    // Aggregate bucket totals for this task and related tasks
+    const bucketTotal = zero();
+    const agentsSet = new Set<AgentKind>();
+    const modelsSet = new Set<string>();
+    const taskTotals = new Map<string, { totalTokens: number; requests: number; agents: Set<AgentKind> }>();
+    let sawBucket = false;
+
+    for (const [k, c] of Object.entries(st.buckets)) {
+      const [h, agent0, model, tid] = k.split('|');
+      const hour = Number(h);
+      const agent = agent0 as AgentKind;
+      if (tid) {
+        let agg = taskTotals.get(tid);
+        if (!agg) { agg = { totalTokens: 0, requests: 0, agents: new Set() }; taskTotals.set(tid, agg); }
+        agg.totalTokens += usageTotal(c);
+        agg.requests += c.requests;
+        agg.agents.add(agent);
+      }
+      if (tid !== taskId) continue;
+      sawBucket = true;
+      if ((from !== null && hour < from) || (to !== null && hour >= to)) continue;
+      add(bucketTotal, c);
+      agentsSet.add(agent);
+      if (model) modelsSet.add(model);
+    }
+
+    // Collect sessions belonging to taskId and expand claude subagent files
+    const taskSessions: UsageTaskSessionMeta[] = [];
+    const referencedFiles = new Set<string>();
+
+    const knownFiles = Object.keys(st.files);
+    const expandFiles = (s: SessState): Array<{ path: string; isSubagent: boolean }> => {
+      const out: Array<{ path: string; isSubagent: boolean }> = [];
+      const seenF = new Set<string>();
+      for (const f of s.files) {
+        if (!seenF.has(f)) { seenF.add(f); out.push({ path: f, isSubagent: false }); }
+        if (s.agent !== 'claude' || !f.endsWith('.jsonl')) continue;
+        const subDir = normPath(path.join(f.slice(0, -'.jsonl'.length), 'subagents'));
+        let names: string[] = [];
+        try { names = fs.readdirSync(subDir).filter(n => n.endsWith('.jsonl')).sort(); } catch { /* ignore ENOENT */ }
+        for (const n of names) {
+          const sf = normPath(path.join(subDir, n));
+          if (!seenF.has(sf)) { seenF.add(sf); out.push({ path: sf, isSubagent: true }); }
+        }
+        // Also retain previously scanned subagent files recorded in st.files even after CLI cleanup.
+        const subPrefix = subDir.endsWith(path.sep) ? subDir : subDir + path.sep;
+        const subPrefixLow = process.platform === 'win32' ? subPrefix.toLowerCase() : subPrefix;
+        for (const kf of knownFiles) {
+          const kfCmp = process.platform === 'win32' ? kf.toLowerCase() : kf;
+          if (kfCmp.startsWith(subPrefixLow) && kfCmp.endsWith('.jsonl') && !seenF.has(kf)) {
+            seenF.add(kf);
+            out.push({ path: kf, isSubagent: true });
+          }
+        }
+      }
+      return out;
+    };
+
+    const liveSessionsById = new Map(liveSessions.map(s => [s.id, s]));
+    for (const [id, s] of Object.entries(st.sessions)) {
+      if (s.taskId !== taskId) continue;
+      const files = expandFiles(s);
+      for (const f of files) referencedFiles.add(f.path);
+      const liveMeta = liveSessionsById.get(id);
+      const primaryRaw = liveMeta?.transcriptPath ?? s.files[0];
+      taskSessions.push({
+        id,
+        agent: s.agent,
+        taskId,
+        start: s.start,
+        end: runEnd(id, s, liveIds),
+        lastAt: s.lastAt,
+        models: [...s.models],
+        ...(primaryRaw ? { primaryFile: normPath(primaryRaw) } : {}),
+        files,
+      });
+    }
+    taskSessions.sort((a, b) => a.start - b.start);
+
+    // Map every referenced file to ALL sessions touching it (for exact owner() disambiguation)
+    const fileOwners: UsageTaskSnapshot['fileOwners'] = {};
+    for (const f of referencedFiles) fileOwners[f] = [];
+    for (const [id, s] of Object.entries(st.sessions)) {
+      const files = expandFiles(s);
+      for (const f of files) {
+        if (!referencedFiles.has(f.path)) continue;
+        fileOwners[f.path].push({
+          id,
+          taskId: s.taskId,
+          start: s.start,
+          end: runEnd(id, s, liveIds),
+          agent: s.agent,
+          models: [...s.models],
+        });
+      }
+    }
+
+    // Related delegated tasks (parent or children)
+    const relatedTasks: UsageTaskSnapshot['relatedTasks'] = [];
+    if (liveTask?.delegation?.parentTaskId) {
+      const pid = liveTask.delegation.parentTaskId;
+      const pt = tasksById.get(pid);
+      const ps = st.tasks[pid];
+      const agg = taskTotals.get(pid);
+      if (pt || ps || agg) {
+        relatedTasks.push({
+          taskId: pid,
+          relation: 'parent',
+          title: pt?.title ?? ps?.title ?? '已删除的主任务',
+          agents: agg ? [...agg.agents] : pt ? [pt.agent] : [],
+          totalTokens: agg?.totalTokens ?? 0,
+          requests: agg?.requests ?? 0,
+          deleted: !pt,
+        });
+      }
+    }
+    for (const t of allTasks) {
+      if (t.delegation?.parentTaskId !== taskId) continue;
+      const agg = taskTotals.get(t.id);
+      relatedTasks.push({
+        taskId: t.id,
+        relation: 'child',
+        title: t.title,
+        agents: agg && agg.agents.size ? [...agg.agents] : [t.agent],
+        mode: t.delegation.mode,
+        totalTokens: agg?.totalTokens ?? 0,
+        requests: agg?.requests ?? 0,
+        deleted: false,
+      });
+    }
+
+    const projectId = liveTask?.projectId ?? snapTask?.projectId ?? '';
+    const project = projectsById.get(projectId)?.name ?? st.projects[projectId] ?? '';
+    const liveSess = liveTask?.sessionId && liveSessions.some(s => s.id === liveTask.sessionId)
+      ? liveTask.sessionId
+      : liveSessions.find(s => s.taskId === taskId)?.id ?? null;
+
+    return {
+      taskId,
+      exists: Boolean(liveTask || snapTask || sawBucket || taskSessions.length > 0),
+      title: liveTask?.title ?? snapTask?.title ?? '已删除的任务（标题未记录）',
+      projectId,
+      project,
+      deleted: !liveTask,
+      liveSessionId: liveSess,
+      bucketTotal,
+      agentsFromBuckets: [...agentsSet],
+      modelsFromBuckets: [...modelsSet],
+      sessions: taskSessions,
+      fileOwners,
+      relatedTasks,
+    };
+  }
+
+  return { scan, report, telemetry, contexts, taskSnapshot };
 }
 
 export type Usage = ReturnType<typeof createUsage>;

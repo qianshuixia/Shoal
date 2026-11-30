@@ -11,7 +11,7 @@ import { agentLabel, canResume } from '../../../shared/protocol.ts';
 import { AgentIcon } from '../agentIcons.tsx';
 import { useAutoResizeTextarea } from '../autoResizeTextarea.ts';
 import { MarkdownPreview } from '../MarkdownPreview.tsx';
-import { STATUS_LABEL } from '../util.ts';
+import { isTitleShimmering, STATUS_LABEL } from '../util.ts';
 import { mobileGet, mobilePost, mobileUploadImage, newClientMsgId } from './api.ts';
 import { ConfirmSheet } from './ConfirmSheet.tsx';
 import { ConnBar } from './ConnBar.tsx';
@@ -387,6 +387,7 @@ export function MobileTaskView({
     session && (session.status !== 'exited' || canResume(session)),
   );
   const statusText = session ? STATUS_LABEL[session.status] : '未启动';
+  const titleShimmer = isTitleShimmering(task, session);
 
   return (
     <div className="mob-root" data-testid="mobile-task-view">
@@ -396,7 +397,7 @@ export function MobileTaskView({
         </button>
         <AgentIcon agent={session?.agent ?? task.agent} className="agent-icon" />
         <div className="mob-title-wrap">
-          <span className="mob-title" data-private="">{task.title}</span>
+          <span className={titleShimmer ? 'mob-title is-shimmer' : 'mob-title'} data-private="">{task.title}</span>
           <span className="mob-sub">
             <span data-private="">{project?.name ?? '项目'}</span> · {agentLabel(session?.agent ?? task.agent, state.cliTools)} · {statusText}
             {task.phase === 'review' ? ' · 待验收' : task.phase === 'approved' ? ' · 已通过' : task.phase === 'archived' ? ' · 已归档' : ''}

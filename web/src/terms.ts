@@ -272,15 +272,36 @@ function openLink(uri: string): void {
   })();
 }
 
-// Softer ANSI palette so CLI colors sit calmly on the dark UI (24-bit colors are unaffected).
-const THEME = {
-  background: '#0f1012', foreground: '#e6e8ec', cursor: '#dcdfe4', cursorAccent: '#0f1012',
-  selectionBackground: '#34445e',
-  black: '#26282d', red: '#e07a73', green: '#9cc28a', yellow: '#e3c17a',
-  blue: '#84a9dd', magenta: '#c39ad6', cyan: '#74bdc4', white: '#d6d9de',
-  brightBlack: '#6b6f78', brightRed: '#eb958f', brightGreen: '#b3d3a3', brightYellow: '#ecd193',
-  brightBlue: '#a1bfe8', brightMagenta: '#d3b2e2', brightCyan: '#93cfd5', brightWhite: '#f6f7f9',
-};
+// Softer ANSI palettes so CLI colors sit calmly on each dark UI theme (24-bit colors are unaffected).
+const TERM_THEMES = {
+  midnight: {
+    background: '#111422', foreground: '#e6ebf8', cursor: '#d8e1f5', cursorAccent: '#111422',
+    selectionBackground: '#2c3d63',
+    black: '#23283d', red: '#f07b7a', green: '#88d49c', yellow: '#ebc474',
+    blue: '#7aa9f7', magenta: '#c89ce6', cyan: '#6fd1d9', white: '#d6ddf0',
+    brightBlack: '#667191', brightRed: '#f59898', brightGreen: '#a4e0b4', brightYellow: '#f2d391',
+    brightBlue: '#9bc0fa', brightMagenta: '#d8b4f0', brightCyan: '#90dfe6', brightWhite: '#f4f7ff',
+  },
+  obsidian: {
+    background: '#0f1012', foreground: '#e6e8ec', cursor: '#dcdfe4', cursorAccent: '#0f1012',
+    selectionBackground: '#34445e',
+    black: '#26282d', red: '#e07a73', green: '#9cc28a', yellow: '#e3c17a',
+    blue: '#84a9dd', magenta: '#c39ad6', cyan: '#74bdc4', white: '#d6d9de',
+    brightBlack: '#6b6f78', brightRed: '#eb958f', brightGreen: '#b3d3a3', brightYellow: '#ecd193',
+    brightBlue: '#a1bfe8', brightMagenta: '#d3b2e2', brightCyan: '#93cfd5', brightWhite: '#f6f7f9',
+  },
+} as const;
+
+let activeTermTheme: 'midnight' | 'obsidian' = 'midnight';
+
+export function setTerminalTheme(theme: 'midnight' | 'obsidian'): void {
+  activeTermTheme = theme;
+  const palette = TERM_THEMES[theme];
+  for (const entry of registry.values()) {
+    entry.term.options.theme = palette;
+    if (entry.opened) entry.term.refresh(0, Math.max(0, entry.term.rows - 1));
+  }
+}
 
 // Copy on select, like Windows Terminal: whatever is selected when the left button is released goes to the clipboard.
 // xterm selects words and lines on the mousedown of a double/triple click, so those land here too; a plain click leaves no selection.
@@ -318,7 +339,7 @@ function getEntry(id: string): Entry {
     lineHeight: 1.2,
     // Grayscale glyph antialiasing: on an opaque atlas Chrome uses subpixel AA, which leaves colored fringes on some CJK glyphs (e.g. 测).
     allowTransparency: true,
-    theme: THEME,
+    theme: TERM_THEMES[activeTermTheme],
     // xterm also activates a link when a drag ends on it; a drag leaves a selection, a click does not.
     linkHandler: { allowNonHttpProtocols: true, activate: (_event, uri) => { if (!term.hasSelection()) openLink(uri); } },
   });
@@ -1099,6 +1120,14 @@ export function refreshTerminalCanvas(id: string | null): void {
   if (!entry || !entry.opened || !entry.el.isConnected || entry.term.rows <= 0) return;
   // Refreshing row 0 updates minimal model state while making WebglRenderer redraw and swap the full WebGL2 canvas.
   entry.term.refresh(0, 0);
+}
+
+// Refresh every live visible terminal canvas (zero PTY resize) when a fullscreen overlay unmounts.
+export function refreshAllTerminalCanvases(): void {
+  for (const entry of registry.values()) {
+    if (!entry.opened || !entry.el.isConnected || entry.term.rows <= 0) continue;
+    entry.term.refresh(0, 0);
+  }
 }
 
 // Only the terminal in the focused pane may hold DOM focus.

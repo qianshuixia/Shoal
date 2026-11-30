@@ -5,6 +5,7 @@ import { agentLabel, quotaKeyOf, usageTotal } from '../../shared/protocol.ts';
 import { AgentIcon } from './agentIcons.tsx';
 import { QuotaDashboard } from './QuotaPanel.tsx';
 import { liveWindows, quotaDisplayAgents, type QuotaDisplayMode } from './quota.ts';
+import { TaskUsageDetail } from './TaskUsageDetail.tsx';
 import { fmtPct, fmtTokens, hitRate } from './util.ts';
 
 type Preset = 'today' | '7d' | '30d' | 'all' | 'custom';
@@ -50,7 +51,7 @@ const clock = (t: number) => new Date(t).toLocaleTimeString('zh-CN', { hour12: f
 const day = (t: number) => { const d = new Date(t); return `${d.getMonth() + 1}/${d.getDate()}`; };
 
 export function StatsView({
-  visible, quota, agents, cliTools, now, quotaMode, refreshingQuota, onQuotaModeChange, onRefreshQuota,
+  visible, quota, agents, cliTools, now, quotaMode, refreshingQuota, onQuotaModeChange, onRefreshQuota, onOpenSession,
 }: {
   visible: boolean;
   quota: Partial<Record<AgentKind, QuotaInfo>>;
@@ -61,6 +62,7 @@ export function StatsView({
   refreshingQuota: boolean;
   onQuotaModeChange(mode: QuotaDisplayMode): void;
   onRefreshQuota(): void;
+  onOpenSession?(sessionId: string): void;
 }) {
   const [section, setSection] = useState<StatsSection>('all');
   const [providerFilter, setProviderFilter] = useState<string>('all');
@@ -68,19 +70,20 @@ export function StatsView({
   const [start, setStart] = useState(() => dateInput(addDays(Date.now(), -6)));
   const [end, setEnd] = useState(() => dateInput(Date.now()));
   const [group, setGroup] = useState<Group>('byTask');
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [report, setReport] = useState<UsageReport | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [tick, setTick] = useState(0);
 
   useEffect(() => {
-    if (!visible) return;
+    if (!visible || selectedTaskId) return;
     const t = setInterval(() => setTick((n) => n + 1), REFRESH_MS);
     return () => clearInterval(t);
-  }, [visible]);
+  }, [visible, selectedTaskId]);
 
   useEffect(() => {
-    if (!visible) return;
+    if (!visible || selectedTaskId) return;
     const { from, to } = rangeOf(preset, start, end, Date.now());
     const q = new URLSearchParams();
     if (from !== null) q.set('from', String(from));
@@ -97,7 +100,12 @@ export function StatsView({
       .catch((e: Error) => { if (!stale) setError(`读取统计失败：${e.message}`); })
       .finally(() => { if (!stale) setLoading(false); });
     return () => { stale = true; };
-  }, [visible, preset, start, end, tick]);
+  }, [visible, preset, start, end, tick, selectedTaskId]);
+
+  const currentRange = rangeOf(preset, start, end, Date.now());
+  const currentRangeLabel = preset === 'custom'
+    ? `${start} 至 ${end}`
+    : PRESETS.find(([p]) => p === preset)?.[1] ?? '当前时段';
 
   const total = report?.total;
   const rows = report?.[group] ?? [];
@@ -111,6 +119,19 @@ export function StatsView({
   return (
     <section className="stats" data-testid="stats-view" hidden={!visible}>
       <div className="stats-inner">
+        {selectedTaskId ? (
+          <TaskUsageDetail
+            taskId={selectedTaskId}
+            rangeFrom={currentRange.from}
+            rangeTo={currentRange.to}
+            rangeLabel={currentRangeLabel}
+            cliTools={cliTools}
+            onBack={() => setSelectedTaskId(null)}
+            onSelectTask={(nextId) => setSelectedTaskId(nextId)}
+            onOpenInWorkbench={onOpenSession}
+          />
+        ) : (
+        <>
         {/* Top Mode Bar (T3 Code Usage & Limits header pattern) */}
         <div className="stats-top-bar">
           <div className="stats-breadcrumb">
@@ -227,16 +248,18 @@ export function StatsView({
                       ))}
                     </span>
                   </div>
-                  {rows.length ? <UsageTable rows={rows} group={group} sum={sum} /> : <div className="stats-empty">这个时间段没有 token 记录。</div>}
+                  {rows.length ? <UsageTable rows={rows} group={group} sum={sum} onSelectTask={(id) => setSelectedTaskId(id)} /> : <div className="stats-empty">这个时间段没有 token 记录。</div>}
                 </div>
               )}
 
               <p className="stats-foot">
                 统计工作台启动的会话，从各 CLI 自己的对话记录读取（Claude Code、Codex、Antigravity），每分钟和打开本页时更新。
-                输入不含缓存；输出含推理。换 agent 时生成交接卡片的短调用不计入。
+                输入不含缓存；输出含推理。换 agent 时生成交接卡片的短调用不计入。点击「按任务」中的任意任务可查看流转详情、提示词与消耗异常诊断。
               </p>
             </div>
           </>
+        )}
+        </>
         )}
       </div>
     </section>
@@ -383,7 +406,7 @@ function Trend({ report }: { report: UsageReport }) {
   );
 }
 
-function UsageTable({ rows, group, sum }: { rows: UsageRow[]; group: Group; sum: number }) {
+function UsageTable({ rows, group, sum, onSelectTask }: { rows: UsageRow[]; group: Group; sum: number; onSelectTask?: (taskId: string) => void }) {
   const privacy = usePrivacy();
   const secret = group === 'byTask' || group === 'byProject'; // names of tasks / projects; models, vendors and CLIs stay readable
   return (
@@ -399,14 +422,26 @@ function UsageTable({ rows, group, sum }: { rows: UsageRow[]; group: Group; sum:
           {rows.map((r) => {
             const t = usageTotal(r);
             const share = sum ? t / sum : 0;
+            const clickable = group === 'byTask' && Boolean(r.key) && Boolean(onSelectTask);
             return (
-              <tr key={r.key || '(none)'} data-testid="usage-row" data-key={r.key}>
+              <tr
+                key={r.key || '(none)'}
+                data-testid="usage-row"
+                data-key={r.key}
+                className={clickable ? 'clickable-task' : undefined}
+                tabIndex={clickable ? 0 : undefined}
+                role={clickable ? 'button' : undefined}
+                aria-label={clickable ? (privacy ? '查看任务明细' : `查看任务明细：${r.label}`) : undefined}
+                onClick={clickable ? () => onSelectTask!(r.key) : undefined}
+                onKeyDown={clickable ? (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onSelectTask!(r.key); } } : undefined}
+              >
                 <td className="name">
                   <span className="row-name">
                     {r.agents?.map((a) => <AgentIcon key={a} agent={a as AgentKind} />)}
                     {group === 'byAgent' && <AgentIcon agent={r.key as AgentKind} />}
                     <span className="row-label" data-private={secret ? '' : undefined} title={secret && privacy ? undefined : r.label}>{group === 'byAgent' ? agentLabel(r.key) : r.label}</span>
                     {r.deleted && r.key && <span className="row-tag">已删除</span>}
+                    {clickable && <span className="row-drill-hint" aria-hidden="true">明细 ›</span>}
                   </span>
                   {(r.project || r.vendor) && <span className="row-sub" data-private={secret ? '' : undefined}>{r.project || r.vendor}</span>}
                 </td>

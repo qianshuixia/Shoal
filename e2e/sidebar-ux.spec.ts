@@ -33,8 +33,12 @@ test('row glyph reflects state; the swatch is only on the row shown in a pane', 
   await expect(pane(page, 0)).toHaveAttribute('data-session-id', calm.session.id);
   await expect(row(page, calm.session.id).getByTestId('task-swatch')).toHaveCount(1);
   await expect(row(page, busy.session.id).getByTestId('task-swatch')).toHaveCount(0);
-  // The agent icon is the last thing in the row.
-  await expect(row(page, calm.session.id).locator(':scope > *').last().getByTestId('agent-icon')).toHaveCount(1);
+  // The full-color agent icon sits on the left of the two-line task row, ahead of the title.
+  const calmRow = row(page, calm.session.id);
+  await expect(calmRow.locator('.agent-mark').getByTestId('agent-icon')).toHaveCount(1);
+  const iconBox = (await calmRow.locator('.agent-mark').boundingBox())!;
+  const titleBox = (await calmRow.locator('.task-title').boundingBox())!;
+  expect(iconBox.x + iconBox.width).toBeLessThanOrEqual(titleBox.x + 1);
 });
 
 test('活跃 shows only live active and unapproved tasks, hides approved/exited/archived/empty projects, survives reload, and reacts live to approve/follow-up', async ({ page, request }) => {

@@ -190,6 +190,8 @@ export interface GitInfo {
   branch: string;
   detached: boolean;
   dirty: number;
+  added?: number;
+  deleted?: number;
 }
 
 // ---- Project Inspector (Changes & Files) ----
@@ -681,6 +683,8 @@ export const TASK_COLORS = [
 // GET    /api/dirs?path=<abs>|?drives=1   -> DirListing       (subdirectories only; no params = start dir; 400 { error } if missing/unreadable)
 // GET    /api/usage?from=<ms>&to=<ms>     -> UsageReport      (token usage of workbench sessions in [from, to), hour precision;
 //                                                missing from/to = unbounded; rescans the CLI transcripts first)
+// GET    /api/usage/tasks/:id[?from=&to=] -> TaskUsageDetail  (step-by-step token breakdown, prompts, tools & anomalies of one task)
+// GET    /api/usage/tasks/:id/content?ref= -> TaskUsageContentResponse (lazy full text for a truncated block in TaskUsageDetail)
 // POST   /api/attachments  Content-Type image/png|jpeg|gif|webp, raw body -> { path }  (saves to <stateDir>/attachments, path is absolute;
 //                                                415 other types, 413 over 20 MB, 400 empty body)
 // POST   /api/attachments/file  desktop-only common file upload (x-file-name header, raw body up to 100 MB) -> { path, name, originalName, size }
@@ -754,6 +758,239 @@ export interface UsageReport {
   byTask: UsageRow[];
   byProject: UsageRow[];
   hours: ({ t: number } & UsageCounts)[]; // hour start (ms epoch) ascending, only hours with usage
+}
+
+// ---- Per-task token audit, flow timeline & anomaly diagnosis ----
+export type TokenEstimateAccuracy = 'exact' | 'estimated' | 'inferred';
+
+export type TaskUsageBlockKind =
+  | 'system'
+  | 'tool_schema'
+  | 'developer'
+  | 'user'
+  | 'attachment'
+  | 'tool_call'
+  | 'tool_result'
+  | 'thinking'
+  | 'assistant'
+  | 'system_notice';
+
+export interface TaskUsageContentBlock {
+  id: string;
+  kind: TaskUsageBlockKind;
+  label: string;
+  toolName?: string;
+  toolCallId?: string;
+  status?: 'ok' | 'error';
+  chars: number;
+  estimatedTokens: number;
+  preview: string; // inline text (capped at ~4000 chars); full text when truncated === false
+  truncated: boolean;
+  contentRef?: string; // opaque server-side ref for GET /api/usage/tasks/:id/content?ref=...
+  meta?: string; // concise secondary tag (e.g. file path, command preview, media count)
+  amplifiedTokens?: number; // for tool_result: estimated extra context tokens across remaining steps in track
+}
+
+export type TaskUsageAnomalySeverity = 'high' | 'warn' | 'info';
+export type TaskUsageAnomalyCode =
+  | 'cache_miss_spike'
+  | 'oversized_tool_output'
+  | 'long_context_compounding'
+  | 'tool_retry_loop'
+  | 'reasoning_overhead'
+  | 'heavy_system_baseline'
+  | 'subagent_spend_spike'
+  | 'model_thrashing';
+
+export interface TaskUsageAnomaly {
+  id: string;
+  code: TaskUsageAnomalyCode;
+  severity: TaskUsageAnomalySeverity;
+  title: string;
+  summary: string;
+  suggestion: string;
+  stepIds: string[];
+  trackId?: string;
+  impactTokens?: number;
+}
+
+export interface TaskUsageTrack {
+  id: string;
+  sessionId: string;
+  agent: AgentKind;
+  kind: 'main' | 'subagent';
+  label: string;
+  models: string[];
+  startedAt: number | null;
+  endedAt: number | null;
+  counts: UsageCounts;
+  stepCount: number;
+  peakContextTokens: number;
+  contextWindowSize: number;
+  anomalyCount: number;
+  fileMissing?: boolean;
+  fileName?: string;
+}
+
+export interface TaskUsageToolSchemaEntry {
+  name: string;
+  chars: number;
+  estimatedTokens: number;
+  description?: string;
+}
+
+export interface TaskUsageSystemAsset {
+  id: string;
+  trackId: string;
+  trackLabel: string;
+  agent: AgentKind;
+  source: 'explicit' | 'inferred';
+  systemChars: number;
+  systemTokens: number;
+  systemAccuracy: TokenEstimateAccuracy;
+  toolsCount: number;
+  toolsChars: number;
+  toolsTokens: number;
+  toolsAccuracy: TokenEstimateAccuracy;
+  developerChars: number;
+  developerTokens: number;
+  note?: string;
+  toolSchemas: TaskUsageToolSchemaEntry[];
+  blocks: TaskUsageContentBlock[];
+}
+
+export interface TaskUsageToolStat {
+  name: string;
+  calls: number;
+  errors: number;
+  argChars: number;
+  argTokens: number;
+  resultChars: number;
+  resultTokens: number;
+  maxResultTokens: number;
+  amplifiedTokens: number; // sum(resultTokens * remainingStepsInTrack)
+  avgDeltaContextTokens: number | null;
+}
+
+export type TaskUsageBreakdownKey =
+  | 'system_tools'
+  | 'user_prompt'
+  | 'tool_results'
+  | 'developer_inject'
+  | 'reasoning'
+  | 'tool_calls_out'
+  | 'assistant_text'
+  | 'subagents';
+
+export interface TaskUsageBreakdownItem {
+  key: TaskUsageBreakdownKey;
+  label: string;
+  tokens: number;
+  accuracy: TokenEstimateAccuracy;
+  share: number;
+  side: 'context' | 'output' | 'subagent';
+  detail?: string;
+}
+
+export interface TaskUsageStepToolRef {
+  id: string;
+  name: string;
+  summary: string;
+  status: 'ok' | 'error' | 'pending';
+  argChars: number;
+  argTokens: number;
+  resultChars: number;
+  resultTokens: number;
+  amplifiedTokens: number;
+}
+
+export interface TaskUsageStep {
+  id: string;
+  seq: number; // 1-based global chronological index
+  trackSeq: number; // 1-based index within track
+  trackId: string;
+  trackKind: 'main' | 'subagent';
+  trackLabel: string;
+  sessionId: string;
+  agent: AgentKind;
+  model: string;
+  at: number; // ms epoch
+  durationMs: number | null;
+  counts: UsageCounts; // exact API usage for this request
+  contextTokens: number; // input + cacheRead + cacheWrite
+  deltaContextTokens: number | null; // change vs previous step in same track
+  contextWindowSize: number;
+  cacheHitRate: number | null;
+  reasoningTokens: number;
+  reasoningAccuracy: TokenEstimateAccuracy;
+  toolCallTokens: number;
+  assistantTextTokens: number;
+  triggerKind: 'user' | 'tool_result' | 'system' | 'continuation';
+  triggerSummary: string;
+  thinkingSummary?: string;
+  assistantSummary?: string;
+  tools: TaskUsageStepToolRef[];
+  inputs: TaskUsageContentBlock[];
+  outputs: TaskUsageContentBlock[];
+  anomalyIds: string[];
+  stopReason?: string;
+}
+
+export interface TaskUsageRelatedTask {
+  taskId: string;
+  relation: 'parent' | 'child';
+  title: string;
+  agents: AgentKind[];
+  mode?: DelegationMode;
+  totalTokens: number;
+  requests: number;
+  deleted?: boolean;
+}
+
+export interface TaskUsageDetail {
+  taskId: string;
+  title: string;
+  project: string;
+  projectId: string;
+  deleted: boolean;
+  liveSessionId: string | null;
+  from: number | null;
+  to: number | null;
+  agents: AgentKind[];
+  models: string[];
+  startedAt: number | null;
+  endedAt: number | null;
+  total: UsageCounts;
+  parsedTotal: UsageCounts;
+  bucketTotal: UsageCounts;
+  transcriptCoverage: {
+    totalFiles: number;
+    availableFiles: number;
+    missingFiles: number;
+    coverageRatio: number;
+  };
+  peakContextTokens: number;
+  contextWindowSize: number;
+  avgDurationMs: number | null;
+  avgTps: number | null;
+  breakdown: TaskUsageBreakdownItem[];
+  tracks: TaskUsageTrack[];
+  systemAssets: TaskUsageSystemAsset[];
+  toolStats: TaskUsageToolStat[];
+  anomalies: TaskUsageAnomaly[];
+  steps: TaskUsageStep[];
+  relatedTasks: TaskUsageRelatedTask[];
+}
+
+export interface TaskUsageContentResponse {
+  ref: string;
+  label: string;
+  kind: TaskUsageBlockKind;
+  text: string;
+  chars: number;
+  offset: number;
+  nextOffset: number | null;
+  truncated: boolean;
 }
 
 const VENDORS: [RegExp, string][] = [

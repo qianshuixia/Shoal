@@ -135,26 +135,27 @@ test('task preview: shows the latest prompt, follows follow-ups, hides when redu
   await expect(preview(plainTask.session.id)).toHaveCount(0);
   await expect(preview(gone.session.id)).toHaveCount(0);
 
-  // Layout: plain rows keep their height; in a preview row the glyph sits level with the title.
-  const rem = await page.evaluate(() => parseFloat(getComputedStyle(document.documentElement).fontSize));
+  // Layout: two-line card rows keep agent icon left of title, glyph & status aligned on the second line,
+  // and preview left-aligned directly under the title.
   const plainBox = (await row(page, plainTask.session.id).boundingBox())!;
-  expect(plainBox.height).toBeCloseTo(1.875 * rem, 0);
+  expect(plainBox.height).toBeGreaterThanOrEqual(40);
   const prow = row(page, withPrompt.session.id);
   const prowBox = (await prow.boundingBox())!;
   expect(prowBox.height).toBeGreaterThan(plainBox.height + 8);
-  const mid = async (loc: ReturnType<typeof prow.locator>) => { const b = (await loc.boundingBox())!; return b.y + b.height / 2; };
-  const titleY = await mid(prow.locator('.task-title'));
-  expect(Math.abs((await mid(prow.getByTestId('row-glyph'))) - titleY)).toBeLessThan(1.5);
-  expect(Math.abs((await mid(prow.getByTestId('status'))) - titleY)).toBeLessThan(1.5);
-  expect(Math.abs((await mid(prow.locator('.agent-mark'))) - titleY)).toBeLessThan(1.5);
-  const tx = (await prow.locator('.task-title').boundingBox())!.x;
-  expect(Math.abs((await preview(withPrompt.session.id).boundingBox())!.x - tx)).toBeLessThan(1);
+  const midY = async (loc: ReturnType<typeof prow.locator>) => { const b = (await loc.boundingBox())!; return b.y + b.height / 2; };
+  const titleBox = (await prow.locator('.task-title').boundingBox())!;
+  const agentBox = (await prow.locator('.agent-mark').boundingBox())!;
+  expect(agentBox.x + agentBox.width).toBeLessThanOrEqual(titleBox.x + 1);
+  const statusY = await midY(prow.getByTestId('status'));
+  expect(statusY).toBeGreaterThan(titleBox.y + titleBox.height / 2);
+  expect(Math.abs((await midY(prow.getByTestId('row-glyph'))) - statusY)).toBeLessThan(2);
+  expect(Math.abs((await preview(withPrompt.session.id).boundingBox())!.x - titleBox.x)).toBeLessThan(1.5);
 
   // Opening the row (in-pane colour, swatch) keeps the preview aligned with the title.
   await prow.click();
   await expect(prow).toHaveClass(/in-pane/);
   const tx2 = (await prow.locator('.task-title').boundingBox())!.x;
-  expect(Math.abs((await preview(withPrompt.session.id).boundingBox())!.x - tx2)).toBeLessThan(1);
+  expect(Math.abs((await preview(withPrompt.session.id).boundingBox())!.x - tx2)).toBeLessThan(1.5);
   await page.locator('aside.sidebar').screenshot({ path: path.join(OUT, 'preview.png') });
 
   // A follow-up typed into the terminal replaces the preview; slash commands and system XML notifications do not.
@@ -175,4 +176,114 @@ test('task preview: shows the latest prompt, follows follow-ups, hides when redu
   await expectStatus(page, withPrompt.session.id, 'exited');
   await expect(preview(withPrompt.session.id)).toHaveCount(0);
   await page.locator('aside.sidebar').screenshot({ path: path.join(OUT, 'preview-exited.png') });
+});
+
+test('project cards: Files & Diff row with +/- stats, pin ordering, sidebar collapse, dual themes, and non-wrapping inspector tabs', async ({ page, request }) => {
+  const visualOut = path.resolve('.tmp/ui-redesign');
+  fs.mkdirSync(visualOut, { recursive: true });
+  await page.setViewportSize({ width: 1480, height: 900 });
+
+  const dirA = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-card-a-'));
+  const dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-card-b-'));
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: dirA });
+  execFileSync('git', ['config', 'user.email', 't@e'], { cwd: dirA });
+  execFileSync('git', ['config', 'user.name', 't'], { cwd: dirA });
+  fs.writeFileSync(path.join(dirA, 'app.ts'), 'const a = 1;\nconst b = 2;\nconst c = 3;\n');
+  execFileSync('git', ['add', '.'], { cwd: dirA });
+  execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: dirA });
+  // Create tracked modification (+2 -1) and an untracked file.
+  fs.writeFileSync(path.join(dirA, 'app.ts'), 'const a = 1;\nconst b = 20;\nconst d = 4;\nconst c = 3;\n');
+  fs.writeFileSync(path.join(dirA, 'notes.md'), '# hello\n');
+
+  const pA = await (await request.post('/api/projects', { data: { name: 'alpha-repo', path: dirA } })).json();
+  const pB = await (await request.post('/api/projects', { data: { name: 'beta-clean', path: dirB } })).json();
+  const t1 = await createFakeTask(request, pA.id, '重构侧边栏项目卡片与顶栏胶囊', 'sleep 30');
+  const t2 = await createFakeTask(request, pA.id, '顶部下拉数据面板重新设计', '');
+  const t3 = await createFakeTask(request, pB.id, '审查 md 编辑器', 'hello');
+
+  await page.goto('/');
+  await expectStatus(page, t1.session.id, 'working');
+  await expectStatus(page, t2.session.id, 'idle');
+  await expect(row(page, t3.session.id)).toHaveAttribute('data-phase', 'review');
+
+  // Feed quota so top capsule renders model + quota countdown cleanly.
+  await row(page, t2.session.id).click();
+  await pane(page, 0).locator('.xterm-helper-textarea').focus();
+  await page.keyboard.type('limits 22 14\r');
+  await expect(page.locator('[data-testid="quota"][data-agent="fake"]')).toBeVisible();
+
+  // 1. Files & Diff row shows +/- line stats & dirty badge; clicking opens Inspector on Changes tab with non-wrapping tabs.
+  const gA = group(page, pA.id);
+  const filesRow = gA.getByTestId('project-files-row');
+  await expect(filesRow).toContainText('Files & Diff');
+  await expect(gA.getByTestId('project-files-dirty')).toHaveText('2');
+  await expect(gA.getByTestId('project-diff-stat')).toContainText('+2');
+  await expect(gA.getByTestId('project-diff-stat')).toContainText('-1');
+
+  await page.screenshot({ path: path.join(visualOut, '01-midnight-work.png') });
+
+  await filesRow.click();
+  const insp = page.getByTestId('inspector');
+  await expect(insp).toBeVisible();
+  await expect(insp.getByTestId('insp-tab-changes')).toHaveAttribute('aria-selected', 'true');
+  await expect(insp.getByTestId('change-entry')).toHaveCount(2);
+  // Opening Inspector's changes API must preserve the sidebar's +/- line totals instead of wiping them.
+  await expect(gA.getByTestId('project-diff-stat')).toContainText('+2');
+  await expect(gA.getByTestId('project-diff-stat')).toContainText('-1');
+  // Inspector tabs stay single-line (height < 30px, never wrapped into two vertical rows).
+  for (const tid of ['insp-tab-overview', 'insp-tab-changes', 'insp-tab-files']) {
+    const box = (await insp.getByTestId(tid).boundingBox())!;
+    expect(box.height).toBeLessThan(30);
+  }
+  await page.screenshot({ path: path.join(visualOut, '02-midnight-inspect.png') });
+
+  // Switch back to single-pane for pin, theme, and sidebar-collapse checks.
+  await page.getByTestId('layout-1').click();
+
+  // 2. Pinning beta-clean floats it above alpha-repo and persists across reload.
+  await group(page, pB.id).getByTestId('project-pin').click();
+  await expect(group(page, pB.id)).toHaveAttribute('data-pinned', 'true');
+  const orderAfterPin = await page.getByTestId('project-group').evaluateAll((els) => els.map((e) => e.getAttribute('data-project-id')));
+  expect(orderAfterPin[0]).toBe(pB.id);
+  await page.reload();
+  await expect(group(page, pB.id)).toHaveAttribute('data-pinned', 'true');
+  const orderAfterReload = await page.getByTestId('project-group').evaluateAll((els) => els.map((e) => e.getAttribute('data-project-id')));
+  expect(orderAfterReload[0]).toBe(pB.id);
+
+  // 3. Theme toggle switches Midnight (default) <-> Obsidian and updates documentElement dataset.
+  await expect.poll(() => page.evaluate(() => document.documentElement.dataset.theme ?? 'midnight')).toBe('midnight');
+  await page.getByTestId('theme-toggle').click();
+  await expect.poll(() => page.evaluate(() => document.documentElement.dataset.theme)).toBe('obsidian');
+  await page.screenshot({ path: path.join(visualOut, '03-obsidian-work.png') });
+  await page.getByTestId('theme-toggle').click();
+  await expect.poll(() => page.evaluate(() => document.documentElement.dataset.theme ?? 'midnight')).toBe('midnight');
+
+  // 4. Sidebar collapse hides aside cleanly and restores on second click.
+  await page.getByTestId('sidebar-toggle').click();
+  await expect(page.locator('aside.sidebar')).toBeHidden();
+  await page.screenshot({ path: path.join(visualOut, '04-sidebar-collapsed.png') });
+  await page.getByTestId('sidebar-toggle').click();
+  await expect(page.locator('aside.sidebar')).toBeVisible();
+
+  // 5. Minimum supported desktop width (800px) with default 17rem sidebar: topbar controls and Inspector close button stay inside viewport.
+  await page.setViewportSize({ width: 800, height: 600 });
+  await page.evaluate(() => localStorage.removeItem('wb.sideWidth'));
+  await page.reload();
+  const layoutInsp = page.getByTestId('layout-inspect');
+  const layoutInspBox = (await layoutInsp.boundingBox())!;
+  expect(layoutInspBox.x + layoutInspBox.width).toBeLessThanOrEqual(800.5);
+  await layoutInsp.click();
+  const closeBtn = page.getByTestId('inspector').getByTestId('insp-close');
+  const closeBox = (await closeBtn.boundingBox())!;
+  expect(closeBox.x + closeBox.width).toBeLessThanOrEqual(800.5);
+  await closeBtn.click();
+  await expect(page.getByTestId('inspector')).toHaveCount(0);
+
+  // Reset persisted localStorage flags so sibling specs start clean.
+  await page.evaluate(() => {
+    localStorage.removeItem('wb.pinnedProjects');
+    localStorage.removeItem('wb.sideCollapsed');
+    localStorage.removeItem('wb.sideWidth');
+    localStorage.removeItem('wb.theme');
+  });
 });

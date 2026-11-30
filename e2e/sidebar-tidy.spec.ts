@@ -50,7 +50,15 @@ test('rows: running, approved, stopped; archive at the bottom; count only when c
   await expectStatus(page, busy.session.id, 'working');
   const busyRow = row(page, busy.session.id);
   const ring = () => busyRow.getByTestId('row-glyph').evaluate((el) => getComputedStyle(el, '::after').animationName);
-  await expect(busyRow.locator('.task-title')).toHaveCSS('color', 'rgb(243, 244, 246)');
+  const brightText = await page.evaluate(() => {
+    const probe = document.createElement('i');
+    probe.style.color = 'var(--text)';
+    document.body.append(probe);
+    const c = getComputedStyle(probe).color;
+    probe.remove();
+    return c;
+  });
+  await expect(busyRow.locator('.task-title')).toHaveCSS('color', brightText);
   expect(await ring()).toBe('ping');
   await page.emulateMedia({ reducedMotion: 'reduce' });
   expect(await ring()).toBe('none');

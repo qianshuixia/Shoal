@@ -362,12 +362,59 @@ interface PorcelainSnapshot {
 
 const inFlightPorcelain = new Map<string, Promise<PorcelainSnapshot>>();
 const recentPorcelain = new Map<string, { at: number; data: PorcelainSnapshot }>();
+const recentDiffTotals = new Map<string, { at: number; data: { added: number; deleted: number } | null }>();
+const inFlightDiffTotals = new Map<string, Promise<{ added: number; deleted: number } | null>>();
+// Global monotonic epoch prevents stale in-flight git reads from backfilling after invalidation, while letting
+// dropped projects release their Map entry completely without risking epoch reuse.
+let nextGitCacheEpoch = 1;
+const gitCacheEpoch = new Map<string, number>();
 const inFlightChanges = new Map<string, Promise<ProjectChanges>>();
 
-export function invalidateProjectGitCache(projectDir: string): void {
+function currentGitCacheEpoch(realRoot: string): number {
+  let e = gitCacheEpoch.get(realRoot);
+  if (e === undefined) {
+    e = nextGitCacheEpoch++;
+    gitCacheEpoch.set(realRoot, e);
+  }
+  return e;
+}
+
+function bumpGitCacheEpoch(realRoot: string, drop = false): void {
+  if (drop) gitCacheEpoch.delete(realRoot);
+  else gitCacheEpoch.set(realRoot, nextGitCacheEpoch++);
+  recentPorcelain.delete(realRoot);
+  recentDiffTotals.delete(realRoot);
+  inFlightPorcelain.delete(realRoot);
+  inFlightDiffTotals.delete(realRoot);
+}
+
+function pruneExpiredGitCaches(now: number): void {
+  if (recentPorcelain.size > 64) {
+    for (const [k, v] of recentPorcelain) {
+      if (now - v.at >= PORCELAIN_CACHE_TTL_MS) {
+        recentPorcelain.delete(k);
+        if (!recentDiffTotals.has(k) && !inFlightPorcelain.has(k) && !inFlightDiffTotals.has(k)) {
+          gitCacheEpoch.delete(k);
+        }
+      }
+    }
+  }
+  if (recentDiffTotals.size > 64) {
+    for (const [k, v] of recentDiffTotals) {
+      if (now - v.at >= PORCELAIN_CACHE_TTL_MS) {
+        recentDiffTotals.delete(k);
+        if (!recentPorcelain.has(k) && !inFlightPorcelain.has(k) && !inFlightDiffTotals.has(k)) {
+          gitCacheEpoch.delete(k);
+        }
+      }
+    }
+  }
+}
+
+export function invalidateProjectGitCache(projectDir: string, opts: { drop?: boolean } = {}): void {
   try {
     const realRoot = fs.realpathSync.native(projectDir);
-    recentPorcelain.delete(realRoot);
+    bumpGitCacheEpoch(realRoot, opts.drop === true);
   } catch {
     // ignore missing dir
   }
@@ -429,18 +476,75 @@ async function getPorcelainSnapshot(realRoot: string, opts: { bypassCache?: bool
   const existing = inFlightPorcelain.get(realRoot);
   if (existing) return existing;
 
+  const startEpoch = currentGitCacheEpoch(realRoot);
   const p = (async () => {
     const st = await runGitBuf(realRoot, ['status', '--porcelain=v2', '-z', '--branch', '--untracked-files=all']);
     const snap = buildPorcelainSnapshot(st);
-    if (!snap.timedOut && snap.errorCode !== 'ENOENT') {
-      recentPorcelain.set(realRoot, { at: Date.now(), data: snap });
+    if (!snap.timedOut && snap.errorCode !== 'ENOENT' && gitCacheEpoch.get(realRoot) === startEpoch) {
+      const now = Date.now();
+      pruneExpiredGitCaches(now);
+      recentPorcelain.set(realRoot, { at: now, data: snap });
     }
     return snap;
   })().finally(() => {
-    inFlightPorcelain.delete(realRoot);
+    if (inFlightPorcelain.get(realRoot) === p) inFlightPorcelain.delete(realRoot);
   });
 
   inFlightPorcelain.set(realRoot, p);
+  return p;
+}
+
+async function readTrackedDiffTotals(
+  realRoot: string,
+  initial: boolean,
+  expectedEpoch: number,
+): Promise<{ added: number; deleted: number } | null> {
+  if (gitCacheEpoch.get(realRoot) !== expectedEpoch) return null;
+  const cached = recentDiffTotals.get(realRoot);
+  if (cached && Date.now() - cached.at < PORCELAIN_CACHE_TTL_MS) {
+    return cached.data;
+  }
+  const existing = inFlightDiffTotals.get(realRoot);
+  if (existing) return existing;
+
+  const p = (async () => {
+    const sums = { added: 0, deleted: 0 };
+    let sawAny = false;
+    const accumulate = (buf: Buffer) => {
+      for (const v of parseNumstatZ(buf).values()) {
+        if (v.added !== null) {
+          sums.added += v.added;
+          sawAny = true;
+        }
+        if (v.deleted !== null) {
+          sums.deleted += v.deleted;
+          sawAny = true;
+        }
+      }
+    };
+    if (!initial) {
+      const ns = await runGitBuf(realRoot, ['diff', 'HEAD', '--ignore-submodules=all', '--numstat', '-z']);
+      if (ns.ok) accumulate(ns.stdout);
+    } else {
+      const [cachedDiff, wtDiff] = await Promise.all([
+        runGitBuf(realRoot, ['diff', '--cached', '--ignore-submodules=all', '--numstat', '-z']),
+        runGitBuf(realRoot, ['diff', '--ignore-submodules=all', '--numstat', '-z']),
+      ]);
+      if (cachedDiff.ok) accumulate(cachedDiff.stdout);
+      if (wtDiff.ok) accumulate(wtDiff.stdout);
+    }
+    const data = sawAny && (sums.added > 0 || sums.deleted > 0) ? sums : null;
+    if (gitCacheEpoch.get(realRoot) === expectedEpoch) {
+      const now = Date.now();
+      pruneExpiredGitCaches(now);
+      recentDiffTotals.set(realRoot, { at: now, data });
+    }
+    return data;
+  })().finally(() => {
+    if (inFlightDiffTotals.get(realRoot) === p) inFlightDiffTotals.delete(realRoot);
+  });
+
+  inFlightDiffTotals.set(realRoot, p);
   return p;
 }
 
@@ -451,10 +555,26 @@ export async function readGitInfo(projectDir: string): Promise<{ git: GitInfo | 
   } catch {
     return { git: null, enoent: false };
   }
+  const startEpoch = currentGitCacheEpoch(realRoot);
   const snap = await getPorcelainSnapshot(realRoot);
+  if (snap.timedOut || !snap.git) {
+    return {
+      git: null,
+      enoent: snap.errorCode === 'ENOENT',
+    };
+  }
+  const hasTrackedDirty = snap.git.dirty > 0 && snap.items.some((item) => item.status !== '?' && !item.isSubmodule);
+  if (!hasTrackedDirty) {
+    if (gitCacheEpoch.get(realRoot) === startEpoch) recentDiffTotals.delete(realRoot);
+    return { git: snap.git, enoent: false };
+  }
+  if (gitCacheEpoch.get(realRoot) !== startEpoch) {
+    return { git: snap.git, enoent: false };
+  }
+  const totals = await readTrackedDiffTotals(realRoot, snap.initial, startEpoch);
   return {
-    git: snap.timedOut ? null : snap.git,
-    enoent: snap.errorCode === 'ENOENT',
+    git: totals ? { ...snap.git, added: totals.added, deleted: totals.deleted } : snap.git,
+    enoent: false,
   };
 }
 
@@ -909,7 +1029,7 @@ export async function discardFile(projectDir: string, rawRelPath: string): Promi
       throw new WorkspaceError(500, `放弃改动失败：${co.stderr.trim() || 'git checkout 失败'}`);
     }
   } finally {
-    recentPorcelain.delete(realRoot);
+    bumpGitCacheEpoch(realRoot);
   }
 }
 

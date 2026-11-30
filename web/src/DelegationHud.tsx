@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { DelegationState, SessionActivity, SessionInfo, Task } from '../../shared/protocol.ts';
-import { DELEGATION_LABEL, DELEGATION_MODE_LABEL, delegationDisplayTitle } from '../../shared/protocol.ts';
+import type { CliToolInfo, DelegationState, SessionActivity, SessionInfo, Task } from '../../shared/protocol.ts';
+import { DELEGATION_LABEL, DELEGATION_MODE_LABEL, delegationDisplayTitle, quotaVendorOf } from '../../shared/protocol.ts';
 import { AgentIcon } from './agentIcons.tsx';
 import { usePrivacy } from './privacy.ts';
 import { fmtClock } from './util.ts';
@@ -41,8 +41,9 @@ export function hudVisibleBox(el: HTMLElement, rowSel: string, popSel: string): 
 
 // Floating HUD for a main task's delegated children, overlaid inside .pane-stage: position:absolute so .pane-body never
 // resizes (a height change makes xterm + ConPTY resize the PTY and redraw the screen).
-export function DelegationHud({ delegates, now, suspended = false, onOpen, onRestoreFocus, onVacate }: {
+export function DelegationHud({ delegates, cliTools, now, suspended = false, onOpen, onRestoreFocus, onVacate }: {
   delegates: DelegateView[];
+  cliTools?: CliToolInfo[];
   now: number;
   suspended?: boolean;
   onOpen(sessionId: string): void;
@@ -126,7 +127,10 @@ export function DelegationHud({ delegates, now, suspended = false, onOpen, onRes
         <span className="delegation-kind">委派</span>
         {only ? (
           <>
-            <AgentIcon agent={only.task.agent ?? only.session?.agent ?? 'fake'} />
+            <AgentIcon
+              agent={only.task.agent ?? only.session?.agent ?? 'fake'}
+              fallbackAgent={quotaVendorOf(only.task.agent ?? only.session?.agent ?? 'fake', cliTools)}
+            />
             <span className="delegation-text" data-private="">{delegationDisplayTitle(only.task.title)}</span>
             <span className={`delegation-chip st-${only.state}`}>
               {DELEGATION_LABEL[only.state]}{(only.task.delegation?.round ?? 1) > 1 ? ` · 第 ${only.task.delegation!.round} 轮` : ''}
@@ -166,7 +170,10 @@ export function DelegationHud({ delegates, now, suspended = false, onOpen, onRes
                 }}
               >
                 <span className="delegation-item-head">
-                  <AgentIcon agent={task.agent ?? session?.agent ?? 'fake'} />
+                  <AgentIcon
+                    agent={task.agent ?? session?.agent ?? 'fake'}
+                    fallbackAgent={quotaVendorOf(task.agent ?? session?.agent ?? 'fake', cliTools)}
+                  />
                   <span className="delegation-item-title" data-private="">{delegationDisplayTitle(task.title)}</span>
                   {task.delegation?.mode && <span className="delegation-mode" data-testid="delegation-mode">{DELEGATION_MODE_LABEL[task.delegation.mode]}</span>}
                   <span className={`delegation-chip st-${state}`}>{DELEGATION_LABEL[state]}</span>

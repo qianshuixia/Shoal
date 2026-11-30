@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import type {
   AgentKind, ChangedFile, ChangeStatus, CliToolInfo, DiffPayload, FileListResult, FilePayload, FsCreateResult, FsDeleteResult, FsPasteResult, FsRenameResult, GitInfo, IgnoredFileSearch, OpenMode, Project, ProjectChanges, QuotaInfo, SessionContext, SessionInfo, Task, TaskMetrics, TreeEntry, TreeListing, WriteFileResult,
 } from '../../shared/protocol.ts';
@@ -126,6 +126,42 @@ const TREE_ROW_REM = 1.5625;
 const TREE_OVERSCAN = 16;
 const AUTO_PICK_LIMIT = 500;
 
+// Inspector left sidebar (changes list / file tree) width & visibility persistence.
+const INSP_SIDE_OPEN_KEY = 'wb.inspSideOpen';
+const INSP_SIDE_WIDTH_KEY = 'wb.inspSideWidth';
+const INSP_SIDE_DEFAULT = 12.75;
+const INSP_SIDE_MIN = 7.5;
+const INSP_SIDE_MAX = 26;
+const INSP_SIDE_COLLAPSE_REM = 4.5;
+const INSP_MAIN_MIN_REM = 11;
+
+function safeStorageGet(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function safeStorageSet(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Ignore storage quota or private-mode restrictions.
+  }
+}
+
+const clampInspSide = (v: number): number => Math.min(INSP_SIDE_MAX, Math.max(INSP_SIDE_MIN, Math.round(v * 4) / 4));
+
+function loadInspSideOpen(): boolean {
+  return safeStorageGet(INSP_SIDE_OPEN_KEY) !== '0';
+}
+
+function loadInspSideWidth(): number {
+  const v = Number(safeStorageGet(INSP_SIDE_WIDTH_KEY));
+  return Number.isFinite(v) && v > 0 ? clampInspSide(v) : INSP_SIDE_DEFAULT;
+}
+
 interface VirtualSlice {
   startIdx: number;
   endIdx: number;
@@ -156,6 +192,7 @@ function useVirtualContainer(ref: React.RefObject<HTMLDivElement | null>, enable
     if (!enabled) return;
     const el = ref.current;
     if (!el) return;
+    setScrollTop(el.scrollTop);
     const update = () => {
       const remPx = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
       const height = el.clientHeight || 500;
@@ -185,7 +222,25 @@ export function Inspector({
   const treeScrollRef = useRef<HTMLDivElement>(null);
 
   const [tab, setTab] = useState<InspectorTab>(() => (git && git.dirty > 0 ? 'changes' : 'files'));
-  const [sideOpen, setSideOpen] = useState(true);
+  const [sideOpen, setSideOpen] = useState(loadInspSideOpen);
+  const [sideW, setSideW] = useState(loadInspSideWidth);
+  const [sideDragging, setSideDragging] = useState(false);
+  const [sideWillCollapse, setSideWillCollapse] = useState(false);
+  const sideWRef = useRef(sideW);
+  sideWRef.current = sideW;
+  const sideDragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    safeStorageSet(INSP_SIDE_OPEN_KEY, sideOpen ? '1' : '0');
+  }, [sideOpen]);
+
+  useEffect(() => {
+    if (!sideDragging) safeStorageSet(INSP_SIDE_WIDTH_KEY, String(sideW));
+  }, [sideW, sideDragging]);
+
+  useEffect(() => () => {
+    sideDragCleanupRef.current?.();
+  }, []);
 
   // Changes tab state
   const [changes, setChanges] = useState<ChangedFile[]>([]);
@@ -1188,12 +1243,16 @@ export function Inspector({
     }
   }, [pendingEnter, finderOpen, finderSettled, finderTop, pickFileFromTreeOrFinder]);
 
-  // Ctrl+P shortcut inside Inspector (or global when Inspector is open and focus is not inside terminal? Spec: when focused inside Inspector, plus button)
+  // Ctrl+P quick finder & Alt+[ sidebar toggle inside Inspector.
   const onPanelKeyDown = (e: React.KeyboardEvent) => {
     if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.code === 'KeyP') {
       e.preventDefault();
       e.stopPropagation();
       void openFinder();
+    } else if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.code === 'BracketLeft' && tab !== 'overview') {
+      e.preventDefault();
+      e.stopPropagation();
+      setSideOpen((v) => !v);
     }
   };
 
@@ -1406,7 +1465,7 @@ export function Inspector({
 
   const showChangeList = isChangesReady && !changesError && changesGit !== null && changes.length > 0;
   const isVirtualChanges = showChangeList && filteredChanges.length > CHANGE_VIRTUAL_THRESHOLD;
-  const changeVirt = useVirtualContainer(changeListRef, tab === 'changes' && isVirtualChanges);
+  const changeVirt = useVirtualContainer(changeListRef, sideOpen && tab === 'changes' && isVirtualChanges);
   const { setScrollTop: setChangeScrollTop } = changeVirt;
 
   useEffect(() => {
@@ -1444,7 +1503,7 @@ export function Inspector({
 
   const rootTreeEntries = treeMap[''];
   const isVirtualTree = !!rootTreeEntries?.length && flatTreeRows.length > TREE_VIRTUAL_THRESHOLD;
-  const treeVirt = useVirtualContainer(treeScrollRef, tab === 'files' && isVirtualTree);
+  const treeVirt = useVirtualContainer(treeScrollRef, sideOpen && tab === 'files' && isVirtualTree);
   const { setScrollTop: setTreeScrollTop } = treeVirt;
 
   useEffect(() => {
@@ -1497,12 +1556,17 @@ export function Inspector({
         {tab !== 'overview' && (
           <button
             type="button"
-            className={`icon-btn ${sideOpen ? 'on' : ''}`}
+            className={`icon-btn insp-side-toggle ${sideOpen ? 'on' : ''}`}
             data-testid="insp-toggle-side"
-            title={sideOpen ? '收起文件栏' : '展开文件栏'}
+            aria-label={sideOpen ? (tab === 'changes' ? '收起变更列表' : '收起文件栏') : (tab === 'changes' ? '展开变更列表' : '展开文件栏')}
+            aria-expanded={sideOpen}
+            title={sideOpen
+              ? `${tab === 'changes' ? '收起变更列表' : '收起文件栏'}（Alt+[）`
+              : `${tab === 'changes' ? '展开变更列表' : '展开文件栏'}（Alt+[）`}
             onClick={() => setSideOpen((v) => !v)}
           >
             <svg viewBox="0 0 16 16" aria-hidden="true">
+              {sideOpen && <rect className="insp-side-toggle-fill" x="2.5" y="3" width="3.5" height="10" rx="0.75" />}
               <rect x="2" y="2.5" width="12" height="11" rx="1.5" />
               <path d="M6 2.5v11" />
             </svg>
@@ -1531,7 +1595,10 @@ export function Inspector({
             className={`ghost seg-btn ${tab === 'changes' ? 'on' : ''}`}
             data-testid="insp-tab-changes"
             onClick={() => {
-              if (tab === 'changes') return;
+              if (tab === 'changes') {
+                if (!sideOpen) setSideOpen(true);
+                return;
+              }
               if (!confirmDiscardDraft()) return;
               setTab('changes');
             }}
@@ -1545,7 +1612,10 @@ export function Inspector({
             className={`ghost seg-btn ${tab === 'files' ? 'on' : ''}`}
             data-testid="insp-tab-files"
             onClick={() => {
-              if (tab === 'files') return;
+              if (tab === 'files') {
+                if (!sideOpen) setSideOpen(true);
+                return;
+              }
               if (!confirmDiscardDraft()) return;
               setTab('files');
             }}
@@ -1664,7 +1734,99 @@ export function Inspector({
       ) : (
         <div className="insp-body">
           {sideOpen && (
-            <aside className="insp-side" data-testid="insp-side">
+            <aside
+              className={`insp-side${sideDragging ? ' is-resizing' : ''}${sideWillCollapse ? ' will-collapse' : ''}`}
+              data-testid="insp-side"
+              style={{ '--insp-side-w': `${sideW}rem` } as CSSProperties}
+            >
+              <div
+                className={`insp-side-resizer${sideDragging ? ' active' : ''}${sideWillCollapse ? ' will-collapse' : ''}`}
+                data-testid="insp-side-resizer"
+                role="separator"
+                tabIndex={0}
+                aria-label={tab === 'changes' ? '调整变更列表宽度' : '调整文件栏宽度'}
+                aria-orientation="vertical"
+                aria-valuemin={INSP_SIDE_MIN}
+                aria-valuemax={INSP_SIDE_MAX}
+                aria-valuenow={sideW}
+                title="拖动调整宽度，向左拖到底收起，双击恢复默认"
+                onDoubleClick={() => setSideW(INSP_SIDE_DEFAULT)}
+                onKeyDown={(e) => {
+                  if (e.key === 'ArrowLeft') {
+                    e.preventDefault();
+                    setSideW((w) => clampInspSide(w - 0.5));
+                  } else if (e.key === 'ArrowRight') {
+                    e.preventDefault();
+                    setSideW((w) => clampInspSide(w + 0.5));
+                  } else if (e.key === 'Home') {
+                    e.preventDefault();
+                    setSideW(INSP_SIDE_DEFAULT);
+                  }
+                }}
+                onPointerDown={(e) => {
+                  if (e.button !== 0) return;
+                  e.preventDefault();
+                  const el = e.currentTarget;
+                  const sideEl = el.parentElement;
+                  const bodyEl = sideEl?.parentElement;
+                  if (!bodyEl) return;
+                  try { el.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+                  const bodyRect = bodyEl.getBoundingClientRect();
+                  const remPx = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+                  const bodyRem = bodyRect.width / remPx;
+                  const maxAllowed = Math.max(
+                    INSP_SIDE_MIN,
+                    Math.min(INSP_SIDE_MAX, bodyRem - INSP_MAIN_MIN_REM, bodyRem * 0.6),
+                  );
+                  const startW = sideWRef.current;
+                  let willCollapse = false;
+                  setSideDragging(true);
+                  setSideWillCollapse(false);
+                  const move = (ev: PointerEvent) => {
+                    const rawRem = (ev.clientX - bodyRect.left) / remPx;
+                    const nextCollapse = rawRem < INSP_SIDE_COLLAPSE_REM;
+                    if (nextCollapse !== willCollapse) {
+                      willCollapse = nextCollapse;
+                      setSideWillCollapse(nextCollapse);
+                    }
+                    if (!nextCollapse) {
+                      setSideW(clampInspSide(Math.min(rawRem, maxAllowed)));
+                    } else {
+                      setSideW(INSP_SIDE_MIN);
+                    }
+                  };
+                  const cleanup = () => {
+                    window.removeEventListener('pointermove', move);
+                    window.removeEventListener('pointerup', onUp);
+                    window.removeEventListener('pointercancel', onCancel);
+                    sideDragCleanupRef.current = null;
+                    setSideDragging(false);
+                    setSideWillCollapse(false);
+                  };
+                  const onUp = () => {
+                    const shouldCollapse = willCollapse;
+                    cleanup();
+                    if (shouldCollapse) {
+                      setSideW(startW);
+                      setSideOpen(false);
+                    }
+                  };
+                  const onCancel = () => {
+                    cleanup();
+                    setSideW(startW);
+                  };
+                  sideDragCleanupRef.current?.();
+                  sideDragCleanupRef.current = cleanup;
+                  window.addEventListener('pointermove', move);
+                  window.addEventListener('pointerup', onUp);
+                  window.addEventListener('pointercancel', onCancel);
+                }}
+              />
+              {sideWillCollapse && (
+                <div className="insp-side-collapse-badge" data-testid="insp-side-collapse-badge" aria-live="polite">
+                  松手收起
+                </div>
+              )}
               {tab === 'changes' ? (
                 changesError ? (
                   <div className="insp-empty-hint" data-testid="insp-changes-error">
@@ -1735,6 +1897,12 @@ export function Inspector({
                         {visibleChanges.map((item) => {
                           const { dir, base } = splitDirBase(item.path);
                           const on = changePath === item.path;
+                          const statParts = [
+                            item.added !== null && item.added > 0 ? `+${item.added}` : '',
+                            item.deleted !== null && item.deleted > 0 ? `-${item.deleted}` : '',
+                          ].filter(Boolean);
+                          const pathLabel = item.origPath ? `${item.origPath} → ${item.path}` : item.path;
+                          const rowTitle = statParts.length ? `${pathLabel} (${statParts.join(' ')})` : pathLabel;
                           return (
                             <div
                               key={item.path}
@@ -1761,7 +1929,7 @@ export function Inspector({
                               <span className={`git-badge st-${item.status === '?' ? 'U2' : item.status}`} title={STATUS_TITLE[item.status]}>
                                 {item.status}
                               </span>
-                              <span className="change-names" data-private="" title={item.origPath ? `${item.origPath} → ${item.path}` : item.path}>
+                              <span className="change-names" data-private="" title={rowTitle}>
                                 <span className="change-base">{base}</span>
                                 {dir && <span className="change-dir">{dir}</span>}
                               </span>
@@ -1823,7 +1991,7 @@ export function Inspector({
                             key={entry.path}
                             type="button"
                             className={`tree-row ${entry.kind} ${isSelected ? 'on' : ''} ${isLocated ? 'is-located' : ''} ${entry.ignored ? 'ignored' : ''} ${isCut ? 'is-cut' : ''} ${isCtx ? 'ctx-active' : ''}`}
-                            style={{ paddingLeft: `${0.5 + depth * 0.8125}rem` }}
+                            style={{ '--tree-depth': depth } as CSSProperties}
                             data-testid="tree-entry"
                             data-path={entry.path}
                             data-kind={entry.kind}
@@ -2072,7 +2240,19 @@ export function Inspector({
               </>
             ) : (
               <div className="insp-placeholder">
-                {tab === 'changes'
+                {!sideOpen ? (
+                  <>
+                    <div>{tab === 'changes' ? '变更列表已收起，展开后可切换改动文件' : '文件栏已收起，展开或按 Ctrl+P 选择文件'}</div>
+                    <button
+                      type="button"
+                      className="insp-expand-btn"
+                      data-testid="insp-expand-side"
+                      onClick={() => setSideOpen(true)}
+                    >
+                      {tab === 'changes' ? '展开变更列表' : '展开文件栏'}
+                    </button>
+                  </>
+                ) : tab === 'changes'
                   ? (changesError
                     ? '改动列表读取失败，请在左侧点击重试'
                     : !isChangesReady

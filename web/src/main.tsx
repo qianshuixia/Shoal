@@ -4,6 +4,11 @@ import '@fontsource-variable/inter';
 import '@xterm/xterm/css/xterm.css';
 import './styles.css';
 import './mobile/mobile.css';
+import { initUiTheme } from './theme.ts';
+import { initBackdrop } from './backdrop.ts';
+
+initUiTheme();
+initBackdrop();
 
 const isMobileEntry =
   Boolean(document.querySelector('meta[name="shoal-mobile"][content="1"]')) ||

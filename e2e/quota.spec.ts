@@ -1,10 +1,10 @@
-// Subscription quota across L1 topbar dock / pane header, L2 floating popover (with mode toggle & time pace bar),
-// L3 Usage & Quotas dashboard, and Inspector Overview tab, driven through the real hooks/statusline.mjs.
+// Subscription quota across L1 topbar dock (single source of truth, not duplicated in pane header), L2 floating popover
+// (with mode toggle & time pace bar), L3 Usage & Quotas dashboard, and Inspector Overview tab, driven through the real hooks/statusline.mjs.
 //
 // Known failure modes -> expected behaviour (pass criterion):
 // 1. The status line never reaches the page, or a window is dropped -> after `limits 85 4` (85% used = 15% left,
-//    4% used = 96% left) both the top bar and focused pane header show `5h 15%` and `7d 96%` (default remaining mode),
-//    and clicking opens the L2 popover with full details and mode toggle (剩余 / 已用).
+//    4% used = 96% left) the top bar shows `5h 15%` and `7d 96%` (default remaining mode) without duplicating a
+//    second quota pill in the pane header, and clicking opens the L2 popover with full details and mode toggle (剩余 / 已用).
 // 2. A window at >= 80% used (<= 20% left) looks like the others -> warning colour for 5h, muted colour for 7d;
 //    100% used (0% left) is also bold + danger colour.
 // 3. A later update leaves the old numbers or adds a second item -> the same item shows the new values (one per agent).
@@ -12,7 +12,7 @@
 // 5. The relay disturbs the session -> it ends the turn as usual (needs_you).
 // 6. A narrow window or dual-pane split crowds the headers -> at 1280px both topbar and dual pane headers fit inside bounds.
 // 7. Antigravity's `quota` (`gemini-5h` + `gemini-weekly`, `remaining_fraction` omitted at 0.0) fails to parse or misses 0%
-//    -> `agylimits 48 6` then `agylimits 100 12 3` updates both topbar and pane header and expires cleanly.
+//    -> `agylimits 48 6` then `agylimits 100 12 3` updates the topbar dock and expires cleanly.
 import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -34,20 +34,17 @@ test('L1 pills (remaining default), L2 popover & mode switch, L3 dashboard, warn
   const item = page.locator('[data-testid="quota"][data-agent="fake"]');
   const win = (label: string) => item.locator(`[data-testid="quota-window"][data-label="${label}"]`);
   const paneItem = pane(page, 0).getByTestId('pane-quota');
-  const paneWin = (label: string) => paneItem.locator(`[data-testid="pane-quota-window"][data-label="${label}"]`);
   const type = async (text: string) => {
     await pane(page, 0).locator('.xterm-helper-textarea').focus();
     await page.keyboard.type(`${text}\r`);
   };
 
-  // 1 + 2: both windows in topbar and pane header (default remaining %: 85% used -> 15% left, 4% used -> 96% left).
+  // 1 + 2: both windows in topbar (default remaining %: 85% used -> 15% left, 4% used -> 96% left), not duplicated in pane header.
   await type('limits 85 4');
   await expect(win('5h')).toHaveText('5h 15%');
   await expect(win('7d')).toHaveText('7d 96%');
-  await expect(paneWin('5h')).toHaveText('5h 15%');
-  await expect(paneWin('7d')).toHaveText('7d 96%');
   await expect(item).toHaveCount(1);
-  await expect(paneItem).toHaveCount(1);
+  await expect(paneItem).toHaveCount(0);
   const title = (await item.getAttribute('title'))!.split('\n');
   expect(title).toHaveLength(4);
   expect(title[0]).toBe('Fake 订阅额度');
@@ -126,11 +123,10 @@ test('L1 pills (remaining default), L2 popover & mode switch, L3 dashboard, warn
   await page.reload();
   await expect(win('7d')).toHaveText('7d 93%');
   await expect(win('5h')).toHaveCount(0);
-  await expect(paneWin('7d')).toHaveText('7d 93%');
-  await expect(paneWin('5h')).toHaveCount(0);
+  await expect(paneItem).toHaveCount(0);
 });
 
-test('agy-style Gemini quota renders in pane header and dual-pane layout without overflowing', async ({ page, request }) => {
+test('agy-style Gemini quota renders in topbar dock and dual-pane layout without overflowing', async ({ page, request }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   const project = await createProject(request, token('agyquota'));
   const { session } = await createFakeTask(request, project.id, 'Gemini 额度验证任务', '');
@@ -139,8 +135,8 @@ test('agy-style Gemini quota renders in pane header and dual-pane layout without
   await row(page, session.id).click();
 
   const paneHeader = pane(page, 0).getByTestId('pane-header');
-  const paneItem = pane(page, 0).getByTestId('pane-quota');
-  const paneWin = (label: string) => paneItem.locator(`[data-testid="pane-quota-window"][data-label="${label}"]`);
+  const item = page.locator('[data-testid="quota"][data-agent="fake"]');
+  const win = (label: string) => item.locator(`[data-testid="quota-window"][data-label="${label}"]`);
   const type = async (text: string) => {
     await pane(page, 0).locator('.xterm-helper-textarea').focus();
     await page.keyboard.type(`${text}\r`);
@@ -148,8 +144,10 @@ test('agy-style Gemini quota renders in pane header and dual-pane layout without
 
   // 48% used -> 52% left, 6% used -> 94% left.
   await type('agylimits 48 6');
-  await expect(paneWin('5h')).toHaveText('5h 52%');
-  await expect(paneWin('7d')).toHaveText('7d 94%');
+  await expect(win('5h')).toHaveText('5h 52%');
+  await expect(win('7d')).toHaveText('7d 94%');
+  await expect(pane(page, 0).getByTestId('pane-quota')).toHaveCount(0);
+  await page.locator('header.topbar').screenshot({ path: path.join(OUT, 'topbar-gemini.png') });
   await paneHeader.screenshot({ path: path.join(OUT, 'pane-header-gemini.png') });
 
   // Dual-pane layout at 1280px: switch button stays inside the pane header.
@@ -161,11 +159,11 @@ test('agy-style Gemini quota renders in pane header and dual-pane layout without
 
   // Go omitempty at 0.0 remaining_fraction -> 100% used (0% left), bold, then expires after 3 s.
   await type('agylimits 100 12 3');
-  await expect(paneWin('5h')).toHaveText('5h 0%');
-  await expect(paneWin('7d')).toHaveText('7d 88%');
-  expect(await paneWin('5h').evaluate(e => getComputedStyle(e).fontWeight)).toBe('600');
-  await paneHeader.screenshot({ path: path.join(OUT, 'pane-header-gemini-full.png') });
+  await expect(win('5h')).toHaveText('5h 0%');
+  await expect(win('7d')).toHaveText('7d 88%');
+  expect(await win('5h').evaluate(e => getComputedStyle(e).fontWeight)).toBe('600');
+  await page.locator('header.topbar').screenshot({ path: path.join(OUT, 'topbar-gemini-full.png') });
 
-  await expect(paneWin('5h')).toHaveCount(0, { timeout: 10_000 });
-  await expect(paneWin('7d')).toHaveText('7d 88%');
+  await expect(win('5h')).toHaveCount(0, { timeout: 10_000 });
+  await expect(win('7d')).toHaveText('7d 88%');
 });

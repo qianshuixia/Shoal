@@ -63,6 +63,10 @@ test.describe('cross-CLI delegation e2e', () => {
     const childRow = taskRow(page, child.id);
     await expect(childRow).toHaveAttribute('data-nested', 'true');
     await expect(childRow).toHaveAttribute('data-delegation-state', 'working');
+    const childIconBox = (await childRow.locator('.agent-mark').boundingBox())!;
+    const childTitleBox = (await childRow.locator('.task-title').boundingBox())!;
+    expect(childIconBox.x + childIconBox.width).toBeLessThanOrEqual(childTitleBox.x + 1);
+    await page.locator('aside.sidebar').screenshot({ path: path.join(ARTIFACT_DIR, 'sidebar-nested-icon.png') });
     await expect(pane(page, 0).getByTestId('delegation-hud')).toBeVisible();
     const withHud = (await body.boundingBox())!;
     expect(Math.abs(withHud.height - before.height)).toBeLessThanOrEqual(1);
@@ -279,5 +283,124 @@ test.describe('cross-CLI delegation e2e', () => {
       scenarios: [...summary.scenarios.filter(s => !s.startsWith('mode labels')), 'mode labels: --plan / --review in row, HUD and pane header'],
       artifacts: [...summary.artifacts.filter(a => a !== 'modes.png'), 'modes.png'],
     }, null, 2), 'utf8');
+  });
+
+  test('parent-child tree connector flows while children run and stays connected when stopped', async ({ page, request }) => {
+    const flowDir = path.resolve('.tmp/delegation-flow');
+    fs.mkdirSync(flowDir, { recursive: true });
+
+    const project = await createProject(request, token('delegation-flow'));
+    const main = await createFakeTask(request, project.id, '主任务流光连线验证', '');
+
+    await page.goto('/');
+    await row(page, main.session.id).click();
+    await expectStatus(page, main.session.id, 'idle', 10_000);
+    await expect.poll(() => termText(page, main.session.id)).toContain('FAKE AGENT');
+
+    // Dispatch two concurrent review children: fast finishes first so we verify all-running -> mixed -> all-stopped -> archived.
+    await typeLine(page, 0, 'shoal delegate fake --review --title "Codex 三方评审" -m "[[sleep 6]] quick review"');
+    const c1 = await waitChild(request, main.task.id, 1);
+    await typeLine(page, 0, 'shoal delegate fake --review --title "agy-Claude 三方评审" -m "[[sleep 16]] deep review"');
+    const c2 = await waitChild(request, main.task.id, 2);
+
+    const family = page.locator(`[data-testid="task-family"][data-parent-task-id="${main.task.id}"]`);
+    const svg = family.getByTestId('delegation-links');
+    await expect(family).toHaveAttribute('data-flowing', 'true');
+    await expect(svg).toHaveAttribute('data-flowing', 'true');
+    await expect(svg.getByTestId('delegation-branch')).toHaveCount(2);
+    await expect(svg.getByTestId('delegation-flow')).toHaveCount(2);
+
+    // Geometric continuity: origin dot plugs into bottom-center of parent .agent-mark and branches align with each child glyph.
+    const geom = await family.evaluate((el) => {
+      const fRect = el.getBoundingClientRect();
+      const mark = el.querySelector(':scope > .task-row > .agent-mark')!.getBoundingClientRect();
+      const dot = el.querySelector<SVGCircleElement>('.deleg-origin-dot')!;
+      const ox = Number(dot.getAttribute('cx'));
+      const oy = Number(dot.getAttribute('cy'));
+      const childGlyphs = Array.from(el.querySelectorAll<HTMLElement>(':scope > .task-kids > .task-row')).map((r) => {
+        const g = r.querySelector('.row-glyph')!.getBoundingClientRect();
+        const m = r.querySelector('.agent-mark')?.getBoundingClientRect();
+        const leadLeft = m && m.width > 0 ? Math.min(m.left, g.left) : g.left;
+        return { id: r.dataset.taskId!, y: g.top + g.height / 2 - fRect.top, leadLeft: leadLeft - fRect.left };
+      });
+      const branchEnds = Array.from(el.querySelectorAll<SVGPathElement>('[data-testid="delegation-branch"]')).map((p) => {
+        const d = p.getAttribute('d') ?? '';
+        const m = d.match(/L\s+([0-9.]+)\s+([0-9.]+)\s*$/);
+        return { key: p.dataset.childKey!, x: m ? Number(m[1]) : NaN, y: m ? Number(m[2]) : NaN };
+      });
+      const coreAnim = getComputedStyle(el.querySelector('.deleg-flow-core')!).animationName;
+      return {
+        expectedOx: mark.left + mark.width / 2 - fRect.left,
+        expectedOy: mark.bottom - fRect.top,
+        ox,
+        oy,
+        childGlyphs,
+        branchEnds,
+        coreAnim,
+      };
+    });
+    expect(Math.abs(geom.ox - geom.expectedOx)).toBeLessThanOrEqual(1.5);
+    expect(Math.abs(geom.oy - geom.expectedOy)).toBeLessThanOrEqual(1.5);
+    expect(geom.coreAnim).toBe('deleg-beam-flow');
+    for (const g of geom.childGlyphs) {
+      const match = geom.branchEnds.find((b) => b.key === g.id);
+      expect(match).toBeDefined();
+      expect(Math.abs(match!.y - g.y)).toBeLessThanOrEqual(1.5);
+      // Branch terminates cleanly ahead of the child's leftmost icon/glyph and never cuts across it.
+      expect(match!.x).toBeLessThanOrEqual(g.leadLeft - 1.5);
+    }
+
+    // Multi-frame animation proof while both children flow.
+    const f1 = await family.screenshot({ path: path.join(flowDir, '01-both-flowing-f1.png') });
+    await page.waitForTimeout(380);
+    const f2 = await family.screenshot({ path: path.join(flowDir, '02-both-flowing-f2.png') });
+    await page.waitForTimeout(380);
+    const f3 = await family.screenshot({ path: path.join(flowDir, '03-both-flowing-f3.png') });
+    expect(Buffer.compare(f1, f2) !== 0 || Buffer.compare(f2, f3) !== 0).toBe(true);
+
+    // Wait for child 1 to finish (review) while child 2 is still running (working): ONLY child 2 flows; both stay connected.
+    await expect.poll(async () => stateOf(await state(request), c1.id), { timeout: 20_000 }).toBe('review');
+    expect(stateOf(await state(request), c2.id)).toBe('working');
+    await expect(svg.getByTestId('delegation-branch')).toHaveCount(2);
+    await expect(svg.getByTestId('delegation-flow')).toHaveCount(1);
+    await expect(svg.locator(`[data-testid="delegation-flow"][data-child-key="${c2.id}"]`)).toHaveCount(1);
+    await expect(svg.locator(`[data-testid="delegation-flow"][data-child-key="${c1.id}"]`)).toHaveCount(0);
+    await family.screenshot({ path: path.join(flowDir, '04-mixed-running-and-stopped.png') });
+
+    // Reduced motion hides the flowing beam layer while preserving the static connected rail.
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await expect(svg.getByTestId('delegation-flow-layer')).toBeHidden();
+    await expect(svg.locator('.deleg-rail-base')).toBeVisible();
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
+
+    // Open running child 2 beside main pane (in-pane swatch bar) and capture visual fit.
+    await taskRow(page, c2.id).click();
+    await expect(pane(page, 1)).toHaveAttribute('data-session-id', c2.sessionId!);
+    await family.screenshot({ path: path.join(flowDir, '05-child-in-pane.png') });
+
+    // Wait for child 2 to stop (review): ZERO flowing beams, yet both branches stay seamlessly connected.
+    await expect.poll(async () => stateOf(await state(request), c2.id), { timeout: 25_000 }).toBe('review');
+    await expect(family).toHaveAttribute('data-flowing', 'false');
+    await expect(svg).toHaveAttribute('data-flowing', 'false');
+    await expect(svg.getByTestId('delegation-flow')).toHaveCount(0);
+    await expect(svg.getByTestId('delegation-branch')).toHaveCount(2);
+    await family.screenshot({ path: path.join(flowDir, '06-all-stopped-midnight.png') });
+
+    // Obsidian theme check while all stopped.
+    await page.getByTestId('theme-toggle').click();
+    await expect.poll(() => page.evaluate(() => document.documentElement.dataset.theme)).toBe('obsidian');
+    await family.screenshot({ path: path.join(flowDir, '07-all-stopped-obsidian.png') });
+    await page.getByTestId('theme-toggle').click();
+    await expect.poll(() => page.evaluate(() => document.documentElement.dataset.theme ?? 'midnight')).toBe('midnight');
+
+    // Accept child 1 -> folded toggle + expanded archived child remain connected without flow.
+    await typeLine(page, 0, `shoal done ${delegationHandle(c1.id)}`);
+    const kidsToggle = family.getByTestId('delegation-kids-toggle');
+    await expect(kidsToggle).toBeVisible({ timeout: 15_000 });
+    await expect(svg.locator('[data-testid="delegation-branch"][data-child-key="kids-toggle"]')).toHaveCount(1);
+    await kidsToggle.click();
+    await expect(svg.getByTestId('delegation-branch')).toHaveCount(3);
+    await expect(svg.getByTestId('delegation-flow')).toHaveCount(0);
+    await family.screenshot({ path: path.join(flowDir, '08-closed-expanded.png') });
   });
 });

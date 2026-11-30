@@ -14,6 +14,7 @@ import type {
 } from '../../shared/protocol.ts';
 import { AGY_MODELS, DEFAULT_DELEGATION_RULES, DELEGATION_RULES_MAX, isValidCustomCliId, parseCliArgs } from '../../shared/protocol.ts';
 import { AgentIcon } from './agentIcons.tsx';
+import { AppearanceSettingsSection } from './AmbientBackdrop.tsx';
 import { post } from './Dialogs.tsx';
 import { QrCodeSvg } from './QrCode.tsx';
 
@@ -46,7 +47,8 @@ const AI_TITLES_TIP = [
 
 const VIA_LABEL: Record<string, string> = { lan: '同 Wi-Fi', tunnel: 'Cloudflare', local: '本机' };
 
-type SectionId = 'general' | 'clis' | 'agy' | 'mobile' | 'tunnel' | 'notify';
+export type SettingsSectionId = 'general' | 'appearance' | 'clis' | 'agy' | 'mobile' | 'tunnel' | 'notify';
+type SectionId = SettingsSectionId;
 type DotTone = 'ok' | 'work' | 'warn' | 'off';
 
 function fmtClock(ts: number): string {
@@ -1203,7 +1205,7 @@ function CliToolsSection({
               <div key={tool.id} className={`cli-row ${!tool.enabled || !tool.usable ? 'is-dim' : ''}`} data-testid={`cli-row-${tool.id}`}>
                 <div className="cli-row-main">
                   <div className="cli-row-head">
-                    <AgentIcon agent={tool.id} />
+                    <AgentIcon agent={tool.id} fallbackAgent={tool.quotaAgent} />
                     <span className="cli-row-name">{tool.label}</span>
                     <span className={`cli-tier-badge ${tool.tier === 'deep' ? 'tier-deep' : 'tier-generic'}`}>
                       {tool.tier === 'deep' ? '深度适配' : '通用终端'}
@@ -1310,6 +1312,7 @@ function CliToolsSection({
 
 const NAV_ITEMS: { id: SectionId; label: string }[] = [
   { id: 'general', label: '常规与协作' },
+  { id: 'appearance', label: '外观与氛围' },
   { id: 'clis', label: 'CLI 工具与权限' },
   { id: 'agy', label: 'Antigravity CLI' },
   { id: 'mobile', label: '手机远程连接' },
@@ -1319,6 +1322,14 @@ const NAV_ITEMS: { id: SectionId; label: string }[] = [
 
 function NavIcon({ id }: { id: SectionId }) {
   if (id === 'agy') return <AgentIcon agent="agy" />;
+  if (id === 'appearance') {
+    return (
+      <svg className="settings-nav-ico" viewBox="0 0 16 16" aria-hidden="true">
+        <path d="M8 2.2 9.35 6.2 13.4 7.5 9.35 8.8 8 12.8 6.65 8.8 2.6 7.5 6.65 6.2Z" />
+        <circle cx="12.6" cy="3.2" r="0.8" fill="currentColor" stroke="none" />
+      </svg>
+    );
+  }
   if (id === 'clis') {
     return (
       <svg className="settings-nav-ico" viewBox="0 0 16 16" aria-hidden="true">
@@ -1364,11 +1375,13 @@ export function SettingsView({
   visible,
   settings,
   cliTools,
+  focusSection,
   onClisUpdated,
 }: {
   visible: boolean;
   settings: Settings;
   cliTools?: CliToolInfo[];
+  focusSection?: { id: SettingsSectionId; seq: number } | null;
   onClisUpdated(agents: AgentKind[], cliTools: CliToolInfo[]): void;
 }) {
   const pageRef = useRef<HTMLElement>(null);
@@ -1453,11 +1466,17 @@ export function SettingsView({
 
   const activeAgyDesc = AGY_MODELS.find((m) => m.slug === (settings.agyModel ?? ''))?.desc;
 
-  const scrollToSection = (id: SectionId) => {
+  const scrollToSection = useCallback((id: SectionId, instant = false) => {
     setActiveSec(id);
     const el = pageRef.current?.querySelector<HTMLElement>(`#sec-${id}`);
-    el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  };
+    el?.scrollIntoView({ behavior: instant ? 'auto' : 'smooth', block: 'start' });
+  }, []);
+
+  useEffect(() => {
+    if (!visible || !focusSection) return;
+    const raf = requestAnimationFrame(() => scrollToSection(focusSection.id, false));
+    return () => cancelAnimationFrame(raf);
+  }, [visible, focusSection, scrollToSection]);
 
   useEffect(() => {
     if (!visible) return;
@@ -1668,7 +1687,10 @@ export function SettingsView({
             </div>
           </div>
 
-          {/* Section 2: CLI 工具与权限 */}
+          {/* Section 2: 外观与氛围 */}
+          <AppearanceSettingsSection visible={visible} />
+
+          {/* Section 3: CLI 工具与权限 */}
           <CliToolsSection visible={visible} settings={settings} cliTools={cliTools} onClisUpdated={onClisUpdated} />
 
           {/* Section 3: Antigravity CLI */}

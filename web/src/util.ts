@@ -147,3 +147,24 @@ export function reviewList(d: Pick<Snapshot, 'tasks' | 'sessions'>): string[] {
     .sort((a, b) => a.phaseSince - b.phaseSince)
     .map((t) => t.sessionId!);
 }
+
+const MODEL_EFFORT_RE = /^(.+?)[-_](xhigh|high|medium|low|minimal|max)$/i;
+
+// Splits a CLI model slug such as "gemini-4-neon-xhigh" into a base name and optional uppercase effort badge.
+export function splitModelEffort(raw: string): { name: string; effort?: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { name: '' };
+  const m = MODEL_EFFORT_RE.exec(trimmed);
+  if (!m) return { name: trimmed };
+  return { name: m[1], effort: m[2].toUpperCase() };
+}
+
+// Active task title shimmer: active during CLI startup and running turns, paused when blocked, rate-limited, idle, or archived.
+export function isTitleShimmering(
+  task: Pick<Task, 'phase'> | undefined,
+  session: Pick<SessionInfo, 'status' | 'blocked' | 'limit'> | undefined,
+): boolean {
+  if (!session || task?.phase === 'archived') return false;
+  if (session.blocked || session.limit) return false;
+  return session.status === 'starting' || session.status === 'working';
+}

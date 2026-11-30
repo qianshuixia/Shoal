@@ -1,8 +1,6 @@
 import { useRef, useState } from 'react';
-import type { AgentKind, CliToolInfo, QuotaInfo, QuotaWindow, SessionStatus, UsageCounts } from '../../shared/protocol.ts';
-import { quotaVendorOf, usageTotal } from '../../shared/protocol.ts';
-import { AgentIcon } from './agentIcons.tsx';
-import { displayPercent, primaryWindows, QUOTA_WARN, quotaTitle, quotaTone, type QuotaDisplayMode } from './quota.ts';
+import type { SessionStatus, UsageCounts } from '../../shared/protocol.ts';
+import { usageTotal } from '../../shared/protocol.ts';
 import { fmtPct, fmtTokens, hitRate, STATUS_LABEL, waitText } from './util.ts';
 import { usePrivacy } from './privacy.ts';
 
@@ -100,69 +98,6 @@ export function RingGauge({ percent, tone, size = 14 }: { percent: number; tone:
 
 const cacheTone = (r: number): RingTone => (r >= 0.7 ? 'ok' : r >= 0.4 ? 'mid' : 'warn');
 
-export function QuotaPill({
-  agent, cliTools, quota, windows, now, compact = false, mode = 'remaining', onClick,
-}: {
-  agent: AgentKind;
-  cliTools?: CliToolInfo[];
-  quota: QuotaInfo;
-  windows: QuotaWindow[];
-  now: number;
-  compact?: boolean;
-  mode?: QuotaDisplayMode;
-  onClick?(): void;
-}) {
-  const prefix = compact ? 'pane-quota' : 'quota';
-  const shown = primaryWindows(windows);
-  const extra = windows.length - shown.length;
-  const content = (
-    <>
-      {!compact && <AgentIcon agent={agent} fallbackAgent={quotaVendorOf(agent, cliTools)} />}
-      {shown.map((w) => {
-        const pctVal = displayPercent(w, mode);
-        const ringPct = mode === 'remaining' ? 100 - w.usedPercent : w.usedPercent;
-        return (
-          <span
-            key={w.label}
-            className={`quota-win ${w.usedPercent >= QUOTA_WARN ? 'warn' : ''} ${w.usedPercent >= 100 ? 'full' : ''}`}
-            data-testid={`${prefix}-window`}
-            data-label={w.label}
-          >
-            <RingGauge percent={ringPct} tone={quotaTone(w.usedPercent)} size={compact ? 13 : 14} />
-            {w.label} {pctVal}%
-          </span>
-        );
-      })}
-      {extra > 0 && <span className="quota-more-badge" title={`另有 ${extra} 个共享/次级配额窗口`}>+{extra}</span>}
-    </>
-  );
-  if (onClick) {
-    return (
-      <button
-        type="button"
-        className={`quota quota-trigger ${compact ? 'pane-quota' : ''}`}
-        data-testid={prefix}
-        data-agent={agent}
-        title={quotaTitle(agent, quota, windows, now, mode, cliTools)}
-        onMouseDown={(e) => e.preventDefault()}
-        onClick={onClick}
-      >
-        {content}
-      </button>
-    );
-  }
-  return (
-    <span
-      className={`quota ${compact ? 'pane-quota' : ''}`}
-      data-testid={prefix}
-      data-agent={agent}
-      title={quotaTitle(agent, quota, windows, now, mode, cliTools)}
-    >
-      {content}
-    </span>
-  );
-}
-
 function telemetryTitle(head: string, c: UsageCounts, tps: number | null, rate: number | null): string {
   const total = usageTotal(c);
   const full = (n: number) => n.toLocaleString('en-US');
@@ -176,12 +111,14 @@ function telemetryTitle(head: string, c: UsageCounts, tps: number | null, rate: 
 }
 
 export function TelemetryPill({
-  counts, tps, label, compact = false, onClick, testId,
+  counts, tps, label, compact = false, capsule = false, summaryOnly = false, onClick, testId,
 }: {
   counts: UsageCounts;
   tps: number | null;
   label: string;
   compact?: boolean;
+  capsule?: boolean;
+  summaryOnly?: boolean;
   onClick?(): void;
   testId?: string;
 }) {
@@ -199,14 +136,14 @@ export function TelemetryPill({
         {!compact && <span className="tel-k">今日</span>}
         <span className="tel-v">{fmtTokens(total)}</span>
       </span>
-      {rate !== null && (
-        <span className="tel-item">
-          <RingGauge percent={rate * 100} tone={cacheTone(rate)} size={compact ? 13 : 14} />
+      {!summaryOnly && rate !== null && (
+        <span className="tel-item tel-cache">
+          <RingGauge percent={rate * 100} tone={cacheTone(rate)} size={compact || capsule ? 13 : 14} />
           <span className="tel-k">缓存</span>
           <span className="tel-v">{fmtPct(rate)}</span>
         </span>
       )}
-      {tps !== null && (
+      {!summaryOnly && tps !== null && (
         <span className="tel-item tel-speed">
           <svg className="tel-icon" viewBox="0 0 16 16" aria-hidden="true">
             <path d="M9 1.8 3.8 9h4.1L7 14.2 12.2 7H8.1z" />
@@ -219,13 +156,13 @@ export function TelemetryPill({
   );
   if (onClick) {
     return (
-      <button type="button" className="telemetry-pill clickable" data-testid={testId} title={tip} onClick={onClick}>
+      <button type="button" className={`telemetry-pill clickable ${capsule ? 'in-capsule' : ''}`} data-testid={testId} title={tip} onClick={onClick}>
         {body}
       </button>
     );
   }
   return (
-    <span className="telemetry-pill compact" data-testid={testId} title={tip}>
+    <span className={`telemetry-pill compact ${capsule ? 'in-capsule' : ''}`} data-testid={testId} title={tip}>
       {body}
     </span>
   );

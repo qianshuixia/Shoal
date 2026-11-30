@@ -157,6 +157,47 @@ function submit() {
     const usage = { input_tokens: +input || 0, output_tokens: +output || 0, cache_read_input_tokens: +cacheRead || 0, cache_creation_input_tokens: +cacheWrite || 0 };
     fs.appendFileSync(transcript, JSON.stringify({ type: 'assistant', timestamp: new Date().toISOString(), message: { id, model: arg, usage } }) + '\n');
     workTimer = setTimeout(() => finishTurn(text), 100);
+  } else if (cmd === 'usage-flow') {
+    const now = Date.now();
+    const huge = 'BIG_TOOL_LINE_DATA '.repeat(2600) + 'TAIL_MARKER_END';
+    const recs = [
+      {
+        type: 'api-request-shape', shapeHash: 'e2e-shape-1',
+        shape: {
+          system: [{ type: 'text', text: 'System prompt for E2E audit verification.' }],
+          tools: [
+            { name: 'Read', description: 'Read local file lines', input_schema: { type: 'object', properties: { file_path: { type: 'string' } } } },
+            { name: 'Bash', description: 'Run shell command', input_schema: { type: 'object', properties: { command: { type: 'string' } } } },
+          ],
+        },
+      },
+      { type: 'user', timestamp: new Date(now - 30_000).toISOString(), message: { content: '请排查 app.log 中的异常并给出优化方案' } },
+      {
+        type: 'assistant', timestamp: new Date(now - 26_000).toISOString(), thinkingDurationMs: 2100,
+        message: {
+          id: 'flow-m1', model: 'claude-opus-5-5', stop_reason: 'tool_use',
+          usage: { input_tokens: 1_200, cache_read_input_tokens: 22_000, cache_creation_input_tokens: 800, output_tokens: 420, output_tokens_details: { thinking_tokens: 210 } },
+          content: [
+            { type: 'thinking', thinking: '先读取 app.log 检查详细堆栈。' },
+            { type: 'tool_use', id: 'tu-read-1', name: 'Read', input: { file_path: 'logs/app.log' } },
+          ],
+        },
+      },
+      {
+        type: 'user', timestamp: new Date(now - 24_000).toISOString(),
+        message: { content: [{ type: 'tool_result', tool_use_id: 'tu-read-1', is_error: false, content: huge }] },
+      },
+      {
+        type: 'assistant', timestamp: new Date(now - 10_000).toISOString(),
+        message: {
+          id: 'flow-m2', model: 'claude-opus-5-5', stop_reason: 'end_turn',
+          usage: { input_tokens: 18_500, cache_read_input_tokens: 4_000, cache_creation_input_tokens: 14_000, output_tokens: 310, output_tokens_details: { thinking_tokens: 60 } },
+          content: [{ type: 'text', text: '已定位异常：日志输出未截断导致上下文激增，建议分段读取。' }],
+        },
+      },
+    ];
+    fs.appendFileSync(transcript, recs.map(r => JSON.stringify(r)).join('\n') + '\n');
+    workTimer = setTimeout(() => finishTurn(text), 100);
   } else if (cmd === 'tui') {
     // Like Claude Code: hides the real cursor, paints its own as an inverse cell after `TUI> `, and keeps repainting a
     // status line below that leaves the real cursor at the right end of the input row.

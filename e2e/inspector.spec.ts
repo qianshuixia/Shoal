@@ -577,3 +577,171 @@ test('review popover and pane header rename work cleanly in inspect layout witho
   await request.delete(`/api/tasks/${task.id}`);
   await request.delete(`/api/projects/${project.id}`);
 });
+
+test('Inspector sidebar drags to resize, compacts when narrow, drags-to-collapse while preserving width, persists across reload, and adapts in narrow viewports', async ({ page, request }) => {
+  const shotDir = path.join(OUT, 'side-resize');
+  fs.mkdirSync(shotDir, { recursive: true });
+
+  const dir = initGitProject('side-resize');
+  fs.mkdirSync(path.join(dir, 'docs', 'content', 'v1', 'zh'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'docs', 'growth', 'weekly'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'scripts'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'docs', 'content', 'v1', 'export-formats.md'), '# Export\nline 1\nline 2\n');
+  fs.writeFileSync(path.join(dir, 'docs', 'content', 'v1', 'zh', 'export-formats.md'), '# 导出格式\nline 1\n');
+  fs.writeFileSync(path.join(dir, 'docs', 'growth', 'posting-paths.md'), '# Paths\nold\n');
+  fs.writeFileSync(path.join(dir, 'docs', 'SESSION_HANDOFF_LONG_FILENAME.md'), '# Handoff\nalpha\n');
+  fs.writeFileSync(path.join(dir, 'scripts', 'funnel-report.mjs'), 'export const run = () => 1;\n');
+  execFileSync('git', ['add', '.'], { cwd: dir });
+  execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: dir });
+
+  // Create realistic dirty files matching the multi-folder changes list layout.
+  fs.writeFileSync(path.join(dir, 'docs', 'content', 'v1', 'export-formats.md'), '# Export\nline 1 updated\nline 2\nline 3\n');
+  fs.writeFileSync(path.join(dir, 'docs', 'content', 'v1', 'zh', 'export-formats.md'), '# 导出格式\nline 1 已更新\n');
+  fs.writeFileSync(path.join(dir, 'docs', 'growth', 'posting-paths.md'), '# Paths\nnew path 1\nnew path 2\n');
+  fs.writeFileSync(path.join(dir, 'docs', 'growth', 'weekly', '2026-W48.md'), '# Weekly W48\n' + 'item\n'.repeat(12));
+  fs.writeFileSync(path.join(dir, 'docs', 'SESSION_HANDOFF_LONG_FILENAME.md'), '# Handoff\nalpha\nbeta\ngamma\n');
+  fs.writeFileSync(path.join(dir, 'scripts', 'funnel-report.mjs'), 'export const run = () => 2;\n');
+
+  const project = await (await request.post('/api/projects', { data: { name: token('insp-resize'), path: dir } })).json();
+  const { task, session } = await createFakeTask(request, project.id, '侧栏缩放验收', '');
+
+  await page.goto('/');
+  await page.evaluate(() => {
+    localStorage.removeItem('wb.inspSideOpen');
+    localStorage.removeItem('wb.inspSideWidth');
+  });
+  await page.reload();
+  await expectStatus(page, session.id, 'idle');
+  await row(page, session.id).click();
+  await page.getByTestId('layout-inspect').click();
+
+  const insp = page.getByTestId('inspector');
+  const side = insp.getByTestId('insp-side');
+  const main = insp.getByTestId('insp-main');
+  const resizer = insp.getByTestId('insp-side-resizer');
+  const toggleBtn = insp.getByTestId('insp-toggle-side');
+
+  await expect(insp.getByTestId('insp-tab-changes')).toHaveAttribute('aria-selected', 'true');
+  await expect(side).toBeVisible();
+  await expect(insp.getByTestId('change-entry')).toHaveCount(6);
+
+  const remPx = await page.evaluate(() => parseFloat(getComputedStyle(document.documentElement).fontSize) || 16);
+  const bodyLeft = async () => (await insp.locator('.insp-body').boundingBox())!.x;
+  const sideWidth = async () => (await side.boundingBox())!.width;
+  const mainWidth = async () => (await main.boundingBox())!.width;
+
+  // 1. Default width is 12.75rem and numstat chips are visible.
+  await expect.poll(sideWidth).toBeCloseTo(12.75 * remPx, 0);
+  const firstNumstat = insp.locator('.change-numstat').first();
+  await expect(firstNumstat).toBeVisible();
+  const initialMainW = await mainWidth();
+
+  const dragResizerToRem = async (targetRem: number) => {
+    const b = (await resizer.boundingBox())!;
+    const left = await bodyLeft();
+    await page.mouse.move(b.x + b.width / 2, b.y + 120);
+    await page.mouse.down();
+    await page.mouse.move(left + targetRem * remPx, b.y + 140, { steps: 6 });
+    await page.mouse.up();
+  };
+
+  // 2. Drag narrower to 8.5rem -> enters compact container query (hides numstat, widens main area).
+  await dragResizerToRem(8.5);
+  await expect.poll(sideWidth).toBeCloseTo(8.5 * remPx, 0);
+  await expect(firstNumstat).toBeHidden();
+  expect(await mainWidth()).toBeGreaterThan(initialMainW + 50);
+  await insp.screenshot({ path: path.join(shotDir, '01-narrow-side-changes.png') });
+
+  // Files tab inherits the narrow width and hides Ctrl+P kbd hint cleanly.
+  await insp.getByTestId('insp-tab-files').click();
+  await expect(insp.locator('.tree-search-bar kbd')).toBeHidden();
+  await insp.locator('[data-testid="tree-entry"][data-path="docs"]').click();
+  await insp.locator('[data-testid="tree-entry"][data-path="docs/content"]').click();
+  await insp.screenshot({ path: path.join(shotDir, '02-narrow-side-files.png') });
+
+  // 3. Drag wider to 18rem -> numstat returns and width persists across reload.
+  await insp.getByTestId('insp-tab-changes').click();
+  await dragResizerToRem(18);
+  await expect.poll(sideWidth).toBeCloseTo(18 * remPx, 0);
+  await expect(firstNumstat).toBeVisible();
+
+  await page.reload();
+  await expectStatus(page, session.id, 'idle');
+  await row(page, session.id).click();
+  await page.getByTestId('layout-inspect').click();
+  await expect(side).toBeVisible();
+  await expect.poll(sideWidth).toBeCloseTo(18 * remPx, 0);
+
+  // 4. Double-clicking resizer restores default 12.75rem.
+  await resizer.dblclick();
+  await expect.poll(sideWidth).toBeCloseTo(12.75 * remPx, 0);
+
+  // 5. Drag wider to 16rem, then drag all the way left past collapse threshold (< 4.5rem):
+  //    shows "松手收起" badge mid-drag, collapses on release, persists across reload,
+  //    and re-expanding restores the pre-collapse 16rem width (not 7.5rem).
+  await dragResizerToRem(16);
+  await expect.poll(sideWidth).toBeCloseTo(16 * remPx, 0);
+  const rb = (await resizer.boundingBox())!;
+  const left = await bodyLeft();
+  await page.mouse.move(rb.x + rb.width / 2, rb.y + 120);
+  await page.mouse.down();
+  await page.mouse.move(left + 2.5 * remPx, rb.y + 130, { steps: 8 });
+  await expect(insp.getByTestId('insp-side-collapse-badge')).toBeVisible();
+  await insp.screenshot({ path: path.join(shotDir, '03-drag-will-collapse.png') });
+  await page.mouse.up();
+
+  await expect(side).toHaveCount(0);
+  await expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
+  const fullMainW = await mainWidth();
+  const bodyW = (await insp.locator('.insp-body').boundingBox())!.width;
+  expect(fullMainW).toBeGreaterThanOrEqual(bodyW - 2);
+  await insp.screenshot({ path: path.join(shotDir, '04-collapsed-fullwidth.png') });
+
+  // Persists collapsed state across reload.
+  await page.reload();
+  await expectStatus(page, session.id, 'idle');
+  await row(page, session.id).click();
+  await page.getByTestId('layout-inspect').click();
+  await expect(side).toHaveCount(0);
+  await expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
+
+  // Re-expanding via active tab click restores the 16rem width.
+  await insp.getByTestId('insp-tab-changes').click();
+  await expect(side).toBeVisible();
+  await expect.poll(sideWidth).toBeCloseTo(16 * remPx, 0);
+
+  // 6. Alt+[ shortcut collapses and expands; collapsed empty-placeholder shows expand button on Files tab.
+  await insp.getByTestId('insp-tab-files').click();
+  await insp.focus();
+  await page.keyboard.press('Alt+BracketLeft');
+  await expect(side).toHaveCount(0);
+  const expandBtn = insp.getByTestId('insp-expand-side');
+  await expect(expandBtn).toBeVisible();
+  await expandBtn.click();
+  await expect(side).toBeVisible();
+
+  // 7. Narrow viewport (900x680): even with a 16rem saved width, sidebar caps to <= 60% so main area stays usable
+  //    and header buttons never clip out of viewport; collapsing gives full reading room.
+  await insp.getByTestId('insp-tab-changes').click();
+  await page.setViewportSize({ width: 900, height: 680 });
+  const narrowBodyBox = (await insp.locator('.insp-body').boundingBox())!;
+  const narrowSideBox = (await side.boundingBox())!;
+  const narrowMainBox = (await main.boundingBox())!;
+  expect(narrowSideBox.width).toBeLessThanOrEqual(narrowBodyBox.width * 0.6 + 1);
+  expect(narrowMainBox.width).toBeGreaterThanOrEqual(narrowBodyBox.width * 0.4 - 2);
+  const closeBox = (await insp.getByTestId('insp-close').boundingBox())!;
+  expect(closeBox.x + closeBox.width).toBeLessThanOrEqual(900.5);
+  await page.screenshot({ path: path.join(shotDir, '05-narrow-viewport-compact.png') });
+
+  await toggleBtn.click();
+  await expect(side).toHaveCount(0);
+  await page.screenshot({ path: path.join(shotDir, '06-narrow-viewport-collapsed.png') });
+
+  // Clean up persisted flags and test fixtures.
+  await page.evaluate(() => {
+    localStorage.removeItem('wb.inspSideOpen');
+    localStorage.removeItem('wb.inspSideWidth');
+  });
+  await request.delete(`/api/tasks/${task.id}`);
+  await request.delete(`/api/projects/${project.id}`);
+});

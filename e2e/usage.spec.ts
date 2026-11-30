@@ -63,9 +63,12 @@ test.describe('Token 统计与缩放', () => {
     expect(r.byModel.find((m) => m.label === 'gpt-test')).toMatchObject({ vendor: 'OpenAI', input: 10, output: 5, requests: 1 });
     expect(r.byTask.find((t) => t.key === task.id)).toMatchObject({ label: '统计任务甲', project: project.name, deleted: false, requests: 2 });
 
-    // Live telemetry pills in topbar & pane header reflect tokens and cache hit rate without switching tabs.
-    await expect(page.getByTestId('top-telemetry')).toContainText('1.19K');
-    await expect(page.getByTestId('top-telemetry')).toContainText('86%');
+    // Topbar shows compact global today total (full breakdown in tooltip); pane header shows task tokens & cache rate.
+    const topTel = page.getByTestId('top-telemetry');
+    await expect(topTel).toContainText('今日');
+    await expect(topTel).toContainText('1.19K');
+    await expect(topTel).not.toContainText('86%');
+    expect(await topTel.getAttribute('title')).toContain('86.2%');
     await expect(page.getByTestId('pane-metrics')).toContainText('1.19K');
     await expect(page.getByTestId('pane-metrics')).toContainText('86%');
     await page.screenshot({ path: path.join(OUT, 'telemetry-pills.png') });
@@ -128,6 +131,80 @@ test.describe('Token 统计与缩放', () => {
     const after = await usage(request);
     expect(after.total.requests).toBe(2);
     expect(after.byProject.find((p) => p.key === project.id)).toMatchObject({ label: project.name, deleted: true, requests: 2 });
+  });
+
+  test('任务明细钻取：查看系统提示词、工具消耗、异常诊断跳转、全文懒加载与删除后仍可查看', async ({ page, request }) => {
+    const project = await createProject(request, token('usage-detail'));
+    const { task, session } = await createFakeTask(request, project.id, '任务流转诊断测试');
+    await page.goto('/');
+    await row(page, session.id).click();
+    await expect.poll(() => termText(page, session.id)).toContain('FAKE AGENT');
+
+    await typeLine(page, session.id, 'usage-flow');
+    await expect.poll(async () => (await usage(request)).byTask.find((t) => t.key === task.id)?.requests ?? 0, { timeout: 20_000 }).toBe(2);
+
+    // Navigate to Stats -> click the task row to drill into TaskUsageDetail
+    await page.getByTestId('tab-stats').click();
+    await expect(page.getByTestId('stats-view')).toBeVisible();
+    await page.getByTestId('group-byTask').click();
+    const taskRow = page.locator(`[data-testid="usage-row"][data-key="${task.id}"]`);
+    await expect(taskRow).toBeVisible();
+    await taskRow.click();
+
+    await expect(page.getByTestId('task-usage-detail')).toBeVisible();
+    await expect(page.getByTestId('td-title')).toContainText('任务流转诊断测试');
+    await expect(page.getByTestId('td-step')).toHaveCount(2);
+
+    // Anomalies detected (oversized tool output + cache miss spike)
+    await expect(page.getByTestId('td-anom-oversized_tool_output')).toBeVisible();
+    await expect(page.getByTestId('td-anom-cache_miss_spike')).toBeVisible();
+    // Capture top overview screenshot (KPI tiles, anomalies, ECharts chart, breakdown panel)
+    await page.waitForTimeout(350);
+    await page.screenshot({ path: path.join(OUT, 'task-usage-detail-top.png') });
+
+    // Expand System Prompts & Tool Definitions panel
+    const sysCard = page.getByTestId('td-system-assets');
+    await expect(sysCard).toBeVisible();
+    await sysCard.locator('.td-system-head').click();
+    await expect(sysCard).toContainText('System prompt for E2E audit verification.');
+    await expect(sysCard).toContainText('Read');
+
+    // Switch right-side insight tabs (Tools rank & Tracks)
+    await page.getByTestId('td-tab-tools').click();
+    await expect(page.getByTestId('td-tools-panel')).toContainText('Read');
+    await page.getByTestId('td-tab-breakdown').click();
+    await expect(page.getByTestId('td-breakdown-panel')).toContainText('模型推理');
+
+    // Click anomaly step jump button -> expands step #2 & reveals truncated tool_result -> lazy load full content
+    await page.getByTestId('td-anom-oversized_tool_output').locator('.td-step-jump').first().click();
+    await expect(page.getByTestId('td-step-body')).toBeVisible();
+    const loadFullBtn = page.locator('[data-testid^="td-load-full-"]').first();
+    await expect(loadFullBtn).toBeVisible();
+    await loadFullBtn.click();
+    await expect(page.getByTestId('td-step-body')).toContainText('TAIL_MARKER_END');
+    await page.screenshot({ path: path.join(OUT, 'task-usage-detail.png'), fullPage: true });
+
+    // Filter to anomalies only & search
+    await page.getByTestId('td-filter-anomaly').click();
+    await expect(page.getByTestId('td-step')).toHaveCount(1);
+    await page.getByTestId('td-filter-all').click();
+    await page.getByTestId('td-search').fill('app.log');
+    await expect(page.getByTestId('td-step')).toHaveCount(1);
+    await page.getByTestId('td-search').fill('');
+
+    // Invalid content ref must be rejected (404)
+    expect((await request.get(`/api/usage/tasks/${task.id}/content?ref=../etc/passwd`)).status()).toBe(404);
+    expect((await request.get('/api/usage/tasks/non-existent-task')).status()).toBe(404);
+
+    // Back to list, delete task, verify deleted task can still be drilled into
+    await page.getByTestId('td-back').click();
+    await expect(page.getByTestId('usage-table')).toBeVisible();
+    await request.delete(`/api/tasks/${task.id}`);
+    await expect.poll(async () => (await usage(request)).byTask.find((t) => t.key === task.id)?.deleted).toBe(true);
+    await page.locator(`[data-testid="usage-row"][data-key="${task.id}"]`).click();
+    await expect(page.getByTestId('task-usage-detail')).toBeVisible();
+    await expect(page.getByTestId('td-step')).toHaveCount(2);
+    await expect(page.getByTestId('td-open-workbench')).toHaveCount(0);
   });
 
   test('缩放步进：根字号和终端字号跟随、终端重新适配、到边界禁用、滚轮、刷新后保留、点数字恢复', async ({ page, request }) => {

@@ -2,9 +2,9 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { CSSProperties, RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import type {
-  AgentKind, ArchiveStoppedResult, Card, CliToolInfo, CreateTaskBody, FeedbackBody, FeedbackResult, FilePayload, ForwardBody, ForwardResult, FsPasteResult, GitInfo, OpenMode, PaneViewMode, Project, ResumeInterruptedResult, ResumeResult, ServerMsg, SessionActivity, SessionInfo, SessionStreamState, Settings, Snapshot, SwitchResult, Task,
+  AgentKind, ArchiveStoppedResult, Card, CliToolInfo, CreateTaskBody, FeedbackBody, FeedbackResult, FilePayload, ForwardBody, ForwardResult, FsPasteResult, GitInfo, OpenMode, PaneViewMode, Project, ResumeInterruptedResult, ResumeResult, ServerMsg, SessionActivity, SessionContext, SessionInfo, SessionStreamState, Settings, Snapshot, SwitchResult, Task,
 } from '../../shared/protocol.ts';
-import { agentLabel, cleanPreviewText, DEFAULT_SETTINGS, DELEGATION_LABEL, DELEGATION_MODE_LABEL, DELEGATION_MODE_SHORT, canResume, delegationDisplayTitle, delegationState, isDeepAgent } from '../../shared/protocol.ts';
+import { agentLabel, cleanPreviewText, DEFAULT_SETTINGS, DELEGATION_LABEL, DELEGATION_MODE_LABEL, DELEGATION_MODE_SHORT, canResume, delegationDisplayTitle, delegationState, isDeepAgent, quotaVendorOf } from '../../shared/protocol.ts';
 import { connect, send } from './ws.ts';
 import { disposeExcept, dispose, fitEntry, focusOnly, forgetSentSizes, isInspectKey, isJumpKey, isModeKey, isNewTaskKey, isPaneKey, isSearchKey, pasteToTerminal, replay, resendWantedReplays, zoomKey, setTermFileLinkHandler, setTermNotice, setTermScale, sizeOf, termFontSize, termGlDebug, termText, writeOut } from './terms.ts';
 import type { TermGlDebug } from './terms.ts';
@@ -17,14 +17,18 @@ import {
 import { matchProjectFileLink } from './linkParse.ts';
 import { redactLocalPaths } from './stream/format.ts';
 import { setPrivacy, usePrivacy } from './privacy.ts';
+import { toggleUiTheme, useUiTheme } from './theme.ts';
+import { presetMetaOf, useBackdropEffect } from './backdrop.ts';
+import { AmbientBackdrop, BackdropIcon, BackdropPopover } from './AmbientBackdrop.tsx';
 import { FeedbackDialog, ForwardDialog, ProjectDialog, SwitchDialog, TaskDialog, post } from './Dialogs.tsx';
 import { EditableTitle, PencilIcon, StatusTag, TelemetryPill } from './bits.tsx';
 import { AgentIcon } from './agentIcons.tsx';
 import { QuotaPopover, TopQuotaBar } from './QuotaPanel.tsx';
-import { fmtRelativeAge, loadQuotaMode, resolveQuotaForAgent, saveQuotaMode, type QuotaDisplayMode } from './quota.ts';
-import { SettingsView } from './SettingsView.tsx';
+import { fmtRelativeAge, loadQuotaMode, saveQuotaMode, type QuotaDisplayMode } from './quota.ts';
+import { SettingsView, type SettingsSectionId } from './SettingsView.tsx';
 import { StatsView } from './Stats.tsx';
 import { TaskSearch } from './TaskSearch.tsx';
+import { isFlowingDelegationState, TaskFamily } from './TaskTreeLink.tsx';
 import type { DelegateView } from './DelegationHud.tsx';
 import type { StreamSendOpts } from './StreamView.tsx';
 import { emitDraftActionResult } from './stream/draftActions.ts';
@@ -56,42 +60,74 @@ declare global {
 const upsert = <T extends { id: string }>(list: T[], item: T): T[] =>
   list.some((x) => x.id === item.id) ? list.map((x) => (x.id === item.id ? item : x)) : [...list, item];
 
+function safeStorageGet(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+function safeStorageSet(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // ignore disabled or full storage
+  }
+}
+
 const COLLAPSED_KEY = 'wb.collapsed';
 const ARCHIVE_OPEN_KEY = 'wb.archiveOpen';
 const FILTER_KEY = 'wb.sideFilter';
 const VIEW_MODE_KEY = 'wb.paneViewMode';
-const loadPaneViewMode = (): PaneViewMode => (localStorage.getItem(VIEW_MODE_KEY) === 'stream' ? 'stream' : 'term');
+const loadPaneViewMode = (): PaneViewMode => (safeStorageGet(VIEW_MODE_KEY) === 'stream' ? 'stream' : 'term');
 // In 全部 mode each project keeps at most the N most recently active exited tasks visible; older ones fold locally.
 const RECENT_STOPPED_LIMIT = 2;
 // A closed delegated task stays in the main task's HUD this long, so the outcome can still be seen.
 const DELEGATION_LINGER_MS = 5 * 60_000;
 // Closed delegated tasks stay folded behind a single summary toggle by default so active tasks stay scannable.
 const CLOSED_KIDS_SHOWN = 0;
-const loadFilter = (): SideFilter => (localStorage.getItem(FILTER_KEY) === 'active' ? 'active' : 'all');
+const loadFilter = (): SideFilter => (safeStorageGet(FILTER_KEY) === 'active' ? 'active' : 'all');
 function loadCollapsed(): Set<string> {
   try {
-    const v = JSON.parse(localStorage.getItem(COLLAPSED_KEY) ?? '[]');
+    const v = JSON.parse(safeStorageGet(COLLAPSED_KEY) ?? '[]');
     return new Set(Array.isArray(v) ? v.filter((x) => typeof x === 'string') : []);
   } catch {
     return new Set();
   }
 }
 
-// Sidebar project order: ids the user arranged by dragging; projects not listed (new ones) follow in their original order.
+// Sidebar project order & pinning: pinned projects stay at the top while keeping drag order inside each band.
 const ORDER_KEY = 'wb.projectOrder';
-const PROJECT_DRAG_TYPE = 'application/x-wb-project';
+const PINNED_KEY = 'wb.pinnedProjects';
+const SIDE_COLLAPSED_KEY = 'wb.sideCollapsed';
+const PROJECT_DRAG_PINNED = 'application/x-wb-project-pinned';
+const PROJECT_DRAG_UNPINNED = 'application/x-wb-project-unpinned';
 function loadOrder(): string[] {
   try {
-    const v = JSON.parse(localStorage.getItem(ORDER_KEY) ?? '[]');
+    const v = JSON.parse(safeStorageGet(ORDER_KEY) ?? '[]');
     return Array.isArray(v) ? v.filter((x) => typeof x === 'string') : [];
   } catch {
     return [];
   }
 }
-function sortProjects(projects: Project[], order: string[]): Project[] {
+function loadPinned(): Set<string> {
+  try {
+    const v = JSON.parse(safeStorageGet(PINNED_KEY) ?? '[]');
+    return new Set(Array.isArray(v) ? v.filter((x) => typeof x === 'string') : []);
+  } catch {
+    return new Set();
+  }
+}
+function loadSideCollapsed(): boolean {
+  return safeStorageGet(SIDE_COLLAPSED_KEY) === '1';
+}
+function sortProjects(projects: Project[], order: string[], pinned?: ReadonlySet<string>): Project[] {
   const rank = new Map(order.map((id, i) => [id, i]));
   const at = (p: Project) => rank.get(p.id) ?? order.length;
-  return projects.map((p, i) => ({ p, i })).sort((a, b) => at(a.p) - at(b.p) || a.i - b.i).map((x) => x.p);
+  return projects
+    .map((p, i) => ({ p, i, pin: pinned?.has(p.id) ? 0 : 1 }))
+    .sort((a, b) => a.pin - b.pin || at(a.p) - at(b.p) || a.i - b.i)
+    .map((x) => x.p);
 }
 
 // Whole-UI zoom in percent: the root font size (all sizes are rem) and the terminal font follow it.
@@ -100,7 +136,7 @@ const SCALE_MIN = 80;
 const SCALE_MAX = 150;
 const SCALE_STEP = 5;
 function loadScale(): number {
-  const v = Number(localStorage.getItem(SCALE_KEY));
+  const v = Number(safeStorageGet(SCALE_KEY));
   return Number.isFinite(v) && v >= SCALE_MIN && v <= SCALE_MAX ? Math.round(v / 5) * 5 : 100;
 }
 
@@ -111,7 +147,7 @@ const SIDE_MIN = 13;
 const SIDE_MAX = 32;
 const clampSide = (v: number) => Math.min(SIDE_MAX, Math.max(SIDE_MIN, Math.round(v * 4) / 4));
 function loadSide(): number {
-  const v = Number(localStorage.getItem(SIDE_KEY));
+  const v = Number(safeStorageGet(SIDE_KEY));
   return Number.isFinite(v) && v > 0 ? clampSide(v) : SIDE_DEFAULT;
 }
 
@@ -122,7 +158,7 @@ const INSPECT_SPLIT_MIN = 28;
 const INSPECT_SPLIT_MAX = 68;
 const clampInspectSplit = (v: number) => Math.min(INSPECT_SPLIT_MAX, Math.max(INSPECT_SPLIT_MIN, Math.round(v * 2) / 2));
 function loadInspectSplit(): number {
-  const v = Number(localStorage.getItem(INSPECT_SPLIT_KEY));
+  const v = Number(safeStorageGet(INSPECT_SPLIT_KEY));
   return Number.isFinite(v) && v > 0 ? clampInspectSplit(v) : INSPECT_SPLIT_DEFAULT;
 }
 
@@ -162,12 +198,23 @@ export function App() {
   const [scale, setScale] = useState(loadScale);
   const zoomBy = (dir: 1 | -1) => setScale((v) => Math.min(SCALE_MAX, Math.max(SCALE_MIN, v + dir * SCALE_STEP)));
   const privacy = usePrivacy();
+  const uiTheme = useUiTheme();
+  const backdropEffect = useBackdropEffect();
+  const [backdropPopoverOpen, setBackdropPopoverOpen] = useState(false);
+  const [settingsFocusSec, setSettingsFocusSec] = useState<{ id: SettingsSectionId; seq: number } | null>(null);
+  const settingsFocusSeqRef = useRef(0);
+  const openSettingsAt = useCallback((id: SettingsSectionId) => {
+    setView('settings');
+    setSettingsFocusSec({ id, seq: ++settingsFocusSeqRef.current });
+  }, []);
   const [order, setOrder] = useState(loadOrder);
+  const [pinned, setPinned] = useState<Set<string>>(loadPinned);
+  const [sideCollapsed, setSideCollapsed] = useState(loadSideCollapsed);
   const [sideW, setSideW] = useState(loadSide);
   const [filter, setFilter] = useState<SideFilter>(loadFilter);
   const [expandedHistory, setExpandedHistory] = useState<Set<string>>(() => new Set());
   const [resumingAll, setResumingAll] = useState(false);
-  const [archiveOpen, setArchiveOpen] = useState(() => localStorage.getItem(ARCHIVE_OPEN_KEY) === '1');
+  const [archiveOpen, setArchiveOpen] = useState(() => safeStorageGet(ARCHIVE_OPEN_KEY) === '1');
   const [quotaMode, setQuotaModeState] = useState<QuotaDisplayMode>(loadQuotaMode);
   const [quotaPopoverOpen, setQuotaPopoverOpen] = useState(false);
   const [refreshingQuota, setRefreshingQuota] = useState(false);
@@ -186,41 +233,49 @@ export function App() {
   const [streamStates, setStreamStates] = useState<Record<string, SessionStreamState>>({});
 
   // Latest state for handlers registered once (WebSocket, window listeners).
-  const live = useRef({ data, panes, focusedPane, layout, dialog, view, pinnedInspectProjectId, order, paneViewMode });
-  live.current = { data, panes, focusedPane, layout, dialog, view, pinnedInspectProjectId, order, paneViewMode };
+  const live = useRef({ data, panes, focusedPane, layout, dialog, view, pinnedInspectProjectId, order, pinned, paneViewMode });
+  live.current = { data, panes, focusedPane, layout, dialog, view, pinnedInspectProjectId, order, pinned, paneViewMode };
 
   const sessionsById = new Map(data.sessions.map((s) => [s.id, s]));
   const tasksById = new Map(data.tasks.map((t) => [t.id, t]));
   const projectsById = new Map(data.projects.map((p) => [p.id, p]));
 
   useEffect(() => {
-    localStorage.setItem(COLLAPSED_KEY, JSON.stringify([...collapsed]));
+    safeStorageSet(COLLAPSED_KEY, JSON.stringify([...collapsed]));
   }, [collapsed]);
 
   useEffect(() => {
-    localStorage.setItem(SIDE_KEY, String(sideW));
+    safeStorageSet(PINNED_KEY, JSON.stringify([...pinned]));
+  }, [pinned]);
+
+  useEffect(() => {
+    safeStorageSet(SIDE_COLLAPSED_KEY, sideCollapsed ? '1' : '0');
+  }, [sideCollapsed]);
+
+  useEffect(() => {
+    safeStorageSet(SIDE_KEY, String(sideW));
   }, [sideW]);
 
   useEffect(() => {
-    localStorage.setItem(INSPECT_SPLIT_KEY, String(inspectSplit));
+    safeStorageSet(INSPECT_SPLIT_KEY, String(inspectSplit));
   }, [inspectSplit]);
 
   useEffect(() => {
-    localStorage.setItem(FILTER_KEY, filter);
+    safeStorageSet(FILTER_KEY, filter);
   }, [filter]);
 
   useEffect(() => {
-    localStorage.setItem(ARCHIVE_OPEN_KEY, archiveOpen ? '1' : '0');
+    safeStorageSet(ARCHIVE_OPEN_KEY, archiveOpen ? '1' : '0');
   }, [archiveOpen]);
 
   useEffect(() => {
-    localStorage.setItem(VIEW_MODE_KEY, paneViewMode);
+    safeStorageSet(VIEW_MODE_KEY, paneViewMode);
   }, [paneViewMode]);
 
   useLayoutEffect(() => {
     document.documentElement.style.fontSize = `${(16 * scale) / 100}px`;
     setTermScale(scale / 100);
-    localStorage.setItem(SCALE_KEY, String(scale));
+    safeStorageSet(SCALE_KEY, String(scale));
   }, [scale]);
 
   useEffect(() => {
@@ -318,6 +373,7 @@ export function App() {
     live.current.data.tasks.filter((t) => t.projectId === projectId).forEach((t) => removeTaskLocal(t.id));
     setData((d) => ({ ...d, projects: d.projects.filter((p) => p.id !== projectId) }));
     setCollapsed((c) => (c.has(projectId) ? new Set([...c].filter((x) => x !== projectId)) : c));
+    setPinned((p) => (p.has(projectId) ? new Set([...p].filter((x) => x !== projectId)) : p));
     setFsClipboard((c) => (c?.projectId === projectId ? null : c));
   }, [removeTaskLocal]);
 
@@ -330,7 +386,7 @@ export function App() {
     const tid = sid ? s.data.sessions.find((x) => x.id === sid)?.taskId : undefined;
     const fid = tid ? s.data.tasks.find((t) => t.id === tid)?.projectId : undefined;
     if (fid && s.data.projects.some((p) => p.id === fid)) return fid;
-    return sortProjects(s.data.projects, s.order)[0]?.id;
+    return sortProjects(s.data.projects, s.order, s.pinned)[0]?.id;
   }, []);
 
   const onMsg = useCallback((msg: ServerMsg) => {
@@ -1012,6 +1068,13 @@ export function App() {
       return next;
     });
 
+  const togglePinProject = (id: string) =>
+    setPinned((p) => {
+      const next = new Set(p);
+      if (!next.delete(id)) next.add(id);
+      return next;
+    });
+
   const focusedSessionId = panes[layout === 2 ? focusedPane : 0];
   const focusedSession = focusedSessionId ? sessionsById.get(focusedSessionId) : undefined;
   const canSendToTerminal = !!focusedSessionId && !!focusedSession && focusedSession.status !== 'exited';
@@ -1167,8 +1230,9 @@ export function App() {
   const focusedProjectId = focusedTask?.projectId;
   const focusedAgent = focusedTask?.agent ?? focusedSession?.agent;
   const runningSessionsCount = data.sessions.filter((s) => s.status === 'working').length;
+  const liveSessionsCount = data.sessions.filter((s) => s.status !== 'exited').length;
   const visibleIds = panes.slice(0, paneCount(layout));
-  const sortedProjects = sortProjects(data.projects, order);
+  const sortedProjects = sortProjects(data.projects, order, pinned);
   // A closed delegated task stays listed under its main task while that task is listed, instead of in 已归档.
   const listedTaskIds = new Set(data.tasks.filter((t) => t.phase !== 'archived').map((t) => t.id));
   const closedKid = (t: Task) => t.phase === 'archived' && !!t.delegation && listedTaskIds.has(t.delegation.parentTaskId);
@@ -1187,15 +1251,16 @@ export function App() {
   const activeInspectProject = (pinnedInspectProjectId ? projectsById.get(pinnedInspectProjectId) : undefined)
     ?? (focusedProjectId ? projectsById.get(focusedProjectId) : undefined)
     ?? sortedProjects[0];
-  // Moves one project next to another; the saved order is the full current list, so deleted ids drop out.
+  // Moves one project next to another within the same pin band so visual drop indicators match persisted order.
   const reorderProject = (dragged: string, target: string, after: boolean) => {
     if (dragged === target) return;
+    if (pinned.has(dragged) !== pinned.has(target)) return;
     const ids = sortedProjects.map((p) => p.id).filter((id) => id !== dragged);
     const i = ids.indexOf(target);
     if (i === -1 || !sortedProjects.some((p) => p.id === dragged)) return;
     ids.splice(after ? i + 1 : i, 0, dragged);
     setOrder(ids);
-    localStorage.setItem(ORDER_KEY, JSON.stringify(ids));
+    safeStorageSet(ORDER_KEY, JSON.stringify(ids));
   };
   const forwardCard = dialog === 'forward' ? data.cards.find((c) => c.id === dialogTarget) : undefined;
   const forwardSource = forwardCard ? tasksById.get(forwardCard.taskId) : undefined;
@@ -1229,8 +1294,17 @@ export function App() {
     delegCacheRef.current = stableDelegates;
   });
 
+  const hasQuotaCapsule = Object.values(data.quota).some((q) => q && q.windows.some((w) => w.resetsAt > now));
+  const hasTelemetryCapsule = !!data.telemetry?.today && (
+    data.telemetry.today.input + data.telemetry.today.output + data.telemetry.today.cacheRead + data.telemetry.today.cacheWrite > 0
+  );
+  const showTopCapsule = hasQuotaCapsule || hasTelemetryCapsule;
+
   return (
-    <div className={`app ${privacy ? 'privacy' : ''}`} style={{ '--side-w': `${sideW}rem` } as CSSProperties}>
+    <div
+      className={`app ${privacy ? 'privacy' : ''} ${view === 'work' && sideCollapsed ? 'side-collapsed' : ''}`}
+      style={{ '--side-w': `${sideW}rem` } as CSSProperties}
+    >
       {!connected && <div className="banner" data-testid="conn-banner">连接断开，正在重连…</div>}
       {connected && notice && (
         <div className="banner" data-testid="notice" onClick={() => setNotice('')}>
@@ -1249,55 +1323,83 @@ export function App() {
         </div>
       )}
       <header className="topbar">
-        <span className="app-brand">
-          <span className="app-logo" aria-hidden="true" />
-          <span className="app-name">Shoal</span>
-        </span>
-        <span className="view-tabs" role="tablist" aria-label="视图">
-          <button role="tab" aria-selected={view === 'work'} className={`view-tab ${view === 'work' ? 'on' : ''}`} data-testid="tab-work" onClick={() => setView('work')}>
-            工作台
+        <div className="top-left">
+          <span className="app-brand">
+            <span className="app-logo" aria-hidden="true" />
+            <span className="app-name">Shoal</span>
+          </span>
+          {view === 'work' && (
+            <button
+              type="button"
+              className={`icon-btn top-side-toggle ${sideCollapsed ? 'on' : ''}`}
+              data-testid="sidebar-toggle"
+              aria-label={sideCollapsed ? '展开侧边栏' : '折叠侧边栏'}
+              aria-expanded={!sideCollapsed}
+              title={sideCollapsed ? '展开侧边栏' : '折叠侧边栏'}
+              onClick={() => setSideCollapsed((v) => !v)}
+            >
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <rect x="2" y="2.5" width="12" height="11" rx="1.6" />
+                <path d="M5.75 2.5v11" />
+              </svg>
+            </button>
+          )}
+          <span className="view-tabs" role="tablist" aria-label="视图">
+            <button role="tab" aria-selected={view === 'work'} className={`view-tab ${view === 'work' ? 'on' : ''}`} data-testid="tab-work" onClick={() => setView('work')}>
+              工作台
+            </button>
+            <button role="tab" aria-selected={view === 'stats'} className={`view-tab ${view === 'stats' ? 'on' : ''}`} data-testid="tab-stats" onClick={() => setView('stats')}>
+              用量与配额
+            </button>
+            <button role="tab" aria-selected={view === 'settings'} className={`view-tab ${view === 'settings' ? 'on' : ''}`} data-testid="tab-settings" onClick={() => setView('settings')}>
+              设置
+            </button>
+          </span>
+          <button
+            className={`needs ${needsYou.length ? 'on' : ''}`}
+            data-testid="needs-you"
+            disabled={!needsYou.length}
+            title="跳到等你最久的会话。Alt+` 在“需要你”和“待验收”里依次跳"
+            onClick={jumpNeeds}
+          >
+            <span className="needs-dot" />需要你 <span data-testid="needs-you-count">{needsYou.length}</span>
           </button>
-          <button role="tab" aria-selected={view === 'stats'} className={`view-tab ${view === 'stats' ? 'on' : ''}`} data-testid="tab-stats" onClick={() => setView('stats')}>
-            用量与配额
+          <button
+            className={`needs review ${reviewing.length ? 'on' : ''}`}
+            data-testid="review-queue"
+            disabled={!reviewing.length}
+            title="跳到等你验收最久的任务。Alt+` 在“需要你”和“待验收”里依次跳"
+            onClick={jumpReview}
+          >
+            <span className="needs-dot" />待验收 <span data-testid="review-count">{reviewing.length}</span>
           </button>
-          <button role="tab" aria-selected={view === 'settings'} className={`view-tab ${view === 'settings' ? 'on' : ''}`} data-testid="tab-settings" onClick={() => setView('settings')}>
-            设置
-          </button>
-        </span>
-        <button
-          className={`needs ${needsYou.length ? 'on' : ''}`}
-          data-testid="needs-you"
-          disabled={!needsYou.length}
-          title="跳到等你最久的会话。Alt+` 在“需要你”和“待验收”里依次跳"
-          onClick={jumpNeeds}
-        >
-          <span className="needs-dot" />需要你 <span data-testid="needs-you-count">{needsYou.length}</span>
-        </button>
-        <button
-          className={`needs review ${reviewing.length ? 'on' : ''}`}
-          data-testid="review-queue"
-          disabled={!reviewing.length}
-          title="跳到等你验收最久的任务。Alt+` 在“需要你”和“待验收”里依次跳"
-          onClick={jumpReview}
-        >
-          <span className="needs-dot" />待验收 <span data-testid="review-count">{reviewing.length}</span>
-        </button>
-        <TopQuotaBar
-          quota={data.quota}
-          cliTools={data.cliTools}
-          now={now}
-          mode={quotaMode}
-          open={quotaPopoverOpen}
-          onToggle={() => setQuotaPopoverOpen((v) => !v)}
-        />
-        {data.telemetry?.today && (
-          <TelemetryPill
-            counts={data.telemetry.today}
-            tps={(focusedTaskId ? data.telemetry.byTask[focusedTaskId]?.tps : null) ?? data.telemetry.today.tps}
-            label="今日用量统计（点击查看详情）"
-            testId="top-telemetry"
-            onClick={() => setView(view === 'stats' ? 'work' : 'stats')}
-          />
+        </div>
+        {showTopCapsule && (
+          <div className="top-capsule" data-testid="top-capsule">
+            <TopQuotaBar
+              quota={data.quota}
+              cliTools={data.cliTools}
+              focusedAgent={focusedAgent}
+              now={now}
+              mode={quotaMode}
+              open={quotaPopoverOpen}
+              onToggle={() => {
+                setBackdropPopoverOpen(false);
+                setQuotaPopoverOpen((v) => !v);
+              }}
+            />
+            {data.telemetry?.today && (
+              <TelemetryPill
+                counts={data.telemetry.today}
+                tps={data.telemetry.today.tps}
+                capsule
+                summaryOnly
+                label="今日用量统计（点击查看详情）"
+                testId="top-telemetry"
+                onClick={() => setView(view === 'stats' ? 'work' : 'stats')}
+              />
+            )}
+          </div>
         )}
         <div className="top-right">
           {/* Stepper, not a slider: the slider's rem width changed under the cursor while dragging. */}
@@ -1306,6 +1408,40 @@ export function App() {
             <button className="ghost zoom-val" data-testid="zoom-value" aria-label="恢复 100%" onClick={() => setScale(100)}>{scale}%</button>
             <button className="ghost zoom-step" data-testid="zoom-in" aria-label="放大" disabled={scale >= SCALE_MAX} onClick={() => zoomBy(1)}>+</button>
           </div>
+          <button
+            type="button"
+            className="icon-btn top-theme-btn"
+            data-testid="theme-toggle"
+            aria-label={uiTheme === 'midnight' ? '切换到曜石黑主题' : '切换到午夜深空主题'}
+            title={uiTheme === 'midnight' ? '当前：午夜深空（点击切换曜石黑）' : '当前：曜石黑（点击切换午夜深空）'}
+            onClick={toggleUiTheme}
+          >
+            {uiTheme === 'midnight' ? (
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M12.5 9.8A4.8 4.8 0 0 1 6.2 3.5a5 5 0 1 0 6.3 6.3z" />
+              </svg>
+            ) : (
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <circle cx="8" cy="8" r="3" />
+                <path d="M8 2v1.4M8 12.6V14M2 8h1.4M12.6 8H14M3.8 3.8l1 1M11.2 11.2l1 1M12.2 3.8l-1 1M4.8 11.2l-1 1" />
+              </svg>
+            )}
+          </button>
+          <button
+            type="button"
+            className={`icon-btn top-backdrop-btn ${backdropEffect !== 'none' ? 'is-active' : ''} ${backdropPopoverOpen ? 'on' : ''}`}
+            data-testid="backdrop-toggle"
+            aria-label={`背景氛围：${presetMetaOf(backdropEffect).label}`}
+            aria-haspopup="dialog"
+            aria-expanded={backdropPopoverOpen}
+            title={`背景氛围：${presetMetaOf(backdropEffect).label}（点击快捷预览与切换）`}
+            onClick={() => {
+              setQuotaPopoverOpen(false);
+              setBackdropPopoverOpen((v) => !v);
+            }}
+          >
+            <BackdropIcon effect={backdropEffect} />
+          </button>
           <button
             className={`ghost privacy-btn ${privacy ? 'on' : ''}`}
             data-testid="privacy-toggle"
@@ -1354,7 +1490,13 @@ export function App() {
           onClose={() => setQuotaPopoverOpen(false)}
         />
       )}
-      <aside className="sidebar" hidden={view !== 'work'}>
+      {backdropPopoverOpen && (
+        <BackdropPopover
+          onOpenSettings={() => openSettingsAt('appearance')}
+          onClose={() => setBackdropPopoverOpen(false)}
+        />
+      )}
+      <aside className="sidebar" hidden={view !== 'work' || sideCollapsed}>
         <div
           className="side-resizer"
           data-testid="side-resizer"
@@ -1418,6 +1560,14 @@ export function App() {
               onClick={() => setDialog('task')}
             >+ 任务</button>
           </div>
+          {sortedProjects.length > 0 && (
+            <div className="side-summary" data-testid="side-summary">
+              <span className="side-summary-left">
+                当前项目 <span className="side-summary-badge">{sortedProjects.length}</span>
+              </span>
+              <span className="side-summary-right">{liveSessionsCount} 会话</span>
+            </div>
+          )}
         </div>
         <div className="side-list">
           {!data.projects.length && (
@@ -1437,6 +1587,7 @@ export function App() {
               tasks={projectTasks}
               sessionsById={sessionsById}
               activityById={data.activity ?? {}}
+              contextById={data.context ?? {}}
               visibleIds={visibleIds}
               focusedId={focusedSessionId}
               now={now}
@@ -1445,11 +1596,14 @@ export function App() {
               onToggleHistory={() => toggleProjectHistory(project.id)}
               onArchiveStopped={() => void archiveStopped(project)}
               collapsed={collapsed.has(project.id)}
+              pinned={pinned.has(project.id)}
+              onTogglePin={() => togglePinProject(project.id)}
               agents={data.agents as AgentKind[]}
               cliTools={data.cliTools}
               defaultAgent={defaultAgentFor(data, project.id)}
               git={data.git[project.id] ?? null}
               onInspectChanges={() => openInspectorAt(project.id, 'changes')}
+              onInspectFiles={() => openInspectorAt(project.id, (data.git[project.id]?.dirty ?? 0) > 0 ? 'changes' : 'files')}
               ctxActive={projectCtx?.projectId === project.id}
               onContextMenu={(e) => openProjectMenu(e, project)}
               onOpenContextMenuAt={(x, y) => openProjectMenuAt(x, y, project)}
@@ -1542,7 +1696,6 @@ export function App() {
           const session = id ? sessionsById.get(id) : undefined;
           const task = session ? tasksById.get(session.taskId) : undefined;
           const project = task ? projectsById.get(task.projectId) : undefined;
-          const paneAgent = task?.agent ?? session?.agent;
           const card = task ? data.cards.filter((c) => c.taskId === task.id && c.kind === 'result').at(-1) : undefined;
           const delegates = stableDelegates[i];
           const cbs = paneCallbacks[i];
@@ -1564,9 +1717,6 @@ export function App() {
               streamState={id ? streamStates[id] ?? null : null}
               onSendMessage={cbs.onSendMessage}
               onAnswerPrompt={cbs.onAnswerPrompt}
-              quota={paneAgent ? resolveQuotaForAgent(paneAgent, data.quota, now, data.cliTools).quota : undefined}
-              quotaMode={quotaMode}
-              onOpenQuotaPopover={() => setQuotaPopoverOpen((v) => !v)}
               context={id ? data.context?.[id] : undefined}
               onOpenOverview={project ? () => openInspectorAt(project.id, 'overview') : undefined}
               metrics={task ? data.telemetry?.byTask[task.id] : undefined}
@@ -1682,11 +1832,13 @@ export function App() {
         refreshingQuota={refreshingQuota}
         onQuotaModeChange={setQuotaMode}
         onRefreshQuota={() => void refreshQuota()}
+        onOpenSession={showSession}
       />
       <SettingsView
         visible={view === 'settings'}
         settings={data.settings}
         cliTools={data.cliTools}
+        focusSection={settingsFocusSec}
         onClisUpdated={(agents, cliTools) => setData((d) => ({ ...d, agents, cliTools }))}
       />
       {dialog === 'project' && (
@@ -1720,6 +1872,7 @@ export function App() {
           tasks={data.tasks}
           projects={sortedProjects}
           sessionsById={sessionsById}
+          cliTools={data.cliTools}
           onPick={(t) => void openFound(t)}
           onClose={() => {
             setDialog(null);
@@ -1760,6 +1913,7 @@ export function App() {
         />
       )}
       <ContextMenu state={projectCtx} onClose={() => setProjectCtx(null)} />
+      <AmbientBackdrop />
     </div>
   );
 }
@@ -1786,6 +1940,12 @@ function BranchChip({ git, onInspect }: { git: GitInfo; onInspect?: () => void }
       title={title}
       onClick={onInspect}
     >
+      <svg className="branch-icon" viewBox="0 0 16 16" aria-hidden="true">
+        <circle cx="5" cy="3.8" r="1.5" />
+        <circle cx="5" cy="12.2" r="1.5" />
+        <circle cx="11.2" cy="6.2" r="1.5" />
+        <path d="M5 5.3v5.4M5 10.7c0-2.5 6.2-1.8 6.2-3" />
+      </svg>
       <span className="branch-name">{branch}</span>
       {git.dirty > 0 && (
         <span className="branch-dirty" data-testid="project-dirty">
@@ -1797,11 +1957,12 @@ function BranchChip({ git, onInspect }: { git: GitInfo; onInspect?: () => void }
   );
 }
 
-function ProjectGroup({ project, tasks, sessionsById, activityById, visibleIds, focusedId, now, filter, historyExpanded, onToggleHistory, onArchiveStopped, collapsed, agents, cliTools, defaultAgent, git, onInspectChanges, ctxActive, onContextMenu, onOpenContextMenuAt, onToggle, onReorder, onQuick, onOpen, onOpenChild, onRemove, onRemoveProject, onRename, onResume }: {
+function ProjectGroup({ project, tasks, sessionsById, activityById, contextById, visibleIds, focusedId, now, filter, historyExpanded, onToggleHistory, onArchiveStopped, collapsed, pinned, onTogglePin, agents, cliTools, defaultAgent, git, onInspectChanges, onInspectFiles, ctxActive, onContextMenu, onOpenContextMenuAt, onToggle, onReorder, onQuick, onOpen, onOpenChild, onRemove, onRemoveProject, onRename, onResume }: {
   project: Project;
   tasks: Task[];
   sessionsById: Map<string, SessionInfo>;
   activityById: Record<string, SessionActivity>;
+  contextById: Record<string, SessionContext>;
   visibleIds: (string | null)[];
   focusedId: string | null; // session in the focused pane
   now: number;
@@ -1810,11 +1971,14 @@ function ProjectGroup({ project, tasks, sessionsById, activityById, visibleIds, 
   onToggleHistory(): void;
   onArchiveStopped(): void;
   collapsed: boolean;
+  pinned: boolean;
+  onTogglePin(): void;
   agents: AgentKind[];
   cliTools?: CliToolInfo[];
   defaultAgent: AgentKind;
   git: GitInfo | null;
   onInspectChanges(): void;
+  onInspectFiles(): void;
   ctxActive?: boolean;
   onContextMenu(e: React.MouseEvent): void;
   onOpenContextMenuAt(x: number, y: number): void;
@@ -1874,6 +2038,8 @@ function ProjectGroup({ project, tasks, sessionsById, activityById, visibleIds, 
       nested={nested}
       session={task.sessionId ? sessionsById.get(task.sessionId) : undefined}
       activity={task.sessionId ? activityById[task.sessionId] : undefined}
+      context={task.sessionId ? contextById[task.sessionId] : undefined}
+      cliTools={cliTools}
       inPane={!!task.sessionId && visibleIds.includes(task.sessionId)}
       paneFocused={!!task.sessionId && task.sessionId === focusedId}
       paneMark={task.sessionId && visibleIds.length === 2 ? (['左', '右'] as const)[visibleIds.indexOf(task.sessionId)] : undefined}
@@ -1909,32 +2075,56 @@ function ProjectGroup({ project, tasks, sessionsById, activityById, visibleIds, 
     const allClosed = expandedKids.has(parent.id);
     const visibleClosed = allClosed ? closed : closed.slice(0, CLOSED_KIDS_SHOWN);
     const hiddenClosed = closed.length - CLOSED_KIDS_SHOWN;
+    const visibleKids = [...active, ...visibleClosed];
+    const hasFlowing = active.some((k) => isFlowingDelegationState(
+      delegationState(k, k.sessionId ? sessionsById.get(k.sessionId) : undefined),
+    ));
+    const stateSig = [
+      parent.id,
+      parent.sessionId && visibleIds.includes(parent.sessionId) ? 1 : 0,
+      hiddenClosed > 0 ? (allClosed ? 'E' : 'C') : 'N',
+      ...visibleKids.map((k) => {
+        const ses = k.sessionId ? sessionsById.get(k.sessionId) : undefined;
+        const act = k.sessionId ? activityById[k.sessionId] : undefined;
+        return `${k.id}:${delegationState(k, ses) ?? ''}:${k.phase}:${k.sessionId && visibleIds.includes(k.sessionId) ? 1 : 0}:${act?.stepCount ?? 0}:${act?.phase ?? ''}`;
+      }),
+    ].join('|');
     return [
-      parentRow,
-      <div key={`${parent.id}-kids`} className="task-kids" data-testid="task-kids">
-        {active.map((k) => row(k, true))}
-        {hiddenClosed > 0 && (
-          <button
-            type="button"
-            className="kids-toggle"
-            data-testid="delegation-kids-toggle"
-            aria-expanded={allClosed}
-            onClick={() => setExpandedKids((s) => {
-              const n = new Set(s);
-              if (n.has(parent.id)) n.delete(parent.id); else n.add(parent.id);
-              return n;
-            })}
-          >
-            <svg className="kids-chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4" /></svg>
-            <span>{allClosed ? `收起已完成委派 (${closed.length})` : `${hiddenClosed} 个已完成委派`}</span>
-          </button>
-        )}
-        {visibleClosed.map((k) => row(k, true))}
-      </div>,
+      <TaskFamily key={`${parent.id}-family`} parentTaskId={parent.id} stateSig={stateSig} hasFlowing={hasFlowing}>
+        {parentRow}
+        <div className="task-kids" data-testid="task-kids">
+          {active.map((k) => row(k, true))}
+          {hiddenClosed > 0 && (
+            <button
+              type="button"
+              className="kids-toggle"
+              data-testid="delegation-kids-toggle"
+              aria-expanded={allClosed}
+              onClick={() => setExpandedKids((s) => {
+                const n = new Set(s);
+                if (n.has(parent.id)) n.delete(parent.id); else n.add(parent.id);
+                return n;
+              })}
+            >
+              <svg className="kids-chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4" /></svg>
+              <span>{allClosed ? `收起已完成委派 (${closed.length})` : `${hiddenClosed} 个已完成委派`}</span>
+            </button>
+          )}
+          {visibleClosed.map((k) => row(k, true))}
+        </div>
+      </TaskFamily>,
     ];
   };
+  const hasDirty = !!git && git.dirty > 0;
+  const hasDiffStats = hasDirty && ((git.added ?? 0) > 0 || (git.deleted ?? 0) > 0);
   return (
-    <section className={`group ${dragging ? 'dragging' : ''} ${edge ? 'drop-' + edge : ''}`} data-testid="project-group" data-project-id={project.id} data-collapsed={collapsed ? 'true' : 'false'}>
+    <section
+      className={`group ${dragging ? 'dragging' : ''} ${edge ? 'drop-' + edge : ''} ${pinned ? 'is-pinned' : ''}`}
+      data-testid="project-group"
+      data-project-id={project.id}
+      data-collapsed={collapsed ? 'true' : 'false'}
+      data-pinned={pinned ? 'true' : undefined}
+    >
       <div
         className={`group-head ${ctxActive ? 'ctx-active' : ''}`}
         draggable
@@ -1950,13 +2140,14 @@ function ProjectGroup({ project, tasks, sessionsById, activityById, visibleIds, 
           if (!(e.target as HTMLElement).closest('button, .menu')) onToggle();
         }}
         onDragStart={(e) => {
-          e.dataTransfer.setData(PROJECT_DRAG_TYPE, project.id);
+          e.dataTransfer.setData(pinned ? PROJECT_DRAG_PINNED : PROJECT_DRAG_UNPINNED, project.id);
           e.dataTransfer.effectAllowed = 'move';
           setDragging(true);
         }}
         onDragEnd={() => setDragging(false)}
         onDragOver={(e) => {
-          if (!e.dataTransfer.types.includes(PROJECT_DRAG_TYPE)) return;
+          const dragType = pinned ? PROJECT_DRAG_PINNED : PROJECT_DRAG_UNPINNED;
+          if (!e.dataTransfer.types.includes(dragType)) return;
           e.preventDefault();
           e.dataTransfer.dropEffect = 'move';
           const r = e.currentTarget.getBoundingClientRect();
@@ -1966,16 +2157,20 @@ function ProjectGroup({ project, tasks, sessionsById, activityById, visibleIds, 
           if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setEdge(null);
         }}
         onDrop={(e) => {
-          if (!e.dataTransfer.types.includes(PROJECT_DRAG_TYPE)) return;
+          const dragType = pinned ? PROJECT_DRAG_PINNED : PROJECT_DRAG_UNPINNED;
+          if (!e.dataTransfer.types.includes(dragType)) return;
           e.preventDefault();
           const after = edge === 'after';
           setEdge(null);
-          const id = e.dataTransfer.getData(PROJECT_DRAG_TYPE);
+          const id = e.dataTransfer.getData(dragType);
           if (id) onReorder(id, project.id, after);
         }}
       >
         <button className="group-toggle" data-testid="project-toggle" title={privacy ? undefined : project.path} aria-expanded={!collapsed} onClick={onToggle}>
           <svg className="chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4" /></svg>
+          <svg className="group-folder-icon" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M2 4.5a1 1 0 0 1 1-1h3l1.4 1.4H13a1 1 0 0 1 1 1V12a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1z" />
+          </svg>
           <span className="group-name" data-private="">{project.name}</span>
         </button>
         {git && <BranchChip git={git} onInspect={onInspectChanges} />}
@@ -1988,7 +2183,7 @@ function ProjectGroup({ project, tasks, sessionsById, activityById, visibleIds, 
         </button>
         <div className="quick" ref={quickRef}>
           <button
-            className="icon-btn"
+            className="icon-btn group-action-btn"
             data-testid="project-add-task"
             title={privacy ? undefined : `在「${project.name}」新建任务（Alt+N 在当前项目新建）`}
             aria-haspopup="menu"
@@ -2011,8 +2206,53 @@ function ProjectGroup({ project, tasks, sessionsById, activityById, visibleIds, 
             />
           )}
         </div>
+        <button
+          type="button"
+          className={`icon-btn group-pin-btn ${pinned ? 'on' : ''}`}
+          data-testid="project-pin"
+          aria-pressed={pinned}
+          title={pinned ? '取消置顶项目' : '置顶项目'}
+          onClick={onTogglePin}
+        >
+          <svg viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M5.5 2.5h5l-.8 3.6 1.8 1.9H4.5l1.8-1.9-.8-3.6zM8 8v5.5" />
+          </svg>
+        </button>
       </div>
-      {!collapsed && shown.flatMap((t) => renderTaskWithKids(t))}
+      {!collapsed && (
+        <button
+          type="button"
+          className={`group-files-row ${hasDirty ? 'has-dirty' : ''}`}
+          data-testid="project-files-row"
+          title={hasDirty ? `查看 ${git.dirty} 项 Git 变更与项目文件（Alt+E）` : '浏览和编辑项目文件（Alt+E）'}
+          onClick={onInspectFiles}
+        >
+          {hasDirty ? (
+            <span className="files-dot" aria-hidden="true" />
+          ) : (
+            <svg className="files-icon" viewBox="0 0 16 16" aria-hidden="true">
+              <rect x="2.2" y="2.8" width="11.6" height="10.4" rx="1.5" />
+              <path d="M6.2 2.8v10.4" />
+            </svg>
+          )}
+          <span className="files-label">{hasDirty ? 'Files & Diff' : 'Files'}</span>
+          {hasDiffStats && (
+            <span className="files-diff-stat" data-testid="project-diff-stat">
+              {(git.added ?? 0) > 0 && <span className="diff-add">+{git.added}</span>}
+              {(git.deleted ?? 0) > 0 && <span className="diff-del">-{git.deleted}</span>}
+            </span>
+          )}
+          {hasDirty && (
+            <span className="files-dirty-badge" data-testid="project-files-dirty">{git.dirty}</span>
+          )}
+          <kbd className="files-kbd">Alt+E</kbd>
+        </button>
+      )}
+      {!collapsed && shown.length > 0 && (
+        <div className="group-tasks">
+          {shown.flatMap((t) => renderTaskWithKids(t))}
+        </div>
+      )}
       {!collapsed && (hidden > 0 || canCollapseBack || showArchiveStopped) && (
         <div className="group-foot" data-testid="group-foot">
           {hidden > 0 && (
@@ -2174,7 +2414,7 @@ function QuickMenu({ anchor, agents, cliTools, defaultAgent, onPick, onClose }: 
       ) : (
         ordered.map((a) => (
           <button key={a} role="menuitem" data-testid="quick-agent" data-agent={a} onClick={() => onPick(a)}>
-            <AgentIcon agent={a} />
+            <AgentIcon agent={a} fallbackAgent={quotaVendorOf(a, cliTools)} />
             <span>{agentLabel(a, cliTools)}</span>
             {a === defaultAgent && <span className="menu-hint">上次用的<span><kbd>Alt</kbd><kbd>N</kbd></span></span>}
           </button>
@@ -2185,11 +2425,13 @@ function QuickMenu({ anchor, agents, cliTools, defaultAgent, onPick, onClose }: 
   );
 }
 
-function TaskRow({ task, nested, session, activity, inPane, paneFocused, paneMark, draggable, now, activeKidsCount, kidsCollapsed, onToggleKids, onOpen, onRemove, onRename, onResume, onUnarchive }: {
+function TaskRow({ task, nested, session, activity, context, cliTools, inPane, paneFocused, paneMark, draggable, now, activeKidsCount, kidsCollapsed, onToggleKids, onOpen, onRemove, onRename, onResume, onUnarchive }: {
   task: Task;
   nested?: boolean; // shown under its main task (delegated tasks only)
   session?: SessionInfo;
   activity?: SessionActivity;
+  context?: SessionContext;
+  cliTools?: CliToolInfo[];
   inPane: boolean;
   paneFocused: boolean; // shown in the focused pane
   paneMark?: '左' | '右'; // which pane shows this task (dual layout only)
@@ -2226,7 +2468,7 @@ function TaskRow({ task, nested, session, activity, inPane, paneFocused, paneMar
     ? (actStalled ? `已 ${actIdleSec}s 无新进展 · ${liveAct.summary}` : liveAct.summary)
     : '';
   // Delegated rows under a main task stay compact single-line (full brief is in hover tooltip & DelegationHud)
-  // unless actively reporting live tool progress. Main tasks only show a second prompt line when attention is needed
+  // unless actively reporting live tool progress. Main tasks only show a preview line when attention is needed
   // (working / needs_you / review), never when approved, idle, or exited, and never for system XML payloads.
   const compact = !!nested && !!delegState;
   const displayTitle = delegState ? delegationDisplayTitle(task.title) : task.title;
@@ -2237,6 +2479,48 @@ function TaskRow({ task, nested, session, activity, inPane, paneFocused, paneMar
   const preview = previewAllowed && cleanedPrompt && (!normTitle || !normPrompt.startsWith(normTitle)) ? cleanedPrompt : '';
   const hasSecondLine = showLiveAct || !!preview;
   const rowTooltip = !privacy && compact && cleanedPrompt ? cleanedPrompt : undefined;
+  const rowAgent = session?.agent ?? task.agent;
+  const rowVendor = quotaVendorOf(rowAgent, cliTools);
+  const modelSlug = activity?.model || context?.model || task.model || '';
+  const ageText = !compact ? fmtRelativeAge(taskActivityAt(task, session), now) : '';
+  const statusNode = task.phase === 'archived' && delegStatus ? (
+    delegStatus
+  ) : task.phase === 'archived' ? (
+    <button
+      className="resume-chip"
+      data-testid="task-unarchive"
+      title="移回任务列表"
+      onClick={(e) => {
+        e.stopPropagation();
+        onUnarchive();
+      }}
+    >恢复</button>
+  ) : status === 'exited' ? (
+    <>
+      {/* The process ending does not settle the result: 待验收 stays until it is approved. */}
+      {delegStatus || (task.phase === 'review' ? <span className="status st-review" data-testid="status">待验收</span> : <span className="status st-exited" data-testid="status">已退出</span>)}
+      <button
+        className="resume-chip"
+        data-testid="task-resume"
+        title={session && canResume(session) ? '续接上次的会话' : '上次没有对话记录，点击后可选择新开会话'}
+        onClick={(e) => {
+          e.stopPropagation();
+          onResume();
+        }}
+      >续接</button>
+    </>
+  ) : session?.limit ? (
+    <span className="status st-needs_you" data-testid="status">额度用完</span>
+  ) : delegStatus ? (
+    delegStatus
+  ) : task.phase === 'review' ? (
+    <span className="status st-review" data-testid="status">待验收</span>
+  ) : task.phase === 'approved' ? (
+    <span className="status st-approved" data-testid="status">已通过</span>
+  ) : (
+    <StatusTag status={status} since={session?.statusSince} now={now} />
+  );
+
   return (
     <div
       className={`task-row ${inPane ? 'in-pane' : ''} ${paneFocused ? 'pane-focused' : ''} ${hasSecondLine ? 'has-preview' : ''} ${compact ? 'nested' : ''}`}
@@ -2259,106 +2543,133 @@ function TaskRow({ task, nested, session, activity, inPane, paneFocused, paneMar
       }}
       onClick={() => session && onOpen(session.id)}
     >
-      <span className={`row-glyph g-${glyph}`} data-testid="row-glyph" data-glyph={glyph}>
-        {glyph === 'approved' && (
-          <svg className="approved-check" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.2 6.4l2.5 2.5L9.8 3.5" /></svg>
-        )}
-      </span>
       {inPane && <span className="task-swatch" data-testid="task-swatch" />}
-      <EditableTitle className="task-title" title={displayTitle} onSave={onRename} editing={editing} onEditingChange={setEditing} />
-      {!compact && !!activeKidsCount && onToggleKids && (
-        <button
-          type="button"
-          className="kids-fold-btn"
-          data-testid="delegation-tree-toggle"
-          aria-expanded={!kidsCollapsed}
-          title={kidsCollapsed ? `展开 ${activeKidsCount} 个进行中的委派` : `折叠 ${activeKidsCount} 个进行中的委派`}
-          onClick={(e) => {
-            e.stopPropagation();
-            onToggleKids();
-          }}
-        >
-          <svg className="kids-chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4" /></svg>
-          <span>{activeKidsCount}</span>
-        </button>
-      )}
-      {paneMark && <span className="pane-mark" data-testid="pane-mark">{paneMark}</span>}
-      {!!session?.queued && status !== 'exited' && (
-        <span className="queued-mark" data-testid="task-queued" title="有消息排队，agent 空闲后自动发送">队</span>
-      )}
-      {!compact && status === 'idle' && task.phase === 'active' && now - taskActivityAt(task, session) >= 60_000 && (
-        <span className="task-age" title="最近活跃时间">{fmtRelativeAge(taskActivityAt(task, session), now)}</span>
-      )}
-      {task.phase === 'archived' && delegStatus ? (
-        delegStatus
-      ) : task.phase === 'archived' ? (
-        <button
-          className="resume-chip"
-          data-testid="task-unarchive"
-          title="移回任务列表"
-          onClick={(e) => {
-            e.stopPropagation();
-            onUnarchive();
-          }}
-        >恢复</button>
-      ) : status === 'exited' ? (
+      {!compact && <span className="task-tree-branch" aria-hidden="true" />}
+      {compact ? (
         <>
-        {/* The process ending does not settle the result: 待验收 stays until it is approved. */}
-        {delegStatus || (task.phase === 'review' && <span className="status st-review" data-testid="status">待验收</span>)}
-        <button
-          className="resume-chip"
-          data-testid="task-resume"
-          title={session && canResume(session) ? '续接上次的会话' : '上次没有对话记录，点击后可选择新开会话'}
-          onClick={(e) => {
-            e.stopPropagation();
-            onResume();
-          }}
-        >续接</button>
+          <span className="agent-mark" title={agentLabel(rowAgent, cliTools)}><AgentIcon agent={rowAgent} fallbackAgent={rowVendor} /></span>
+          <span className={`row-glyph g-${glyph}`} data-testid="row-glyph" data-glyph={glyph}>
+            {glyph === 'approved' && (
+              <svg className="approved-check" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.2 6.4l2.5 2.5L9.8 3.5" /></svg>
+            )}
+          </span>
+          <EditableTitle className="task-title" title={displayTitle} onSave={onRename} editing={editing} onEditingChange={setEditing} />
+          {paneMark && <span className="pane-mark" data-testid="pane-mark">{paneMark}</span>}
+          {!!session?.queued && status !== 'exited' && (
+            <span className="queued-mark" data-testid="task-queued" title="有消息排队，agent 空闲后自动发送">队</span>
+          )}
+          {statusNode}
+          {!editing && (
+            <span className="row-actions">
+              <button
+                className="icon-btn"
+                data-testid="task-rename"
+                title="改名（也可以双击标题）"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setEditing(true);
+                }}
+              >
+                <PencilIcon />
+              </button>
+              <button
+                className="icon-btn remove"
+                data-testid="task-remove"
+                title={task.phase === 'archived' ? '永久删除任务' : '归档并结束会话'}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onRemove();
+                }}
+              >
+                <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" /></svg>
+              </button>
+            </span>
+          )}
+          {showLiveAct && (
+            <span className={`task-preview is-activity ${actStalled ? 'is-stalled' : ''}`} data-testid="task-activity" data-private="">
+              {actLine}
+            </span>
+          )}
         </>
-      ) : session?.limit ? (
-        <span className="status st-needs_you" data-testid="status">额度用完</span>
-      ) : delegStatus ? (
-        delegStatus
-      ) : task.phase === 'review' ? (
-        <span className="status st-review" data-testid="status">待验收</span>
-      ) : task.phase === 'approved' ? (
-        <span className="status st-approved" data-testid="status">已通过</span>
       ) : (
-        <StatusTag status={status} since={session?.statusSince} now={now} />
+        <>
+          <span className="agent-mark" title={agentLabel(rowAgent, cliTools)}><AgentIcon agent={rowAgent} fallbackAgent={rowVendor} /></span>
+          <div className="task-main">
+            <div className="task-top">
+              <EditableTitle className="task-title" title={displayTitle} onSave={onRename} editing={editing} onEditingChange={setEditing} />
+              {!!activeKidsCount && onToggleKids && (
+                <button
+                  type="button"
+                  className="kids-fold-btn"
+                  data-testid="delegation-tree-toggle"
+                  aria-expanded={!kidsCollapsed}
+                  title={kidsCollapsed ? `展开 ${activeKidsCount} 个进行中的委派` : `折叠 ${activeKidsCount} 个进行中的委派`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onToggleKids();
+                  }}
+                >
+                  <svg className="kids-chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4" /></svg>
+                  <span>{activeKidsCount}</span>
+                </button>
+              )}
+              {paneMark && <span className="pane-mark" data-testid="pane-mark">{paneMark}</span>}
+              {!!session?.queued && status !== 'exited' && (
+                <span className="queued-mark" data-testid="task-queued" title="有消息排队，agent 空闲后自动发送">队</span>
+              )}
+              {ageText && (
+                <span className="task-age" title="最近活跃时间">{ageText}</span>
+              )}
+              {!editing && (
+                <span className="row-actions">
+                  <button
+                    className="icon-btn"
+                    data-testid="task-rename"
+                    title="改名（也可以双击标题）"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setEditing(true);
+                    }}
+                  >
+                    <PencilIcon />
+                  </button>
+                  <button
+                    className="icon-btn remove"
+                    data-testid="task-remove"
+                    title={task.phase === 'archived' ? '永久删除任务' : '归档并结束会话'}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onRemove();
+                    }}
+                  >
+                    <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" /></svg>
+                  </button>
+                </span>
+              )}
+            </div>
+            <div className="task-sub">
+              <span className={`row-glyph g-${glyph}`} data-testid="row-glyph" data-glyph={glyph}>
+                {glyph === 'approved' && (
+                  <svg className="approved-check" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.2 6.4l2.5 2.5L9.8 3.5" /></svg>
+                )}
+              </span>
+              {statusNode}
+              {modelSlug && (
+                <span className="task-model" data-testid="task-model" title={modelSlug}>
+                  <span className="task-sub-sep" aria-hidden="true">·</span>
+                  <span className="task-model-name">{modelSlug}</span>
+                </span>
+              )}
+            </div>
+            {showLiveAct && (
+              <span className={`task-preview is-activity ${actStalled ? 'is-stalled' : ''}`} data-testid="task-activity" data-private="">
+                {actLine}
+              </span>
+            )}
+            {preview && <span className="task-preview" data-testid="task-preview" data-private="">{preview}</span>}
+          </div>
+        </>
       )}
-      {!editing && (
-        <span className="row-actions">
-          <button
-            className="icon-btn"
-            data-testid="task-rename"
-            title="改名（也可以双击标题）"
-            onClick={(e) => {
-              e.stopPropagation();
-              setEditing(true);
-            }}
-          >
-            <PencilIcon />
-          </button>
-          <button
-            className="icon-btn remove"
-            data-testid="task-remove"
-            title={task.phase === 'archived' ? '永久删除任务' : '归档并结束会话'}
-            onClick={(e) => {
-              e.stopPropagation();
-              onRemove();
-            }}
-          >
-            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" /></svg>
-          </button>
-        </span>
-      )}
-      <span className="agent-mark" title={agentLabel(task.agent)}><AgentIcon agent={task.agent} /></span>
-      {showLiveAct && (
-        <span className={`task-preview is-activity ${actStalled ? 'is-stalled' : ''}`} data-testid="task-activity" data-private="">
-          {actLine}
-        </span>
-      )}
-      {preview && <span className="task-preview" data-testid="task-preview" data-private="">{preview}</span>}
     </div>
   );
 }

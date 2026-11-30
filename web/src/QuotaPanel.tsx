@@ -105,15 +105,17 @@ const agentAccent = (agent: AgentKind, cliTools?: readonly CliToolInfo[]): 'clau
 
 // L1 Topbar aggregated quota pill: keeps each agent compact & clickable to open the L2 floating QuotaPopover.
 export function TopQuotaBar({
-  quota, cliTools, now, mode, open, onToggle,
+  quota, cliTools, focusedAgent, now, mode, open, onToggle,
 }: {
   quota: Partial<Record<AgentKind, QuotaInfo>>;
   cliTools?: CliToolInfo[];
+  focusedAgent?: AgentKind;
   now: number;
   mode: QuotaDisplayMode;
   open: boolean;
   onToggle(): void;
 }) {
+  const focusedKey = focusedAgent ? quotaKeyOf(focusedAgent, cliTools) : undefined;
   const items = quotaDisplayAgents(quota, cliTools)
     .map((a) => {
       const q = quota[a];
@@ -129,11 +131,12 @@ export function TopQuotaBar({
     <div className={`quota-dock ${open ? 'open' : ''}`} data-testid="quota-dock">
       {items.map(({ agent, quota: q, all, prim }) => {
         const extraCount = all.length - prim.length;
+        const isFocused = !!focusedKey && agent === focusedKey;
         return (
           <button
             type="button"
             key={agent}
-            className={`quota quota-trigger ${open ? 'on' : ''}`}
+            className={`quota quota-trigger ${open ? 'on' : ''} ${isFocused ? 'is-focused' : ''}`}
             data-testid="quota"
             data-agent={agent}
             aria-haspopup="dialog"
@@ -190,7 +193,7 @@ export function QuotaPopover({
       const target = e.target as Element | null;
       if (!target) return;
       if (ref.current?.contains(target)) return;
-      if (target.closest('[data-testid="quota"], [data-testid="pane-quota"]')) return;
+      if (target.closest('[data-testid="quota"]')) return;
       onClose();
     };
     const onKey = (e: KeyboardEvent) => {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { AgentKind, SessionInfo, SessionStatus, Task, TaskPhase } from '../../shared/protocol.ts';
-import { activeFilterTasks, isActiveFilterTask, needsList, nestDelegated, reviewList, sortProjectTasks, taskActivityAt } from './util.ts';
+import { activeFilterTasks, isActiveFilterTask, isTitleShimmering, needsList, nestDelegated, reviewList, sortProjectTasks, splitModelEffort, taskActivityAt } from './util.ts';
 
 function mkTask(id: string, o: {
   agent?: AgentKind;
@@ -218,5 +218,31 @@ describe('isActiveFilterTask / activeFilterTasks', () => {
 
     // Project with only approved / exited tasks becomes empty in 活跃 mode.
     expect(activeFilterTasks([approvedAlone, exitedAlone], sessions).top).toEqual([]);
+  });
+});
+
+describe('splitModelEffort', () => {
+  it('separates trailing effort tokens into an uppercase badge and leaves plain slugs intact', () => {
+    expect(splitModelEffort('gemini-4-neon-xhigh')).toEqual({ name: 'gemini-4-neon', effort: 'XHIGH' });
+    expect(splitModelEffort('claude-opus-5-5-medium')).toEqual({ name: 'claude-opus-5-5', effort: 'MEDIUM' });
+    expect(splitModelEffort('gpt-5.4')).toEqual({ name: 'gpt-5.4' });
+    expect(splitModelEffort('  ')).toEqual({ name: '' });
+  });
+});
+
+describe('isTitleShimmering', () => {
+  it('enables shimmer only while starting or working without blockers, limits, or archive', () => {
+    const active = { phase: 'active' as const };
+    const archived = { phase: 'archived' as const };
+    expect(isTitleShimmering(active, { status: 'starting' })).toBe(true);
+    expect(isTitleShimmering(active, { status: 'working' })).toBe(true);
+    expect(isTitleShimmering(active, { status: 'idle' })).toBe(false);
+    expect(isTitleShimmering(active, { status: 'needs_you' })).toBe(false);
+    expect(isTitleShimmering(active, { status: 'exited' })).toBe(false);
+    expect(isTitleShimmering(active, { status: 'working', blocked: 'permission' })).toBe(false);
+    expect(isTitleShimmering(active, { status: 'starting', blocked: 'startup' })).toBe(false);
+    expect(isTitleShimmering(active, { status: 'working', limit: { at: 1, resetsAt: null, message: 'limit' } })).toBe(false);
+    expect(isTitleShimmering(archived, { status: 'working' })).toBe(false);
+    expect(isTitleShimmering(active, undefined)).toBe(false);
   });
 });

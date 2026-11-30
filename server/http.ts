@@ -34,6 +34,7 @@ import type { EnqueueOptions, SessionManager } from './sessions.ts';
 import { pickColor } from './store.ts';
 import type { Store } from './store.ts';
 import type { Usage } from './usage.ts';
+import { createUsageDetailAnalyzer } from './usageDetail.ts';
 import { titleFromPrompt, titleFromReply, titlePrompt, promptPreview } from './titles.ts';
 import { gitInfo } from './git.ts';
 import {
@@ -223,6 +224,16 @@ export function createApp(cfg: AppConfig) {
   const gitMap = new Map<string, GitInfo | null>();
   const gitBusy = new Set<string>();
   const sameGit = (a: GitInfo | null | undefined, b: GitInfo | null) => a !== undefined && JSON.stringify(a) === JSON.stringify(b);
+  // Single source of truth for broadcasted GitInfo (including +/- tracked totals via readGitInfo's cached snapshot),
+  // avoiding submodule/truncation divergence between polling and GET /changes while preserving listChanges().git.
+  async function syncGitFromChanges(projectId: string, projectPath: string, changesGit: GitInfo | null): Promise<void> {
+    const nextGit = changesGit ? ((await gitInfo(projectPath)) ?? changesGit) : null;
+    if (!store.getProject(projectId)) return;
+    if ((nextGit !== null || !gitMap.has(projectId)) && !sameGit(gitMap.get(projectId), nextGit)) {
+      gitMap.set(projectId, nextGit);
+      broadcast({ t: 'git', projectId, git: nextGit });
+    }
+  }
   async function refreshGit(projectId: string): Promise<void> {
     if (gitBusy.has(projectId)) return; // never overlap runs for one project
     const project = store.getProject(projectId);
@@ -251,6 +262,7 @@ export function createApp(cfg: AppConfig) {
 
   // Subscription quota per agent kind: kept in <stateDir>/quota.json, broadcast when the windows change.
   const quota = createQuotaStore(path.join(cfg.stateDir, 'quota.json'));
+  const usageDetail = createUsageDetailAnalyzer(cfg.usage);
   // Live prompt context occupancy per session: merged from statusLine payloads (Claude/Agy) and usage transcript scans.
   const statusLineContexts = new Map<string, SessionContext>();
   const lastBroadcastContexts = new Map<string, string>();
@@ -1413,6 +1425,48 @@ export function createApp(cfg: AppConfig) {
       };
       return send(res, 200, cfg.usage.report(at('from'), at('to')));
     }
+    const usageTaskContentMatch = method === 'GET' ? pathname.match(/^\/api\/usage\/tasks\/([^/]+)\/content$/) : null;
+    if (usageTaskContentMatch) {
+      const taskId = safeDecode(usageTaskContentMatch[1], '任务 ID 编码无效');
+      const q = new URL(req.url ?? '/', 'http://x').searchParams;
+      const ref = q.get('ref') ?? '';
+      if (!ref) throw new HttpError(400, '缺少 ref 参数');
+      const at = (k: string) => {
+        const v = q.get(k);
+        if (v === null || v === '') return null;
+        const n = Number(v);
+        if (!Number.isFinite(n)) throw new HttpError(400, `${k} 不是有效的时间`);
+        return n;
+      };
+      const parseNonNeg = (k: string, def: number) => {
+        const v = q.get(k);
+        if (v === null || v === '') return def;
+        const n = Number(v);
+        if (!Number.isInteger(n) || n < 0) throw new HttpError(400, `${k} 参数无效`);
+        return n;
+      };
+      const offset = parseNonNeg('offset', 0);
+      const limit = parseNonNeg('limit', 512_000);
+      if (limit <= 0) throw new HttpError(400, 'limit 必须大于 0');
+      const payload = usageDetail.getContent(taskId, ref, at('from'), at('to'), offset, limit);
+      if (!payload) throw new HttpError(404, '未找到对应的提示词或输出内容');
+      return send(res, 200, payload);
+    }
+    const usageTaskMatch = method === 'GET' ? pathname.match(/^\/api\/usage\/tasks\/([^/]+)$/) : null;
+    if (usageTaskMatch) {
+      const taskId = safeDecode(usageTaskMatch[1], '任务 ID 编码无效');
+      const q = new URL(req.url ?? '/', 'http://x').searchParams;
+      const at = (k: string) => {
+        const v = q.get(k);
+        if (v === null || v === '') return null;
+        const n = Number(v);
+        if (!Number.isFinite(n)) throw new HttpError(400, `${k} 不是有效的时间`);
+        return n;
+      };
+      const detail = usageDetail.getDetail(taskId, at('from'), at('to'));
+      if (!detail) throw new HttpError(404, '未找到该任务的用量记录');
+      return send(res, 200, detail);
+    }
     if (method === 'POST' && pathname === '/api/quota/refresh') {
       refreshCodexQuota(true);
       refreshTelemetry(true);
@@ -1604,10 +1658,7 @@ export function createApp(cfg: AppConfig) {
       const q = new URL(req.url ?? '/', 'http://x').searchParams;
       if (method === 'GET' && sub === 'changes') {
         const changes = await listChanges(project.path);
-        if ((changes.git !== null || !gitMap.has(project.id)) && !sameGit(gitMap.get(project.id), changes.git)) {
-          gitMap.set(project.id, changes.git);
-          broadcast({ t: 'git', projectId: project.id, git: changes.git });
-        }
+        await syncGitFromChanges(project.id, project.path, changes.git);
         return send(res, 200, changes);
       }
       if (method === 'GET' && sub === 'diff') return send(res, 200, await readDiff(project.path, q.get('path') ?? ''));
@@ -1679,6 +1730,7 @@ export function createApp(cfg: AppConfig) {
       store.removeProject(project.id);
       collab.removeProjectCollab(project.id);
       gitMap.delete(project.id);
+      invalidateProjectGitCache(project.path, { drop: true });
       for (const t of mine) broadcast({ t: 'task-removed', id: t.id });
       broadcast({ t: 'project-removed', id: project.id });
       return send(res, 200, { ok: true });
@@ -1918,10 +1970,7 @@ export function createApp(cfg: AppConfig) {
       if (!project) throw new HttpError(404, '项目不存在');
       invalidateProjectGitCache(project.path);
       const changes = await listChanges(project.path);
-      if ((changes.git !== null || !gitMap.has(project.id)) && !sameGit(gitMap.get(project.id), changes.git)) {
-        gitMap.set(project.id, changes.git);
-        broadcast({ t: 'git', projectId: project.id, git: changes.git });
-      }
+      await syncGitFromChanges(project.id, project.path, changes.git);
       return changes;
     },
     readDiff(projectId, relPath) {

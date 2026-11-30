@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  MAX_TEXT_BYTES, MAX_UNTRACKED_LINE_STAT, WorkspaceError, createFsEntry, deleteFsEntry, discardFile, listAllFiles, listChanges, refreshIgnoredIndex, searchIgnoredFiles, listTree, pasteFsEntries, readDiff, readFileEntry, renameFsEntry, openRawPreview, resolveProjectPath, writeFileEntry,
+  MAX_TEXT_BYTES, MAX_UNTRACKED_LINE_STAT, WorkspaceError, createFsEntry, deleteFsEntry, discardFile, invalidateProjectGitCache, listAllFiles, listChanges, refreshIgnoredIndex, searchIgnoredFiles, listTree, pasteFsEntries, readDiff, readFileEntry, renameFsEntry, openRawPreview, resolveProjectPath, writeFileEntry,
 } from './workspace.ts';
 import { gitInfo } from './git.ts';
 import { scoreFinderPath } from '../shared/protocol.ts';
@@ -520,6 +520,15 @@ describe('workspace large changes & git consistency', () => {
 
     const sampleUntracked = changes.files.find((f) => f.path === 'bulk/f-0000.txt');
     expect(sampleUntracked).toEqual({ path: 'bulk/f-0000.txt', status: '?', added: null, deleted: null });
+    expect(info?.added).toBe(1);
+    expect(info?.deleted).toBe(0);
+
+    // Updating a tracked file and invalidating cache refreshes tracked +/- totals immediately.
+    fs.writeFileSync(path.join(repo, 'tracked.ts'), 'const a = 1;\nconst b = 2;\nconst c = 3;\nconst d = 4;\n', 'utf8');
+    invalidateProjectGitCache(repo);
+    const infoUpdated = await gitInfo(repo);
+    expect(infoUpdated?.added).toBe(3);
+    expect(infoUpdated?.deleted).toBe(0);
   });
 
   it('deduplicates git rm --cached + untracked same path and guards nested git directory diff', async () => {
