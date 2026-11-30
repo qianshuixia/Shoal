@@ -495,74 +495,70 @@ function makeMeteorTailSprite(headCol: Rgb, tailCol: Rgb): HTMLCanvasElement | n
   return c;
 }
 
-// Pre-baked 6-pointed dendrite snow crystal sprite with soft frost halo (zero per-frame geometry cost).
+// Pre-baked soft 6-pointed ice crystal glint sprite (delicate translucent frost, never emoji-like).
 function makeSnowCrystalSprite(col: Rgb): HTMLCanvasElement | null {
   if (typeof document === 'undefined') return null;
-  const size = 36;
+  const size = 28;
   const c = document.createElement('canvas');
   c.width = size;
   c.height = size;
   const ctx = c.getContext('2d');
   if (!ctx) return null;
   const half = size / 2;
-  const arm = half - 4;
+  const arm = half - 5;
 
   const halo = ctx.createRadialGradient(half, half, 0, half, half, half);
-  halo.addColorStop(0, rgba(col, 0.64));
-  halo.addColorStop(0.42, rgba(col, 0.28));
-  halo.addColorStop(0.76, rgba(col, 0.08));
+  halo.addColorStop(0, rgba(col, 0.42));
+  halo.addColorStop(0.45, rgba(col, 0.16));
+  halo.addColorStop(0.78, rgba(col, 0.04));
   halo.addColorStop(1, rgba(col, 0));
   ctx.fillStyle = halo;
   ctx.fillRect(0, 0, size, size);
 
   ctx.save();
   ctx.translate(half, half);
-  ctx.strokeStyle = rgba(col, 0.84);
+  ctx.strokeStyle = rgba(col, 0.52);
   ctx.lineCap = 'round';
-  ctx.lineWidth = 1.3;
+  ctx.lineWidth = 0.9;
   for (let i = 0; i < 6; i++) {
     ctx.save();
     ctx.rotate((i * Math.PI) / 3);
     ctx.beginPath();
     ctx.moveTo(0, 0);
     ctx.lineTo(0, -arm);
-    ctx.moveTo(0, -arm * 0.56);
-    ctx.lineTo(-arm * 0.28, -arm * 0.78);
-    ctx.moveTo(0, -arm * 0.56);
-    ctx.lineTo(arm * 0.28, -arm * 0.78);
-    ctx.moveTo(0, -arm * 0.30);
-    ctx.lineTo(-arm * 0.16, -arm * 0.44);
-    ctx.moveTo(0, -arm * 0.30);
-    ctx.lineTo(arm * 0.16, -arm * 0.44);
+    ctx.moveTo(0, -arm * 0.58);
+    ctx.lineTo(-arm * 0.22, -arm * 0.76);
+    ctx.moveTo(0, -arm * 0.58);
+    ctx.lineTo(arm * 0.22, -arm * 0.76);
     ctx.stroke();
     ctx.restore();
   }
-  ctx.fillStyle = rgba([255, 255, 255], 0.96);
+  ctx.fillStyle = rgba(col, 0.62);
   ctx.beginPath();
-  ctx.arc(0, 0, 2.2, 0, Math.PI * 2);
+  ctx.arc(0, 0, 1.35, 0, Math.PI * 2);
   ctx.fill();
   ctx.restore();
   return c;
 }
 
-// Pre-baked flattened pillowy snow dab for flakes resting and melting on UI window ledges & card roofs.
+// Pre-baked soft feathery snow dab for flakes resting and gently melting on UI ledges.
 function makeSettledSnowSprite(topCol: Rgb, shadowCol: Rgb): HTMLCanvasElement | null {
   if (typeof document === 'undefined') return null;
-  const w = 28;
-  const h = 14;
+  const w = 24;
+  const h = 12;
   const c = document.createElement('canvas');
   c.width = w;
   c.height = h;
   const ctx = c.getContext('2d');
   if (!ctx) return null;
-  const grad = ctx.createRadialGradient(w * 0.5, h * 0.45, 1, w * 0.5, h * 0.6, w * 0.48);
-  grad.addColorStop(0, rgba(topCol, 0.96));
-  grad.addColorStop(0.55, rgba(shadowCol, 0.62));
+  const grad = ctx.createRadialGradient(w * 0.5, h * 0.52, 0.5, w * 0.5, h * 0.62, w * 0.46);
+  grad.addColorStop(0, rgba(topCol, 0.76));
+  grad.addColorStop(0.48, rgba(shadowCol, 0.36));
   grad.addColorStop(1, rgba(shadowCol, 0));
   ctx.fillStyle = grad;
   ctx.beginPath();
-  ctx.ellipse(w * 0.5, h * 0.65, w * 0.46, h * 0.42, 0, Math.PI, Math.PI * 2);
-  ctx.ellipse(w * 0.5, h * 0.65, w * 0.46, h * 0.22, 0, 0, Math.PI);
+  ctx.ellipse(w * 0.5, h * 0.65, w * 0.44, h * 0.36, 0, Math.PI, Math.PI * 2);
+  ctx.ellipse(w * 0.5, h * 0.65, w * 0.44, h * 0.18, 0, 0, Math.PI);
   ctx.fill();
   return c;
 }
@@ -1070,10 +1066,10 @@ export class BackdropEngine {
         slot.active = true;
         slot.x = x;
         slot.y = y;
-        slot.r = clamp(r * 1.55, 2.2, 6.5);
+        slot.r = clamp(r * 1.25, 1.8, 4.4);
         slot.age = 0;
-        slot.duration = 2.6 + this.rng() * 3.4;
-        slot.alpha = 0.62 + this.rng() * 0.28;
+        slot.duration = 2.8 + this.rng() * 3.6;
+        slot.alpha = 0.28 + this.rng() * 0.18;
         return;
       }
     }
@@ -1198,33 +1194,33 @@ export class BackdropEngine {
         const p = this.rng();
         let layer: 0 | 1 | 2 | 3;
         if (tier === 0) {
-          layer = p < 0.44 ? 0 : p < 0.84 ? 1 : 3;
+          layer = p < 0.52 ? 0 : p < 0.88 ? 1 : 3;
         } else if (tier === 1) {
-          layer = p < 0.38 ? 0 : p < 0.72 ? 1 : p < 0.87 ? 2 : 3;
+          layer = p < 0.46 ? 0 : p < 0.82 ? 1 : p < 0.86 ? 2 : 3;
         } else {
-          layer = p < 0.34 ? 0 : p < 0.64 ? 1 : p < 0.83 ? 2 : 3;
+          layer = p < 0.44 ? 0 : p < 0.78 ? 1 : p < 0.84 ? 2 : 3;
         }
         const r = layer === 0
-          ? (0.95 + this.rng() * 0.65) * scale
+          ? (0.85 + this.rng() * 0.55) * scale
           : layer === 1
-            ? (1.85 + this.rng() * 1.15) * scale
+            ? (1.55 + this.rng() * 1.05) * scale
             : layer === 2
-              ? (3.1 + this.rng() * 2.3) * scale
-              : (4.0 + this.rng() * 2.8) * scale;
+              ? (2.2 + this.rng() * 1.1) * scale
+              : (3.4 + this.rng() * 2.4) * scale;
         const vy = layer === 0
-          ? 16 + this.rng() * 10
+          ? 14 + this.rng() * 9
           : layer === 1
-            ? 28 + this.rng() * 13
+            ? 24 + this.rng() * 12
             : layer === 2
-              ? 30 + this.rng() * 14
-              : 42 + this.rng() * 16;
+              ? 26 + this.rng() * 11
+              : 38 + this.rng() * 15;
         const alpha = layer === 0
-          ? 0.24 + this.rng() * 0.16
+          ? 0.20 + this.rng() * 0.16
           : layer === 1
-            ? 0.36 + this.rng() * 0.18
+            ? 0.30 + this.rng() * 0.18
             : layer === 2
-              ? 0.30 + this.rng() * 0.18
-              : 0.26 + this.rng() * 0.17;
+              ? 0.22 + this.rng() * 0.14
+              : 0.15 + this.rng() * 0.11;
         this.snow.push({
           x: this.rng() * w,
           y: this.rng() * h,
@@ -1358,8 +1354,8 @@ export class BackdropEngine {
         }
         const angle = this.rng() * Math.PI * 2;
         const speed = (variant === 'preview' ? 11 : 14) + this.rng() * (near ? 10 : 16);
-        const baseR = (variant === 'preview' ? 1.25 : 1.5) + this.rng() * 1.0;
-        const r = near ? baseR * 1.42 : baseR;
+        const baseR = (variant === 'preview' ? 1.15 : 1.35) + this.rng() * 0.85;
+        const r = near ? baseR * 1.18 : baseR;
         const trailX = new Float32Array(FIREFLY_TRAIL_LEN);
         const trailY = new Float32Array(FIREFLY_TRAIL_LEN);
         trailX.fill(x);
@@ -1373,7 +1369,7 @@ export class BackdropEngine {
           turnSpeed: (this.rng() - 0.5) * 0.9,
           speed,
           r,
-          glowR: r * (near ? 7.2 + this.rng() * 2.8 : 5.8 + this.rng() * 2.8),
+          glowR: r * (near ? 5.6 + this.rng() * 2.0 : 5.0 + this.rng() * 2.2),
           pulseSpeed: 0.72 + this.rng() * 0.95,
           phase: this.rng() * Math.PI * 2,
           colorIdx: Math.floor(this.rng() * 4),
@@ -1549,15 +1545,16 @@ export class BackdropEngine {
     }
 
     if (this.config.effect === 'snow') {
-      const gust = tier === 2 ? Math.sin(this.elapsed * 0.34) * 11 : tier === 1 ? Math.sin(this.elapsed * 0.26) * 8 : 0;
-      const globalWind = (tier === 2 ? 12 : 8) + Math.sin(this.elapsed * 0.18) * 6 + gust;
+      // Gentle cohesive winter breeze drifting softly to the right with slow breathing gusts.
+      const gust = tier === 2 ? Math.sin(this.elapsed * 0.28) * 14 : tier === 1 ? Math.sin(this.elapsed * 0.22) * 10 : 0;
+      const globalWind = (tier === 2 ? 20 : tier === 1 ? 15 : 10) + Math.sin(this.elapsed * 0.14) * 7 + gust;
       const hasDrift = this.snowDrift.length > 1;
       const ledges = tier >= 1 ? this.ledges : [];
 
       for (const f of this.snow) {
         const prevY = f.y;
-        const layerWind = f.layer === 0 ? 0.55 : f.layer === 1 ? 0.92 : f.layer === 2 ? 1.08 : 1.32;
-        const sway = Math.sin(this.elapsed * f.driftFreq + f.phase) * f.driftAmp * 0.48;
+        const layerWind = f.layer === 0 ? 0.52 : f.layer === 1 ? 0.95 : f.layer === 2 ? 1.05 : 1.38;
+        const sway = Math.sin(this.elapsed * f.driftFreq + f.phase) * f.driftAmp * 0.42;
         f.x += (globalWind * layerWind + sway) * dt;
         f.y += f.vy * dt;
         if (f.layer === 2) f.rot += f.rotSpeed * dt;
@@ -1879,9 +1876,9 @@ export class BackdropEngine {
 
     // Curated constellations with delicate breathing star-chart lines & anchored bright stars.
     if (this.constellations.length > 0) {
-      const lineAlpha = tier === 2 ? 0.24 : 0.14;
+      const lineAlpha = tier === 2 ? 0.14 : 0.085;
       ctx.strokeStyle = palStr.constellationLine;
-      ctx.lineWidth = 0.85;
+      ctx.lineWidth = 0.75;
       for (const c of this.constellations) {
         const breathe = 0.72 + 0.28 * Math.sin(t * 0.55 + c.phase);
         ctx.globalAlpha = lineAlpha * breathe;
@@ -2025,11 +2022,11 @@ export class BackdropEngine {
     ) {
       return this.cachedSnowDriftGrad;
     }
-    const maxBand = this.config.variant === 'preview' ? 26 : 42;
+    const maxBand = this.config.variant === 'preview' ? 28 : 48;
     const grad = ctx.createLinearGradient(0, h - maxBand, 0, h);
-    grad.addColorStop(0, rgba(pal.snowDriftTop, 0.92));
-    grad.addColorStop(0.36, rgba(pal.snowDriftMid, 0.78));
-    grad.addColorStop(1, rgba(pal.snowDriftShadow, 0.58));
+    grad.addColorStop(0, rgba(pal.snowDriftTop, 0.44));
+    grad.addColorStop(0.42, rgba(pal.snowDriftMid, 0.28));
+    grad.addColorStop(1, rgba(pal.snowDriftShadow, 0.14));
     this.cachedSnowDriftGrad = grad;
     this.cachedSnowDriftCtx = ctx;
     this.cachedSnowDriftH = h;
@@ -2050,8 +2047,15 @@ export class BackdropEngine {
     const bank = this.ensureSprites();
     const useSprites = !!(bank && bank.snowSoft.length > 0 && bank.snowCrisp.length > 0);
 
-    // 1. Falling multi-depth snow flakes (far fine -> mid -> rotating 6-point crystal -> near bokeh).
-    const alphaCap = tier === 2 ? 0.88 : tier === 1 ? 0.78 : 0.65;
+    // 0. Subtle winter moonlight atmospheric glow from upper sky (reuses pre-baked zenithWash sprite, zero alloc).
+    if (tier >= 1 && bank?.zenithWash) {
+      const washR = Math.max(w, h) * 0.68;
+      ctx.globalAlpha = tier === 2 ? 0.055 : 0.032;
+      ctx.drawImage(bank.zenithWash, w * 0.56 - washR, -h * 0.24 - washR, washR * 2, washR * 2);
+    }
+
+    // 1. Falling multi-depth snow flakes (far fine dust -> soft mid flakes -> occasional tiny ice glint -> near bokeh).
+    const alphaCap = tier === 2 ? 0.72 : tier === 1 ? 0.64 : 0.52;
     for (const f of this.snow) {
       const atten = focalAttenuation(f.x, f.y, w, h, variant);
       const a = Math.min(alphaCap, f.alpha * mult * atten);
@@ -2061,7 +2065,7 @@ export class BackdropEngine {
       if (useSprites) {
         if (f.layer === 2 && bank!.snowCrystal.length > 0) {
           const stamp = bank!.snowCrystal[f.colorIdx % bank!.snowCrystal.length];
-          const size = f.r * 3.15;
+          const size = f.r * 2.15;
           ctx.save();
           ctx.translate(f.x, f.y);
           ctx.rotate(f.rot);
@@ -2069,15 +2073,15 @@ export class BackdropEngine {
           ctx.restore();
         } else if (f.layer === 3 && bank!.snowBokeh.length > 0) {
           const stamp = bank!.snowBokeh[f.colorIdx % bank!.snowBokeh.length];
-          const size = f.r * 3.6;
+          const size = f.r * 3.4;
           ctx.drawImage(stamp, f.x - size * 0.5, f.y - size * 0.5, size, size);
         } else if (f.layer === 1) {
           const stamp = bank!.snowSoft[f.colorIdx % bank!.snowSoft.length];
-          const size = f.r * 2.9;
+          const size = f.r * 2.85;
           ctx.drawImage(stamp, f.x - size * 0.5, f.y - size * 0.5, size, size);
         } else {
           const stamp = bank!.snowCrisp[f.colorIdx % bank!.snowCrisp.length];
-          const size = f.r * 2.55;
+          const size = f.r * 2.4;
           ctx.drawImage(stamp, f.x - size * 0.5, f.y - size * 0.5, size, size);
         }
       } else {
@@ -2088,7 +2092,7 @@ export class BackdropEngine {
       }
     }
 
-    // 2. Freshly landed snowflakes resting & slowly melting along UI window ledges / card roofs.
+    // 2. Freshly landed snowflakes resting & softly melting along UI ledges.
     for (const s of this.settledSnow) {
       if (!s.active) continue;
       const p = clamp(s.age / s.duration, 0, 1);
@@ -2097,20 +2101,44 @@ export class BackdropEngine {
       if (a <= 0.01) continue;
       ctx.globalAlpha = a;
       if (bank?.snowSettled) {
-        const dw = s.r * 3.2;
-        const dh = s.r * 1.5;
-        ctx.drawImage(bank.snowSettled, s.x - dw * 0.5, s.y - dh * 0.85, dw, dh);
+        const dw = s.r * 2.8;
+        const dh = s.r * 1.25;
+        ctx.drawImage(bank.snowSettled, s.x - dw * 0.5, s.y - dh * 0.78, dw, dh);
       } else {
         ctx.fillStyle = palStr.snowDriftRim;
         ctx.beginPath();
-        ctx.ellipse(s.x, s.y - 1, s.r * 1.2, s.r * 0.5, 0, 0, Math.PI * 2);
+        ctx.ellipse(s.x, s.y - 1, s.r * 1.1, s.r * 0.45, 0, 0, Math.PI * 2);
         ctx.fill();
       }
     }
 
-    // 3. Organic pillowy ground snowdrift accumulating along the bottom sill (medium & high tiers).
+    // 3. Soft moonlit layered snowdrifts along the bottom sill (subdued night-sky contrast, never harsh white tape).
     if (this.snowDrift.length > 1) {
       const cols = this.snowDrift.length;
+      const driftGrad = this.getSnowDriftGradient(ctx, pal, h);
+
+      // Far background snowbank ridge for depth on vivid tier (softer, slightly broader contour).
+      if (tier === 2) {
+        ctx.beginPath();
+        ctx.moveTo(0, h);
+        const bgY0 = h - this.snowDrift[0] * 1.32 - 2;
+        ctx.lineTo(0, bgY0);
+        for (let i = 1; i < cols; i++) {
+          const prevX = (i - 1) * SNOW_BUCKET_PX;
+          const prevY = h - this.snowDrift[i - 1] * 1.32 - (i < cols * 0.22 ? 1.5 : 4.5);
+          const currX = Math.min(w, i * SNOW_BUCKET_PX);
+          const currY = h - this.snowDrift[i] * 1.32 - (i < cols * 0.22 ? 1.5 : 4.5);
+          ctx.quadraticCurveTo(prevX, prevY, (prevX + currX) * 0.5, (prevY + currY) * 0.5);
+        }
+        ctx.lineTo(w, h - this.snowDrift[cols - 1] * 1.32 - 4.5);
+        ctx.lineTo(w, h);
+        ctx.closePath();
+        ctx.globalAlpha = 0.36;
+        ctx.fillStyle = driftGrad;
+        ctx.fill();
+      }
+
+      // Foreground live-accumulating snowdrift.
       ctx.beginPath();
       ctx.moveTo(0, h);
       const y0 = h - this.snowDrift[0];
@@ -2129,11 +2157,11 @@ export class BackdropEngine {
       ctx.lineTo(w, h);
       ctx.closePath();
 
-      ctx.globalAlpha = tier === 2 ? 0.92 : 0.62;
-      ctx.fillStyle = this.getSnowDriftGradient(ctx, pal, h);
+      ctx.globalAlpha = tier === 2 ? 0.72 : 0.48;
+      ctx.fillStyle = driftGrad;
       ctx.fill();
 
-      // Crisp moonlit ridge highlight along top crest of the accumulated snowbank.
+      // Delicate moonlit ridge sheen along top crest.
       ctx.beginPath();
       ctx.moveTo(0, y0);
       for (let i = 1; i < cols; i++) {
@@ -2144,9 +2172,9 @@ export class BackdropEngine {
         ctx.quadraticCurveTo(prevX, prevY, (prevX + currX) * 0.5, (prevY + currY) * 0.5);
       }
       ctx.lineTo(w, lastY);
-      ctx.globalAlpha = tier === 2 ? 0.78 : 0.42;
+      ctx.globalAlpha = tier === 2 ? 0.34 : 0.22;
       ctx.strokeStyle = palStr.snowDriftRim;
-      ctx.lineWidth = tier === 2 ? 1.6 : 1.0;
+      ctx.lineWidth = tier === 2 ? 1.0 : 0.8;
       ctx.stroke();
     }
   }
@@ -2282,7 +2310,7 @@ export class BackdropEngine {
     const useSprites = !!(bank && bank.fireflyGlow.length > 0);
     const t = this.elapsed;
 
-    const alphaCap = tier === 2 ? 0.94 : tier === 1 ? 0.82 : 0.72;
+    const alphaCap = tier === 2 ? 0.76 : tier === 1 ? 0.68 : 0.60;
 
     // 1. Delicate warm flight arc trails behind active hero fireflies on vivid tier.
     if (tier === 2) {
@@ -2292,10 +2320,10 @@ export class BackdropEngine {
         if (orb.near || orb.perched || orb.trailCount < 3) continue;
         const wave = 0.5 + 0.5 * Math.sin(t * orb.pulseSpeed + orb.phase);
         const pulse = 0.16 + 0.84 * wave * wave;
-        const trailA = Math.min(0.28, 0.26 * pulse * focalAttenuation(orb.x, orb.y, w, h, variant));
+        const trailA = Math.min(0.22, 0.20 * pulse * focalAttenuation(orb.x, orb.y, w, h, variant));
         if (trailA <= 0.025) continue;
         ctx.globalAlpha = trailA;
-        ctx.lineWidth = Math.max(0.9, orb.r * 0.72);
+        ctx.lineWidth = Math.max(0.85, orb.r * 0.65);
         ctx.beginPath();
         const oldest = (orb.trailHead - orb.trailCount + 1 + FIREFLY_TRAIL_LEN) % FIREFLY_TRAIL_LEN;
         ctx.moveTo(orb.trailX[oldest], orb.trailY[oldest]);
@@ -2311,9 +2339,9 @@ export class BackdropEngine {
     // 2. Fireflies (flying & perched on UI ledges/foliage with warm lantern glow).
     for (const orb of this.fireflies) {
       const wave = 0.5 + 0.5 * Math.sin(t * (orb.perched ? orb.pulseSpeed * 1.45 : orb.pulseSpeed) + orb.phase);
-      const pulse = orb.perched ? 0.35 + 0.65 * wave * wave : 0.16 + 0.84 * wave * wave;
+      const pulse = orb.perched ? 0.32 + 0.68 * wave * wave : 0.16 + 0.84 * wave * wave;
       const atten = orb.perched ? 1 : focalAttenuation(orb.x, orb.y, w, h, variant);
-      const a = Math.min(alphaCap, (orb.near ? 0.44 : 0.60) * pulse * mult * atten);
+      const a = Math.min(alphaCap, (orb.near ? 0.28 : 0.50) * pulse * mult * atten);
       if (a <= 0.01) continue;
 
       ctx.globalAlpha = a;
@@ -2410,7 +2438,7 @@ export class BackdropEngine {
       ctx.lineCap = 'round';
       ctx.strokeStyle = palStr.rainHighlight;
       for (const d of this.droplets) {
-        const da = Math.min(0.76, d.alpha * (tier === 2 ? 1.18 : 0.78));
+        const da = Math.min(0.56, d.alpha * (tier === 2 ? 0.92 : 0.66));
         if (da <= 0.01) continue;
         if (tier === 2 && d.trailCount > 1) {
           ctx.globalAlpha = da * 0.24;
