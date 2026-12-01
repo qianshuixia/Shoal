@@ -1,12 +1,18 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent, ClipboardEvent, DragEvent } from 'react';
-import type { InteractiveKey, Project, SessionActivity, SessionContext, SessionInfo, SessionStreamState, StreamBlock, Task } from '../../shared/protocol.ts';
+import { createPortal } from 'react-dom';
+import type { FsDeleteResult, FsRenameResult, InteractiveKey, OpenMode, Project, SessionActivity, SessionContext, SessionInfo, SessionStreamState, StreamBlock, Task } from '../../shared/protocol.ts';
 import { MAX_INTERACTIVE_TEXT } from '../../shared/protocol.ts';
 import {
   composeLiveTail, extractPtyInteractivePrompt, extractPtyLiveFromLines, extractPtyPromptState,
   type PtyInteractivePrompt, type PtyLiveExtract, type PtyPromptState,
 } from '../../shared/ptyLive.ts';
+import {
+  ContextMenu, NamePromptDialog, copyText, isMacClient, joinProjectPath,
+  type ContextMenuEntry, type ContextMenuState, type FsClipboardItem, type FsMutationEvent, type NamePromptConfig,
+} from './ContextMenu.tsx';
 import type { DelegateView } from './DelegationHud.tsx';
+import { matchProjectFileLink } from './linkParse.ts';
 import {
   clearStreamDraft, clearStreamSendId, getStreamDraft, MAX_STREAM_ATTACHMENTS, mergeStreamAttachments,
   resolveStreamSendId, setStreamDraft, subscribeStreamDrafts,
@@ -27,6 +33,16 @@ import { StreamComposer } from './stream/StreamComposer.tsx';
 import { TermDraftBar, type TermGuard } from './stream/TermDraftBar.tsx';
 import { UserBubble, type UserBlock } from './stream/UserBubble.tsx';
 import { fileBase, redactLocalPaths } from './stream/format.ts';
+import {
+  classifyLocalMedia,
+  copyImageBitmapToClipboard,
+  localMediaUrl,
+  normalizeMediaPathKey,
+  resolvePathAtBlock,
+  resolveStreamFilePath,
+  type FileContextMenuRequest,
+  type PathMutationEvent,
+} from './stream/media.ts';
 import { clearTerminalInputAndVerify, sendTerminalDraft } from './stream/draftGuard.ts';
 import {
   clearPendingInteractiveRequest, clearQuestionError, clearQuestionWriteInDraft,
@@ -48,6 +64,7 @@ export type { StreamSendOpts } from './stream/types.ts';
 export interface StreamViewProps {
   task?: Task;
   project?: Project;
+  projects?: Project[];
   session?: SessionInfo;
   streamState: SessionStreamState | null;
   activity?: SessionActivity | null;
@@ -60,6 +77,10 @@ export interface StreamViewProps {
   onSwitchToTerminal(): void;
   onInterrupt?(): void;
   onInspectFile?(filePath: string): void;
+  onNotice?(msg: string): void;
+  onFsMutation?(ev: Omit<FsMutationEvent, 'seq'>): void;
+  onSetFsClipboard?(item: FsClipboardItem | null): void;
+  onCheckDirtyGuard?(projectId: string, pathPrefix: string): boolean;
   onSendMessage(text: string, attachments?: string[], opts?: StreamSendOpts): Promise<void>;
   onAnswerPrompt(fingerprint: string, waitSeq: number, data: string): Promise<void>;
 }
@@ -103,6 +124,7 @@ function questionIdentityKey(q: PtyInteractivePrompt | null): string {
 function StreamViewImpl({
   task,
   project,
+  projects,
   session,
   streamState,
   activity,
@@ -113,6 +135,10 @@ function StreamViewImpl({
   onSwitchToTerminal,
   onInterrupt,
   onInspectFile,
+  onNotice,
+  onFsMutation,
+  onSetFsClipboard,
+  onCheckDirtyGuard,
   onSendMessage,
   onAnswerPrompt,
 }: StreamViewProps) {
@@ -1039,6 +1065,283 @@ function StreamViewImpl({
     setAttachments((prev) => prev.filter((_, idx) => idx !== index));
   }, []);
 
+  const [fileCtxMenu, setFileCtxMenu] = useState<ContextMenuState | null>(null);
+  const [renamePrompt, setRenamePrompt] = useState<NamePromptConfig | null>(null);
+  const [pathMutations, setPathMutations] = useState<PathMutationEvent[]>([]);
+  const [mediaEpoch, setMediaEpoch] = useState(0);
+  const prevWorkingRef = useRef(working);
+  const lastFocusBumpRef = useRef(0);
+  const blockSeenAtRef = useRef<Map<string, number>>(new Map());
+
+  // Automatically refresh image previews when an AI turn completes OR when returning to the window after external edits.
+  // Videos/audio ignore `imageEpoch` so playback is never disrupted by focus changes or new turns.
+  useEffect(() => {
+    const wasWorking = prevWorkingRef.current;
+    prevWorkingRef.current = working;
+    if (wasWorking && !working) {
+      setMediaEpoch((n) => n + 1);
+    }
+  }, [working]);
+
+  useEffect(() => {
+    const bumpOnReturn = () => {
+      if (document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastFocusBumpRef.current < 2000) return;
+      lastFocusBumpRef.current = now;
+      setMediaEpoch((n) => n + 1);
+    };
+    window.addEventListener('focus', bumpOnReturn);
+    document.addEventListener('visibilitychange', bumpOnReturn);
+    return () => {
+      window.removeEventListener('focus', bumpOnReturn);
+      document.removeEventListener('visibilitychange', bumpOnReturn);
+    };
+  }, []);
+
+  const closeFileCtxMenu = useCallback(() => setFileCtxMenu(null), []);
+  const closeRenamePrompt = useCallback(() => setRenamePrompt(null), []);
+
+  const clearDeletedMutation = useCallback((key: string) => {
+    setPathMutations((prev) => {
+      const next = prev.filter((ev) => !(ev.target === null && ev.fromKey === key));
+      return next.length === prev.length ? prev : next;
+    });
+  }, []);
+
+  const projectList = useMemo(
+    () => (projects && projects.length > 0 ? projects : project ? [project] : []),
+    [projects, project],
+  );
+  const pathMutationsRef = useRef(pathMutations);
+  const projectsRef = useRef(projectList);
+  const projectPathRef = useRef(project?.path);
+  const exitedRef = useRef(exited);
+  useLayoutEffect(() => {
+    pathMutationsRef.current = pathMutations;
+    projectsRef.current = projectList;
+    projectPathRef.current = project?.path;
+    exitedRef.current = exited;
+  }, [pathMutations, projectList, project?.path, exited]);
+
+  const notify = useCallback((msg: string) => {
+    if (onNotice) onNotice(msg);
+  }, [onNotice]);
+
+  const isInProject = useCallback(
+    (absPath: string) => Boolean(matchProjectFileLink(absPath, projectsRef.current)),
+    [],
+  );
+
+  const openExternalFile = useCallback((absPath: string) => {
+    void fetch('/api/open', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ target: absPath, mode: 'default' }),
+    })
+      .then(async (res) => {
+        if (!res.ok) {
+          const json = (await res.json().catch(() => ({}))) as { error?: string };
+          notify(json.error ?? `打开失败 (${res.status})`);
+        }
+      })
+      .catch((e: Error) => notify(`打开失败：${e.message}`));
+  }, [notify]);
+
+  const openFileContextMenu = useCallback((req: FileContextMenuRequest) => {
+    const resolved = resolveStreamFilePath(req.path, projectPathRef.current) ?? req.path;
+    const absPath = resolvePathAtBlock(resolved, req.blockAt, pathMutationsRef.current).path;
+    const base = fileBase(absPath) || absPath;
+    const mediaKind = req.mediaKind ?? classifyLocalMedia(absPath)?.kind;
+    const match = matchProjectFileLink(absPath, projectsRef.current);
+    const revealLabel = isMacClient() ? '在访达中显示' : '在文件资源管理器中显示';
+
+    const parentDirOf = (relPosix: string) => {
+      const idx = relPosix.lastIndexOf('/');
+      return idx === -1 ? '' : relPosix.slice(0, idx);
+    };
+
+    const runOpenMode = async (mode: OpenMode) => {
+      try {
+        const res = await fetch('/api/open', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ target: absPath, mode }),
+        });
+        const json = (await res.json().catch(() => ({}))) as { error?: string };
+        if (!res.ok) notify(json.error ?? `打开失败 (${res.status})`);
+      } catch (e) {
+        notify(`打开失败：${(e as Error).message}`);
+      }
+    };
+
+    const runCopyFile = async () => {
+      try {
+        const payload = match
+          ? { projectId: match.project.id, path: match.relPosix }
+          : { target: absPath };
+        const res = await fetch('/api/clipboard/files', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const json = (await res.json().catch(() => ({}))) as { error?: string };
+        if (!res.ok) {
+          notify(json.error ?? `复制文件失败 (${res.status})`);
+          return;
+        }
+        if (match) {
+          onSetFsClipboard?.({
+            mode: 'copy',
+            projectId: match.project.id,
+            path: match.relPosix,
+            name: base,
+            kind: 'file',
+          });
+        }
+        notify(`已复制文件「${base}」`);
+      } catch (e) {
+        notify(`复制文件失败：${(e as Error).message}`);
+      }
+    };
+
+    const runCopyImage = async () => {
+      try {
+        await copyImageBitmapToClipboard(localMediaUrl(absPath, Date.now()));
+        notify(`已复制图片「${base}」到剪贴板`);
+      } catch (e) {
+        notify((e as Error).message || '复制图片失败');
+      }
+    };
+
+    const runCopyPath = async (val: string, label: string) => {
+      const ok = await copyText(val);
+      notify(ok ? `已复制${label}` : `复制${label}失败`);
+    };
+
+    const runQuoteToComposer = () => {
+      setAttachments((prev) => mergeStreamAttachments(prev, [{ kind: 'local', value: absPath, label: base }]));
+      requestAnimationFrame(() => composerRef.current?.focus());
+      notify(`已引用「${base}」到输入框`);
+    };
+
+    const runRename = () => {
+      if (!match) return;
+      if (onCheckDirtyGuard && !onCheckDirtyGuard(match.project.id, match.relPosix)) return;
+      const parentDir = parentDirOf(match.relPosix);
+      setRenamePrompt({
+        title: '重命名文件',
+        label: `原路径：${match.relPosix}`,
+        initialValue: base,
+        submitLabel: '重命名',
+        selectStem: true,
+        onSubmit: async (newName) => {
+          if (newName === base) return null;
+          const res = await fetch(`/api/projects/${encodeURIComponent(match.project.id)}/fs/rename`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ path: match.relPosix, newName }),
+          });
+          const json = (await res.json().catch(() => ({}))) as FsRenameResult & { error?: string };
+          if (!res.ok) return json.error ?? `重命名失败 (${res.status})`;
+          const newAbs = joinProjectPath(match.project.path, json.newPath);
+          const nowAt = Date.now();
+          setPathMutations((prev) => [
+            ...prev,
+            { fromKey: normalizeMediaPathKey(absPath), target: newAbs, at: nowAt },
+          ]);
+          onFsMutation?.({
+            kind: 'move',
+            sourceProjectId: match.project.id,
+            sourcePath: json.oldPath,
+            targetProjectId: match.project.id,
+            targetDir: parentDir,
+            movedTo: json.newPath,
+          });
+          notify(`已重命名为「${newName}」`);
+          return null;
+        },
+      });
+    };
+
+    const runDelete = async () => {
+      if (!match) return;
+      // Refuse deleting directories from chat links so we never silently trigger recursive directory removal.
+      try {
+        const statRes = await fetch(
+          `/api/projects/${encodeURIComponent(match.project.id)}/file?path=${encodeURIComponent(match.relPosix)}&stat=1`,
+        );
+        if (statRes.status === 400) {
+          notify('对话中仅支持删除文件，目录请在右侧文件树中操作');
+          return;
+        }
+        if (statRes.ok) {
+          const statJson = (await statRes.json().catch(() => null)) as { kind?: string } | null;
+          if (statJson?.kind === 'missing') {
+            notify(`文件不存在：${base}`);
+            return;
+          }
+        }
+      } catch {
+        notify('无法确认目标文件类型，删除已取消');
+        return;
+      }
+      if (onCheckDirtyGuard && !onCheckDirtyGuard(match.project.id, match.relPosix)) return;
+      if (!confirm(`确定删除文件「${match.relPosix}」吗？删除后无法恢复。`)) return;
+      try {
+        const res = await fetch(`/api/projects/${encodeURIComponent(match.project.id)}/fs/delete`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ path: match.relPosix, onlyFile: true }),
+        });
+        const json = (await res.json().catch(() => ({}))) as FsDeleteResult & { error?: string };
+        if (!res.ok) {
+          notify(json.error ?? `删除失败 (${res.status})`);
+          return;
+        }
+        const key = normalizeMediaPathKey(absPath);
+        const nowAt = Date.now();
+        setPathMutations((prev) => [
+          ...prev,
+          { fromKey: key, target: null, at: nowAt },
+        ]);
+        onFsMutation?.({
+          kind: 'delete',
+          sourceProjectId: match.project.id,
+          sourcePath: match.relPosix,
+          targetProjectId: match.project.id,
+          targetDir: parentDirOf(match.relPosix),
+        });
+        notify(`已删除「${base}」`);
+      } catch (e) {
+        notify(`删除失败：${(e as Error).message}`);
+      }
+    };
+
+    const items: ContextMenuEntry[] = [
+      ...(req.onZoom ? [{ id: 'zoom-image', label: '放大预览', onSelect: req.onZoom }] : []),
+      ...(match && onInspectFile ? [{ id: 'inspect-file', label: '在右侧面板查看', onSelect: () => onInspectFile(absPath) }] : []),
+      ...(req.onReload ? [{ id: 'reload-media', label: '重新加载预览', onSelect: req.onReload }] : []),
+      { kind: 'sep' },
+      { id: 'copy-file', label: '复制文件', onSelect: () => void runCopyFile() },
+      ...(mediaKind === 'image' ? [{ id: 'copy-image', label: '复制图片', onSelect: () => void runCopyImage() }] : []),
+      { id: 'copy-abs-path', label: '复制绝对路径', onSelect: () => void runCopyPath(absPath, '绝对路径') },
+      ...(match ? [{ id: 'copy-rel-path', label: '复制相对路径', onSelect: () => void runCopyPath(match.relPosix, '相对路径') }] : []),
+      ...(!exitedRef.current ? [{ id: 'quote-composer', label: '引用到输入框', onSelect: runQuoteToComposer }] : []),
+      { kind: 'sep' },
+      { id: 'open-default', label: '用系统默认程序打开', onSelect: () => void runOpenMode('default') },
+      { id: 'reveal', label: revealLabel, onSelect: () => void runOpenMode('reveal') },
+      { id: 'open-editor', label: '在外部编辑器中打开', onSelect: () => void runOpenMode('editor') },
+      ...(match ? [
+        { kind: 'sep' as const },
+        { id: 'rename', label: '重命名…', onSelect: runRename },
+        { id: 'delete', label: '删除', danger: true, onSelect: () => void runDelete() },
+      ] : []),
+    ];
+
+    setFileCtxMenu({ x: req.x, y: req.y, items });
+  }, [onInspectFile, onFsMutation, onSetFsClipboard, onCheckDirtyGuard, notify]);
+
   const blockModel = [...blocks]
     .reverse()
     .find((b): b is Extract<StreamBlock, { kind: 'assistant' | 'step' }> => (b.kind === 'assistant' || b.kind === 'step') && !!b.model)?.model;
@@ -1049,6 +1352,16 @@ function StreamViewImpl({
   const flow = useMemo(() => buildFlow(blocks), [blocks]);
   const windowed = windowFlow(flow, visibleLimit);
   const shownErr = privacy ? redactLocalPaths(sendErr) : sendErr;
+
+  const blockTimeOf = (id: string, explicitAt?: number): number => {
+    if (explicitAt && explicitAt > 0) return explicitAt;
+    let seen = blockSeenAtRef.current.get(id);
+    if (seen === undefined) {
+      seen = Date.now();
+      blockSeenAtRef.current.set(id, seen);
+    }
+    return seen;
+  };
 
   return (
     <div
@@ -1102,14 +1415,19 @@ function StreamViewImpl({
           {windowed.items.map((item) => {
             if (item.type === 'steps') {
               const hasSub = item.blocks.some((b) => b.tools.some((t) => t.subagentId));
+              const lastStep = item.blocks[item.blocks.length - 1];
               return (
                 <StepGroup
                   key={item.id}
                   blocks={item.blocks}
+                  blockAt={blockTimeOf(lastStep.id, lastStep.at)}
                   privacy={privacy}
-                  fresh={fresh.isFresh(item.blocks[item.blocks.length - 1].id)}
+                  projectPath={project?.path}
+                  pathMutations={pathMutations}
+                  fresh={fresh.isFresh(lastStep.id)}
                   runningSubagentIds={hasSub ? runningSubagentIds : undefined}
                   onInspectFile={onInspectFile}
+                  onFileContextMenu={openFileContextMenu}
                 />
               );
             }
@@ -1119,10 +1437,17 @@ function StreamViewImpl({
                 <UserBubble
                   key={block.id}
                   block={block}
+                  blockAt={blockTimeOf(block.id, block.at)}
+                  mediaEpoch={mediaEpoch}
                   fresh={fresh.isFresh(block.id)}
                   privacy={privacy}
                   projectPath={project?.path}
+                  pathMutations={pathMutations}
+                  onClearDeleted={clearDeletedMutation}
+                  inProject={isInProject}
                   onInspectFile={onInspectFile}
+                  onOpenExternal={openExternalFile}
+                  onFileContextMenu={openFileContextMenu}
                   onReuse={reuseText}
                   onCancelPending={cancelPending}
                   onRetryPending={retryPending}
@@ -1134,10 +1459,14 @@ function StreamViewImpl({
                 <StepBlockView
                   key={block.id}
                   block={block}
+                  blockAt={blockTimeOf(block.id, block.at)}
                   privacy={privacy}
+                  projectPath={project?.path}
+                  pathMutations={pathMutations}
                   fresh={fresh.isFresh(block.id)}
                   runningSubagentIds={block.tools.some((t) => t.subagentId) ? runningSubagentIds : undefined}
                   onInspectFile={onInspectFile}
+                  onFileContextMenu={openFileContextMenu}
                 />
               );
             }
@@ -1146,12 +1475,19 @@ function StreamViewImpl({
                 <AssistantMessage
                   key={block.id}
                   block={block}
+                  blockAt={blockTimeOf(block.id, block.at)}
+                  mediaEpoch={mediaEpoch}
                   fresh={fresh.isFresh(block.id)}
                   initialChars={fresh.initialChars(block.id)}
                   isLatest={block.id === lastAssistantId}
                   privacy={privacy}
                   projectPath={project?.path}
+                  pathMutations={pathMutations}
+                  onClearDeleted={clearDeletedMutation}
+                  inProject={isInProject}
                   onInspectFile={onInspectFile}
+                  onOpenExternal={openExternalFile}
+                  onFileContextMenu={openFileContextMenu}
                 />
               );
             }
@@ -1159,9 +1495,16 @@ function StreamViewImpl({
               <CardBlock
                 key={block.id}
                 block={block}
+                blockAt={blockTimeOf(block.id, block.card.createdAt)}
+                mediaEpoch={mediaEpoch}
                 privacy={privacy}
                 projectPath={project?.path}
+                pathMutations={pathMutations}
+                onClearDeleted={clearDeletedMutation}
+                inProject={isInProject}
                 onInspectFile={onInspectFile}
+                onOpenExternal={openExternalFile}
+                onFileContextMenu={openFileContextMenu}
               />
             );
           })}
@@ -1277,6 +1620,7 @@ function StreamViewImpl({
             attachments={attachments}
             uploadingCount={uploadingCount}
             privacy={privacy}
+            imageEpoch={mediaEpoch}
             thumbFor={thumbs.thumbFor}
             onRemoveAttachment={removeAttachment}
             onPickFiles={(files) => void uploadFiles(files)}
@@ -1311,6 +1655,14 @@ function StreamViewImpl({
           />
         )}
       </div>
+      {fileCtxMenu && createPortal(
+        <ContextMenu state={fileCtxMenu} onClose={closeFileCtxMenu} />,
+        document.body,
+      )}
+      {renamePrompt && createPortal(
+        <NamePromptDialog config={renamePrompt} onClose={closeRenamePrompt} />,
+        document.body,
+      )}
     </div>
   );
 }

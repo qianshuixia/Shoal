@@ -680,6 +680,24 @@ export function App() {
         const { project } = resolve(i);
         void paneActionsRef.current.inspectActivityFile(fp, project);
       },
+      onFsMutation: (ev: Omit<FsMutationEvent, 'seq'>) => {
+        setFsMutation({ ...ev, seq: ++fsMutationSeqRef.current });
+        if ((ev.kind === 'move' || ev.kind === 'delete') && ev.sourceProjectId && ev.sourcePath) {
+          const srcPid = ev.sourceProjectId;
+          const srcPath = ev.sourcePath;
+          const srcProj = live.current.data.projects.find((p) => p.id === srcPid);
+          const ci = srcProj ? !srcProj.path.startsWith('/') : false;
+          setFsClipboard((cur) => {
+            if (!cur || cur.projectId !== srcPid) return cur;
+            const hit = ci
+              ? cur.path.toLowerCase() === srcPath.toLowerCase() || cur.path.toLowerCase().startsWith(`${srcPath.toLowerCase()}/`)
+              : cur.path === srcPath || cur.path.startsWith(`${srcPath}/`);
+            return hit ? null : cur;
+          });
+        }
+      },
+      onCheckDirtyGuard: (projectId: string, pathPrefix: string) =>
+        inspectorDirtyGuardRef.current ? inspectorDirtyGuardRef.current(projectId, pathPrefix) : true,
       onOpenDelegate: (sid: string) => paneActionsRef.current.openBeside(sid, i),
     }));
   }, []);
@@ -1708,6 +1726,7 @@ export function App() {
               session={session}
               task={task}
               project={project}
+              projects={data.projects}
               focused={layout === 2 && focusedPane === i}
               dual={layout === 2}
               now={now}
@@ -1723,6 +1742,10 @@ export function App() {
               activity={id ? data.activity?.[id] : undefined}
               onInterrupt={id ? cbs.onInterrupt : undefined}
               onInspectFile={cbs.onInspectFile}
+              onNotice={setNotice}
+              onFsMutation={cbs.onFsMutation}
+              onSetFsClipboard={setFsClipboard}
+              onCheckDirtyGuard={cbs.onCheckDirtyGuard}
               onFocus={() => {
                 if (layout === 2 && focusedPane !== i) setFocusedPane(i);
               }}

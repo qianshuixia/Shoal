@@ -715,6 +715,25 @@ function submit() {
         hook('Stop', { last_assistant_message: longReply });
       }, 650);
     }, 200);
+  } else if (cmd === 'mdfile') {
+    const filePath = text.trim().slice(6).trim().replace(/^"|"$/g, '');
+    const md = fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : `missing mdfile: ${filePath}`;
+    const t0 = Date.now();
+    workTimer = setTimeout(() => {
+      fs.appendFileSync(transcript, JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: new Date(t0 + 150).toISOString(),
+        model: 'gemini-4-neon-high',
+        content: md,
+        tool_calls: [],
+      }) + '\n');
+      mode = 'idle';
+      out('\r\n完成。');
+      hook('Stop', { last_assistant_message: md });
+      out('\r\n> ');
+    }, 150);
   } else if (cmd === 'shoal') {
     const cliArgs = splitShellArgs(text.trim().slice(5).trim());
     const p = process.platform === 'win32'

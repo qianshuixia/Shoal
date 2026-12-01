@@ -336,12 +336,22 @@ export function Inspector({
     return confirm('当前打开的文件有未保存修改，确定放弃这些修改吗？');
   }, []);
 
+  const relMatchesPrefix = useCallback((candidate: string | null, prefix: string, projectPathHint?: string): boolean => {
+    if (!candidate) return false;
+    const ci = projectPathHint ? !projectPathHint.startsWith('/') : !project?.path.startsWith('/');
+    if (!ci) return candidate === prefix || candidate.startsWith(`${prefix}/`);
+    const cLow = candidate.toLowerCase();
+    const pLow = prefix.toLowerCase();
+    return cLow === pLow || cLow.startsWith(`${pLow}/`);
+  }, [project?.path]);
+
   useEffect(() => {
     if (!dirtyGuardRef) return;
     dirtyGuardRef.current = (pid: string, pathPrefix: string) => {
       const s = liveRef.current;
       if (!s.isDirty || s.projectId !== pid || !s.activePath) return true;
-      if (s.activePath === pathPrefix || s.activePath.startsWith(`${pathPrefix}/`)) {
+      const projPath = projects.find((p) => p.id === pid)?.path;
+      if (relMatchesPrefix(s.activePath, pathPrefix, projPath)) {
         return confirmDiscardDraft();
       }
       return true;
@@ -349,7 +359,7 @@ export function Inspector({
     return () => {
       dirtyGuardRef.current = null;
     };
-  }, [dirtyGuardRef, confirmDiscardDraft]);
+  }, [dirtyGuardRef, confirmDiscardDraft, projects, relMatchesPrefix]);
 
   useEffect(() => {
     if (!navDirtyGuardRef) return;
@@ -859,12 +869,21 @@ export function Inspector({
     newPath: string | null,
     extraRefreshDirs: string[] = [],
   ) => {
-    const matches = (p: string | null) => !!p && (p === oldPath || p.startsWith(`${oldPath}/`));
+    const targetProjPath = projects.find((p) => p.id === targetPid)?.path;
+    const ci = targetProjPath ? !targetProjPath.startsWith('/') : !project?.path.startsWith('/');
+    const matches = (p: string | null) => {
+      if (!p) return false;
+      if (!ci) return p === oldPath || p.startsWith(`${oldPath}/`);
+      const pLow = p.toLowerCase();
+      const oLow = oldPath.toLowerCase();
+      return pLow === oLow || pLow.startsWith(`${oLow}/`);
+    };
     const remap = (p: string | null): string | null => {
       if (!p) return p;
       if (!matches(p)) return p;
       if (newPath === null) return null;
-      return p === oldPath ? newPath : `${newPath}${p.slice(oldPath.length)}`;
+      const exact = ci ? p.toLowerCase() === oldPath.toLowerCase() : p === oldPath;
+      return exact ? newPath : `${newPath}${p.slice(oldPath.length)}`;
     };
 
     // Always synchronize remembered state for non-active projects too.
@@ -931,13 +950,20 @@ export function Inspector({
       return next;
     });
     refreshTreeDirs(targetPid, [...dirsToReload]);
-  }, [filePath, changePath, refreshTreeDirs]);
+  }, [filePath, changePath, refreshTreeDirs, projects, project?.path]);
 
   // Synchronize source/target Inspector state when a sidebar project context-menu paste/move completes.
   useEffect(() => {
     if (!fsMutation || fsMutation.seq === handledFsMutationSeqRef.current) return;
     handledFsMutationSeqRef.current = fsMutation.seq;
-    if (fsMutation.kind === 'move' && fsMutation.sourceProjectId && fsMutation.sourcePath) {
+    if (fsMutation.kind === 'delete' && fsMutation.sourceProjectId && fsMutation.sourcePath) {
+      applyPathMutation(
+        fsMutation.sourceProjectId,
+        fsMutation.sourcePath,
+        null,
+        [fsMutation.targetDir],
+      );
+    } else if (fsMutation.kind === 'move' && fsMutation.sourceProjectId && fsMutation.sourcePath) {
       const sameProject = fsMutation.sourceProjectId === fsMutation.targetProjectId;
       applyPathMutation(
         fsMutation.sourceProjectId,

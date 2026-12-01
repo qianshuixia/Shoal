@@ -442,7 +442,7 @@ export function ImageLightbox({
     window.addEventListener('keydown', onKey, true);
     return () => {
       window.removeEventListener('keydown', onKey, true);
-      if (trigger && trigger.isConnected) trigger.focus();
+      if (trigger && trigger.isConnected) trigger.focus({ preventScroll: true });
     };
   }, []);
 
@@ -465,7 +465,7 @@ export function ImageLightbox({
             关闭 (Esc)
           </button>
         </div>
-        <div className="sv-lightbox-body img-lightbox-body">
+        <div className="sv-lightbox-body img-lightbox-body" data-private="">
           <ImageZoomViewer
             key={src}
             src={src}

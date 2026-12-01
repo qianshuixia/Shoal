@@ -27,6 +27,7 @@ import { CollabError, createCollabManager } from './collab.ts';
 import { fallbackCard, generateCard, generatorPrompt, handoffPrompt, runHeadless } from './handoff.ts';
 import type { HandoffInput } from './handoff.ts';
 import { createQuotaStore, detectLimit, parseAgyQuota, parseClaudeRateLimits, parseStatusLineContext, readCodexQuotaInfo, readLatestCodexQuotaFromDiskWithMeta } from './quota.ts';
+import { openLocalMedia } from './localMedia.ts';
 import { findEditor, OpenError, openAction, resolveOpenTarget, runOpen } from './open.ts';
 import { sendRawPreview } from './raw-stream.ts';
 import { readTranscript } from './transcript.ts';
@@ -1388,6 +1389,27 @@ export function createApp(cfg: AppConfig) {
     if (method === 'POST' && pathname === '/api/mobile/admin/notify/test') return send(res, 200, await mobile!.sendTestNotification());
     const mobDev = pathname.match(/^\/api\/mobile\/admin\/devices\/([^/]+)$/);
     if (method === 'DELETE' && mobDev) return send(res, 200, mobile!.revokeDevice(safeDecode(mobDev[1])));
+    if ((method === 'GET' || method === 'HEAD') && pathname === '/api/local-media') {
+      const fetchSite = req.headers['sec-fetch-site'];
+      const siteVal = Array.isArray(fetchSite) ? fetchSite[0] : fetchSite;
+      if (siteVal && siteVal !== 'same-origin' && siteVal !== 'none') {
+        throw new HttpError(403, '禁止跨站读取本地媒体');
+      }
+      const rawRef = req.headers.referer;
+      const refVal = Array.isArray(rawRef) ? rawRef[0] : rawRef;
+      if (refVal) {
+        let refOrigin = '';
+        try {
+          refOrigin = new URL(refVal).origin;
+        } catch {
+          throw new HttpError(403, '禁止跨站读取本地媒体');
+        }
+        if (!allowed.has(refOrigin)) throw new HttpError(403, '禁止跨站读取本地媒体');
+      }
+      const q = new URL(req.url ?? '/', 'http://x').searchParams;
+      sendRawPreview(req, res, openLocalMedia(q.get('path') ?? ''), '[local-media]');
+      return;
+    }
     if (method === 'GET' && pathname === '/api/state') return send(res, 200, snapshot());
     if (method === 'POST' && pathname === '/api/shutdown' && cfg.onShutdown) {
       send(res, 202, { pid: process.pid });
@@ -1401,6 +1423,21 @@ export function createApp(cfg: AppConfig) {
       }
     }
     if (method === 'POST' && pathname === '/api/clipboard/files') {
+      if (typeof body.target === 'string' && !body.projectId) {
+        let resolvedPath: string;
+        try {
+          resolvedPath = resolveOpenTarget(body.target).path;
+        } catch (e) {
+          if (e instanceof OpenError) throw new HttpError(e.status, e.message);
+          throw e;
+        }
+        try {
+          await writeClipboardFiles([resolvedPath]);
+          return send(res, 200, { ok: true, path: resolvedPath });
+        } catch (e) {
+          throw new HttpError(500, (e as Error).message);
+        }
+      }
       const pid = typeof body.projectId === 'string' ? body.projectId : '';
       const rel = typeof body.path === 'string' ? body.path : '';
       const project = store.getProject(pid);

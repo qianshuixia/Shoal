@@ -1,8 +1,9 @@
-import { useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { ClipboardEvent, KeyboardEvent, ReactNode, RefObject } from 'react';
 import type { StreamAttachment } from '../streamDrafts.ts';
 import { AttachmentIcon } from './AttachmentIcon.tsx';
 import { attachmentCategoryOf } from './attachments.ts';
+import { localMediaUrl } from './media.ts';
 
 export function StreamComposer({
   termBar,
@@ -10,6 +11,7 @@ export function StreamComposer({
   attachments,
   uploadingCount,
   privacy,
+  imageEpoch = 0,
   thumbFor,
   onRemoveAttachment,
   onPickFiles,
@@ -33,6 +35,7 @@ export function StreamComposer({
   attachments: StreamAttachment[];
   uploadingCount: number;
   privacy: boolean;
+  imageEpoch?: number;
   thumbFor: (att: StreamAttachment) => string | undefined;
   onRemoveAttachment: (index: number) => void;
   onPickFiles: (files: File[]) => void;
@@ -52,6 +55,30 @@ export function StreamComposer({
   onSwitchToTerminal: () => void;
 }) {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const [brokenThumbs, setBrokenThumbs] = useState<ReadonlySet<string>>(() => new Set());
+  const localThumbRevRef = useRef<Map<string, number>>(new Map());
+
+  // Prune removed local attachment paths so re-referencing an edited file gets a fresh rev,
+  // and clear transient broken-thumb marks when imageEpoch refreshes.
+  useEffect(() => {
+    const live = new Set(attachments.filter((a) => a.kind === 'local').map((a) => a.value));
+    for (const k of localThumbRevRef.current.keys()) {
+      if (!live.has(k)) localThumbRevRef.current.delete(k);
+    }
+  }, [attachments]);
+
+  useEffect(() => {
+    setBrokenThumbs((prev) => (prev.size === 0 ? prev : new Set()));
+  }, [imageEpoch]);
+
+  const revForLocal = (val: string): string => {
+    let r = localThumbRevRef.current.get(val);
+    if (r === undefined) {
+      r = Date.now();
+      localThumbRevRef.current.set(val, r);
+    }
+    return `${r}-${imageEpoch}`;
+  };
   return (
     <div className={`sv-composer ${hasTermDraft ? 'has-term-draft' : ''}`} data-testid="sv-composer">
       {termBar}
@@ -59,7 +86,10 @@ export function StreamComposer({
         <div className="sv-attach-list" data-testid="sv-attach-list">
           {attachments.map((att, i) => {
             const cat = attachmentCategoryOf(att.label);
-            const thumb = cat === 'image' ? thumbFor(att) : undefined;
+            const localThumb = att.kind === 'local' && cat === 'image' && !brokenThumbs.has(att.value)
+              ? localMediaUrl(att.value, revForLocal(att.value))
+              : undefined;
+            const thumb = cat === 'image' ? (thumbFor(att) ?? localThumb) : undefined;
             return (
               <span
                 key={`${att.kind}-${att.value}-${i}`}
@@ -70,7 +100,25 @@ export function StreamComposer({
                 title={privacy ? undefined : att.kind === 'local' ? att.value : `已上传附件 · ${att.label}`}
               >
                 {thumb ? (
-                  <img className="sv-attach-thumb" src={thumb} alt="" width={36} height={36} draggable={false} />
+                  <img
+                    className="sv-attach-thumb"
+                    src={thumb}
+                    alt=""
+                    width={36}
+                    height={36}
+                    draggable={false}
+                    data-private=""
+                    onError={() => {
+                      if (localThumb && thumb === localThumb) {
+                        setBrokenThumbs((prev) => {
+                          if (prev.has(att.value)) return prev;
+                          const next = new Set(prev);
+                          next.add(att.value);
+                          return next;
+                        });
+                      }
+                    }}
+                  />
                 ) : (
                   <span className="sv-attach-icon">
                     <AttachmentIcon category={cat} />

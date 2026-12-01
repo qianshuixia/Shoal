@@ -2,6 +2,7 @@ import { memo } from 'react';
 import type { StreamBlock } from '../../../shared/protocol.ts';
 import { StreamMarkdown } from '../StreamMarkdown.tsx';
 import { fmtBlockTime } from './format.ts';
+import type { FileContextMenuRequest, PathMutationEvent } from './media.ts';
 import { useCopy } from './useCopy.ts';
 
 export type AssistantBlock = Extract<StreamBlock, { kind: 'assistant' }>;
@@ -9,20 +10,34 @@ export type AssistantBlock = Extract<StreamBlock, { kind: 'assistant' }>;
 // The action footer lives INSIDE the sv-assistant element so `.sv-flow` stays flat and ends with sv-assistant.
 export const AssistantMessage = memo(function AssistantMessage({
   block,
+  blockAt,
+  mediaEpoch,
   fresh,
   initialChars,
   isLatest,
   privacy,
   projectPath,
+  pathMutations,
+  onClearDeleted,
+  inProject,
   onInspectFile,
+  onOpenExternal,
+  onFileContextMenu,
 }: {
   block: AssistantBlock;
+  blockAt: number;
+  mediaEpoch: number;
   fresh: boolean;
   initialChars: number;
   isLatest: boolean;
   privacy: boolean;
   projectPath?: string;
+  pathMutations?: readonly PathMutationEvent[];
+  onClearDeleted?: (key: string) => void;
+  inProject?: (absPath: string) => boolean;
   onInspectFile?: (filePath: string) => void;
+  onOpenExternal?: (filePath: string) => void;
+  onFileContextMenu?: (req: FileContextMenuRequest) => void;
 }) {
   const { copied, copy } = useCopy();
   const time = fmtBlockTime(block.at);
@@ -32,6 +47,15 @@ export const AssistantMessage = memo(function AssistantMessage({
         content={block.text}
         projectPath={projectPath}
         onInspectFile={onInspectFile}
+        onOpenExternal={onOpenExternal}
+        inProject={inProject}
+        onFileContextMenu={onFileContextMenu}
+        showMediaGallery
+        blockAt={blockAt}
+        mediaRev={block.at ?? block.id}
+        imageEpoch={mediaEpoch}
+        pathMutations={pathMutations}
+        onClearDeleted={onClearDeleted}
         animateEntrance={fresh}
         initialRevealedChars={initialChars}
         privacy={privacy}

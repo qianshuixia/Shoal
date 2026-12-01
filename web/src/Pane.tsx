@@ -12,6 +12,7 @@ import { usePrivacy } from './privacy.ts';
 import { fmtClock, isTitleShimmering, splitModelEffort } from './util.ts';
 import { DelegationHud, hudVisibleBox, type DelegateView } from './DelegationHud.tsx';
 import { StreamView, type StreamSendOpts } from './StreamView.tsx';
+import type { FsClipboardItem, FsMutationEvent } from './ContextMenu.tsx';
 import { hasStreamDraft, subscribeStreamDrafts } from './streamDrafts.ts';
 
 interface Props {
@@ -20,6 +21,7 @@ interface Props {
   session?: SessionInfo;
   task?: Task;
   project?: Project;
+  projects?: Project[];
   focused: boolean;
   dual: boolean;
   now: number;
@@ -35,6 +37,10 @@ interface Props {
   activity?: SessionActivity;
   onInterrupt?(): void;
   onInspectFile?(filePath: string): void;
+  onNotice?(msg: string): void;
+  onFsMutation?(ev: Omit<FsMutationEvent, 'seq'>): void;
+  onSetFsClipboard?(item: FsClipboardItem | null): void;
+  onCheckDirtyGuard?(projectId: string, pathPrefix: string): boolean;
   onFocus(): void;
   onRename(title: string): void;
   onResume(fresh: boolean): void;
@@ -473,7 +479,7 @@ function FolderIcon() {
   );
 }
 
-export function Pane({ index, sessionId, session, task, project, focused, dual, now, connected = true, viewMode = 'term', onViewModeChange, streamState, onSendMessage, onAnswerPrompt, context, onOpenOverview, metrics, activity, onInterrupt, onInspectFile, onFocus, onRename, onResume, card, onApprove, onFeedback, onSwitch, onForward, handoff, onDropSession, delegates, onOpenDelegate, parentTask, onOpenParent, onOpenPath, cliTools }: Props) {
+export function Pane({ index, sessionId, session, task, project, projects, focused, dual, now, connected = true, viewMode = 'term', onViewModeChange, streamState, onSendMessage, onAnswerPrompt, context, onOpenOverview, metrics, activity, onInterrupt, onInspectFile, onNotice, onFsMutation, onSetFsClipboard, onCheckDirtyGuard, onFocus, onRename, onResume, card, onApprove, onFeedback, onSwitch, onForward, handoff, onDropSession, delegates, onOpenDelegate, parentTask, onOpenParent, onOpenPath, cliTools }: Props) {
   const bodyRef = useRef<HTMLDivElement>(null);
   const mountedSessionRef = useRef<string | null>(null);
   const repaintFrameRef = useRef(0);
@@ -836,6 +842,7 @@ export function Pane({ index, sessionId, session, task, project, focused, dual, 
             key={sessionId ?? 'none'}
             task={task}
             project={project}
+            projects={projects}
             session={session}
             streamState={streamState ?? null}
             activity={activity}
@@ -846,6 +853,10 @@ export function Pane({ index, sessionId, session, task, project, focused, dual, 
             onSwitchToTerminal={switchToTerminal}
             onInterrupt={onInterrupt}
             onInspectFile={onInspectFile}
+            onNotice={onNotice}
+            onFsMutation={onFsMutation}
+            onSetFsClipboard={onSetFsClipboard}
+            onCheckDirtyGuard={onCheckDirtyGuard}
             onSendMessage={onSendMessage}
             onAnswerPrompt={onAnswerPrompt}
           />

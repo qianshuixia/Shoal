@@ -1084,6 +1084,7 @@ export function createMobileController(handlers: MobileHandlers) {
     if (
       pathname === '/api/shutdown' ||
       pathname === '/api/open' ||
+      pathname === '/api/local-media' ||
       pathname === '/api/dirs' ||
       pathname === '/api/clipboard/files' ||
       pathname === '/api/clipboard/image' ||

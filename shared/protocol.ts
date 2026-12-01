@@ -368,6 +368,7 @@ export interface FsRenameResult {
 
 export interface FsDeleteBody {
   path: string;
+  onlyFile?: boolean;
 }
 
 export interface FsDeleteResult {

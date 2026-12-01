@@ -25,25 +25,49 @@ export function parseRange(header: string | undefined, size: number): ByteRange 
   return { start: Number(start), end: last };
 }
 
-// Streams a whitelisted preview file from an already opened descriptor (see openRawPreview) and always closes it.
+function etagMatches(header: string | undefined, etag: string): boolean {
+  if (!header) return false;
+  const trimmed = header.trim();
+  if (trimmed === '*') return true;
+  const stripWeak = (v: string) => v.trim().replace(/^W\//i, '');
+  const target = stripWeak(etag);
+  return trimmed.split(',').some((part) => stripWeak(part) === target);
+}
+
+// Streams a whitelisted preview file from an already opened descriptor (see openRawPreview / openLocalMedia) and always closes it.
 // Range support lets <video>/<audio> seek and is required by WKWebView (macOS) to play at all.
 export function sendRawPreview(
   req: http.IncomingMessage,
   res: http.ServerResponse,
-  file: { fd: number; absPath: string; mime: string; size: number },
+  file: { fd: number; absPath: string; mime: string; size: number; etag?: string; mtimeMs?: number },
   logTag: string,
 ): void {
   let stream: fs.ReadStream | null = null;
   try {
-    const headers: Record<string, string> = {
-      'content-type': file.mime,
-      'accept-ranges': 'bytes',
+    const baseHeaders: Record<string, string> = {
       'cache-control': 'no-cache',
       'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'",
       'x-content-type-options': 'nosniff',
+      'cross-origin-resource-policy': 'same-origin',
+      ...(file.etag ? { etag: file.etag } : {}),
+      ...(file.mtimeMs !== undefined ? { 'last-modified': new Date(file.mtimeMs).toUTCString() } : {}),
     };
-    // No validators (ETag / Last-Modified) are sent, so an If-Range can never match: answer with the whole file.
-    const range = req.headers['if-range'] ? null : parseRange(req.headers.range, file.size);
+    const headers: Record<string, string> = {
+      ...baseHeaders,
+      'content-type': file.mime,
+      'accept-ranges': 'bytes',
+    };
+    const isHead = req.method === 'HEAD';
+    if (!req.headers.range && file.etag && etagMatches(req.headers['if-none-match'], file.etag)) {
+      res.writeHead(304, baseHeaders);
+      res.end();
+      return;
+    }
+    // Honor If-Range only when it matches our strong ETag; otherwise answer with the full representation.
+    const rawIfRange = req.headers['if-range'];
+    const ifRange = Array.isArray(rawIfRange) ? rawIfRange[0] : rawIfRange;
+    const ifRangeBlocked = Boolean(ifRange && (!file.etag || ifRange.trim() !== file.etag));
+    const range = ifRangeBlocked ? null : parseRange(req.headers.range, file.size);
     if (range === 'unsatisfiable') {
       res.writeHead(416, { ...headers, 'content-range': `bytes */${file.size}`, 'content-length': '0' });
       res.end();
@@ -58,7 +82,7 @@ export function sendRawPreview(
     } else {
       res.writeHead(200, { ...headers, 'content-length': String(file.size) });
     }
-    if (file.size === 0) {
+    if (isHead || file.size === 0) {
       res.end();
       return;
     }
@@ -67,7 +91,7 @@ export function sendRawPreview(
       if (e && e.code !== 'ERR_STREAM_PREMATURE_CLOSE') console.warn(logTag, file.absPath, e.message);
     });
   } finally {
-    // Every path that does not hand the descriptor to a stream (416, empty file, a throw above) closes it here.
+    // Every path that does not hand the descriptor to a stream (304, HEAD, 416, empty file, a throw above) closes it here.
     if (!stream) fs.close(file.fd, () => {});
   }
 }

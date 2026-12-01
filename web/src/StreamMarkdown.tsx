@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Marked, type Token, type Tokens } from 'marked';
 import remend from 'remend';
+import { contextMenuPointForElement, isContextMenuKey } from './ContextMenu.tsx';
 import { ImageLightbox } from './ImageViewer.tsx';
 import {
   findNextExplicitFilePathStart,
@@ -9,6 +10,16 @@ import {
   matchExplicitFilePathAtStart,
   splitExplicitFilePaths,
 } from './linkParse.ts';
+import { LocalMediaCard, StreamMediaGallery } from './stream/MediaGallery.tsx';
+import {
+  classifyLocalMedia,
+  extractMessageMedia,
+  localMediaUrl,
+  resolvePathAtBlock,
+  resolveStreamFilePath,
+  type FileContextMenuRequest,
+  type PathMutationEvent,
+} from './stream/media.ts';
 import {
   CodeBlockCard,
   EChartsDiagramCard,
@@ -282,7 +293,15 @@ function joinProjectPath(projectPath: string | undefined, rel: string): string |
   const hashIdx = rel.indexOf('#');
   const frag = hashIdx >= 0 ? rel.slice(hashIdx) : '';
   const lineMatch = /^#L(\d+)/i.exec(frag);
-  const clean = (hashIdx >= 0 ? rel.slice(0, hashIdx) : rel).split('?')[0].trim();
+  const rawClean = (hashIdx >= 0 ? rel.slice(0, hashIdx) : rel).split('?')[0].trim();
+  let clean = rawClean;
+  if (rawClean.includes('%')) {
+    try {
+      clean = decodeURIComponent(rawClean);
+    } catch {
+      clean = rawClean;
+    }
+  }
   if (!clean || clean.startsWith('//') || clean.startsWith('\\\\')) return null;
   const segs = clean.replaceAll('\\', '/').split('/');
   if (segs.includes('..')) return null;
@@ -298,6 +317,14 @@ function joinProjectPath(projectPath: string | undefined, rel: string): string |
 interface InlineCtx {
   projectPath?: string;
   onInspectFile?: (filePath: string) => void;
+  onOpenExternal?: (filePath: string) => void;
+  inProject?: (absPath: string) => boolean;
+  onFileContextMenu?: (req: FileContextMenuRequest) => void;
+  blockAt?: number;
+  mediaRev?: string | number;
+  imageEpoch?: number;
+  pathMutations?: readonly PathMutationEvent[];
+  onClearDeleted?: (key: string) => void;
   privacy?: boolean;
   insideLink?: boolean;
 }
@@ -312,11 +339,61 @@ function fileTitle(filePath: string, privacy?: boolean): string {
   return `在右侧面板查看 ${clean.split('/').pop() || '文件'}`;
 }
 
+function effectiveLinkPath(filePath: string, ctx: InlineCtx): string {
+  const resolved = resolveStreamFilePath(filePath, ctx.projectPath);
+  if (!resolved) return filePath;
+  const mut = resolvePathAtBlock(resolved, ctx.blockAt, ctx.pathMutations);
+  return mut.path !== resolved ? mut.path : filePath;
+}
+
+function openLinkContextMenu(
+  e: React.MouseEvent,
+  filePath: string,
+  ctx: InlineCtx,
+) {
+  if (!ctx.onFileContextMenu) return;
+  const resolved = resolveStreamFilePath(filePath, ctx.projectPath) ?? filePath;
+  const eff = resolvePathAtBlock(resolved, ctx.blockAt, ctx.pathMutations).path;
+  e.preventDefault();
+  e.stopPropagation();
+  const media = classifyLocalMedia(eff);
+  ctx.onFileContextMenu({
+    x: e.clientX,
+    y: e.clientY,
+    path: eff,
+    blockAt: ctx.blockAt,
+    mediaKind: media?.kind,
+  });
+}
+
+function handleLinkContextKey(
+  e: React.KeyboardEvent<HTMLElement>,
+  filePath: string,
+  ctx: InlineCtx,
+): boolean {
+  if (!ctx.onFileContextMenu || !isContextMenuKey(e)) return false;
+  const resolved = resolveStreamFilePath(filePath, ctx.projectPath) ?? filePath;
+  const eff = resolvePathAtBlock(resolved, ctx.blockAt, ctx.pathMutations).path;
+  e.preventDefault();
+  e.stopPropagation();
+  const pt = contextMenuPointForElement(e.currentTarget);
+  const media = classifyLocalMedia(eff);
+  ctx.onFileContextMenu({
+    x: pt.x,
+    y: pt.y,
+    path: eff,
+    blockAt: ctx.blockAt,
+    mediaKind: media?.kind,
+  });
+  return true;
+}
+
 function renderClickablePath(text: string, filePath: string, key: string, ctx: InlineCtx, isCode = false): ReactNode {
   const inspect = ctx.onInspectFile;
   if (!inspect || ctx.insideLink) {
     return isCode ? <code key={key} className="sv-inline-code">{text}</code> : text;
   }
+  const target = effectiveLinkPath(filePath, ctx);
   return (
     <span
       key={key}
@@ -324,16 +401,18 @@ function renderClickablePath(text: string, filePath: string, key: string, ctx: I
       tabIndex={0}
       className={isCode ? 'sv-inline-code sv-path-link is-code' : 'sv-path-link'}
       data-testid="sv-path-link"
-      data-file-path={filePath}
-      title={fileTitle(filePath, ctx.privacy)}
+      data-file-path={target}
+      title={fileTitle(target, ctx.privacy)}
       onClick={() => {
         if (window.getSelection()?.toString()) return;
-        inspect(filePath);
+        inspect(target);
       }}
+      onContextMenu={(e) => openLinkContextMenu(e, filePath, ctx)}
       onKeyDown={(e) => {
+        if (handleLinkContextKey(e, filePath, ctx)) return;
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
-          inspect(filePath);
+          inspect(target);
         }
       }}
     >
@@ -440,19 +519,24 @@ function renderInlineTokens(list: Token[] | undefined, keyPrefix: string, ctx: I
           const fp = decodeFileHref(href);
           const inspect = ctx.onInspectFile;
           if (!fp || !inspect) return <span key={k} className="sv-file-ref">{shortFileLabel(l.text, fp ?? href)}</span>;
+          const target = effectiveLinkPath(fp, ctx);
           return (
             <button
               type="button"
               key={k}
               className="sv-file-link"
-              title={fileTitle(fp, ctx.privacy)}
-              onClick={() => inspect(fp)}
+              data-file-path={target}
+              title={fileTitle(target, ctx.privacy)}
+              onClick={() => inspect(target)}
+              onContextMenu={(e) => openLinkContextMenu(e, fp, ctx)}
+              onKeyDown={(e) => { handleLinkContextKey(e, fp, ctx); }}
             >
-              {shortFileLabel(l.text, fp)}
+              {shortFileLabel(l.text, target)}
             </button>
           );
         }
-        if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(href)) {
+        // Do not confuse Windows drive paths like `G:/proj/out/hero.png` with URL schemes.
+        if (!/^[A-Za-z]:[\\/]/.test(href) && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(href)) {
           if (!isSafeExternalUrl(href)) return <span key={k}>{children}</span>;
           return (
             <a key={k} href={href} target="_blank" rel="noopener noreferrer" className="sv-ext-link">
@@ -464,8 +548,18 @@ function renderInlineTokens(list: Token[] | undefined, keyPrefix: string, ctx: I
         const abs = joinProjectPath(ctx.projectPath, href);
         const inspectRel = ctx.onInspectFile;
         if (abs && inspectRel) {
+          const target = effectiveLinkPath(abs, ctx);
           return (
-            <button type="button" key={k} className="sv-file-link" title={fileTitle(abs, ctx.privacy)} onClick={() => inspectRel(abs)}>
+            <button
+              type="button"
+              key={k}
+              className="sv-file-link"
+              data-file-path={target}
+              title={fileTitle(target, ctx.privacy)}
+              onClick={() => inspectRel(target)}
+              onContextMenu={(e) => openLinkContextMenu(e, abs, ctx)}
+              onKeyDown={(e) => { handleLinkContextKey(e, abs, ctx); }}
+            >
               {children}
             </button>
           );
@@ -476,8 +570,52 @@ function renderInlineTokens(list: Token[] | undefined, keyPrefix: string, ctx: I
         const img = tok as Tokens.Image;
         const href = (img.href ?? '').trim();
         const alt = img.text || '';
-        if (!isAllowedImageSrc(href)) return <span key={k} className="sv-md-img-fallback">{alt ? `[图片：${alt}]` : '[图片]'}</span>;
-        return <MarkdownImage key={k} src={href} alt={alt} insideLink={ctx.insideLink} privacy={ctx.privacy} />;
+        if (isAllowedImageSrc(href)) {
+          return <MarkdownImage key={k} src={href} alt={alt} insideLink={ctx.insideLink} privacy={ctx.privacy} />;
+        }
+        const localAbs = resolveStreamFilePath(href, ctx.projectPath);
+        const localMedia = localAbs ? classifyLocalMedia(localAbs) : null;
+        if (localAbs && localMedia) {
+          if (ctx.insideLink) {
+            if (localMedia.kind === 'image') {
+              const eff = resolvePathAtBlock(localAbs, ctx.blockAt, ctx.pathMutations).path;
+              return (
+                <MarkdownImage
+                  key={k}
+                  src={localMediaUrl(eff, `${ctx.mediaRev ?? ''}-${ctx.imageEpoch ?? 0}`)}
+                  alt={ctx.privacy ? '' : alt}
+                  insideLink
+                  privacy={ctx.privacy}
+                />
+              );
+            }
+            return (
+              <span key={k} className="sv-md-img-fallback">
+                {localMedia.kind === 'video' ? '[视频]' : '[音频]'}
+              </span>
+            );
+          }
+          return (
+            <LocalMediaCard
+              key={k}
+              path={localAbs}
+              kind={localMedia.kind}
+              label={alt || undefined}
+              blockAt={ctx.blockAt}
+              mediaRev={ctx.mediaRev}
+              imageEpoch={ctx.imageEpoch}
+              privacy={!!ctx.privacy}
+              inline
+              pathMutations={ctx.pathMutations}
+              onClearDeleted={ctx.onClearDeleted}
+              inProject={ctx.inProject}
+              onInspectFile={ctx.onInspectFile}
+              onOpenExternal={ctx.onOpenExternal}
+              onFileContextMenu={ctx.onFileContextMenu}
+            />
+          );
+        }
+        return <span key={k} className="sv-md-img-fallback">{alt && !ctx.privacy ? `[图片：${alt}]` : '[图片]'}</span>;
       }
       case 'html':
         return <code key={k} className="sv-inline-code">{(tok as Tokens.HTML).raw}</code>;
@@ -491,6 +629,15 @@ export interface StreamMarkdownProps {
   content: string;
   projectPath?: string;
   onInspectFile?: (filePath: string) => void;
+  onOpenExternal?: (filePath: string) => void;
+  inProject?: (absPath: string) => boolean;
+  onFileContextMenu?: (req: FileContextMenuRequest) => void;
+  showMediaGallery?: boolean;
+  blockAt?: number;
+  mediaRev?: string | number;
+  imageEpoch?: number;
+  pathMutations?: readonly PathMutationEvent[];
+  onClearDeleted?: (key: string) => void;
   animateEntrance?: boolean;
   initialRevealedChars?: number;
   // Live (still growing) text: skip Shiki / chart rendering until settled, show light skeletons for unclosed viz fences.
@@ -511,6 +658,15 @@ export const StreamMarkdown = memo(function StreamMarkdown({
   content,
   projectPath,
   onInspectFile,
+  onOpenExternal,
+  inProject,
+  onFileContextMenu,
+  showMediaGallery = false,
+  blockAt,
+  mediaRev,
+  imageEpoch = 0,
+  pathMutations,
+  onClearDeleted,
   animateEntrance = false,
   initialRevealedChars: _initialRevealedChars = 0,
   streaming = false,
@@ -524,6 +680,10 @@ export const StreamMarkdown = memo(function StreamMarkdown({
     [content, streaming],
   );
   const tokens = useMemo(() => streamMarked.lexer(visibleContent), [visibleContent]);
+  const galleryItems = useMemo(
+    () => (showMediaGallery && !streaming ? extractMessageMedia(tokens, projectPath) : []),
+    [showMediaGallery, streaming, tokens, projectPath],
+  );
   // True while the last fence is still open: only that tail block is "growing" (settled blocks above render normally).
   const unclosedFence = useMemo(
     () => streaming && ((content.match(/^```/gm)?.length ?? 0) % 2 === 1),
@@ -531,8 +691,20 @@ export const StreamMarkdown = memo(function StreamMarkdown({
   );
 
   const inlineCtx = useMemo<InlineCtx>(
-    () => ({ projectPath, onInspectFile, privacy }),
-    [projectPath, onInspectFile, privacy],
+    () => ({
+      projectPath,
+      onInspectFile,
+      onOpenExternal,
+      inProject,
+      onFileContextMenu,
+      blockAt,
+      mediaRev,
+      imageEpoch,
+      pathMutations,
+      onClearDeleted,
+      privacy,
+    }),
+    [projectPath, onInspectFile, onOpenExternal, inProject, onFileContextMenu, blockAt, mediaRev, imageEpoch, pathMutations, onClearDeleted, privacy],
   );
   // Stable identity (only changes with the ctx) so memoized children such as RichTableCard are not rebuilt per frame.
   const renderInline = useCallback(
@@ -663,6 +835,21 @@ export const StreamMarkdown = memo(function StreamMarkdown({
   return (
     <div className="sv-md" data-testid="sv-markdown">
       {renderBlocks(tokens, 'sv', animateEntrance && !streaming)}
+      {galleryItems.length > 0 && (
+        <StreamMediaGallery
+          items={galleryItems}
+          blockAt={blockAt}
+          mediaRev={mediaRev}
+          imageEpoch={imageEpoch}
+          privacy={privacy}
+          pathMutations={pathMutations}
+          onClearDeleted={onClearDeleted}
+          inProject={inProject}
+          onInspectFile={onInspectFile}
+          onOpenExternal={onOpenExternal}
+          onFileContextMenu={onFileContextMenu}
+        />
+      )}
     </div>
   );
 });

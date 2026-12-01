@@ -28,7 +28,7 @@ export interface ContextMenuState {
 
 export interface FsMutationEvent {
   seq: number;
-  kind: 'move' | 'copy';
+  kind: 'move' | 'copy' | 'delete';
   sourceProjectId?: string;
   sourcePath?: string;
   targetProjectId: string;
@@ -174,14 +174,21 @@ export function ContextMenu({ state, onClose }: { state: ContextMenuState | null
     };
     document.addEventListener('mousedown', away, true);
     document.addEventListener('contextmenu', away, true);
-    document.addEventListener('scroll', onScroll, true);
     window.addEventListener('keydown', onKey, true);
     window.addEventListener('blur', dismiss);
     window.addEventListener('resize', dismiss);
+    // Defer scroll-dismiss by one frame so an async scroll event already queued by clicking/focusing
+    // the trigger element does not immediately close the freshly opened menu.
+    let scrollBound = false;
+    const scrollRaf = requestAnimationFrame(() => {
+      scrollBound = true;
+      document.addEventListener('scroll', onScroll, true);
+    });
     return () => {
+      cancelAnimationFrame(scrollRaf);
       document.removeEventListener('mousedown', away, true);
       document.removeEventListener('contextmenu', away, true);
-      document.removeEventListener('scroll', onScroll, true);
+      if (scrollBound) document.removeEventListener('scroll', onScroll, true);
       window.removeEventListener('keydown', onKey, true);
       window.removeEventListener('blur', dismiss);
       window.removeEventListener('resize', dismiss);

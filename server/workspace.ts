@@ -1659,7 +1659,10 @@ export function deleteFsEntry(projectDir: string, body: Partial<FsDeleteBody>): 
   const isRealDir = target.stat.isDirectory() && !target.stat.isSymbolicLink();
   const kind: 'file' | 'dir' = isRealDir ? 'dir' : 'file';
 
-  if (isRealDir) assertDirDeletable(target.absPath);
+  if (isRealDir) {
+    if (body.onlyFile) throw new WorkspaceError(400, '仅支持删除文件，目录请在右侧文件树中操作');
+    assertDirDeletable(target.absPath);
+  }
 
   try {
     if (target.stat.isSymbolicLink()) fs.unlinkSync(target.absPath);

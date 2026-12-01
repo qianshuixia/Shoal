@@ -1,6 +1,8 @@
 import { memo, useMemo, useState } from 'react';
 import type { StreamToolEntry } from '../../../shared/protocol.ts';
+import { contextMenuPointForElement, isContextMenuKey } from '../ContextMenu.tsx';
 import { fileBase, fmtSec } from './format.ts';
+import { classifyLocalMedia, resolvePathAtBlock, resolveStreamFilePath, type FileContextMenuRequest, type PathMutationEvent } from './media.ts';
 import { classifyTool, formatStepSummary, summarizeStepGroup, type StepBlock, type ToolClass } from './steps.ts';
 
 function ToolGlyph({ cls }: { cls: ToolClass }) {
@@ -18,14 +20,22 @@ function ToolRow({
   tool,
   expanded,
   privacy,
+  projectPath,
+  blockAt,
+  pathMutations,
   runningSubagentIds,
   onInspectFile,
+  onFileContextMenu,
 }: {
   tool: StreamToolEntry;
   expanded: boolean;
   privacy: boolean;
+  projectPath?: string;
+  blockAt?: number;
+  pathMutations?: readonly PathMutationEvent[];
   runningSubagentIds?: ReadonlySet<string>;
   onInspectFile?: (filePath: string) => void;
+  onFileContextMenu?: (req: FileContextMenuRequest) => void;
 }) {
   const [open, setOpen] = useState(false);
   const detailOpen = expanded || open;
@@ -42,20 +52,39 @@ function ToolRow({
         {subRunning && <span className="sv-tool-sub-badge">后台运行中</span>}
         {tool.files && tool.files.length > 0 && onInspectFile && (
           <span className="sv-tool-files" onClick={(e) => e.stopPropagation()}>
-            {tool.files.slice(0, 3).map((fp) => (
-              <button
-                key={fp}
-                type="button"
-                className="sv-file-chip"
-                data-testid="sv-file-chip"
-                data-file-path={fp}
-                data-private=""
-                title={privacy ? undefined : `在右侧面板打开 ${fp}`}
-                onClick={() => onInspectFile(fp)}
-              >
-                {fileBase(fp)}
-              </button>
-            ))}
+            {tool.files.slice(0, 3).map((fp) => {
+              const abs = resolveStreamFilePath(fp, projectPath);
+              const eff = abs ? resolvePathAtBlock(abs, blockAt, pathMutations).path : fp;
+              const target = abs && eff !== abs ? eff : fp;
+              return (
+                <button
+                  key={fp}
+                  type="button"
+                  className="sv-file-chip"
+                  data-testid="sv-file-chip"
+                  data-file-path={target}
+                  data-private=""
+                  title={privacy ? undefined : `在右侧面板打开 ${target}`}
+                  onClick={() => onInspectFile(target)}
+                  onContextMenu={(e) => {
+                    if (!onFileContextMenu) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onFileContextMenu({ x: e.clientX, y: e.clientY, path: eff, blockAt, mediaKind: classifyLocalMedia(eff)?.kind });
+                  }}
+                  onKeyDown={(e) => {
+                    if (onFileContextMenu && isContextMenuKey(e)) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const pt = contextMenuPointForElement(e.currentTarget);
+                      onFileContextMenu({ x: pt.x, y: pt.y, path: eff, blockAt, mediaKind: classifyLocalMedia(eff)?.kind });
+                    }
+                  }}
+                >
+                  {fileBase(target)}
+                </button>
+              );
+            })}
           </span>
         )}
       </div>
@@ -66,16 +95,24 @@ function ToolRow({
 
 export const StepBlockView = memo(function StepBlockView({
   block,
+  blockAt,
   privacy,
+  projectPath,
+  pathMutations,
   fresh = false,
   runningSubagentIds,
   onInspectFile,
+  onFileContextMenu,
 }: {
   block: StepBlock;
+  blockAt?: number;
   privacy: boolean;
+  projectPath?: string;
+  pathMutations?: readonly PathMutationEvent[];
   fresh?: boolean; // newly arrived block: glide in and animate the thinking text
   runningSubagentIds?: ReadonlySet<string>;
   onInspectFile?: (filePath: string) => void;
+  onFileContextMenu?: (req: FileContextMenuRequest) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const hasThinking = !!block.thinking?.trim();
@@ -143,8 +180,12 @@ export const StepBlockView = memo(function StepBlockView({
                   tool={tool}
                   expanded={expanded}
                   privacy={privacy}
+                  projectPath={projectPath}
+                  blockAt={blockAt}
+                  pathMutations={pathMutations}
                   runningSubagentIds={runningSubagentIds}
                   onInspectFile={onInspectFile}
+                  onFileContextMenu={onFileContextMenu}
                 />
               ))}
             </div>
@@ -163,16 +204,24 @@ function sameBlocks(a: StepBlock[], b: StepBlock[]): boolean {
 export const StepGroup = memo(
   function StepGroup({
     blocks,
+    blockAt,
     privacy,
+    projectPath,
+    pathMutations,
     fresh = false,
     runningSubagentIds,
     onInspectFile,
+    onFileContextMenu,
   }: {
     blocks: StepBlock[];
+    blockAt?: number;
     privacy: boolean;
+    projectPath?: string;
+    pathMutations?: readonly PathMutationEvent[];
     fresh?: boolean;
     runningSubagentIds?: ReadonlySet<string>;
     onInspectFile?: (filePath: string) => void;
+    onFileContextMenu?: (req: FileContextMenuRequest) => void;
   }) {
     const [open, setOpen] = useState(false);
     const summary = useMemo(() => summarizeStepGroup(blocks), [blocks]);
@@ -201,9 +250,13 @@ export const StepGroup = memo(
               <StepBlockView
                 key={b.id}
                 block={b}
+                blockAt={b.at ?? blockAt}
                 privacy={privacy}
+                projectPath={projectPath}
+                pathMutations={pathMutations}
                 runningSubagentIds={b.tools.some((t) => t.subagentId) ? runningSubagentIds : undefined}
                 onInspectFile={onInspectFile}
+                onFileContextMenu={onFileContextMenu}
               />
             ))}
           </div>
@@ -213,8 +266,12 @@ export const StepGroup = memo(
   },
   (a, b) =>
     sameBlocks(a.blocks, b.blocks) &&
+    a.blockAt === b.blockAt &&
     a.privacy === b.privacy &&
+    a.projectPath === b.projectPath &&
+    a.pathMutations === b.pathMutations &&
     a.fresh === b.fresh &&
     a.runningSubagentIds === b.runningSubagentIds &&
-    a.onInspectFile === b.onInspectFile,
+    a.onInspectFile === b.onInspectFile &&
+    a.onFileContextMenu === b.onFileContextMenu,
 );

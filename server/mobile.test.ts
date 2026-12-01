@@ -409,6 +409,8 @@ describe('mobile gateway & security integration', () => {
       ['GET', '/api/dirs'],
       ['POST', '/api/shutdown'],
       ['POST', '/api/open'],
+      ['GET', '/api/local-media?path=C:/x.png'],
+      ['HEAD', '/api/local-media?path=C:/x.png'],
       ['POST', '/api/clipboard/files'],
       ['POST', '/api/clipboard/image'],
       ['POST', '/api/attachments/file'],
@@ -426,7 +428,7 @@ describe('mobile gateway & security integration', () => {
       const blocked = await fetch(`${mobOrigin}${p}`, {
         method: m,
         headers: { cookie: cookiePair, 'content-type': 'application/json', 'x-shoal-mobile': '1' },
-        body: m === 'GET' ? undefined : '{}',
+        body: m === 'GET' || m === 'HEAD' ? undefined : '{}',
       });
       expect(blocked.status, `${m} ${p} should be forbidden on mobile`).toBe(403);
     }
