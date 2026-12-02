@@ -2,12 +2,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
-  AgentKind, Card, DelegationMode, DelegationSummary, PeerDelegateBody, PeerDelegateResult, PeerDelegationActionBody, PeerDelegationActionResult,
-  PeerDelegationList, PeerListResult, PeerSendBody, PeerSendResult, PeerTaskSummary, PermissionMode, Project, SessionInfo, Task, TaskDelegation,
+  AgentKind, Card, DelegationMode, DelegationSummary, DelegationTurnMetrics, PeerDelegateBody, PeerDelegateResult, PeerDelegationActionBody, PeerDelegationActionResult,
+  PeerDelegationList, PeerListResult, PeerSendBody, PeerSendResult, PeerTaskSummary, PermissionMode, Project, ReasoningEffort, SessionInfo, Task, TaskDelegation,
+  TaskReviewBody, TaskReviewResult,
 } from '../shared/protocol.ts';
 import {
   agentLabel, DELEGATION_LABEL, delegationBlockedText, delegationFailedText, delegationHandle, delegationPrompt, delegationReworkText,
-  delegationResultText, delegationState, forwardText, isDeepAgent, isValidAgyModel, MAX_DELEGATION_ROUNDS,
+  delegationResultText, delegationState, forwardText, isDeepAgent, isValidModelForAgent, isValidReasoningEffort, MAX_DELEGATION_ROUNDS,
 } from '../shared/protocol.ts';
 import { capBody } from './cards.ts';
 import { delegationTitle } from './titles.ts';
@@ -48,9 +49,11 @@ export interface CollabDeps {
   availableAgents: () => AgentKind[];
   delegatableAgents?: () => AgentKind[];
   // retitleFrom: the title was made up from this text, so an AI title (when enabled) may replace it.
-  createPeerTask: (opts: { projectId: string; agent: AgentKind; title: string; prompt: string; model?: string; delegation?: TaskDelegation; retitleFrom?: string; permissionMode?: PermissionMode }) => { task: Task; session: SessionInfo };
+  createPeerTask: (opts: { projectId: string; agent: AgentKind; title: string; prompt: string; model?: string; reasoningEffort?: ReasoningEffort; delegation?: TaskDelegation; retitleFrom?: string; permissionMode?: PermissionMode }) => { task: Task; session: SessionInfo };
   // Optional live observed model for a session (from hook/transcript activity tracking).
   getActivityModel?: (sessionId: string) => string | undefined;
+  // Optional lightweight real telemetry for a delegated child task when a round completes.
+  getDelegationMetrics?: (task: Task, session: SessionInfo) => DelegationTurnMetrics | undefined;
   // Ends the child's process and archives it with the outcome written into its delegation.
   closeDelegation: (task: Task, outcome: 'accepted' | 'canceled') => Task;
   deliverToTask: (opts: {
@@ -115,10 +118,11 @@ export function createCollabManager(deps: CollabDeps) {
   const peersFileOf = (projectId: string) => path.join(collabDirOf(projectId), 'PEERS.md');
   const turnsDirOf = (projectId: string) => path.join(collabDirOf(projectId), 'turns');
   const turnFileOf = (projectId: string, taskId: string) => path.join(turnsDirOf(projectId), `${taskId}-latest.md`);
+  const roundTurnFileOf = (projectId: string, taskId: string, round: number) => path.join(turnsDirOf(projectId), `${taskId}-r${round}.md`);
 
   function activeProjectTasks(projectId: string): Task[] {
     return store.tasks()
-      .filter(t => t.projectId === projectId && t.phase !== 'archived')
+      .filter(t => t.projectId === projectId && t.phase !== 'archived' && !t.roomId)
       .sort((a, b) => a.createdAt - b.createdAt);
   }
 
@@ -184,24 +188,35 @@ export function createCollabManager(deps: CollabDeps) {
     atomicWrite(peersFileOf(projectId), md);
   }
 
-  function recordTurnReply(task: Task, agent: AgentKind, replyText: string, at = Date.now()): void {
+  function recordTurnReply(task: Task, agent: AgentKind, replyText: string, at = Date.now()): { latestFile: string; roundFile?: string } {
     const clean = capBody(replyText).trim();
+    const fullRaw = replyText.trim();
     latestPreviews.set(task.id, firstLinePreview(clean, 140));
-    const doc = [
+    const header = [
       `# ${task.title}`,
       '',
       `- Task ID: \`${task.id}\``,
       `- Project ID: \`${task.projectId}\``,
       `- Agent: ${agentLabel(agent)} (\`${agent}\`)`,
+      ...(task.delegation ? [`- Round: ${task.delegation.round}`] : []),
       `- Updated: ${new Date(at).toISOString()}`,
       '',
       '---',
       '',
-      clean,
-      '',
-    ].join('\n');
-    atomicWrite(turnFileOf(task.projectId, task.id), doc);
+    ];
+    const latestFile = turnFileOf(task.projectId, task.id);
+    atomicWrite(latestFile, [...header, clean, ''].join('\n'));
+
+    // Persist an un-truncated per-round archive for delegated tasks so later rounds never overwrite
+    // and capBody() never strips details from long execution reports.
+    let roundFile: string | undefined;
+    if (task.delegation && fullRaw) {
+      roundFile = roundTurnFileOf(task.projectId, task.id, task.delegation.round);
+      atomicWrite(roundFile, [...header, fullRaw, ''].join('\n'));
+    }
+
     syncProjectPeers(task.projectId);
+    return { latestFile, roundFile };
   }
 
   function clearSessionState(sessionId: string): void {
@@ -212,6 +227,52 @@ export function createCollabManager(deps: CollabDeps) {
     for (const [id, o] of obligations) {
       if (o.targetSessionId === sessionId) obligations.delete(id);
     }
+  }
+
+  // Migrates active hop depth & reply-back obligations across a same-task lossless phase relay.
+  function migrateSessionState(fromSessionId: string, toSessionId: string): void {
+    if (!fromSessionId || !toSessionId || fromSessionId === toSessionId) return;
+    if (deliveredHops.has(fromSessionId)) {
+      deliveredHops.set(toSessionId, deliveredHops.get(fromSessionId)!);
+      deliveredHops.delete(fromSessionId);
+    }
+    if (sessionHops.has(fromSessionId)) {
+      sessionHops.set(toSessionId, sessionHops.get(fromSessionId)!);
+      sessionHops.delete(fromSessionId);
+    }
+    if (seededInitialHop.delete(fromSessionId)) seededInitialHop.add(toSessionId);
+    if (turnSentCounts.has(fromSessionId)) {
+      turnSentCounts.set(toSessionId, turnSentCounts.get(fromSessionId)!);
+      turnSentCounts.delete(fromSessionId);
+    }
+    for (const o of obligations.values()) {
+      if (o.targetSessionId === fromSessionId) o.targetSessionId = toSessionId;
+    }
+  }
+
+  function listChildSnapshots(parentTaskId: string): Array<{
+    title: string; agent: AgentKind; round: number; state: string; replyFile?: string; preview?: string;
+  }> {
+    const byId = new Map(sessions.list().map(s => [s.id, s]));
+    return store.tasks()
+      .filter(t => t.delegation?.parentTaskId === parentTaskId)
+      .sort((a, b) => (a.delegation!.createdAt - b.delegation!.createdAt))
+      .map(t => {
+        const s = t.sessionId ? byId.get(t.sessionId) : undefined;
+        const round = t.delegation!.round;
+        const rFile = roundTurnFileOf(t.projectId, t.id, round);
+        const lFile = turnFileOf(t.projectId, t.id);
+        const replyFile = fs.existsSync(rFile) ? rFile : fs.existsSync(lFile) ? lFile : undefined;
+        const st = delegationState(t, s);
+        return {
+          title: t.title,
+          agent: t.agent,
+          round,
+          state: st ? DELEGATION_LABEL[st] : t.phase,
+          ...(replyFile ? { replyFile } : {}),
+          ...(latestPreviews.get(t.id) ? { preview: latestPreviews.get(t.id) } : {}),
+        };
+      });
   }
 
   function removeTaskSnapshot(projectId: string, taskId: string): void {
@@ -387,14 +448,20 @@ export function createCollabManager(deps: CollabDeps) {
       return;
     }
 
-    recordTurnReply(task, session.agent, replyText);
+    const savedTurn = recordTurnReply(task, session.agent, replyText);
 
     // A delegated task's result goes back to its main task whoever started the turn, so it does not use obligations.
     const fresh = store.getTask(task.id);
     if (fresh?.delegation && fresh.phase !== 'archived') {
       const { round, mode } = fresh.delegation;
+      const metrics = deps.getDelegationMetrics?.(fresh, session);
       relayToParent(fresh, session, 'result', (hopLimitReached) => delegationResultText(
-        { id: fresh.id, title: fresh.title, agent: session.agent, round, mode, model: fresh.model, actualModel: actualModelOf(session), hopLimitReached },
+        {
+          id: fresh.id, title: fresh.title, agent: session.agent, round, mode,
+          model: fresh.model, actualModel: actualModelOf(session), hopLimitReached,
+          ...(metrics ? { metrics } : {}),
+          ...(savedTurn.roundFile ? { roundReplyFile: savedTurn.roundFile } : {}),
+        },
         replyText,
       ), resultCardId);
     }
@@ -448,6 +515,9 @@ export function createCollabManager(deps: CollabDeps) {
     const task = sess ? store.getTask(sess.taskId) : undefined;
     if (!sess || !task || task.sessionId !== sess.id || task.phase === 'archived') {
       throw new CollabError(403, '当前会话已不再归属于活跃任务');
+    }
+    if (task.roomId) {
+      throw new CollabError(403, '群聊大厅成员禁止直接调用 shoal 委派或同伴通信，请在群聊内按规则协作');
     }
     const project = store.getProject(task.projectId);
     if (!project) throw new CollabError(404, '所属项目不存在');
@@ -734,6 +804,7 @@ export function createCollabManager(deps: CollabDeps) {
       title: task.title,
       agent: task.agent,
       ...(task.model ? { model: task.model } : {}),
+      ...(task.reasoningEffort ? { reasoningEffort: task.reasoningEffort } : {}),
       ...(actualModel ? { actualModel } : {}),
       state: delegationState(task, s)!,
       round: d.round,
@@ -783,8 +854,26 @@ export function createCollabManager(deps: CollabDeps) {
     }
     const rawModel = typeof body.model === 'string' ? body.model.trim() : '';
     if (rawModel) {
-      if (agent !== 'agy') throw new CollabError(400, `仅 agy 委派支持 --model 指定模型（当前目标：${agent}）`);
-      if (!isValidAgyModel(rawModel)) throw new CollabError(400, `无效的 agy 模型标识：${rawModel}`);
+      if (agent !== 'claude' && agent !== 'codex' && agent !== 'agy') {
+        throw new CollabError(400, `目标 ${agent} 不支持 --model 指定模型`);
+      }
+      if (!isValidModelForAgent(agent, rawModel)) {
+        throw new CollabError(400, `无效的 ${agent} 模型标识：${rawModel}`);
+      }
+    }
+    const rawEffort = typeof body.reasoningEffort === 'string' ? body.reasoningEffort.trim().toLowerCase() : '';
+    let reasoningEffort: ReasoningEffort | undefined;
+    if (rawEffort) {
+      if (!isValidReasoningEffort(rawEffort) || rawEffort === '') {
+        throw new CollabError(400, `无效的推理档位：${rawEffort}（可选：low / medium / high / xhigh / max）`);
+      }
+      if (agent === 'codex' && rawEffort === 'max') {
+        throw new CollabError(400, 'codex 不支持 --effort max（可选：low / medium / high / xhigh）');
+      }
+      if (agent !== 'claude' && agent !== 'codex' && agent !== 'agy') {
+        throw new CollabError(400, `目标 ${agent} 不支持 --effort 指定推理档位`);
+      }
+      reasoningEffort = rawEffort;
     }
     const brief = composeText(project, body);
     if (body.review === true && body.plan === true) throw new CollabError(400, '--review 和 --plan 只能选一个');
@@ -798,12 +887,113 @@ export function createCollabManager(deps: CollabDeps) {
       title,
       prompt: delegationPrompt({ title: caller.title, agent: caller.agent }, brief, { mode }),
       ...(rawModel ? { model: rawModel } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
       delegation: { parentTaskId: caller.id, brief: firstLinePreview(brief, 140), round: 1, createdAt: Date.now(), ...(mode ? { mode } : {}) },
       ...(parentMode ? { permissionMode: parentMode } : {}),
     });
     seedSessionHop(session.id, hop);
     syncProjectPeers(project.id);
     return { task: summarize(store.getTask(task.id) ?? task), hop };
+  }
+
+  // User-triggered read-only independent review for a task (from sidebar context menu or review dialog).
+  function reviewTask(taskId: string, body: TaskReviewBody): TaskReviewResult {
+    const caller = store.getTask(taskId);
+    if (!caller || caller.phase === 'archived') {
+      throw new CollabError(404, '任务不存在或已归档');
+    }
+    if (caller.delegation) {
+      throw new CollabError(403, '委派子任务不能再向下发起审查');
+    }
+    if (caller.roomId) {
+      throw new CollabError(403, '群聊大厅成员暂不支持右键发起独立审查');
+    }
+    const project = store.getProject(caller.projectId);
+    if (!project) throw new CollabError(404, '所属项目不存在');
+
+    const agent = (typeof body.agent === 'string' ? body.agent.trim().toLowerCase() : '') as AgentKind;
+    const delegatable = deps.delegatableAgents ? deps.delegatableAgents() : deps.availableAgents().filter(isDeepAgent);
+    if (agent && !isDeepAgent(agent) && deps.availableAgents().includes(agent)) {
+      throw new CollabError(400, `「${agent}」目前为通用终端模式，暂不支持自动发起独立审查与结果回传（仅深度适配 CLI 支持）`);
+    }
+    if (!agent || !delegatable.includes(agent)) {
+      throw new CollabError(400, `智能体不可用：${String(body.agent ?? '')}（可用：${delegatable.join(' / ') || '无'}）`);
+    }
+    const open = store.tasks().filter(t => t.delegation?.parentTaskId === caller.id && t.phase !== 'archived').length;
+    if (open >= MAX_OPEN_DELEGATIONS) {
+      throw new CollabError(409, `未关闭的委派任务已有 ${open} 个（上限 ${MAX_OPEN_DELEGATIONS}），请先处理已有的委派`);
+    }
+
+    const rawModel = typeof body.model === 'string' ? body.model.trim() : '';
+    if (rawModel) {
+      if (agent !== 'claude' && agent !== 'codex' && agent !== 'agy') {
+        throw new CollabError(400, `目标 ${agent} 不支持指定模型`);
+      }
+      if (!isValidModelForAgent(agent, rawModel)) {
+        throw new CollabError(400, `无效的 ${agent} 模型标识：${rawModel}`);
+      }
+    }
+    const rawEffort = typeof body.reasoningEffort === 'string' ? body.reasoningEffort.trim().toLowerCase() : '';
+    let reasoningEffort: ReasoningEffort | undefined;
+    if (rawEffort) {
+      if (!isValidReasoningEffort(rawEffort) || rawEffort === '') {
+        throw new CollabError(400, `无效的推理档位：${rawEffort}`);
+      }
+      if (agent === 'codex' && rawEffort === 'max') {
+        throw new CollabError(400, 'codex 不支持 max 推理档位');
+      }
+      if (agent !== 'claude' && agent !== 'codex' && agent !== 'agy') {
+        throw new CollabError(400, `目标 ${agent} 不支持指定推理档位`);
+      }
+      reasoningEffort = rawEffort;
+    }
+
+    const customNote = typeof body.note === 'string' ? body.note.trim() : '';
+    const snapshotPath = turnFileOf(project.id, caller.id);
+    const hasSnapshot = fs.existsSync(snapshotPath);
+    const contextLines: string[] = [
+      `被审查主任务：「${caller.title}」（${agentLabel(caller.agent)}）`,
+      ...(caller.lastPrompt ? [`最近需求摘要：${firstLinePreview(caller.lastPrompt, 240)}`] : []),
+      ...(hasSnapshot ? [`主任务最新回复快照：${snapshotPath}`] : []),
+    ];
+    const brief = customNote
+      ? [
+          customNote,
+          '',
+          '### 上下文参考',
+          ...contextLines.map(l => `- ${l}`),
+        ].join('\n')
+      : [
+          `请对任务「${caller.title}」的当前代码改动与实现方案做一次独立只读审查。`,
+          '',
+          '### 审查范围与重点',
+          ...contextLines.map(l => `- ${l}`),
+          '- 先查看当前工作区变更（`git status`、`git diff`）以及主任务最近产出，逐项核实逻辑正确性、边界条件、并发/状态一致性、安全与回归风险。',
+          '- 如有问题请给出具体 `文件:行号` 依据与修复建议；只读评审，不要修改任何文件。',
+        ].join('\n');
+
+    const rawTitle = typeof body.title === 'string' ? body.title.trim() : '';
+    const title = [...(rawTitle || (customNote ? delegationTitle(customNote) : `审查：${caller.title}`) || `审查：${caller.title}`)].slice(0, 80).join('');
+    const parentMode = sessionOf(caller)?.permissionMode ?? caller.permissionMode;
+    const { task, session } = deps.createPeerTask({
+      projectId: project.id,
+      agent,
+      title,
+      prompt: delegationPrompt({ title: caller.title, agent: caller.agent }, brief, { mode: 'review' }),
+      ...(rawModel ? { model: rawModel } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+      delegation: {
+        parentTaskId: caller.id,
+        brief: firstLinePreview(customNote || `审查：${caller.title}`, 140),
+        round: 1,
+        createdAt: Date.now(),
+        mode: 'review',
+      },
+      ...(parentMode ? { permissionMode: parentMode } : {}),
+    });
+    seedSessionHop(session.id, 1);
+    syncProjectPeers(project.id);
+    return { task: store.getTask(task.id) ?? task, session };
   }
 
   // Candidates are the caller's delegated tasks, archived ones included.
@@ -935,9 +1125,12 @@ export function createCollabManager(deps: CollabDeps) {
     collabDirOf,
     peersFileOf,
     turnFileOf,
+    roundTurnFileOf,
     syncProjectPeers,
     recordTurnReply,
     clearSessionState,
+    migrateSessionState,
+    listChildSnapshots,
     removeTaskSnapshot,
     removeProjectCollab,
     registerReplyBack,
@@ -948,6 +1141,7 @@ export function createCollabManager(deps: CollabDeps) {
     listPeers,
     sendPeer,
     delegate,
+    reviewTask,
     rework,
     settle,
     listDelegations,

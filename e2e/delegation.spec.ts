@@ -194,6 +194,20 @@ test.describe('cross-CLI delegation e2e', () => {
       const results = (await state(request)).cards.filter(c => c.taskId === main.task.id && c.kind === 'result');
       return results.at(-1)?.body ?? '';
     }, { timeout: 15_000 }).toMatch(new RegExp(`${delegationHandle(asker.id)}[\\s\\S]*等你处理[\\s\\S]*${delegationHandle(runner.id)}[\\s\\S]*执行中`));
+
+    // While delegated children are still active (one blocked on permission, one running), the main task must NOT falsely
+    // enter 待验收 or display the primary 通过 button; it guides the user to the blocked child instead.
+    await expect(taskRow(page, main.task.id).getByTestId('status')).toHaveText('子任务需要你');
+    await expect(page.getByTestId('review-count')).toHaveText('0');
+    await expect(page.getByTestId('needs-you-count')).toHaveText('1');
+    await expect(pane(page, 0).getByTestId('review-approve')).toHaveCount(0);
+    await expect(pane(page, 0).getByTestId('review-awaiting-delegation')).toHaveText('子任务需要你');
+    await pane(page, 0).getByTestId('review-toggle').click();
+    await expect(pane(page, 0).getByTestId('review-early-approve')).toBeVisible();
+    await page.keyboard.press('Escape');
+    // Stale phaseSince is rejected by desktop approve guard (409).
+    const staleApprove = await request.post(`/api/tasks/${main.task.id}/approve`, { data: { phaseSince: 1 } });
+    expect(staleApprove.status()).toBe(409);
     await page.screenshot({ path: path.join(ARTIFACT_DIR, 'blocked-and-running.png') });
 
     // Archiving the main task closes every open child and ends its CLI.
@@ -263,6 +277,13 @@ test.describe('cross-CLI delegation e2e', () => {
 
     await expect(taskRow(page, planner.id).getByTestId('task-delegation-status')).toHaveText(/^方 · /);
     await expect(taskRow(page, checker.id).getByTestId('task-delegation-status')).toHaveText(/^审 · /);
+    // Main task finished its dispatch turns while both children are still running -> shows 等委派 2, never 待验收.
+    await expectStatus(page, main.session.id, 'needs_you', 15_000);
+    await expect(taskRow(page, main.task.id).getByTestId('status')).toHaveText('等委派 2');
+    await expect(taskRow(page, main.task.id).getByTestId('row-glyph')).toHaveAttribute('data-glyph', 'awaiting');
+    await expect(page.getByTestId('review-count')).toHaveText('0');
+    await expect(pane(page, 0).getByTestId('review-approve')).toHaveCount(0);
+    await expect(pane(page, 0).getByTestId('review-awaiting-delegation')).toHaveText('阶段结果 · 等 2 个委派');
     await pane(page, 0).getByTestId('delegation-toggle').click();
     const hudItem = (id: string) => pane(page, 0).locator(`[data-testid="delegation-item"][data-task-id="${id}"]`);
     await expect(hudItem(planner.id).getByTestId('delegation-mode')).toHaveText('方案');

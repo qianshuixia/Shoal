@@ -7,7 +7,7 @@ import type {
   Task,
   TaskConversationResponse,
 } from '../../../shared/protocol.ts';
-import { agentLabel, canResume } from '../../../shared/protocol.ts';
+import { agentLabel, awaitingDelegation, canResume } from '../../../shared/protocol.ts';
 import { AgentIcon } from '../agentIcons.tsx';
 import { useAutoResizeTextarea } from '../autoResizeTextarea.ts';
 import { MarkdownPreview } from '../MarkdownPreview.tsx';
@@ -87,9 +87,14 @@ export function MobileTaskView({
   onBack(): void;
   onOpenTask(taskId: string): void;
 }) {
-  const session = useMemo(
-    () => (task.sessionId ? state.sessions.find((s) => s.id === task.sessionId) : undefined),
-    [state.sessions, task.sessionId],
+  const sessionsById = useMemo(
+    () => new Map(state.sessions.map((s) => [s.id, s])),
+    [state.sessions],
+  );
+  const session = task.sessionId ? sessionsById.get(task.sessionId) : undefined;
+  const awaiting = useMemo(
+    () => awaitingDelegation(task, state.tasks, sessionsById),
+    [task, state.tasks, sessionsById],
   );
   const project = useMemo(() => state.projects.find((p) => p.id === task.projectId), [state.projects, task.projectId]);
   const git = state.git[task.projectId];
@@ -400,7 +405,15 @@ export function MobileTaskView({
           <span className={titleShimmer ? 'mob-title is-shimmer' : 'mob-title'} data-private="">{task.title}</span>
           <span className="mob-sub">
             <span data-private="">{project?.name ?? '项目'}</span> · {agentLabel(session?.agent ?? task.agent, state.cliTools)} · {statusText}
-            {task.phase === 'review' ? ' · 待验收' : task.phase === 'approved' ? ' · 已通过' : task.phase === 'archived' ? ' · 已归档' : ''}
+            {awaiting
+              ? (awaiting.needsYou > 0 ? ' · 子任务需要你' : awaiting.open > 0 ? (awaiting.open > 1 ? ` · 等委派 ${awaiting.open}` : ' · 等委派') : ' · 等回传')
+              : task.phase === 'review' && !task.delegation
+                ? ' · 待验收'
+                : task.phase === 'approved'
+                  ? ' · 已通过'
+                  : task.phase === 'archived'
+                    ? ' · 已归档'
+                    : ''}
           </span>
         </div>
         <button type="button" className="mob-btn compact" data-testid="mobile-open-diff-btn" onClick={() => setDrawer('diff')}>
@@ -479,23 +492,55 @@ export function MobileTaskView({
         </div>
       )}
 
-      {task.phase === 'review' && (
-        <div className="mob-banner is-review">
-          <span>本轮已产出结果，请验收</span>
-          <div style={{ display: 'flex', gap: '0.375rem', flex: 'none' }}>
-            <button type="button" className="mob-btn compact" onClick={() => setDrawer('diff')}>Diff</button>
-            {lastResultCard && (
-              <button type="button" className="mob-btn compact" onClick={() => setSheet('forward')}>转发</button>
-            )}
-            <button
-              type="button"
-              className="mob-btn compact primary"
-              data-testid="mobile-approve-btn"
-              disabled={actionBusy}
-              onClick={() => void runTaskAction(`/api/tasks/${encodeURIComponent(task.id)}/approve`, { phaseSince: task.phaseSince })}
-            >✓ 通过</button>
-          </div>
+      {!session?.limit && session?.turnError && (
+        <div className="mob-banner is-blocked" data-testid="mobile-turn-error">
+          <span>任务已中断：{session.turnError.message}</span>
+          <button type="button" className="mob-btn compact" onClick={() => setDrawer('term')}>
+            看终端
+          </button>
         </div>
+      )}
+
+      {task.phase === 'review' && !task.delegation && (
+        awaiting ? (
+          <div className="mob-banner is-review" data-testid="mobile-awaiting-delegation">
+            <span>
+              {awaiting.needsYou > 0
+                ? '有委派子任务正在等你处理'
+                : awaiting.open > 0
+                  ? `阶段结果 · 正等待 ${awaiting.open} 个委派返回`
+                  : '阶段结果 · 委派结果回传中'}
+            </span>
+            <div style={{ display: 'flex', gap: '0.375rem', flex: 'none' }}>
+              <button type="button" className="mob-btn compact" onClick={() => setDrawer('diff')}>Diff</button>
+              {awaiting.needsYou > 0 && awaiting.firstNeedsYouTaskId && (
+                <button
+                  type="button"
+                  className="mob-btn compact primary"
+                  data-testid="mobile-open-blocked-child"
+                  onClick={() => onOpenTask(awaiting.firstNeedsYouTaskId!)}
+                >去处理</button>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div className="mob-banner is-review">
+            <span>本轮已完成，可验收或继续对话</span>
+            <div style={{ display: 'flex', gap: '0.375rem', flex: 'none' }}>
+              <button type="button" className="mob-btn compact" onClick={() => setDrawer('diff')}>Diff</button>
+              {lastResultCard && (
+                <button type="button" className="mob-btn compact" onClick={() => setSheet('forward')}>转发</button>
+              )}
+              <button
+                type="button"
+                className="mob-btn compact primary"
+                data-testid="mobile-approve-btn"
+                disabled={actionBusy}
+                onClick={() => void runTaskAction(`/api/tasks/${encodeURIComponent(task.id)}/approve`, { phaseSince: task.phaseSince })}
+              >✓ 通过</button>
+            </div>
+          </div>
+        )
       )}
 
       <div className="mob-scroll-wrap">
@@ -534,6 +579,19 @@ export function MobileTaskView({
                   ))}
                 </ul>
               </details>
+            );
+          }
+          if (item.kind === 'error') {
+            return (
+              <div
+                key={item.id}
+                className={`mob-turn-error ${item.severity === 'interrupted' ? 'is-interrupted' : ''}`}
+                data-testid="mobile-turn-error-item"
+                data-private=""
+              >
+                <div className="mob-turn-error-title">{item.severity === 'interrupted' ? '■ 任务已中断' : '▲ 连接或执行中断'}</div>
+                <div className="mob-turn-error-body">{item.text}</div>
+              </div>
             );
           }
           return (
@@ -692,6 +750,15 @@ export function MobileTaskView({
             <button type="button" className="mob-btn" onClick={() => setSheet('new-session')}>开新会话继续</button>
             {lastResultCard && (
               <button type="button" className="mob-btn" onClick={() => setSheet('forward')}>转发最后结果给其他任务</button>
+            )}
+            {awaiting && (
+              <button
+                type="button"
+                className="mob-btn"
+                data-testid="mobile-early-approve-btn"
+                disabled={actionBusy}
+                onClick={() => void runTaskAction(`/api/tasks/${encodeURIComponent(task.id)}/approve`, { phaseSince: task.phaseSince })}
+              >提前验收通过</button>
             )}
             <button type="button" className="mob-btn" onClick={() => setSheet('rename')}>重命名任务</button>
             {session?.status === 'exited' && canResume(session) && (

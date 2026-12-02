@@ -181,6 +181,23 @@ export function quotaTone(usedPercent: number): QuotaTone {
   return 'ok';
 }
 
+// Compact single-window quota badge for menus & pickers (e.g. "5h 82%").
+export function compactQuotaHint(
+  agent: AgentKind,
+  quota: Partial<Record<AgentKind, QuotaInfo>> | undefined,
+  now: number,
+  mode: QuotaDisplayMode,
+  cliTools?: readonly CliToolInfo[],
+): { text: string; tone: QuotaTone } | null {
+  if (!quota) return null;
+  const { windows } = resolveQuotaForAgent(agent, quota, now, cliTools);
+  const prim = primaryWindows(windows);
+  const w = prim[0] ?? windows[0];
+  if (!w) return null;
+  const pct = mode === 'remaining' ? Math.max(0, Math.round(100 - w.usedPercent)) : Math.min(100, Math.round(w.usedPercent));
+  return { text: `${w.label} ${pct}%`, tone: quotaTone(w.usedPercent) };
+}
+
 export function windowMetrics(w: QuotaWindow, now: number): WindowMetrics {
   const usedPercent = Math.min(100, Math.max(0, w.usedPercent));
   const leftPercent = Math.max(0, 100 - usedPercent);

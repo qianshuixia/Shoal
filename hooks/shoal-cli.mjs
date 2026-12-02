@@ -9,12 +9,14 @@ const USAGE = [
   'Shoal 跨 CLI 同项目协作命令：',
   '  shoal peers [--json]',
   '  shoal quota [--json]                       查看各 CLI 与 agy 分池（Gemini / 3p）订阅额度与过期状态',
+  '  shoal audit [--days 7|all] [--json]        查看当前项目上下文异常增量审计（成本加权与去重）',
+  '  shoal checkpoint [-m "里程碑摘要"] [--file <path>] [--stdin]  记录阶段检查点，供同 CLI 无损接力复用',
   '  shoal send <target> [-m "短说明"] [--file <path>] [--stdin] [--new]',
   '  shoal ask  <target> [-m "短说明"] [--file <path>] [--stdin] [--new]',
   '',
   '委派（把一件事派给另一个模型家族的新任务，每轮结果自动送回当前会话）：',
-  '  shoal delegate <claude|codex|agy> [--review|--plan] [--model <slug>] [--title "标题"] [-m "一行说明"] [--file <path>] [--stdin]',
-  '      --review 派只读评审者（回 PASS/FAIL）；--plan 派只读方案顾问；--model 仅 agy 支持（如 claude-opus-5-5-medium）',
+  '  shoal delegate <claude|codex|agy> [--review|--plan] [--model <slug>] [--effort <low|medium|high|xhigh|max>] [--title "标题"] [-m "一行说明"] [--file <path>] [--stdin]',
+  '      --review 派只读评审者（回 PASS/FAIL）；--plan 派只读方案顾问；--model / --effort 三端均支持（不传则沿用各 CLI 默认配置）',
   '  shoal status [--json]                      查看已委派的任务和状态',
   '  shoal rework <句柄|#序号|标题片段> [-m "意见"] [--file <path>] [--stdin]   打回返工/复核',
   '  shoal done   <句柄|#序号|标题片段>          验收通过并关闭',
@@ -141,6 +143,88 @@ if (cmd === 'status') {
   process.exit(0);
 }
 
+if (cmd === 'audit') {
+  let days = '7';
+  let asJson = false;
+  for (let i = 1; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--json') asJson = true;
+    else if (a === '--days') {
+      if (i + 1 >= args.length) fail('--days 缺少参数值（如 7、30 或 all）', 2);
+      days = args[++i];
+    } else {
+      fail(`未知参数：${a}`, 2);
+    }
+  }
+  const data = await callJson('GET', `/api/peer/audit?days=${encodeURIComponent(days)}`);
+  if (asJson) {
+    process.stdout.write(`${JSON.stringify(data, null, 2)}\n`);
+    process.exit(0);
+  }
+  const fmtTok = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}K` : String(Math.round(n)));
+  const rangeStr = data.days ? `近 ${data.days} 天` : '全部时段';
+  process.stdout.write(`项目「${data.projectName ?? '当前项目'}」上下文异常审计（${rangeStr} · 检测器 v${data.detectorVersion}）：\n`);
+  process.stdout.write(`  覆盖：${data.analyzedTasks}/${data.totalTasks} 任务（${data.totalRequests} 请求，总计 ${fmtTok(data.totalTokens)}，加权等效 ${fmtTok(data.totalBreakdown.weightedTokens)}，去重异常加权 ${fmtTok(data.deduplicatedAnomalyImpact.weightedTokens)}）\n`);
+  if (data.cliCoverage?.length) {
+    process.stdout.write('  分 CLI 覆盖：\n');
+    for (const c of data.cliCoverage) {
+      process.stdout.write(`    - ${c.agent}: ${c.analyzedTasks}/${c.tasks} 任务 (${c.coveragePct}%) · 总计 ${fmtTok(c.totalTokens)} · 未缓存+写 ${fmtTok(c.breakdown.uncachedInput + c.breakdown.cacheWrite)} · 缺文件 ${c.missingFiles}\n`);
+    }
+  }
+  if (!data.anomalyGroups?.length) {
+    process.stdout.write('  未发现明显上下文异常。\n');
+  } else {
+    process.stdout.write('  Top 异常分组（按加权成本降序）：\n');
+    for (const g of data.anomalyGroups.slice(0, 8)) {
+      process.stdout.write(`    - [${g.severity.toUpperCase()}] ${g.signature} (${g.affectedTasks} 任务 / ${g.occurrences} 次 / ${g.per100Requests} 次每百请求) · 加权 ${fmtTok(g.impactBreakdown.weightedTokens)} · 未缓存+写 ${fmtTok(g.impactBreakdown.uncachedInput + g.impactBreakdown.cacheWrite)}\n`);
+    }
+  }
+  if (data.topOversizedTools?.length) {
+    process.stdout.write('  Top 超大载荷工具：' + data.topOversizedTools.slice(0, 5).map(t => `${t.name}(${t.calls}次/原始${fmtTok(t.rawTokens)})`).join('、') + '\n');
+  }
+  if (data.topErrorTools?.length) {
+    process.stdout.write('  Top 报错工具：' + data.topErrorTools.slice(0, 5).map(t => `${t.name}(${t.errors}次)`).join('、') + '\n');
+  }
+  process.exit(0);
+}
+
+if (cmd === 'checkpoint') {
+  let cpNote = '';
+  let cpFile = '';
+  let cpStdin = false;
+  for (let i = 1; i < args.length; i++) {
+    const a = args[i];
+    if (a === '-m' || a === '--message' || a === '--note') {
+      if (i + 1 >= args.length) fail(`${a} 缺少参数值`, 2);
+      cpNote = cpNote ? `${cpNote}\n${args[++i]}` : args[++i];
+    } else if (a === '--file' || a === '-f') {
+      if (i + 1 >= args.length) fail(`${a} 缺少文件路径`, 2);
+      cpFile = args[++i];
+    } else if (a === '--stdin') {
+      cpStdin = true;
+    } else if (a.startsWith('-')) {
+      fail(`未知参数：${a}`, 2);
+    } else {
+      cpNote = cpNote ? `${cpNote} ${a}` : a;
+    }
+  }
+  let extra = '';
+  if (cpFile) {
+    try { extra = fs.readFileSync(cpFile, 'utf8').trim(); } catch (e) { fail(`读取检查点文件失败：${e?.message ?? e}`, 1); }
+  }
+  if (cpStdin) {
+    process.stdin.setEncoding('utf8');
+    let s = '';
+    for await (const chunk of process.stdin) s += chunk;
+    extra = [extra, s.trim()].filter(Boolean).join('\n\n');
+  }
+  const bodyNote = [cpNote.trim(), extra].filter(Boolean).join('\n\n');
+  if (!bodyNote) fail('用法：shoal checkpoint -m "阶段成果与下一步" [--file <path>] [--stdin]', 2);
+  const r = await callJson('POST', '/api/peer/checkpoint', { note: bodyNote });
+  process.stdout.write(`已保存阶段检查点 (${r.card.id.slice(0, 8)})。下次在 Shoal 中点击「阶段接力」时会自动带入本检查点与最新 Git 事实。\n`);
+  process.exit(0);
+}
+
 if (!['send', 'ask', 'delegate', 'rework', 'done', 'cancel'].includes(cmd)) {
   fail(`未知子命令：${cmd}\n\n${USAGE}`, 2);
 }
@@ -149,6 +233,7 @@ let target = '';
 let note = '';
 let title = '';
 let model = '';
+let effort = '';
 let filePath = '';
 let useStdin = false;
 let createIfAgent = false;
@@ -164,6 +249,9 @@ for (let i = 1; i < args.length; i++) {
   } else if (a === '--model') {
     if (i + 1 >= args.length) fail(`${a} 缺少模型 slug`, 2);
     model = args[++i];
+  } else if (a === '--effort') {
+    if (i + 1 >= args.length) fail(`${a} 缺少推理档位（low/medium/high/xhigh/max）`, 2);
+    effort = args[++i];
   } else if (a === '-m' || a === '--message' || a === '--note') {
     if (i + 1 >= args.length) fail(`${a} 缺少参数值`, 2);
     note = note ? `${note}\n${args[++i]}` : args[++i];
@@ -187,10 +275,11 @@ for (let i = 1; i < args.length; i++) {
 
 if (review && plan) fail('--review 和 --plan 只能选一个', 2);
 if (model && cmd !== 'delegate') fail('--model 仅可用于 shoal delegate', 2);
+if (effort && cmd !== 'delegate') fail('--effort 仅可用于 shoal delegate', 2);
 target = (positionals[0] ?? '').replace(/^@+/, '');
 if (!target) {
   fail(cmd === 'delegate'
-    ? '用法：shoal delegate <claude|codex|agy> [--review|--plan] [--model <slug>] [--title "标题"] [-m "说明"] [--file <path>] [--stdin]'
+    ? '用法：shoal delegate <claude|codex|agy> [--review|--plan] [--model <slug>] [--effort <low|medium|high|xhigh|max>] [--title "标题"] [-m "说明"] [--file <path>] [--stdin]'
     : `用法：shoal ${cmd} <${cmd === 'send' || cmd === 'ask' ? 'target' : '句柄|#序号|标题片段'}>${cmd === 'done' || cmd === 'cancel' ? '' : ' [-m "内容"] [--file <path>] [--stdin]'}`, 2);
 }
 if (cmd === 'done' || cmd === 'cancel') {
@@ -218,6 +307,7 @@ if (cmd === 'delegate') {
     agent: target,
     ...(title ? { title } : {}),
     ...(model ? { model } : {}),
+    ...(effort ? { reasoningEffort: effort } : {}),
     ...(note ? { note } : {}),
     ...(filePath ? { filePath } : {}),
     ...(stdinText ? { stdinText } : {}),
@@ -225,7 +315,8 @@ if (cmd === 'delegate') {
     ...(plan ? { plan: true } : {}),
   });
   const t = r.task;
-  const modelNote = t.model ? ` (${t.model})` : '';
+  const specParts = [t.model, t.reasoningEffort ? `effort=${t.reasoningEffort}` : ''].filter(Boolean);
+  const modelNote = specParts.length ? ` (${specParts.join(', ')})` : '';
   process.stdout.write(
     `${review ? '已派出只读评审' : plan ? '已派出只读方案顾问' : '已派发'}给 ${t.agent}${modelNote}：「${t.title}」(句柄 ${t.handle})。它每完成一轮，结果（或限流/失败通知）会自动送回当前会话。不要等待或轮询：继续处理其他工作，没有其他工作就结束本轮。`
     + (review

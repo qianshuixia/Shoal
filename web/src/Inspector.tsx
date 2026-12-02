@@ -53,6 +53,7 @@ export interface InspectorProps {
   refreshingQuota?: boolean;
   onRefreshQuota?: () => void;
   onCompact?: () => void;
+  onRelay?: () => void;
   onSwitchAgent?: () => void;
   onOpenStats?: () => void;
 }
@@ -214,7 +215,7 @@ function useVirtualContainer(ref: React.RefObject<HTMLDivElement | null>, enable
 
 export function Inspector({
   project, projects, git, watchRev, openRequest, fsClipboard, onSetFsClipboard, fsMutation, dirtyGuardRef, navDirtyGuardRef, canSendToTerminal, onSendPathToTerminal, onSelectProject, onClose, onNotice,
-  focusedTask, focusedSession, focusedContext, focusedMetrics, allQuota, agents, cliTools, now, quotaMode, refreshingQuota, onRefreshQuota, onCompact, onSwitchAgent, onOpenStats,
+  focusedTask, focusedSession, focusedContext, focusedMetrics, allQuota, agents, cliTools, now, quotaMode, refreshingQuota, onRefreshQuota, onCompact, onRelay, onSwitchAgent, onOpenStats,
 }: InspectorProps) {
   const memRef = useRef<Map<string, ProjectViewMem>>(new Map());
   const rootRef = useRef<HTMLElement>(null);
@@ -1752,6 +1753,7 @@ export function Inspector({
             onOpenExternal={() => void openInSystem('', 'editor')}
             onReveal={() => void openInSystem('', 'reveal')}
             onCompact={onCompact}
+            onRelay={onRelay}
             onRefreshQuota={onRefreshQuota ?? manualRefresh}
             onSwitchAgent={onSwitchAgent}
             onOpenStats={onOpenStats ?? (() => {})}

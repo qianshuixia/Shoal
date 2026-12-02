@@ -71,7 +71,7 @@ test.describe('换 agent 和转发', () => {
     await limitBar.getByTestId('pane-limit-switch').click();
     const dlg = page.getByTestId('switch-dialog');
     await expect(dlg).toBeVisible();
-    await dlg.getByTestId('switch-agent').selectOption('fake');
+    await dlg.locator('[data-testid="switch-agent-option"][data-agent="fake"]').click();
     const note = '先把搜索框做完，HANDOFF_SLOW';
     await dlg.getByTestId('switch-note').fill(note);
     await dlg.getByTestId('switch-submit').click();
@@ -141,7 +141,7 @@ test.describe('换 agent 和转发', () => {
 
     await pane(page, 0).getByTestId('pane-switch').click();
     const dlg = page.getByTestId('switch-dialog');
-    await dlg.getByTestId('switch-agent').selectOption('fake');
+    await dlg.locator('[data-testid="switch-agent-option"][data-agent="fake"]').click();
     await dlg.getByTestId('switch-note').fill('HANDOFF_FAIL');
     await dlg.getByTestId('switch-note').press('Control+Enter');
     const s2 = await newSessionOf(request, task.id, s1.id);
@@ -261,7 +261,7 @@ test.describe('换 agent 和转发', () => {
     const dlg = page.getByTestId('forward-dialog');
     await dlg.getByTestId('forward-target').selectOption(`new:${project.id}`);
     await expect(dlg.getByTestId('forward-agent')).toBeVisible();
-    await dlg.getByTestId('forward-agent').selectOption('fake');
+    await dlg.locator('[data-testid="forward-agent-option"][data-agent="fake"]').click();
     await dlg.getByTestId('forward-note').press('Control+Enter');
     await expect(page.getByTestId('notice')).toContainText('已转发到新任务「转发：调研方案」');
     await expect(pane(page, 0)).toHaveAttribute('data-session-id', src.session.id); // the current pane is kept

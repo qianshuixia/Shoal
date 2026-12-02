@@ -8,6 +8,21 @@ const REQUIRED_FAST_TOOLS = ['fast_search', 'fast_glob', 'fast_tree', 'read_file
 const RULE_MARKER = '终端清爽排版规范';
 const DEFAULT_SCHEMA = 'https://antigravity.google/schemas/v1/settings.json';
 const DEFAULT_MODEL = 'Gemini 4 Carbon (Medium)';
+const FAST_TOOLS_VERSION_RE = /FAST_TOOLS_VERSION\s*=\s*['"]([^'"]+)['"]/;
+
+function readFastToolsVersion(filePath: string): string | null {
+  try {
+    const head = fs.readFileSync(filePath, 'utf8').slice(0, 1024);
+    return FAST_TOOLS_VERSION_RE.exec(head)?.[1] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function isShoalManagedFastToolsScript(scriptPath: string): boolean {
+  const norm = scriptPath.replaceAll('\\', '/').toLowerCase();
+  return norm.endsWith('/mcp-servers/shoal-fast-tools/index.mjs');
+}
 
 const SHOAL_OUTPUT_STYLE_CONTENT = `---
 trigger: always_on
@@ -183,8 +198,16 @@ function checkFastToolsMcp(mcpPath: string): AgyOptimizeStatus['fastToolsMcp'] {
     return isPlainObject(t) && t.eager === true;
   });
 
+  // Detect stale Shoal-managed copy so upgrading hooks/fast-tools.mjs prompts & syncs cleanly.
+  let upToDate = true;
+  if (target.valid && target.scriptPath && isShoalManagedFastToolsScript(target.scriptPath)) {
+    const bundledVer = readFastToolsVersion(path.join(ROOT, 'hooks', 'fast-tools.mjs'));
+    const deployedVer = readFastToolsVersion(target.scriptPath);
+    if (bundledVer && deployedVer !== bundledVer) upToDate = false;
+  }
+
   return {
-    optimized: target.valid && allEager,
+    optimized: target.valid && allEager && upToDate,
     path: mcpPath,
     ...(target.scriptPath ? { scriptPath: target.scriptPath } : {}),
   };
@@ -293,6 +316,14 @@ export function applyAgyOptimization(): AgyOptimizeStatus {
 
     let nextFastTools: JsonObject;
     if (target.valid) {
+      if (target.scriptPath && isShoalManagedFastToolsScript(target.scriptPath)) {
+        const srcScript = path.join(ROOT, 'hooks', 'fast-tools.mjs');
+        const bundledVer = readFastToolsVersion(srcScript);
+        const deployedVer = readFastToolsVersion(target.scriptPath);
+        if (bundledVer && deployedVer !== bundledVer) {
+          fs.copyFileSync(srcScript, target.scriptPath);
+        }
+      }
       nextFastTools = {
         ...prevFastTools,
         tools: nextTools,

@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  acquireBackdropOverlay,
   BACKDROP_INTENSITIES,
   BACKDROP_PRESETS,
   DEFAULT_BACKDROP_EFFECT,
@@ -10,13 +11,23 @@ import {
   getEffectiveBackdropEffect,
   initBackdrop,
   intensityMultiplier,
+  isBackdropOverlayOpen,
   parseBackdropEffect,
   parseBackdropIntensity,
   setBackdropEffect,
   setBackdropIntensity,
   setBackdropPreview,
 } from './backdrop.ts';
-import { BackdropEngine, focalAttenuation, remainingFrameDelayMs } from './backdropEngine.ts';
+import { BackdropEngine, focalAttenuation, quantizeFpsToRefresh, remainingFrameDelayMs, type SnowSoundEvent } from './backdropEngine.ts';
+import {
+  DEFAULT_BACKDROP_AUDIO_ENABLED,
+  DEFAULT_BACKDROP_AUDIO_VOLUME,
+  getBackdropAudioEnabled,
+  getBackdropAudioVolume,
+  setBackdropAudioEnabled,
+  setBackdropAudioVolume,
+  SnowSoundscape,
+} from './ambientAudio.ts';
 
 function mockCtx() {
   const grad = { addColorStop: vi.fn() };
@@ -56,6 +67,10 @@ describe('backdrop state & persistence', () => {
     expect(DEFAULT_BACKDROP_EFFECT).toBe('none');
     expect(DEFAULT_BACKDROP_INTENSITY).toBe('balanced');
     expect(parseBackdropEffect('snow')).toBe('snow');
+    expect(parseBackdropEffect('embers')).toBe('embers');
+    expect(parseBackdropEffect('abyss')).toBe('abyss');
+    expect(parseBackdropEffect('aurora')).toBe('abyss');
+    expect(parseBackdropEffect('fireflies')).toBe('embers');
     expect(parseBackdropEffect('none')).toBe('none');
     expect(parseBackdropEffect('invalid-fx')).toBe(DEFAULT_BACKDROP_EFFECT);
     expect(parseBackdropEffect(null)).toBe(DEFAULT_BACKDROP_EFFECT);
@@ -82,7 +97,7 @@ describe('backdrop state & persistence', () => {
     expect(getEffectiveBackdropEffect()).toBe('meteors');
 
     // Committing an effect clears any active preview.
-    setBackdropPreview('aurora');
+    setBackdropPreview('abyss');
     setBackdropEffect('rain');
     expect(getBackdropEffect()).toBe('rain');
     expect(getBackdropPreview()).toBeNull();
@@ -113,7 +128,7 @@ describe('backdropEngine', () => {
   it('steps and renders every preset across both themes without throwing', () => {
     for (const theme of ['midnight', 'obsidian'] as const) {
       for (const preset of BACKDROP_PRESETS) {
-        const ctx = mockCtx();
+        const ctx = { ...mockCtx(), translate: vi.fn(), rotate: vi.fn() } as unknown as CanvasRenderingContext2D;
         const engine = new BackdropEngine({
           effect: preset.id,
           intensity: 'balanced',
@@ -159,9 +174,9 @@ describe('backdropEngine', () => {
   });
 
   it('caps fullscreen DPR and adapts frame cadence and particle density across subtle/balanced/vivid tiers', () => {
-    const aurora = new BackdropEngine({ effect: 'aurora', intensity: 'vivid', theme: 'midnight', variant: 'fullscreen' });
-    expect(aurora.recommendedDpr(2)).toBeLessThan(1);
-    expect(aurora.recommendedFps()).toBeLessThanOrEqual(20);
+    const abyss = new BackdropEngine({ effect: 'abyss', intensity: 'vivid', theme: 'midnight', variant: 'fullscreen' });
+    expect(abyss.recommendedDpr(2)).toBeLessThan(1);
+    expect(abyss.recommendedFps()).toBeLessThanOrEqual(22);
 
     const meteors = new BackdropEngine({ effect: 'meteors', intensity: 'balanced', theme: 'midnight', variant: 'fullscreen' });
     meteors.resize(1440, 900);
@@ -173,12 +188,12 @@ describe('backdropEngine', () => {
 
     // Snow scales drawn particle count smoothly from low -> high while keeping FPS bounded.
     const countDraws = (intensity: 'subtle' | 'balanced' | 'vivid') => {
-      const ctx = mockCtx();
+      const ctx = { ...mockCtx(), translate: vi.fn(), rotate: vi.fn() } as unknown as CanvasRenderingContext2D;
       const eng = new BackdropEngine({ effect: 'snow', intensity, theme: 'midnight', variant: 'fullscreen' });
       eng.resize(1440, 900);
       eng.step(0.05);
       eng.render(ctx);
-      expect(eng.recommendedFps()).toBeLessThanOrEqual(26);
+      expect(eng.recommendedFps()).toBeLessThanOrEqual(30);
       return (ctx.fill as ReturnType<typeof vi.fn>).mock.calls.length + (ctx.drawImage as ReturnType<typeof vi.fn>).mock.calls.length;
     };
     const lowDraws = countDraws('subtle');
@@ -186,7 +201,7 @@ describe('backdropEngine', () => {
     const highDraws = countDraws('vivid');
     expect(midDraws).toBeGreaterThan(lowDraws);
     expect(highDraws).toBeGreaterThan(midDraws);
-    expect(highDraws).toBeLessThanOrEqual(250);
+    expect(highDraws).toBeLessThanOrEqual(290);
 
     // Snow accumulates along bottom snowdrift and settles flakes on supplied UI ledges without per-frame gradient churn.
     const snow = new BackdropEngine({ effect: 'snow', intensity: 'vivid', theme: 'midnight', variant: 'fullscreen' });
@@ -201,14 +216,21 @@ describe('backdropEngine', () => {
     snow.render(sCtx1);
     expect((sCtx1.createLinearGradient as ReturnType<typeof vi.fn>).mock.calls.length).toBe(0);
 
-    // Rain striking supplied UI ledges spawns splash particles.
+    // Rain striking supplied UI ledges spawns splash particles and eventually fires distant sheet lightning.
     const rain = new BackdropEngine({ effect: 'rain', intensity: 'vivid', theme: 'midnight', variant: 'fullscreen' });
     rain.setLedges([{ left: 0, right: 1440, y: 200 }]);
     rain.resize(1440, 900);
-    for (let i = 0; i < 60; i++) rain.step(1 / 30);
+    let sawLightningFlash = false;
+    for (let i = 0; i < 360; i++) {
+      rain.step(1 / 30);
+      const stepCtx = mockCtx();
+      rain.render(stepCtx);
+      if ((stepCtx.fillRect as ReturnType<typeof vi.fn>).mock.calls.length > 0) sawLightningFlash = true;
+    }
     const rCtx = mockCtx();
     rain.render(rCtx);
     expect((rCtx.arc as ReturnType<typeof vi.fn>).mock.calls.length).toBeGreaterThan(0);
+    expect(sawLightningFlash).toBe(true);
 
     // Changing intensity via setConfig rebuilds scene immediately.
     const live = new BackdropEngine({ effect: 'rain', intensity: 'subtle', theme: 'midnight', variant: 'fullscreen' });
@@ -281,5 +303,164 @@ describe('backdropEngine', () => {
     }
     expect(simulateFpsOverSeconds(60, 30)).toBeGreaterThanOrEqual(29.9);
     expect(simulateFpsOverSeconds(120, 30)).toBeGreaterThanOrEqual(29.9);
+  });
+
+  it('quantizes target FPS cleanly to display refresh rate divisors and caps 2K/4K backing pixels', () => {
+    expect(quantizeFpsToRefresh(24, 144)).toBeCloseTo(24, 4);
+    expect(quantizeFpsToRefresh(30, 144)).toBeCloseTo(28.8, 4);
+    expect(quantizeFpsToRefresh(30, 60)).toBeCloseTo(30, 4);
+    expect(quantizeFpsToRefresh(24, 60)).toBeCloseTo(20, 4);
+
+    const snow = new BackdropEngine({ effect: 'snow', intensity: 'vivid', theme: 'midnight', variant: 'fullscreen' });
+    const dpr2k = snow.recommendedDpr(1.5, 2560, 1440);
+    expect(Math.round(2560 * dpr2k) * Math.round(1440 * dpr2k)).toBeLessThanOrEqual(1_660_000);
+    const dpr4k = snow.recommendedDpr(2, 3840, 2160);
+    expect(Math.round(3840 * dpr4k) * Math.round(2160 * dpr4k)).toBeLessThanOrEqual(1_660_000);
+
+    const embers = new BackdropEngine({ effect: 'embers', intensity: 'vivid', theme: 'midnight', variant: 'fullscreen' });
+    const emb4k = embers.recommendedDpr(2, 3840, 2160);
+    expect(Math.round(3840 * emb4k) * Math.round(2160 * emb4k)).toBeLessThanOrEqual(1_360_000);
+
+    const abyss = new BackdropEngine({ effect: 'abyss', intensity: 'vivid', theme: 'midnight', variant: 'fullscreen' });
+    expect(abyss.recommendedDpr(2, 2560, 1440)).toBeLessThanOrEqual(0.75);
+  });
+
+  it('invalidates offscreen snowdrift cache immediately when switching theme or intensity even under reducedMotion', () => {
+    const prevDoc = globalThis.document;
+    let driftBakes = 0;
+    (globalThis as { document?: unknown }).document = {
+      createElement: () => ({
+        width: 0,
+        height: 0,
+        getContext: () => ({
+          ...mockCtx(),
+          quadraticCurveTo: vi.fn(() => { driftBakes++; }),
+          translate: vi.fn(),
+          rotate: vi.fn(),
+          globalCompositeOperation: 'source-over',
+        }),
+      }),
+    };
+    try {
+      const snow = new BackdropEngine({ effect: 'snow', intensity: 'vivid', theme: 'midnight', variant: 'fullscreen', reducedMotion: true });
+      snow.resize(1440, 900);
+      const ctx = { ...mockCtx(), translate: vi.fn(), rotate: vi.fn() } as unknown as CanvasRenderingContext2D;
+      snow.render(ctx);
+      const firstBakes = driftBakes;
+      expect(firstBakes).toBeGreaterThan(20);
+      // Same config reuses cached snowdrift strip (0 new quadraticCurveTo calls).
+      snow.render(ctx);
+      expect(driftBakes).toBe(firstBakes);
+      // Switching theme under reducedMotion must rebake immediately.
+      snow.setConfig({ effect: 'snow', intensity: 'vivid', theme: 'obsidian', variant: 'fullscreen', reducedMotion: true });
+      snow.render(ctx);
+      expect(driftBakes).toBeGreaterThan(firstBakes);
+      const afterTheme = driftBakes;
+      // Switching intensity at same size must rebake immediately.
+      snow.setConfig({ effect: 'snow', intensity: 'balanced', theme: 'obsidian', variant: 'fullscreen', reducedMotion: true });
+      snow.render(ctx);
+      expect(driftBakes).toBeGreaterThan(afterTheme);
+    } finally {
+      if (prevDoc === undefined) delete (globalThis as { document?: unknown }).document;
+      else (globalThis as { document?: unknown }).document = prevDoc;
+    }
+  });
+
+  it('keeps :root[data-backdrop] bound to committed effect during hover preview and tracks overlay refcount', () => {
+    const prevDoc = globalThis.document;
+    const dataset: Record<string, string | undefined> = {};
+    (globalThis as { document?: unknown }).document = { documentElement: { dataset } };
+    try {
+      setBackdropEffect('meteors');
+      expect(dataset.backdrop).toBe('meteors');
+      setBackdropPreview('snow');
+      // Hover preview must not mutate :root[data-backdrop] (prevents full-document style invalidation).
+      expect(dataset.backdrop).toBe('meteors');
+      expect(dataset.backdropPreview).toBe('snow');
+      setBackdropPreview(null);
+      expect(dataset.backdropPreview).toBeUndefined();
+
+      expect(isBackdropOverlayOpen()).toBe(false);
+      const r1 = acquireBackdropOverlay();
+      const r2 = acquireBackdropOverlay();
+      expect(isBackdropOverlayOpen()).toBe(true);
+      r1();
+      expect(isBackdropOverlayOpen()).toBe(true);
+      r2();
+      expect(isBackdropOverlayOpen()).toBe(false);
+    } finally {
+      if (prevDoc === undefined) delete (globalThis as { document?: unknown }).document;
+      else (globalThis as { document?: unknown }).document = prevDoc;
+    }
+  });
+
+  it('accumulates ledge snow veils, triggers gust & clump shedding events, and responds to pointer wake without per-frame gradient allocations', () => {
+    const prevDoc = globalThis.document;
+    (globalThis as { document?: unknown }).document = {
+      createElement: () => ({
+        width: 0,
+        height: 0,
+        getContext: () => ({
+          ...mockCtx(),
+          translate: vi.fn(),
+          rotate: vi.fn(),
+          globalCompositeOperation: 'source-over',
+        }),
+      }),
+    };
+    try {
+      const events: SnowSoundEvent[] = [];
+      const snow = new BackdropEngine({ effect: 'snow', intensity: 'vivid', theme: 'midnight', variant: 'fullscreen' });
+      snow.setSnowEventListener((ev) => events.push(ev));
+      snow.setLedges([
+        { left: 20, right: 320, y: 120 },
+        { left: 340, right: 1380, y: 52 },
+      ]);
+      snow.resize(1440, 900);
+
+      // Exercise pointer wake sweep + hover dwell + 24 seconds of snow aerodynamics and ledge shedding
+      snow.setPointer(720, 420, 260, -40, true);
+      for (let i = 0; i < 600; i++) {
+        if (i === 20) snow.setPointer(720, 420, 0, 0, true);
+        snow.step(1 / 25);
+      }
+      expect(events.some((e) => e.type === 'gust')).toBe(true);
+      expect(events.some((e) => e.type === 'clump')).toBe(true);
+
+      // Warmup frame bakes sprites & static warm streetlamp glow offscreen; hot frame allocates 0 gradients.
+      const warmCtx = { ...mockCtx(), translate: vi.fn(), rotate: vi.fn() } as unknown as CanvasRenderingContext2D;
+      snow.render(warmCtx);
+      const hotCtx = { ...mockCtx(), translate: vi.fn(), rotate: vi.fn() } as unknown as CanvasRenderingContext2D;
+      snow.step(1 / 28);
+      snow.render(hotCtx);
+      expect((hotCtx.createLinearGradient as ReturnType<typeof vi.fn>).mock.calls.length).toBe(0);
+      expect((hotCtx.createRadialGradient as ReturnType<typeof vi.fn>).mock.calls.length).toBe(0);
+      expect((hotCtx.drawImage as ReturnType<typeof vi.fn>).mock.calls.length).toBeGreaterThan(80);
+    } finally {
+      if (prevDoc === undefined) delete (globalThis as { document?: unknown }).document;
+      else (globalThis as { document?: unknown }).document = prevDoc;
+    }
+  });
+
+  it('keeps winter snow soundscape muted by default and safely syncs audio state', () => {
+    expect(DEFAULT_BACKDROP_AUDIO_ENABLED).toBe(false);
+    expect(DEFAULT_BACKDROP_AUDIO_VOLUME).toBeGreaterThan(0.1);
+    setBackdropAudioEnabled(false);
+    expect(getBackdropAudioEnabled()).toBe(false);
+    setBackdropAudioEnabled(true);
+    expect(getBackdropAudioEnabled()).toBe(true);
+    setBackdropAudioEnabled(false);
+
+    setBackdropAudioVolume(0.65);
+    expect(getBackdropAudioVolume()).toBeCloseTo(0.65, 2);
+    setBackdropAudioVolume(DEFAULT_BACKDROP_AUDIO_VOLUME);
+
+    // Soundscape stays inert safely in non-browser/no-AudioContext environments
+    const scape = new SnowSoundscape();
+    scape.sync('snow', 'vivid', true, true);
+    scape.handleSnowEvent({ type: 'clump', intensity: 0.7, xRatio: 0.5 });
+    scape.sync('rain', 'vivid', true, true);
+    expect(scape.isRunning()).toBe(false);
+    scape.dispose();
   });
 });

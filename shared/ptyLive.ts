@@ -1598,6 +1598,15 @@ export function composeLiveTail(opts: {
       source: 'pty',
     };
   }
+  if (activity?.phase === 'error') {
+    return {
+      phase: 'error',
+      toolSummary: activity.summary || '连接异常，正在重试…',
+      startedAt,
+      updatedAt: now,
+      source: 'activity',
+    };
+  }
   if (!hasRunningNonSubagentTool && (activity?.phase === 'subagent' || activeSubCount > 0)) {
     const lead = runningSubs[0] ?? ptyRunningSubs[0];
     const leadLabel = lead ? (lead.role ? `${lead.name}: ${lead.role}` : lead.name) : '';

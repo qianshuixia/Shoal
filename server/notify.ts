@@ -3,6 +3,7 @@ import dns from 'node:dns';
 import https from 'node:https';
 import net from 'node:net';
 import type { SessionInfo, Task } from '../shared/protocol.ts';
+import { awaitingDelegation } from '../shared/protocol.ts';
 
 export type NotifyKind = 'needs_you' | 'review' | 'limit';
 export type WebhookProvider = 'feishu' | 'discord' | 'slack' | 'telegram' | 'generic';
@@ -454,11 +455,14 @@ export interface MobileNotifierConfig {
     deepLinkBase: string;
   };
   getTask(id: string): Task | undefined;
+  getTasks?: () => Task[];
+  getSessions?: () => SessionInfo[];
   getProjectName(id: string): string;
   lastDesktopActiveAt(): number;
   sendFn?: (input: FeishuNotificationInput) => Promise<void>;
   nowMs?: () => number;
   debounceMs?: number;
+  reviewReleaseDebounceMs?: number;
   cooldownMs?: number;
 }
 
@@ -466,13 +470,22 @@ export function createMobileNotifier(cfg: MobileNotifierConfig) {
   const now = cfg.nowMs ?? (() => Date.now());
   const doSend = cfg.sendFn ?? sendFeishuNotification;
   const debounceMs = cfg.debounceMs ?? 1200;
+  const reviewReleaseDebounceMs = cfg.reviewReleaseDebounceMs ?? 3000;
   const cooldownMs = cfg.cooldownMs ?? 30_000;
 
   const prevPhase = new Map<string, Task['phase']>();
   const prevStatus = new Map<string, SessionInfo['status']>();
   const prevLimit = new Map<string, boolean>();
   const pendingNeedsYou = new Map<string, NodeJS.Timeout>();
+  const deferredReview = new Set<string>();
+  const pendingReviewRelease = new Map<string, NodeJS.Timeout>();
   const lastSentAt = new Map<string, number>();
+
+  const isWaitingDelegation = (task: Task): boolean => {
+    if (!cfg.getTasks || !cfg.getSessions) return false;
+    const sessionsById = new Map(cfg.getSessions().map(s => [s.id, s]));
+    return awaitingDelegation(task, cfg.getTasks(), sessionsById) !== null;
+  };
 
   const dispatch = (task: Task, kind: NotifyKind) => {
     const s = cfg.getSettings();
@@ -510,9 +523,56 @@ export function createMobileNotifier(cfg: MobileNotifierConfig) {
     }
   };
 
+  const cancelReviewRelease = (taskId: string) => {
+    const t = pendingReviewRelease.get(taskId);
+    if (t) {
+      clearTimeout(t);
+      pendingReviewRelease.delete(taskId);
+    }
+  };
+
+  // Re-evaluate main tasks whose review notification was deferred while waiting on delegated children.
+  // Debounced so a child finishing and queueing its relay never triggers a flash notification before the parent wakes.
+  const recheckDeferredReviews = () => {
+    if (deferredReview.size === 0) return;
+    for (const taskId of [...deferredReview]) {
+      const cur = cfg.getTask(taskId);
+      if (!cur || cur.phase !== 'review' || cur.delegation || cur.roomId) {
+        deferredReview.delete(taskId);
+        cancelReviewRelease(taskId);
+        continue;
+      }
+      if (isWaitingDelegation(cur)) {
+        cancelReviewRelease(taskId);
+        continue;
+      }
+      if (!pendingReviewRelease.has(taskId)) {
+        const timer = setTimeout(() => {
+          pendingReviewRelease.delete(taskId);
+          const latest = cfg.getTask(taskId);
+          if (!latest || latest.phase !== 'review' || latest.delegation || latest.roomId) {
+            deferredReview.delete(taskId);
+            return;
+          }
+          if (isWaitingDelegation(latest)) return;
+          deferredReview.delete(taskId);
+          dispatch(latest, 'review');
+        }, reviewReleaseDebounceMs);
+        timer.unref?.();
+        pendingReviewRelease.set(taskId, timer);
+      }
+    }
+  };
+
   return {
     seed(tasks: Task[], sessions: SessionInfo[]) {
-      for (const t of tasks) prevPhase.set(t.id, t.phase);
+      const sessionsById = new Map(sessions.map(s => [s.id, s]));
+      for (const t of tasks) {
+        prevPhase.set(t.id, t.phase);
+        if (t.phase === 'review' && !t.delegation && !t.roomId && awaitingDelegation(t, tasks, sessionsById) !== null) {
+          deferredReview.add(t.id);
+        }
+      }
       for (const s of sessions) {
         prevStatus.set(s.id, s.status);
         prevLimit.set(s.id, Boolean(s.limit));
@@ -524,21 +584,36 @@ export function createMobileNotifier(cfg: MobileNotifierConfig) {
       if (task.phase === 'review' && old !== 'review') {
         cancelNeedsYou(task.id);
         // A delegated task's result goes to its main task for review, not to the user.
-        if (!task.delegation) dispatch(task, 'review');
-      } else if (task.phase === 'archived' || task.phase === 'approved') {
-        cancelNeedsYou(task.id);
-        if (task.phase === 'archived') {
-          lastSentAt.delete(`${task.id}:needs_you`);
-          lastSentAt.delete(`${task.id}:review`);
-          lastSentAt.delete(`${task.id}:limit`);
+        if (!task.delegation && !task.roomId) {
+          if (isWaitingDelegation(task)) {
+            deferredReview.add(task.id);
+            cancelReviewRelease(task.id);
+          } else {
+            deferredReview.delete(task.id);
+            cancelReviewRelease(task.id);
+            dispatch(task, 'review');
+          }
+        }
+      } else if (task.phase !== 'review') {
+        deferredReview.delete(task.id);
+        cancelReviewRelease(task.id);
+        if (task.phase === 'archived' || task.phase === 'approved') {
+          cancelNeedsYou(task.id);
+          if (task.phase === 'archived') {
+            lastSentAt.delete(`${task.id}:needs_you`);
+            lastSentAt.delete(`${task.id}:review`);
+            lastSentAt.delete(`${task.id}:limit`);
+          }
         }
       }
+      if (deferredReview.size > 0) recheckDeferredReviews();
     },
     onSession(session: SessionInfo) {
       if (session.status === 'exited') {
         prevStatus.delete(session.id);
         prevLimit.delete(session.id);
         cancelNeedsYou(session.taskId);
+        if (deferredReview.size > 0) recheckDeferredReviews();
         return;
       }
       const oldStatus = prevStatus.get(session.id);
@@ -548,7 +623,10 @@ export function createMobileNotifier(cfg: MobileNotifierConfig) {
       prevLimit.set(session.id, limited);
 
       const task = cfg.getTask(session.taskId);
-      if (!task || task.sessionId !== session.id) return;
+      if (!task || task.sessionId !== session.id) {
+        if (deferredReview.size > 0) recheckDeferredReviews();
+        return;
+      }
 
       if (limited && !oldLimited) {
         cancelNeedsYou(task.id);
@@ -556,7 +634,9 @@ export function createMobileNotifier(cfg: MobileNotifierConfig) {
       }
 
       if (session.status === 'needs_you' && (oldStatus === 'working' || oldStatus === 'starting')) {
-        if (task.phase === 'active') {
+        // Room Hall tasks stay phase='active' across turns and transition to needs_you on every normal Stop;
+        // only notify for real interactive permission prompts (session.blocked), never for normal room turn completions.
+        if (task.phase === 'active' && (!task.roomId || session.blocked)) {
           cancelNeedsYou(task.id);
           const timer = setTimeout(() => {
             pendingNeedsYou.delete(task.id);
@@ -571,6 +651,7 @@ export function createMobileNotifier(cfg: MobileNotifierConfig) {
       } else if (session.status !== 'needs_you') {
         cancelNeedsYou(task.id);
       }
+      if (deferredReview.size > 0) recheckDeferredReviews();
     },
     async sendTest() {
       const s = cfg.getSettings();
@@ -589,6 +670,9 @@ export function createMobileNotifier(cfg: MobileNotifierConfig) {
     dispose() {
       for (const t of pendingNeedsYou.values()) clearTimeout(t);
       pendingNeedsYou.clear();
+      for (const t of pendingReviewRelease.values()) clearTimeout(t);
+      pendingReviewRelease.clear();
+      deferredReview.clear();
     },
   };
 }

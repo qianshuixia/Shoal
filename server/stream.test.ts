@@ -980,6 +980,26 @@ describe('PTY live extraction & deduplication (agy 1.5.15+ regression guards)', 
       { id: 'pending-p-2', kind: 'user', text: '连续第 1 条排队消息', at: t3 + 1100, pending: 'queued', pendingId: 'p-2' },
       { id: 'pending-p-3', kind: 'user', text: '连续第 2 条排队消息', at: t3 + 1200, pending: 'queued', pendingId: 'p-3' },
     ]);
+
+    // 4. Invisible Unicode format chars (e.g. ZWNJ \u200c copied from web pages) stripped by PTY/CLI on paste
+    //    must still deduplicate immediately against the landed transcript USER_INPUT block, even before
+    //    latestTranscriptAt advances past PENDING_TRANSCRIPT_ADVANCE_MS (1.5s).
+    const tpZwnj = path.join(dir, 'zwnj.jsonl');
+    const tZwnj = Date.parse('2026-12-02T13:24:16Z');
+    fs.writeFileSync(tpZwnj, jl(
+      { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: '2026-12-02T13:24:16Z', content: '<USER_REQUEST>\n下雪应该是：视觉：雪花纷纷扬扬，像柳絮或碎玉。\n听觉：雪落时簌簌轻响。\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'RUNNING', created_at: '2026-12-02T13:24:17Z', thinking: 'thinking...' },
+    ) + '\n');
+    const zwnjRes = buildStreamData({
+      task: { ...task, prompt: '' },
+      session: { ...session, status: 'working', statusSince: tZwnj + 100, transcriptPath: tpZwnj },
+      cards: [],
+      pendingInputs: [
+        { id: 'p-zwnj', text: '下雪应该是：视觉\u200c：雪花纷纷扬扬，像柳絮或碎玉。\n\u200c听觉\u200c：雪落时簌簌轻响。', at: tZwnj + 200, state: 'sending' },
+      ],
+    });
+    expect(zwnjRes.blocks.filter(b => b.kind === 'user')).toHaveLength(1);
+    expect(zwnjRes.blocks.some(b => b.kind === 'user' && b.pending === 'sending')).toBe(false);
   });
 
   it('binds real agy timestamped & truncated subagent receipts, disambiguates shared-prefix parallel reviewers, settles replies, and prunes earlier turns', () => {
@@ -1340,3 +1360,154 @@ describe('PTY live extraction & deduplication (agy 1.5.15+ regression guards)', 
     expect(built.missingSubagents.map(m => m.id)).toContain(boundSubId);
   });
 });
+
+describe('turn errors & interruption visibility across CLIs', () => {
+  it('agy: merges consecutive ERROR_MESSAGE retries (reading `error` field) and marks transient retries as recovered', () => {
+    const eofErr = (n: number) =>
+      `API error (attempt ${n}): request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": Post "https://oauth2.googleapis.com/token": EOF`;
+    const raw = jl(
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-01T12:30:00Z', content: '<USER_REQUEST>\n实现协议\n</USER_REQUEST>' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-01T12:30:05Z', content: '开始生成协议。', tool_calls: [] },
+      { step_index: 2, source: 'SYSTEM', type: 'ERROR_MESSAGE', status: 'DONE', error: eofErr(1), created_at: '2026-12-01T12:37:18Z' },
+      { step_index: 3, source: 'SYSTEM', type: 'ERROR_MESSAGE', status: 'DONE', error: eofErr(2), created_at: '2026-12-01T12:37:25Z' },
+      { step_index: 4, source: 'SYSTEM', type: 'ERROR_MESSAGE', status: 'DONE', error: eofErr(8), created_at: '2026-12-01T12:39:23Z' },
+      { step_index: 5, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-01T12:57:01Z', content: '<USER_REQUEST>\n继续\n</USER_REQUEST>' },
+      { step_index: 6, source: 'SYSTEM', type: 'ERROR_MESSAGE', status: 'DONE', error: 'API error (attempt 1): wsasend: An existing connection was forcibly closed', created_at: '2026-12-01T12:57:05Z' },
+      { step_index: 7, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-01T12:57:10Z', content: '重试后继续完成。', tool_calls: [] },
+    );
+
+    const blocks = parseStreamBlocks('agy', raw, 'agy-err');
+    expect(blocks.map(b => b.kind)).toEqual(['user', 'assistant', 'error', 'user', 'error', 'assistant']);
+
+    const fatalErr = blocks[2];
+    expect(fatalErr.kind).toBe('error');
+    if (fatalErr.kind === 'error') {
+      expect(fatalErr.severity).toBe('error');
+      expect(fatalErr.summary).toBe('网络连接异常，请求失败');
+      expect(fatalErr.attempts).toBe(8);
+      expect(fatalErr.recovered).toBeUndefined();
+      expect(fatalErr.detail).toContain('oauth2.googleapis.com/token');
+    }
+
+    const transientErr = blocks[4];
+    expect(transientErr.kind).toBe('error');
+    if (transientErr.kind === 'error') {
+      expect(transientErr.recovered).toBe(true);
+    }
+  });
+
+  it('claude: surfaces isApiErrorMessage and turns [Request interrupted by user] into an interruption block', () => {
+    const raw = jl(
+      { type: 'user', timestamp: '2026-12-01T12:00:00Z', message: { content: '检查构建' } },
+      {
+        type: 'assistant',
+        timestamp: '2026-12-01T12:00:10Z',
+        isApiErrorMessage: true,
+        apiError: 'stream_idle_timeout',
+        error: 'server_error',
+        message: { content: [{ type: 'text', text: 'API Error: The response stopped arriving. The response above may be incomplete.' }] },
+      },
+      { type: 'user', timestamp: '2026-12-01T12:01:00Z', message: { content: [{ type: 'text', text: '[Request interrupted by user]' }] } },
+    );
+
+    const blocks = parseStreamBlocks('claude', raw, 'cl-err');
+    expect(blocks.map(b => b.kind)).toEqual(['user', 'error', 'error']);
+    if (blocks[1].kind === 'error') {
+      expect(blocks[1].severity).toBe('error');
+      expect(blocks[1].summary).toBe('响应超时，连接已断开');
+      expect(blocks[1].detail).toContain('stopped arriving');
+    }
+    if (blocks[2].kind === 'error') {
+      expect(blocks[2].severity).toBe('interrupted');
+      expect(blocks[2].summary).toBe('本轮任务已中断');
+    }
+  });
+
+  it('codex: surfaces event_msg turn_aborted and stream_error records', () => {
+    const raw = jl(
+      { type: 'response_item', timestamp: '2026-12-01T12:00:00Z', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '跑一下测试' }] } },
+      { type: 'event_msg', timestamp: '2026-12-01T12:00:05Z', payload: { type: 'turn_aborted', reason: 'interrupted' } },
+      { type: 'event_msg', timestamp: '2026-12-01T12:00:10Z', payload: { type: 'stream_error', message: 'connection reset by peer' } },
+    );
+
+    const blocks = parseStreamBlocks('codex', raw, 'cx-err');
+    expect(blocks.map(b => b.kind)).toEqual(['user', 'error', 'error']);
+    if (blocks[1].kind === 'error') {
+      expect(blocks[1].severity).toBe('interrupted');
+    }
+    if (blocks[2].kind === 'error') {
+      expect(blocks[2].severity).toBe('error');
+      expect(blocks[2].summary).toBe('网络连接异常，请求失败');
+    }
+  });
+
+  it('buildStreamData: falls back to session.turnError and abnormal exitCode and marks unfinished tools as error', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shoal-turn-err-'));
+    dirs.push(dir);
+    const tp = path.join(dir, 'transcript.jsonl');
+    fs.writeFileSync(tp, jl(
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-01T12:00:00Z', content: '<USER_REQUEST>\n修协议\n</USER_REQUEST>' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-01T12:00:02Z', tool_calls: [{ name: 'run_command', args: { CommandLine: '"npm test"' } }] },
+    ) + '\n');
+
+    const task: Task = {
+      id: 't-err', projectId: 'p1', title: '修协议', prompt: '修协议', titleAuto: false,
+      color: '#fff', agent: 'agy', sessionId: 's-err', createdAt: 1000, phase: 'active', phaseSince: 1000,
+    };
+    const session: SessionInfo = {
+      id: 's-err', taskId: 't-err', agent: 'agy', nativeSessionId: 'conv-err',
+      status: 'needs_you', statusSince: 5000, startedAt: 1000, exitCode: null, cols: 120, rows: 36, transcriptPath: tp,
+      turnError: { kind: 'error', message: '网络连接异常，请求失败', detail: 'EOF', at: 5000 },
+    };
+
+    const built = buildStreamData({ task, session, cards: [] });
+    expect(built.blocks.map(b => b.kind)).toEqual(['user', 'step', 'error']);
+    if (built.blocks[1].kind === 'step') {
+      expect(built.blocks[1].active).toBe(false);
+      expect(built.blocks[1].tools[0].status).toBe('error');
+    }
+    if (built.blocks[2].kind === 'error') {
+      expect(built.blocks[2].summary).toBe('网络连接异常，请求失败');
+      expect(built.blocks[2].detail).toBe('EOF');
+    }
+
+    // Non-zero exit without turnError also surfaces an abnormal exit block.
+    const exitedSession: SessionInfo = { ...session, status: 'exited', exitCode: 1, turnError: undefined };
+    const builtExited = buildStreamData({ task, session: exitedSession, cards: [] });
+    const tail = builtExited.blocks.at(-1);
+    expect(tail?.kind).toBe('error');
+    if (tail?.kind === 'error') {
+      expect(tail.summary).toContain('退出码 1');
+    }
+  });
+
+  it('composeLiveTail surfaces retrying error phase instead of falling back to preparing', () => {
+    const session: SessionInfo = {
+      id: 's-retry', taskId: 't-retry', agent: 'agy', nativeSessionId: 'c1',
+      status: 'working', statusSince: 1000, startedAt: 1000, exitCode: null, cols: 120, rows: 36,
+    };
+    const tail = composeLiveTail({
+      session,
+      blocks: [],
+      activity: {
+        sessionId: 's-retry',
+        turnStartedAt: 1000,
+        lastProgressAt: 2000,
+        phase: 'error',
+        summary: '网络连接异常，请求失败（第 3 次重试）',
+        stepCount: 1,
+        recentSteps: [],
+        filesRead: [],
+        filesWritten: [],
+      },
+      ptyExtract: null,
+      now: 3000,
+    });
+    expect(tail).toMatchObject({
+      phase: 'error',
+      toolSummary: '网络连接异常，请求失败（第 3 次重试）',
+      source: 'activity',
+    });
+  });
+});
+

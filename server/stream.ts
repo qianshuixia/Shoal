@@ -10,6 +10,7 @@ import {
   extractPtyPromptState, parsePtySubagentLine,
 } from '../shared/ptyLive.ts';
 import { FALLBACK_CARD_SKEW_MS, PENDING_TRANSCRIPT_ADVANCE_MS, PENDING_USER_CLOCK_SKEW_MS, feedbackMatchesUserText } from '../shared/textMatch.ts';
+import { classifyTurnError } from '../shared/turnError.ts';
 import { resolveLiveTranscript, summarizeToolCall, unquoteArg } from './activity.ts';
 import { readPrompt } from './prompt.ts';
 import type { PendingUserInput } from './sessions.ts';
@@ -35,6 +36,7 @@ const TRANSCRIPT_POLL_MS = 120;
 const PROMPT_POLL_MS = 350;
 
 const SKIP_USER_PREFIX = ['<command-', '<local-command', '<system-reminder>'];
+const CLAUDE_USER_INTERRUPTED_RE = /^\[Request interrupted by user(?:\s+for\s+tool\s+use)?\]$/i;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SUBAGENT_RECEIPT_START_RE = /(?:^|\r?\n)Created the following subagent:\s*\{/i;
 const SUBAGENT_RECEIPT_CONV_RE = /"conversationId"\s*:\s*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"/i;
@@ -591,6 +593,34 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
     if (target.step.tools.every(t => t.status !== 'running')) target.step.active = false;
   };
 
+  const markTrailingErrorRecovered = () => {
+    const prev = blocks.at(-1);
+    if (prev && prev.kind === 'error' && !prev.recovered) {
+      prev.recovered = true;
+    }
+  };
+
+  const pushErrorBlock = (opts: { id: string; raw: string; reason?: string; code?: string; at?: number }) => {
+    const parsed = classifyTurnError(opts.raw, { reason: opts.reason, code: opts.code });
+    const prev = blocks.at(-1);
+    if (prev && prev.kind === 'error' && !prev.recovered && prev.severity === parsed.severity) {
+      prev.attempts = Math.max((prev.attempts ?? 1) + 1, parsed.attempt ?? 1);
+      prev.summary = parsed.summary;
+      if (parsed.detail) prev.detail = cap(parsed.detail, MAX_BLOCK_TEXT);
+      if (opts.at) prev.at = opts.at;
+      return;
+    }
+    blocks.push({
+      id: opts.id,
+      kind: 'error',
+      severity: parsed.severity,
+      summary: parsed.summary,
+      ...(parsed.detail ? { detail: cap(parsed.detail, MAX_BLOCK_TEXT) } : {}),
+      ...(parsed.attempt && parsed.attempt > 1 ? { attempts: parsed.attempt } : {}),
+      ...(opts.at ? { at: opts.at } : {}),
+    });
+  };
+
   function bindAgySpawn(index: number, convId: string, failed: boolean, at?: number): boolean {
     if (index < 0 || lookupSubagent(convId)) return false;
     const [spawned] = pendingAgySpawns.splice(index, 1);
@@ -804,6 +834,7 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
         seenAgyKeys.add(key);
       }
       markLatestStepAllDone();
+      markTrailingErrorRecovered();
       const thinking = str(v.thinking).trim();
       const content = str(v.content).trim();
       const calls = Array.isArray(v.tool_calls) ? v.tool_calls.filter(isObj) : [];
@@ -1002,6 +1033,22 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
       if (matchedTool) markToolEntry(matchedTool, failed);
       else if (!explicitCallId && !receipt.isReceipt) markNextRunningTool(failed);
       if (at) lastEventAt = at;
+      return;
+    }
+
+    if (type === 'ERROR_MESSAGE') {
+      if (stepIdx >= 0) {
+        const key = `${stepIdx}:ERROR_MESSAGE`;
+        if (seenAgyKeys.has(key)) return;
+        seenAgyKeys.add(key);
+      }
+      const rawErr = (str(v.error) || str(v.content) || str(v.message)).trim();
+      pushErrorBlock({
+        id: stepIdx >= 0 ? `${keyPrefix}-agy-err-${stepIdx}` : nextId('err'),
+        raw: rawErr,
+        at,
+      });
+      if (at) lastEventAt = at;
     }
   };
 
@@ -1052,16 +1099,26 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
         }
         const text = userParts.join('\n').trim();
         if (text) {
-          markLatestStepAllDone();
-          userTurnIdx++;
-          blocks.push({ id: nextId('u'), kind: 'user', text: cap(text, MAX_BLOCK_TEXT), at });
+          if (CLAUDE_USER_INTERRUPTED_RE.test(text)) {
+            markLatestStepAllDone();
+            pushErrorBlock({ id: nextId('err'), raw: text, reason: 'interrupted', at });
+          } else {
+            markLatestStepAllDone();
+            userTurnIdx++;
+            blocks.push({ id: nextId('u'), kind: 'user', text: cap(text, MAX_BLOCK_TEXT), at });
+          }
         }
       } else if (typeof content === 'string') {
         const text = content.trim();
         if (text && !SKIP_USER_PREFIX.some(p => text.startsWith(p))) {
-          markLatestStepAllDone();
-          userTurnIdx++;
-          blocks.push({ id: nextId('u'), kind: 'user', text: cap(text, MAX_BLOCK_TEXT), at });
+          if (CLAUDE_USER_INTERRUPTED_RE.test(text)) {
+            markLatestStepAllDone();
+            pushErrorBlock({ id: nextId('err'), raw: text, reason: 'interrupted', at });
+          } else {
+            markLatestStepAllDone();
+            userTurnIdx++;
+            blocks.push({ id: nextId('u'), kind: 'user', text: cap(text, MAX_BLOCK_TEXT), at });
+          }
         }
       }
       if (at) lastEventAt = at;
@@ -1069,7 +1126,24 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
     }
 
     if (v.type === 'assistant') {
-      if (v.isApiErrorMessage === true || !Array.isArray(content)) return;
+      if (v.isApiErrorMessage === true) {
+        const errText = Array.isArray(content)
+          ? content.filter((b): b is Obj => isObj(b) && b.type === 'text').map(b => str(b.text)).join('\n').trim()
+          : '';
+        const rawErr = errText || str(v.apiError) || str(v.error);
+        if (rawErr) {
+          pushErrorBlock({
+            id: nextId('err'),
+            raw: rawErr,
+            code: str(v.error) || str(v.apiError) || undefined,
+            at,
+          });
+        }
+        if (at) lastEventAt = at;
+        return;
+      }
+      if (!Array.isArray(content)) return;
+      markTrailingErrorRecovered();
       const model = str(message.model) || undefined;
       const thinkingParts: string[] = [];
       const textParts: string[] = [];
@@ -1150,11 +1224,28 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
   };
 
   const applyCodex = (v: Obj) => {
+    const at = parseMs(v.timestamp);
+    if (v.type === 'event_msg' && isObj(v.payload)) {
+      const ep = v.payload;
+      if (ep.type === 'turn_aborted' || ep.type === 'error' || ep.type === 'stream_error') {
+        markLatestStepAllDone();
+        const reason = str(ep.reason) || (ep.type === 'turn_aborted' ? 'interrupted' : '');
+        const rawErr = (str(ep.message) || str(ep.error) || reason).trim();
+        pushErrorBlock({
+          id: nextId('err'),
+          raw: rawErr,
+          reason: reason || undefined,
+          at,
+        });
+        if (at) lastEventAt = at;
+      }
+      return;
+    }
     if (v.type !== 'response_item' || !isObj(v.payload)) return;
     const p = v.payload;
-    const at = parseMs(v.timestamp);
 
     if (p.type === 'reasoning') {
+      markTrailingErrorRecovered();
       const summary = Array.isArray(p.summary)
         ? p.summary.filter(isObj).map(x => str(x.text)).filter(Boolean).join('\n')
         : str(p.summary);
@@ -1166,6 +1257,7 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
     }
 
     if (p.type === 'function_call' || p.type === 'custom_tool_call') {
+      markTrailingErrorRecovered();
       const rawName = str(p.name) || 'tool';
       let args: unknown = p.arguments ?? p.input;
       if (typeof args === 'string') {
@@ -1265,6 +1357,7 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
         userTurnIdx++;
         blocks.push({ id: nextId('u'), kind: 'user', text: cap(text, MAX_BLOCK_TEXT), at });
       } else {
+        markTrailingErrorRecovered();
         if (pendingCodexThinking) {
           blocks.push({
             id: nextId('step'),
@@ -1285,7 +1378,7 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
   };
 
   const applyFake = (v: Obj) => {
-    if (v.type === 'PLANNER_RESPONSE' || v.type === 'GENERIC' || v.type === 'USER_INPUT' || v.type === 'SYSTEM_MESSAGE') {
+    if (v.type === 'PLANNER_RESPONSE' || v.type === 'GENERIC' || v.type === 'USER_INPUT' || v.type === 'SYSTEM_MESSAGE' || v.type === 'ERROR_MESSAGE') {
       applyAgy(v);
       return;
     }
@@ -1552,11 +1645,57 @@ function buildStreamDataFromParsed(opts: {
   }
 
   const working = session?.status === 'working';
+  const sessionFailed = Boolean(
+    !working && (
+      (session?.turnError && !session.limit) ||
+      (session?.status === 'exited' && session.exitCode !== null && session.exitCode !== 0)
+    ),
+  );
   if (!working) {
     for (const b of blocks) {
       if (b.kind === 'step' && b.active) {
         b.active = false;
-        for (const t of b.tools) if (t.status === 'running') t.status = 'done';
+        for (const t of b.tools) if (t.status === 'running') t.status = sessionFailed ? 'error' : 'done';
+      }
+    }
+  }
+
+  // Ensure a terminal runtime/network error or abnormal exit is always surfaced in the conversation flow,
+  // even when the CLI did not flush an error record to its transcript (e.g. StopFailure, Ctrl+C, or crash).
+  if (!working && session) {
+    // Insert right after the latest non-pending block (so queued/pending user drafts stay at the bottom).
+    let tailIdx = blocks.length - 1;
+    while (tailIdx >= 0) {
+      const b = blocks[tailIdx];
+      if (b.kind === 'user' && b.pending) tailIdx--;
+      else break;
+    }
+    const tailBlock = tailIdx >= 0 ? blocks[tailIdx] : undefined;
+
+    if (session.turnError && !session.limit) {
+      const te = session.turnError;
+      if (tailBlock && tailBlock.kind === 'error') {
+        if (tailBlock.recovered) delete tailBlock.recovered;
+        if (!tailBlock.detail && te.detail) tailBlock.detail = cap(te.detail, MAX_BLOCK_TEXT);
+      } else {
+        blocks.splice(tailIdx + 1, 0, {
+          id: `session-err-${session.id}-${te.at}`,
+          kind: 'error',
+          severity: te.kind,
+          summary: te.message,
+          ...(te.detail ? { detail: cap(te.detail, MAX_BLOCK_TEXT) } : {}),
+          at: te.at,
+        });
+      }
+    } else if (session.status === 'exited' && session.exitCode !== null && session.exitCode !== 0) {
+      if (!tailBlock || tailBlock.kind !== 'error') {
+        blocks.splice(tailIdx + 1, 0, {
+          id: `session-exit-${session.id}-${session.statusSince}`,
+          kind: 'error',
+          severity: 'error',
+          summary: `CLI 进程异常退出（退出码 ${session.exitCode}）`,
+          at: session.statusSince,
+        });
       }
     }
   }
@@ -1754,8 +1893,8 @@ export function createStreamWatcher(deps: StreamWatcherDeps) {
   };
 
   const pendingSignature = (inputs: PendingUserInput[] | undefined) => inputs?.map(p => `${p.id}:${p.state}:${p.reason ?? ''}`).join(',') ?? '';
-  const sessionSignature = (s: SessionInfo) => JSON.stringify([s.taskId, s.agent, s.status, s.statusSince, s.blocked,
-    s.queued, s.transcriptPath, s.nativeSessionId, s.hasTerminalDraft]);
+  const sessionSignature = (s: SessionInfo) => JSON.stringify([s.taskId, s.agent, s.status, s.statusSince, s.exitCode, s.blocked,
+    s.queued, s.transcriptPath, s.nativeSessionId, s.hasTerminalDraft, s.limit?.at, s.turnError?.kind, s.turnError?.at, s.turnError?.message]);
 
   const refreshBlocks = (w: WatchedSession, force = false, pendingInputs = deps.getPendingInputs?.(w.sessionId)): boolean => {
     const session = deps.getSession(w.sessionId);

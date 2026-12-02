@@ -72,10 +72,10 @@ test('CLI scanner, permission mode toggle, custom CLI lifecycle & normal-mode pa
   expect((await request.post('/api/settings', { data: { cliPrefs: { fake: { enabled: true, permissionMode: 'normal' } } } })).status()).toBe(200);
   await page.getByTestId('tab-work').click();
   await page.getByTestId('new-task-btn').click();
-  const select = page.getByTestId('task-agent');
-  // Custom CLI must appear in the New Task agent dropdown.
-  await expect(select.locator('option[value="demo-agent"]')).toHaveText('Demo Agent');
-  await select.selectOption('fake');
+  const picker = page.getByTestId('task-agent');
+  // Custom CLI must appear in the New Task agent tile picker.
+  await expect(picker.locator('[data-testid="task-agent-option"][data-agent="demo-agent"]')).toContainText('Demo Agent');
+  await picker.locator('[data-testid="task-agent-option"][data-agent="fake"]').click();
   await page.getByTestId('task-title').fill('正常模式任务');
   await page.getByTestId('task-submit').click();
 

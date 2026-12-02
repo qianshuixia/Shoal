@@ -1,5 +1,6 @@
 import { memo, useEffect, useRef, useState } from 'react';
 import {
+  acquireBackdropOverlay,
   BACKDROP_INTENSITIES,
   BACKDROP_PRESETS,
   presetMetaOf,
@@ -8,14 +9,86 @@ import {
   setBackdropPreview,
   useBackdropEffect,
   useBackdropIntensity,
+  useBackdropOverlayOpen,
+  useBackdropPopoverOpen,
   useBackdropPreview,
-  useEffectiveBackdropEffect,
   type BackdropEffect,
   type BackdropIntensity,
 } from './backdrop.ts';
-import { BackdropEngine, remainingFrameDelayMs, type BackdropLedge, type BackdropVariant } from './backdropEngine.ts';
+import {
+  BackdropEngine,
+  quantizeFpsToRefresh,
+  remainingFrameDelayMs,
+  type BackdropLedge,
+  type BackdropVariant,
+} from './backdropEngine.ts';
+import {
+  setBackdropAudioEnabled,
+  setBackdropAudioVolume,
+  snowSoundscape,
+  useBackdropAudioEnabled,
+  useBackdropAudioVolume,
+} from './ambientAudio.ts';
 import { setUiTheme, useUiTheme, type UiTheme } from './theme.ts';
 import { refreshAllTerminalCanvases } from './terms.ts';
+
+// Lazily probed display refresh rate (Hz) so target FPS quantizes cleanly to integer divisors (e.g. 144Hz -> 28.8/24/18/12).
+// Strictly bounded (<= 20 frames) and cancellable when the last animated canvas unmounts so disabled backdrops never retain rAFs.
+let detectedDisplayHz = 60;
+let refreshProbeDone = false;
+let refreshProbeRaf = 0;
+let activeAnimatedCanvases = 0;
+const STANDARD_REFRESH_RATES = [30, 60, 75, 90, 120, 144, 165, 180, 240, 360];
+
+function acquireDisplayHzProbe(): () => void {
+  activeAnimatedCanvases++;
+  if (!refreshProbeDone && !refreshProbeRaf && typeof window !== 'undefined' && typeof requestAnimationFrame === 'function') {
+    const deltas: number[] = [];
+    let prev = 0;
+    let attempts = 0;
+    const sample = (ts: number) => {
+      refreshProbeRaf = 0;
+      if (activeAnimatedCanvases <= 0) return;
+      attempts++;
+      if (prev > 0) {
+        const dt = ts - prev;
+        if (dt >= 2 && dt <= 40) deltas.push(dt);
+      }
+      prev = ts;
+      if (deltas.length < 7 && attempts < 20) {
+        refreshProbeRaf = requestAnimationFrame(sample);
+        return;
+      }
+      refreshProbeDone = true;
+      if (deltas.length >= 3) {
+        deltas.sort((a, b) => a - b);
+        const medianDt = deltas[Math.floor(deltas.length / 2)];
+        if (medianDt > 0) {
+          const rawHz = 1000 / medianDt;
+          let snapped = Math.round(rawHz);
+          for (const std of STANDARD_REFRESH_RATES) {
+            if (Math.abs(rawHz - std) / std <= 0.06) {
+              snapped = std;
+              break;
+            }
+          }
+          if (snapped >= 30 && snapped <= 360) detectedDisplayHz = snapped;
+        }
+      }
+    };
+    refreshProbeRaf = requestAnimationFrame(sample);
+  }
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    activeAnimatedCanvases = Math.max(0, activeAnimatedCanvases - 1);
+    if (activeAnimatedCanvases === 0 && refreshProbeRaf) {
+      cancelAnimationFrame(refreshProbeRaf);
+      refreshProbeRaf = 0;
+    }
+  };
+}
 
 export function useReducedMotion(): boolean {
   const [reduced, setReduced] = useState(() => {
@@ -62,29 +135,28 @@ export function BackdropIcon({ effect, className }: { effect: BackdropEffect; cl
           <path d="M6.6 3.6 8 4.8l1.4-1.2M6.6 12.4 8 11.2l1.4 1.2" />
         </svg>
       );
-    case 'aurora':
+    case 'embers':
       return (
         <svg className={cls} viewBox="0 0 16 16" aria-hidden="true">
-          <path d="M2 10.2c2-3.4 4.2-3.4 6 0s4 3.4 6 0" />
-          <path d="M2.4 6.6c1.9-2.8 3.9-2.8 5.6 0s3.7 2.8 5.6 0" opacity="0.62" />
-          <circle cx="12.2" cy="3.1" r="0.75" fill="currentColor" stroke="none" />
+          <path d="M8.4 13.6c2.2-.2 3.6-1.9 3.6-4.1 0-1.9-1.1-3.4-2.5-4.8-.1 1.3-.7 2.1-1.5 2.5.1-1.8-.6-3.3-2-4.6-.1 1.8-2 3.1-2 5.9 0 2.9 1.9 5.3 4.4 5.1Z" />
+          <circle cx="12.6" cy="3.6" r="0.85" fill="currentColor" stroke="none" />
+          <circle cx="4.2" cy="3.2" r="0.65" fill="currentColor" stroke="none" opacity="0.72" />
         </svg>
       );
-    case 'fireflies':
+    case 'abyss':
       return (
         <svg className={cls} viewBox="0 0 16 16" aria-hidden="true">
-          <circle cx="5.2" cy="5.5" r="1.4" fill="currentColor" stroke="none" />
-          <circle cx="5.2" cy="5.5" r="3" opacity="0.45" />
-          <circle cx="11.2" cy="10.2" r="1.6" fill="currentColor" stroke="none" />
-          <circle cx="11.2" cy="10.2" r="3.2" opacity="0.4" />
-          <circle cx="11.4" cy="4.3" r="0.9" fill="currentColor" stroke="none" opacity="0.8" />
+          <path d="M2.2 5.2c1.6-1.2 3.1-1.2 4.7 0s3.1 1.2 4.7 0c.7-.5 1.4-.8 2.2-.8" />
+          <path d="M2.2 8.6c1.6-1.2 3.1-1.2 4.7 0s3.1 1.2 4.7 0c.7-.5 1.4-.8 2.2-.8" opacity="0.65" />
+          <circle cx="5.4" cy="12.2" r="1.2" opacity="0.85" />
+          <circle cx="10.8" cy="11.4" r="0.85" fill="currentColor" stroke="none" opacity="0.75" />
         </svg>
       );
     case 'rain':
       return (
         <svg className={cls} viewBox="0 0 16 16" aria-hidden="true">
-          <path d="M5.2 2.8 3.8 7.6M9 2.4 7.3 8.4M12.6 3.4 11.2 8.2" />
-          <ellipse cx="8" cy="12.2" rx="4.6" ry="1.5" opacity="0.7" />
+          <path d="M5.2 2.6 3.9 7.2M9.2 2.3 7.6 8.1M12.5 3.3 11.2 7.8" />
+          <path d="M8.8 10.1c.9 1.1 1.4 1.8 1.4 2.5a1.4 1.4 0 1 1-2.8 0c0-.7.5-1.4 1.4-2.5Z" />
         </svg>
       );
   }
@@ -96,6 +168,7 @@ interface BackdropCanvasProps {
   theme: UiTheme;
   variant: BackdropVariant;
   active?: boolean;
+  paused?: boolean;
   className?: string;
   testId?: string;
 }
@@ -140,11 +213,19 @@ export function BackdropCanvas({
   theme,
   variant,
   active = true,
+  paused = false,
   className,
   testId,
 }: BackdropCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const engineRef = useRef<BackdropEngine | null>(null);
+  const sizeRef = useRef<{ cssW: number; cssH: number; scale: number; backingW: number; backingH: number }>({
+    cssW: 0,
+    cssH: 0,
+    scale: 0,
+    backingW: 0,
+    backingH: 0,
+  });
   const reducedMotion = useReducedMotion();
 
   useEffect(() => {
@@ -163,21 +244,21 @@ export function BackdropCanvas({
     engineRef.current = engine;
     engine.setConfig({ effect, intensity, theme, variant, reducedMotion });
 
-    let cssW = 0;
-    let cssH = 0;
-    let scale = 1;
-
     const needsLedges =
       active &&
       intensity !== 'subtle' &&
-      (effect === 'snow' || effect === 'rain' || effect === 'fireflies');
+      (effect === 'snow' || effect === 'rain');
 
-    const syncLedges = () => {
+    let stopped = false;
+    let ledgeRaf = 0;
+
+    const syncLedgesNow = () => {
       if (!needsLedges) {
         engine.setLedges([]);
         return;
       }
       if (variant === 'preview') {
+        const { cssW, cssH } = sizeRef.current;
         engine.setLedges([
           { left: cssW * 0.31, right: cssW * 0.96, y: cssH * 0.08 },
           { left: cssW * 0.03, right: cssW * 0.28, y: cssH * 0.32 },
@@ -187,66 +268,106 @@ export function BackdropCanvas({
       }
     };
 
-    const syncSize = () => {
+    const scheduleLedgeSync = () => {
+      if (!needsLedges || ledgeRaf || stopped) return;
+      ledgeRaf = requestAnimationFrame(() => {
+        ledgeRaf = 0;
+        if (!stopped && document.visibilityState !== 'hidden') syncLedgesNow();
+      });
+    };
+
+    const syncSize = (renderOnChange: boolean) => {
       const rect = variant === 'fullscreen'
         ? { width: window.innerWidth, height: window.innerHeight }
         : canvas.getBoundingClientRect();
       const nextW = Math.max(1, Math.round(rect.width));
       const nextH = Math.max(1, Math.round(rect.height));
-      const nextScale = engine.recommendedDpr(window.devicePixelRatio || 1);
-      if (nextW === cssW && nextH === cssH && nextScale === scale) return;
-      cssW = nextW;
-      cssH = nextH;
-      scale = nextScale;
-      canvas.width = Math.max(1, Math.round(cssW * scale));
-      canvas.height = Math.max(1, Math.round(cssH * scale));
-      ctx.setTransform(scale, 0, 0, scale, 0, 0);
-      syncLedges();
-      engine.resize(cssW, cssH);
-      engine.render(ctx);
+      const nextScale = engine.recommendedDpr(window.devicePixelRatio || 1, nextW, nextH);
+      const nextBackingW = Math.max(1, Math.round(nextW * nextScale));
+      const nextBackingH = Math.max(1, Math.round(nextH * nextScale));
+      const cur = sizeRef.current;
+      const backingChanged = nextBackingW !== cur.backingW || nextBackingH !== cur.backingH || canvas.width !== nextBackingW || canvas.height !== nextBackingH;
+      const cssChanged = nextW !== cur.cssW || nextH !== cur.cssH || nextScale !== cur.scale;
+
+      if (backingChanged) {
+        canvas.width = nextBackingW;
+        canvas.height = nextBackingH;
+      }
+      cur.cssW = nextW;
+      cur.cssH = nextH;
+      cur.scale = nextScale;
+      cur.backingW = nextBackingW;
+      cur.backingH = nextBackingH;
+
+      ctx.setTransform(nextScale, 0, 0, nextScale, 0, 0);
+      engine.resize(nextW, nextH);
+      if (renderOnChange && (backingChanged || cssChanged) && active && effect !== 'none') {
+        engine.render(ctx);
+      }
     };
 
-    syncSize();
-    syncLedges();
+    syncSize(false);
+    if (needsLedges) {
+      if (variant === 'preview') syncLedgesNow();
+      else scheduleLedgeSync();
+    } else {
+      engine.setLedges([]);
+    }
 
     let rafId = 0;
     let timerId = 0;
     let lastTs = 0;
     let frames = 0;
-    let windowFocused = true;
-    let stopped = false;
+    let windowFocused = typeof document === 'undefined' ? true : document.hasFocus();
+    let interactUntil = 0;
+    let freezeUntil = 0;
+    let dragFrozen = false;
+    let interactResumeTimer = 0;
 
     const renderOnce = () => {
-      ctx.setTransform(scale, 0, 0, scale, 0, 0);
+      const s = sizeRef.current.scale || 1;
+      ctx.setTransform(s, 0, 0, s, 0, 0);
       engine.render(ctx);
       frames++;
-      canvas.dataset.frames = String(frames);
+      if (frames <= 4 || frames % 16 === 0) canvas.dataset.frames = String(frames);
     };
 
     if (!active || effect === 'none') {
-      ctx.clearRect(0, 0, cssW, cssH);
+      ctx.clearRect(0, 0, sizeRef.current.cssW, sizeRef.current.cssH);
       canvas.dataset.running = 'false';
-      return;
+      return () => {
+        stopped = true;
+        if (ledgeRaf) cancelAnimationFrame(ledgeRaf);
+      };
     }
 
-    // Draw frame 1 synchronously so screenshots & first paint never flash blank.
+    // Draw frame 1 synchronously once so screenshots & first paint never flash blank.
     renderOnce();
 
-    const shouldAnimate = !reducedMotion && document.visibilityState !== 'hidden';
+    const shouldAnimate = !paused && !reducedMotion && document.visibilityState !== 'hidden';
     canvas.dataset.running = shouldAnimate ? 'true' : 'false';
+    const releaseHzProbe = shouldAnimate ? acquireDisplayHzProbe() : null;
 
-    const effectiveFps = () => {
+    const effectiveFps = (nowMs: number) => {
+      if (paused) return 0;
       const baseFps = engine.recommendedFps();
       if (baseFps <= 0) return 0;
-      return variant === 'fullscreen' && !windowFocused ? Math.min(8, baseFps) : baseFps;
+      let target = baseFps;
+      if (variant === 'fullscreen') {
+        if (dragFrozen || nowMs < freezeUntil) return 0;
+        if (!windowFocused) target = Math.min(8, target);
+        else if (nowMs < interactUntil) target = Math.min(10, target);
+      }
+      return quantizeFpsToRefresh(target, detectedDisplayHz);
     };
 
     const scheduleAfter = (delayMs: number) => {
-      if (stopped || reducedMotion || document.visibilityState === 'hidden') return;
+      if (stopped || paused || reducedMotion || document.visibilityState === 'hidden') return;
       if (!Number.isFinite(delayMs)) return;
-      // Sleep off the rAF loop when waiting longer than a 60Hz frame so Blink stays idle between ticks.
-      if (delayMs >= 16) {
-        const waitMs = Math.max(4, Math.floor(delayMs - 6));
+      const frameMs = 1000 / Math.max(30, detectedDisplayHz);
+      // Sleep off the rAF loop with a single timer when the next deadline is more than ~1.35 display frames away.
+      if (delayMs > frameMs * 1.35) {
+        const waitMs = Math.max(4, Math.floor(delayMs - frameMs * 0.7));
         timerId = window.setTimeout(() => {
           timerId = 0;
           if (!stopped && !rafId) rafId = requestAnimationFrame(tick);
@@ -256,22 +377,20 @@ export function BackdropCanvas({
       }
     };
 
-    const scheduleNext = () => {
-      const fps = effectiveFps();
-      if (fps <= 0) return;
-      scheduleAfter(1000 / fps);
-    };
-
     const tick = (ts: number) => {
       rafId = 0;
-      if (stopped || document.visibilityState === 'hidden') {
+      if (stopped || paused || document.visibilityState === 'hidden') {
         lastTs = 0;
         canvas.dataset.running = 'false';
         return;
       }
-      const fps = effectiveFps();
+      const fps = effectiveFps(ts);
       if (fps <= 0) {
-        canvas.dataset.running = 'false';
+        // Frozen during drag/resize: if bounded by freezeUntil, guarantee wakeup once freeze expires.
+        lastTs = 0;
+        if (!dragFrozen && freezeUntil > ts) {
+          kickAfterIdle(Math.ceil(freezeUntil - ts) + 8);
+        }
         return;
       }
       const remaining = remainingFrameDelayMs(ts, lastTs, fps);
@@ -282,15 +401,17 @@ export function BackdropCanvas({
       const dt = lastTs ? (ts - lastTs) / 1000 : 1 / fps;
       lastTs = ts;
       engine.step(dt);
-      ctx.setTransform(scale, 0, 0, scale, 0, 0);
+      const s = sizeRef.current.scale || 1;
+      ctx.setTransform(s, 0, 0, s, 0, 0);
       engine.render(ctx);
       frames++;
-      if (frames <= 6 || frames % 8 === 0) canvas.dataset.frames = String(frames);
-      scheduleNext();
+      if (frames <= 4 || frames % 16 === 0) canvas.dataset.frames = String(frames);
+      const nextFps = effectiveFps(ts);
+      if (nextFps > 0) scheduleAfter(1000 / nextFps);
     };
 
     const start = () => {
-      if (stopped || reducedMotion || document.visibilityState === 'hidden' || rafId || timerId) return;
+      if (stopped || paused || reducedMotion || document.visibilityState === 'hidden' || rafId || timerId) return;
       lastTs = 0;
       canvas.dataset.running = 'true';
       rafId = requestAnimationFrame(tick);
@@ -308,41 +429,130 @@ export function BackdropCanvas({
       canvas.dataset.running = 'false';
     };
 
+    const kickAfterIdle = (delayMs: number) => {
+      if (interactResumeTimer) clearTimeout(interactResumeTimer);
+      interactResumeTimer = window.setTimeout(() => {
+        interactResumeTimer = 0;
+        if (!stopped && !paused && !reducedMotion && document.visibilityState !== 'hidden' && !rafId && !timerId) {
+          lastTs = 0;
+          rafId = requestAnimationFrame(tick);
+        }
+      }, delayMs);
+    };
+
+    const onUserInteraction = () => {
+      interactUntil = performance.now() + 240;
+    };
+
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Element | null;
+      if (target?.closest?.('.side-resizer, .inspect-resizer')) {
+        dragFrozen = true;
+        return;
+      }
+      interactUntil = performance.now() + 240;
+    };
+
+    const onPointerUp = () => {
+      if (!dragFrozen) return;
+      dragFrozen = false;
+      freezeUntil = performance.now() + 180;
+      scheduleLedgeSync();
+      kickAfterIdle(190);
+    };
+
     const onVisibility = () => {
       if (document.visibilityState === 'hidden') stop();
       else {
-        syncSize();
+        syncSize(true);
         start();
       }
     };
 
-    const onBlur = () => { windowFocused = false; };
+    let resizeCommitTimer = 0;
+
+    const onBlur = () => {
+      windowFocused = false;
+      if (dragFrozen) {
+        dragFrozen = false;
+        kickAfterIdle(60);
+      }
+    };
     const onFocus = () => {
       const wasBlurred = !windowFocused;
       windowFocused = true;
+      if (dragFrozen) {
+        dragFrozen = false;
+        kickAfterIdle(60);
+        return;
+      }
       if (wasBlurred && timerId) {
         clearTimeout(timerId);
         timerId = 0;
-        if (!stopped && !rafId && !reducedMotion && document.visibilityState !== 'hidden') {
+        if (!stopped && !paused && !rafId && !reducedMotion && document.visibilityState !== 'hidden') {
           rafId = requestAnimationFrame(tick);
         }
       }
     };
 
     const onResize = () => {
-      syncSize();
+      if (variant === 'fullscreen') {
+        // Freeze animation and defer canvas reallocation/scene rebuild until window resize settles.
+        freezeUntil = performance.now() + 200;
+        if (resizeCommitTimer) clearTimeout(resizeCommitTimer);
+        resizeCommitTimer = window.setTimeout(() => {
+          resizeCommitTimer = 0;
+          freezeUntil = 0;
+          if (stopped || document.visibilityState === 'hidden') return;
+          syncSize(true);
+          scheduleLedgeSync();
+          if (!paused && !reducedMotion && !rafId && !timerId) {
+            lastTs = 0;
+            rafId = requestAnimationFrame(tick);
+          }
+        }, 180);
+        return;
+      }
+      syncSize(true);
+      scheduleLedgeSync();
     };
 
     let ro: ResizeObserver | null = null;
-    let ledgeTimer = 0;
+    let sideMo: MutationObserver | null = null;
     let scrollThrottle = 0;
     const onSideScroll = () => {
       if (!needsLedges || scrollThrottle) return;
       scrollThrottle = window.setTimeout(() => {
         scrollThrottle = 0;
-        if (!stopped && document.visibilityState !== 'hidden') syncLedges();
-      }, 240);
+        scheduleLedgeSync();
+      }, 260);
     };
+    let pointerLastTs = 0;
+    let pointerLastX = 0;
+    let pointerLastY = 0;
+    const trackSnowPointer = variant === 'fullscreen' && effect === 'snow' && !reducedMotion;
+    const onPointerMove = (e: PointerEvent) => {
+      const now = performance.now();
+      if (now - pointerLastTs < 34) return;
+      const dtSec = pointerLastTs > 0 ? Math.max(0.016, (now - pointerLastTs) / 1000) : 0.034;
+      const vx = pointerLastTs > 0 ? (e.clientX - pointerLastX) / dtSec : 0;
+      const vy = pointerLastTs > 0 ? (e.clientY - pointerLastY) / dtSec : 0;
+      pointerLastTs = now;
+      pointerLastX = e.clientX;
+      pointerLastY = e.clientY;
+      engine.setPointer(e.clientX, e.clientY, vx, vy, true);
+    };
+    const onPointerLeave = () => {
+      pointerLastTs = 0;
+      engine.setPointer(0, 0, 0, 0, false);
+    };
+
+    if (variant === 'fullscreen' && effect === 'snow') {
+      engine.setSnowEventListener((ev) => snowSoundscape.handleSnowEvent(ev));
+    } else {
+      engine.setSnowEventListener(null);
+    }
+
     const sideList = variant === 'fullscreen' && needsLedges ? document.querySelector('.side-list') : null;
     if (variant === 'preview' && typeof ResizeObserver !== 'undefined') {
       ro = new ResizeObserver(onResize);
@@ -351,11 +561,25 @@ export function BackdropCanvas({
       window.addEventListener('resize', onResize, { passive: true });
       window.addEventListener('blur', onBlur);
       window.addEventListener('focus', onFocus);
+      // Passive user-initiated input listeners yield GPU/main-thread budget during scrolling/typing without freezing on programmatic stream auto-scroll.
+      window.addEventListener('wheel', onUserInteraction, { passive: true, capture: true });
+      window.addEventListener('touchmove', onUserInteraction, { passive: true, capture: true });
+      window.addEventListener('keydown', onUserInteraction, { passive: true, capture: true });
+      window.addEventListener('pointerdown', onPointerDown, { passive: true, capture: true });
+      window.addEventListener('pointerup', onPointerUp, { passive: true, capture: true });
+      window.addEventListener('pointercancel', onPointerUp, { passive: true, capture: true });
+      if (trackSnowPointer) {
+        window.addEventListener('pointermove', onPointerMove, { passive: true });
+        document.addEventListener('pointerleave', onPointerLeave, { passive: true });
+      }
       sideList?.addEventListener('scroll', onSideScroll, { passive: true });
-      if (needsLedges) {
-        ledgeTimer = window.setInterval(() => {
-          if (!stopped && document.visibilityState !== 'hidden') syncLedges();
-        }, 3000);
+      if (needsLedges && typeof ResizeObserver !== 'undefined') {
+        ro = new ResizeObserver(() => scheduleLedgeSync());
+        for (const el of document.querySelectorAll('.pane, .inspector')) ro.observe(el);
+      }
+      if (sideList && typeof MutationObserver !== 'undefined') {
+        sideMo = new MutationObserver(() => onSideScroll());
+        sideMo.observe(sideList, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-collapsed'] });
       }
     }
     document.addEventListener('visibilitychange', onVisibility);
@@ -365,16 +589,32 @@ export function BackdropCanvas({
     return () => {
       stopped = true;
       stop();
-      if (ledgeTimer) clearInterval(ledgeTimer);
+      releaseHzProbe?.();
+      engine.setSnowEventListener(null);
+      engine.setPointer(0, 0, 0, 0, false);
+      if (ledgeRaf) cancelAnimationFrame(ledgeRaf);
       if (scrollThrottle) clearTimeout(scrollThrottle);
+      if (interactResumeTimer) clearTimeout(interactResumeTimer);
+      if (resizeCommitTimer) clearTimeout(resizeCommitTimer);
       ro?.disconnect();
+      sideMo?.disconnect();
       sideList?.removeEventListener('scroll', onSideScroll);
       window.removeEventListener('resize', onResize);
       window.removeEventListener('blur', onBlur);
       window.removeEventListener('focus', onFocus);
+      window.removeEventListener('wheel', onUserInteraction, true);
+      window.removeEventListener('touchmove', onUserInteraction, true);
+      window.removeEventListener('keydown', onUserInteraction, true);
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('pointerup', onPointerUp, true);
+      window.removeEventListener('pointercancel', onPointerUp, true);
+      if (trackSnowPointer) {
+        window.removeEventListener('pointermove', onPointerMove);
+        document.removeEventListener('pointerleave', onPointerLeave);
+      }
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [effect, intensity, theme, variant, active, reducedMotion]);
+  }, [effect, intensity, theme, variant, active, paused, reducedMotion]);
 
   return (
     <canvas
@@ -390,25 +630,56 @@ export function BackdropCanvas({
 
 // Full-viewport ambient layer; unmounts completely when effect is "none" and flushes live WebGL2 terminals once.
 export const AmbientBackdrop = memo(function AmbientBackdrop() {
-  const effect = useEffectiveBackdropEffect();
+  const savedEffect = useBackdropEffect();
+  const preview = useBackdropPreview();
   const intensity = useBackdropIntensity();
+  const audioEnabled = useBackdropAudioEnabled();
+  const overlayOpen = useBackdropOverlayOpen();
   const theme = useUiTheme();
-  const hasFrame = effect !== 'none' && intensity !== 'subtle';
-  const prevStateRef = useRef<{ effect: BackdropEffect; hasFrame: boolean }>({ effect, hasFrame });
+
+  // Keep optional procedural winter snow soundscape synced with committed effect, intensity, and tab visibility.
+  useEffect(() => {
+    const syncAudio = () => {
+      const visible = typeof document === 'undefined' ? true : document.visibilityState !== 'hidden';
+      snowSoundscape.sync(savedEffect, intensity, audioEnabled, visible);
+    };
+    syncAudio();
+    document.addEventListener('visibilitychange', syncAudio);
+    return () => {
+      document.removeEventListener('visibilitychange', syncAudio);
+      snowSoundscape.stop();
+    };
+  }, [savedEffect, intensity, audioEnabled]);
+
+  // Debounce hover preview dwell (~180ms) before switching the fullscreen canvas so rapid pointer sweeps never churn textures.
+  const [debouncedPreview, setDebouncedPreview] = useState<BackdropEffect | null>(preview);
+  useEffect(() => {
+    if (preview === null) {
+      setDebouncedPreview(null);
+      return;
+    }
+    const timer = window.setTimeout(() => setDebouncedPreview(preview), 180);
+    return () => clearTimeout(timer);
+  }, [preview]);
+
+  const canvasEffect = debouncedPreview ?? savedEffect;
+  // Keep static atmospheric edge frame bound strictly to the committed effect so hover never mounts/unmounts layers.
+  const hasFrame = savedEffect !== 'none' && intensity !== 'subtle';
+  const prevStateRef = useRef<{ canvasEffect: BackdropEffect; hasFrame: boolean }>({ canvasEffect, hasFrame });
   const flushRafRef = useRef<number>(0);
 
   useEffect(() => {
     const prev = prevStateRef.current;
-    prevStateRef.current = { effect, hasFrame };
+    prevStateRef.current = { canvasEffect, hasFrame };
     // Clear any stale DirectComposition frame left on top of WebView2 xterm WebGL2 canvases whenever an overlay layer unmounts.
     // Keep any queued flush alive across subsequent rapid preset/tier switches until it executes or this component unmounts.
-    if (((prev.effect !== 'none' && effect === 'none') || (prev.hasFrame && !hasFrame)) && !flushRafRef.current) {
+    if (((prev.canvasEffect !== 'none' && canvasEffect === 'none') || (prev.hasFrame && !hasFrame)) && !flushRafRef.current) {
       flushRafRef.current = requestAnimationFrame(() => {
         flushRafRef.current = 0;
         refreshAllTerminalCanvases();
       });
     }
-  }, [effect, hasFrame]);
+  }, [canvasEffect, hasFrame]);
 
   useEffect(() => () => {
     if (flushRafRef.current) {
@@ -417,7 +688,7 @@ export const AmbientBackdrop = memo(function AmbientBackdrop() {
     }
   }, []);
 
-  if (effect === 'none') return null;
+  if (canvasEffect === 'none' && !hasFrame) return null;
 
   return (
     <>
@@ -425,20 +696,34 @@ export const AmbientBackdrop = memo(function AmbientBackdrop() {
         <div
           className="ambient-frame"
           data-testid="ambient-frame"
-          data-effect={effect}
+          data-effect={savedEffect}
           data-intensity={intensity}
           aria-hidden="true"
+        >
+          <span className="af-tl" />
+          <span className="af-tr" />
+          <span className="af-bl" />
+          <span className="af-br" />
+          <span className="af-top" />
+          <span className="af-bottom" />
+          <span className="af-rim-t" />
+          <span className="af-rim-b" />
+          <span className="af-rim-l" />
+          <span className="af-rim-r" />
+        </div>
+      )}
+      {canvasEffect !== 'none' && (
+        <BackdropCanvas
+          effect={canvasEffect}
+          intensity={intensity}
+          theme={theme}
+          variant="fullscreen"
+          active
+          paused={overlayOpen}
+          className="ambient-backdrop"
+          testId="ambient-backdrop"
         />
       )}
-      <BackdropCanvas
-        effect={effect}
-        intensity={intensity}
-        theme={theme}
-        variant="fullscreen"
-        active
-        className="ambient-backdrop"
-        testId="ambient-backdrop"
-      />
     </>
   );
 });
@@ -449,6 +734,7 @@ function MiniWorkbenchPreview({
   intensity,
   theme,
   active,
+  paused = false,
   compact = false,
   previewing = false,
   mode = 'term',
@@ -457,6 +743,7 @@ function MiniWorkbenchPreview({
   intensity: BackdropIntensity;
   theme: UiTheme;
   active: boolean;
+  paused?: boolean;
   compact?: boolean;
   previewing?: boolean;
   mode?: 'term' | 'stream';
@@ -538,6 +825,7 @@ function MiniWorkbenchPreview({
           theme={theme}
           variant="preview"
           active={active}
+          paused={paused}
           className="bp-stage-canvas"
           testId={compact ? 'backdrop-popover-canvas' : 'appearance-preview-canvas'}
         />
@@ -570,9 +858,13 @@ export function BackdropPopover({
   onCloseRef.current = onClose;
   const savedEffect = useBackdropEffect();
   const intensity = useBackdropIntensity();
+  const audioEnabled = useBackdropAudioEnabled();
+  const audioVolume = useBackdropAudioVolume();
   const preview = useBackdropPreview();
   const theme = useUiTheme();
   const shownEffect = preview ?? savedEffect;
+
+  useEffect(() => acquireBackdropOverlay(true), []);
 
   useEffect(() => {
     const away = (e: MouseEvent) => {
@@ -651,6 +943,44 @@ export function BackdropPopover({
         })}
       </div>
 
+      {savedEffect === 'snow' && (
+        <div className="bp-audio-row" data-testid="backdrop-quick-audio">
+          <button
+            type="button"
+            className={`ghost bp-audio-toggle ${audioEnabled ? 'on' : ''}`}
+            aria-pressed={audioEnabled}
+            data-testid="backdrop-quick-audio-toggle"
+            title="开启/关闭冬夜落雪白噪与雪团跌落轻响（纯本地合成）"
+            onClick={() => setBackdropAudioEnabled(!audioEnabled)}
+          >
+            <svg className="bp-audio-ico" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M2.5 6.2h2.6l3.4-2.8v9.2L5.1 9.8H2.5z" />
+              {audioEnabled ? (
+                <>
+                  <path d="M10.8 5.6a3.4 3.4 0 0 1 0 4.8" />
+                  <path d="M12.6 3.8a5.8 5.8 0 0 1 0 8.4" opacity="0.65" />
+                </>
+              ) : (
+                <path d="M10.6 5.6 14 10.4M14 5.6 10.6 10.4" />
+              )}
+            </svg>
+            <span>冬夜听雪</span>
+          </button>
+          <input
+            type="range"
+            className="bp-audio-slider"
+            min={0.05}
+            max={1}
+            step={0.05}
+            value={audioVolume}
+            disabled={!audioEnabled}
+            aria-label="冬夜听雪音量"
+            data-testid="backdrop-quick-audio-volume"
+            onChange={(e) => setBackdropAudioVolume(Number(e.target.value))}
+          />
+        </div>
+      )}
+
       <div className="bp-foot">
         <div className="bp-intensity-row">
           <span className="bp-foot-label">强度</span>
@@ -694,7 +1024,10 @@ export function AppearanceSettingsSection({ visible }: { visible: boolean }) {
   const uiTheme = useUiTheme();
   const savedEffect = useBackdropEffect();
   const intensity = useBackdropIntensity();
+  const audioEnabled = useBackdropAudioEnabled();
+  const audioVolume = useBackdropAudioVolume();
   const preview = useBackdropPreview();
+  const popoverOpen = useBackdropPopoverOpen();
   const reducedMotion = useReducedMotion();
   const [previewMode, setPreviewMode] = useState<'term' | 'stream'>('term');
 
@@ -702,6 +1035,8 @@ export function AppearanceSettingsSection({ visible }: { visible: boolean }) {
     if (!visible) setBackdropPreview(null);
     return () => setBackdropPreview(null);
   }, [visible]);
+
+  useEffect(() => (visible ? acquireBackdropOverlay() : undefined), [visible]);
 
   const shownEffect = preview ?? savedEffect;
   const isPreviewing = preview !== null && preview !== savedEffect;
@@ -776,6 +1111,7 @@ export function AppearanceSettingsSection({ visible }: { visible: boolean }) {
             intensity={intensity}
             theme={uiTheme}
             active={visible}
+            paused={popoverOpen}
             previewing={isPreviewing}
             mode={previewMode}
           />
@@ -839,6 +1175,39 @@ export function AppearanceSettingsSection({ visible }: { visible: boolean }) {
                 {item.label}
               </button>
             ))}
+          </div>
+        </div>
+
+        <div className="settings-item ap-intensity-item">
+          <div className="settings-item-info">
+            <div className="settings-item-title">冬夜听雪声景（仅落雪主题）</div>
+            <span className="settings-item-desc">
+              纯本地 Web Audio 程序化合成：落雪簌簌、极静低频远风，并与窗檐雪团跌落实时联动（默认静音，窗口切至后台自动淡出）
+            </span>
+          </div>
+          <div className="ap-audio-controls" data-testid="setting-backdrop-audio">
+            <button
+              type="button"
+              className={`cli-perm-btn ${audioEnabled ? 'on is-full' : ''}`}
+              aria-pressed={audioEnabled}
+              disabled={savedEffect !== 'snow'}
+              data-testid="setting-backdrop-audio-toggle"
+              onClick={() => setBackdropAudioEnabled(!audioEnabled)}
+            >
+              {audioEnabled ? '已开启' : '已静音'}
+            </button>
+            <input
+              type="range"
+              className="bp-audio-slider ap-audio-slider"
+              min={0.05}
+              max={1}
+              step={0.05}
+              value={audioVolume}
+              disabled={savedEffect !== 'snow' || !audioEnabled}
+              aria-label="冬夜听雪音量"
+              data-testid="setting-backdrop-audio-volume"
+              onChange={(e) => setBackdropAudioVolume(Number(e.target.value))}
+            />
           </div>
         </div>
 

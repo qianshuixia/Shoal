@@ -55,7 +55,7 @@ test('目录浏览：点选子目录（含中文名）创建项目，出错后�
   await expect(page.getByTestId('dir-browser')).toBeHidden();
   await expect(page.getByTestId('project-path')).toHaveValue(chosen);
   await expect(page.getByTestId('project-name')).toHaveValue('中文目录');
-  await page.getByTestId('project-submit').click();
+  await page.getByTestId('project-submit-only').click();
   await expect(page.getByTestId('project-name')).toBeHidden();
 
   const project = (await state(request)).projects.find(p => p.path === chosen);

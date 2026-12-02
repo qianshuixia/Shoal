@@ -159,7 +159,7 @@ test('快捷新建菜单：最窄侧栏下 agent 名不换行、不被侧栏裁�
   expect(await items.count()).toBeGreaterThan(1);
 
   const rows = await items.evaluateAll((els) => els.map((e) => {
-    const label = e.querySelector('span')!;
+    const label = e.querySelector<HTMLElement>('.agent-tile-name') ?? e.querySelector('span')!;
     return { text: label.textContent, h: e.getBoundingClientRect().height, labelH: label.offsetHeight, font: parseFloat(getComputedStyle(label).fontSize) };
   }));
   for (const r of rows) expect(r.labelH, JSON.stringify(r)).toBeLessThan(r.font * 2);
@@ -189,7 +189,7 @@ test('快捷新建菜单：最窄侧栏下 agent 名不换行、不被侧栏裁�
       && m.x >= 0 && m.x + m.width <= vw;
   }).toBe(true);
   for (const h of await items.evaluateAll((els) => els.map((e) => {
-    const label = e.querySelector('span')!;
+    const label = e.querySelector<HTMLElement>('.agent-tile-name') ?? e.querySelector('span')!;
     return label.offsetHeight / parseFloat(getComputedStyle(label).fontSize);
   }))) expect(h).toBeLessThan(2);
   await page.screenshot({ path: path.join(OUT, 'quick-menu-narrow-zoom.png') });
@@ -303,7 +303,8 @@ test('项目旁 + 快捷新建：不弹窗、标题自动取第一句、可双�
   // The full dialog still works: defaults to the focused project and its last agent, title optional.
   await page.getByTestId('new-task-btn').click();
   await expect(page.getByTestId('task-project')).toHaveValue(project.id);
-  await expect(page.getByTestId('task-agent')).toHaveValue('fake');
+  await expect(page.getByTestId('task-agent')).toHaveAttribute('data-value', 'fake');
+  await expect(page.getByTestId('task-submit')).toContainText('用 Fake 开始');
   await page.getByTestId('task-prompt').fill('从对话框带需求创建\n第二行不进标题');
   await page.screenshot({ path: path.join(OUT, 'task-dialog.png') });
   await page.getByTestId('task-submit').click();
@@ -311,6 +312,26 @@ test('项目旁 + 快捷新建：不弹窗、标题自动取第一句、可双�
   const fromDialog = (await state(page.request)).tasks.find((t) => t.title === '从对话框带需求创建');
   expect(fromDialog?.titleAuto).toBe(false);
   await page.screenshot({ path: path.join(OUT, 'single.png') });
+
+  // New Project dialog: vendor icon tile picker lets you create project and immediately launch with chosen tool.
+  await page.getByTestId('new-project-btn').click();
+  await expect(page.getByTestId('project-agent')).toBeVisible();
+  await expect(page.getByTestId('project-agent')).toHaveAttribute('data-value', 'fake');
+  await expect(page.getByTestId('project-submit')).toHaveText('创建并用 Fake 开始');
+  await page.getByTestId('project-name').fill('tile-launch');
+  await page.getByTestId('project-path').fill(path.resolve('.tmp/m1'));
+  await page.locator('[data-testid="project-agent-option"][data-agent="agy"]').click();
+  await expect(page.getByTestId('project-submit')).toHaveText('创建并用 Agy 开始');
+  await page.screenshot({ path: path.join(OUT, 'project-dialog.png') });
+  await page.locator('[data-testid="project-agent-option"][data-agent="fake"]').click();
+  await expect(page.getByTestId('project-submit')).toHaveText('创建并用 Fake 开始');
+  await page.getByTestId('project-submit').click();
+  await expect(page.getByTestId('project-dialog')).toHaveCount(0);
+  await expect.poll(async () => {
+    const st = await state(page.request);
+    const proj = st.projects.find((p) => p.name === 'tile-launch');
+    return proj ? st.tasks.some((t) => t.projectId === proj.id && t.agent === 'fake') : false;
+  }).toBe(true);
 });
 
 test('改名 API：非法输入被拒，合法改名同步到已打开的页面', async ({ page }) => {

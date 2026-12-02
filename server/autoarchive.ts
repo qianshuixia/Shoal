@@ -11,14 +11,14 @@ function taskLastTouched(t: Task): number {
 export function staleApproved(tasks: Task[], liveSessionIds: Set<string>, now: number, maxAgeMs: number): Task[] {
   if (maxAgeMs <= 0) return [];
   return tasks.filter(
-    t => t.phase === 'approved' && !(t.sessionId && liveSessionIds.has(t.sessionId)) && now - taskLastTouched(t) > maxAgeMs,
+    t => !t.roomId && t.phase === 'approved' && !(t.sessionId && liveSessionIds.has(t.sessionId)) && now - taskLastTouched(t) > maxAgeMs,
   );
 }
 
 // Conservative auto-archive sweep:
 // - approved + exited: archived after approvedMaxAgeMs (default 1 day; user already clicked 通过)
 // - active + exited: archived after inactiveMaxAgeMs (default 14 days of zero activity)
-// - review (待验收) or any live session: NEVER auto-archived.
+// - review (待验收), room member tasks, or any live session: NEVER auto-archived.
 export function staleTasks(
   tasks: Task[],
   liveSessionIds: Set<string>,
@@ -26,7 +26,13 @@ export function staleTasks(
   approvedMaxAgeMs: number,
   inactiveMaxAgeMs = 0,
 ): Task[] {
+  const parentsWithOpenKids = new Set<string>();
+  for (const t of tasks) {
+    if (t.delegation && t.phase !== 'archived') parentsWithOpenKids.add(t.delegation.parentTaskId);
+  }
   return tasks.filter(t => {
+    if (t.roomId) return false;
+    if (parentsWithOpenKids.has(t.id)) return false;
     if (t.sessionId && liveSessionIds.has(t.sessionId)) return false;
     const age = now - taskLastTouched(t);
     if (t.phase === 'approved') return approvedMaxAgeMs > 0 && age > approvedMaxAgeMs;

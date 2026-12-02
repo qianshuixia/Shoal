@@ -3,8 +3,8 @@ import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import os from 'node:os';
-import type { AgentKind, CliToolInfo, PermissionMode } from '../shared/protocol.ts';
-import { isValidAgyModel } from '../shared/protocol.ts';
+import type { AgentKind, CliToolInfo, PermissionMode, ReasoningEffort } from '../shared/protocol.ts';
+import { isValidAgyModel, isValidModelForAgent, isValidReasoningEffort } from '../shared/protocol.ts';
 import { buildSafeProcessLaunch, findExecutableWin, isCmdBatchPath, unwrapNpmCmdShim } from './cliRegistry.ts';
 import { findExecutable } from './platform.ts';
 
@@ -496,6 +496,16 @@ export function codexHasUserDeveloperInstructions(): boolean {
 
 export type LaunchCliMeta = Pick<CliToolInfo, 'path' | 'command' | 'normalArgs' | 'fullAccessArgs' | 'promptArg'>;
 
+const CLAUDE_VALID_EFFORTS = new Set<ReasoningEffort>(['low', 'medium', 'high', 'xhigh', 'max']);
+const AGY_VALID_EFFORTS = new Set<ReasoningEffort>(['low', 'medium', 'high', 'xhigh', 'max']);
+
+export function isValidEffortForAgent(agent: AgentKind, effort: unknown): effort is ReasoningEffort {
+  if (!isValidReasoningEffort(effort) || effort === '') return false;
+  if (agent === 'claude') return CLAUDE_VALID_EFFORTS.has(effort);
+  if (agent === 'agy') return AGY_VALID_EFFORTS.has(effort);
+  return true;
+}
+
 // resume: native session id of a saved conversation to reopen (resume commands verified in M0); the prompt is ignored then.
 export function buildLaunch(opts: {
   agent: AgentKind;
@@ -504,19 +514,36 @@ export function buildLaunch(opts: {
   stateDir: string;
   resume?: string;
   model?: string;
+  reasoningEffort?: ReasoningEffort;
   collabDir?: string;
+  extraDirs?: string[]; // additional workspace directories granted via --add-dir (e.g. room dir)
+  instructionsDir?: string; // custom directory for agy per-role AGENTS.md (avoids overwriting shared agy-instructions)
   instructions?: string; // standing instructions for the session (the fake agent ignores them)
+  readOnly?: boolean; // true = enforce CLI-native read-only mode where supported (claude plan+disallowedTools, codex -s read-only)
   permissionMode?: PermissionMode; // default 'full'; 'normal' omits skip-permission flags
   cliMeta?: LaunchCliMeta; // resolved executable & args for generic/custom CLIs (or fallback path for built-ins)
 }): Launch {
-  const { agent, sessionId, stateDir, resume, model, collabDir, instructions, cliMeta } = opts;
-  const fullAccess = opts.permissionMode !== 'normal';
+  const { agent, sessionId, stateDir, resume, model, reasoningEffort, collabDir, extraDirs, instructionsDir, instructions, readOnly, cliMeta } = opts;
+  const fullAccess = opts.permissionMode !== 'normal' && !readOnly;
   const prompt = resume ? '' : preparePrompt(opts.prompt, sessionId, stateDir);
+  const dirs = (extraDirs ?? []).filter(Boolean);
   switch (agent) {
     case 'claude': {
       const native = resume ?? crypto.randomUUID();
       const args = [resume ? '--resume' : '--session-id', native, '--settings', path.join(stateDir, 'claude-hooks.json').replaceAll('\\', '/')];
-      if (fullAccess) args.push(FULL_ACCESS.claude);
+      if (readOnly) {
+        args.push('--permission-mode', 'plan', '--disallowedTools', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'Bash', 'ExitPlanMode');
+      } else if (fullAccess) {
+        args.push(FULL_ACCESS.claude);
+      }
+      if (model && isValidModelForAgent('claude', model)) args.push('--model', model);
+      if (reasoningEffort && isValidReasoningEffort(reasoningEffort) && CLAUDE_VALID_EFFORTS.has(reasoningEffort)) {
+        args.push('--effort', reasoningEffort);
+      }
+      for (const d of dirs) {
+        fs.mkdirSync(d, { recursive: true });
+        args.push('--add-dir', d);
+      }
       if (instructions) args.push('--append-system-prompt', instructions);
       if (prompt) args.push(prompt);
       const resolved = cliMeta?.path ?? resolveClaude() ?? 'claude';
@@ -533,7 +560,19 @@ export function buildLaunch(opts: {
       // Not injected when the user's own Codex config defines developer_instructions: a -c override would replace it.
       if (instructions && !codexHasUserDeveloperInstructions()) codexArgs.push('-c', `developer_instructions=${JSON.stringify(instructions)}`);
       codexArgs.push('-c', 'check_for_update_on_startup=false');
-      if (fullAccess) codexArgs.push(FULL_ACCESS.codex);
+      if (readOnly) {
+        codexArgs.push('-s', 'read-only', '-a', 'never');
+      } else if (fullAccess) {
+        codexArgs.push(FULL_ACCESS.codex);
+      }
+      if (model && isValidModelForAgent('codex', model)) codexArgs.push('-m', model);
+      if (reasoningEffort && isValidReasoningEffort(reasoningEffort)) {
+        codexArgs.push('-c', `model_reasoning_effort=${JSON.stringify(reasoningEffort)}`);
+      }
+      for (const d of dirs) {
+        fs.mkdirSync(d, { recursive: true });
+        codexArgs.push('--add-dir', d);
+      }
       if (prompt) codexArgs.push(prompt);
       const { file, prefix } = cliMeta?.path ? codexLaunchFor(cliMeta.path) : codexLaunch();
       if (process.platform === 'win32' && prefix.length === 0 && (file.toLowerCase().endsWith('.cmd') || file.toLowerCase().endsWith('.bat'))) {
@@ -548,16 +587,23 @@ export function buildLaunch(opts: {
         fs.mkdirSync(collabDir, { recursive: true });
         args.push('--add-dir', collabDir);
       }
+      for (const d of dirs) {
+        fs.mkdirSync(d, { recursive: true });
+        args.push('--add-dir', d);
+      }
       // agy has no system-prompt flag. It reads AGENTS.md of every workspace folder as an always-on rule, and a folder
       // added with --add-dir is a workspace folder, so the instructions go into a folder of their own.
       if (instructions) {
-        const dir = path.join(stateDir, 'agy-instructions');
+        const dir = instructionsDir ?? path.join(stateDir, 'agy-instructions');
         fs.mkdirSync(dir, { recursive: true });
         fs.writeFileSync(path.join(dir, 'AGENTS.md'), `${instructions}\n`);
         args.push('--add-dir', dir);
       }
       if (fullAccess) args.push(FULL_ACCESS.agy);
       if (model && isValidAgyModel(model)) args.push('--model', model);
+      if (reasoningEffort && isValidReasoningEffort(reasoningEffort) && AGY_VALID_EFFORTS.has(reasoningEffort)) {
+        args.push('--effort', reasoningEffort);
+      }
       if (prompt) args.push('-i', prompt);
       const resolved = cliMeta?.path ?? resolveAgy() ?? 'agy';
       const safe = buildSafeProcessLaunch(resolved, args);

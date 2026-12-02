@@ -7,6 +7,7 @@ import { localMediaUrl } from './media.ts';
 
 export function StreamComposer({
   termBar,
+  slashMenu,
   hasTermDraft,
   attachments,
   uploadingCount,
@@ -15,6 +16,7 @@ export function StreamComposer({
   thumbFor,
   onRemoveAttachment,
   onPickFiles,
+  onTriggerSlash,
   textareaRef,
   input,
   onInputChange,
@@ -31,6 +33,7 @@ export function StreamComposer({
   onSwitchToTerminal,
 }: {
   termBar: ReactNode;
+  slashMenu?: ReactNode;
   hasTermDraft: boolean;
   attachments: StreamAttachment[];
   uploadingCount: number;
@@ -39,6 +42,7 @@ export function StreamComposer({
   thumbFor: (att: StreamAttachment) => string | undefined;
   onRemoveAttachment: (index: number) => void;
   onPickFiles: (files: File[]) => void;
+  onTriggerSlash?: () => void;
   textareaRef: RefObject<HTMLTextAreaElement | null>;
   input: string;
   onInputChange: (value: string) => void;
@@ -81,6 +85,7 @@ export function StreamComposer({
   };
   return (
     <div className={`sv-composer ${hasTermDraft ? 'has-term-draft' : ''}`} data-testid="sv-composer">
+      {slashMenu}
       {termBar}
       {(attachments.length > 0 || uploadingCount > 0) && (
         <div className="sv-attach-list" data-testid="sv-attach-list">
@@ -175,7 +180,21 @@ export function StreamComposer({
         >
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6" /></svg>
         </button>
-        <span className="sv-composer-hint">Enter 发送 · Shift+Enter 换行</span>
+        {onTriggerSlash && (
+          <button
+            type="button"
+            className="sv-slash-trigger"
+            data-testid="sv-slash-trigger"
+            title="插入斜杠命令 (/)"
+            aria-label="斜杠命令"
+            disabled={disabled}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={onTriggerSlash}
+          >
+            /
+          </button>
+        )}
+        <span className="sv-composer-hint">Enter 发送 · Shift+Enter 换行 · / 斜杠命令</span>
         <div className="sv-composer-btns">
           {working && onInterrupt && (
             <button

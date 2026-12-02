@@ -75,15 +75,65 @@ export interface AgyModelOption {
 export const AGY_MODELS: readonly AgyModelOption[] = [
   { slug: '', label: '跟随全局默认（settings.json）', desc: '沿用 ~/.gemini/antigravity-cli/settings.json 中的默认模型' },
   { slug: 'gemini-4-neon-xhigh', label: 'Gemini 4 Neon (XHigh)', desc: '旗舰高推理，适合复杂规划、深度评审与疑难定位' },
+  { slug: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)', desc: '日常编码、多轮联调、特性规划与常规评审主力' },
   { slug: 'gemini-4-neon-medium', label: 'Gemini 4 Neon (Medium)', desc: '旗舰均衡档位，兼顾质量与速度' },
-  { slug: 'gemini-4-carbon-medium', label: 'Gemini 4 Carbon (Medium)', desc: '单模型均衡深度推理' },
+  { slug: 'gemini-4-neon-low', label: 'Gemini 4 Neon (Low)', desc: '快速问答与轻量检索' },
   { slug: 'gemini-4-carbon-high', label: 'Gemini 4 Carbon (High)', desc: '复杂架构设计、隐蔽并发与安全审计' },
+  { slug: 'gemini-4-carbon-medium', label: 'Gemini 4 Carbon (Medium)', desc: '单模型均衡深度推理' },
+  { slug: 'gemini-4-carbon-low', label: 'Gemini 4 Carbon (Low)', desc: 'Carbon 快速档位' },
+  { slug: 'gemini-4-hydrogen-xhigh', label: 'Gemini 4 Hydrogen (XHigh)', desc: '轻量模型高推理' },
+  { slug: 'gemini-4-hydrogen-high', label: 'Gemini 4 Hydrogen (High)', desc: '固定 SOP 与批量重构高速执行' },
   { slug: 'gemini-4-hydrogen-medium', label: 'Gemini 4 Hydrogen (Medium)', desc: '日常维护、脚本与单测高速执行' },
+  { slug: 'gemini-4-hydrogen-low', label: 'Gemini 4 Hydrogen (Low)', desc: '极速轻量执行' },
+  { slug: 'gemini-pro-orchestrator-neon', label: 'Orchestrator (Neon)', desc: '单指令全自动长跑（Neon 规划 + Hydrogen 执行）' },
   { slug: 'gemini-pro-orchestrator', label: 'Orchestrator (Carbon)', desc: '单指令全自动长跑（Carbon 规划 + Hydrogen 执行，不建议多轮对话默认）' },
-  { slug: 'claude-opus-5-5-medium', label: 'Claude Opus 5.5 (Medium) · 3p 池', desc: 'Antigravity 自带 3p 共享池，适合 Claude 视角只读评审与大方案' },
   { slug: 'claude-opus-5-5-high', label: 'Claude Opus 5.5 (High) · 3p 池', desc: 'Antigravity 自带 3p 共享池高推理，适合复杂架构与深度评审' },
+  { slug: 'claude-opus-5-5-medium', label: 'Claude Opus 5.5 (Medium) · 3p 池', desc: 'Antigravity 自带 3p 共享池，适合 Claude 视角只读评审与大方案' },
+  { slug: 'claude-opus-5-5-low', label: 'Claude Opus 5.5 (Low) · 3p 池', desc: 'Antigravity 自带 3p 共享池轻量 Opus 档位' },
+  { slug: 'claude-sonnet-5-5-high', label: 'Claude Sonnet 5.5 (High) · 3p 池', desc: 'Antigravity 自带 3p 共享池高推理 Sonnet 档位' },
   { slug: 'claude-sonnet-5-5-medium', label: 'Claude Sonnet 5.5 (Medium) · 3p 池', desc: 'Antigravity 自带 3p 共享池轻量 Claude 档位' },
+  { slug: 'claude-sonnet-5-5-low', label: 'Claude Sonnet 5.5 (Low) · 3p 池', desc: 'Antigravity 自带 3p 共享池极速 Sonnet 档位' },
 ] as const;
+
+export type ReasoningEffort = 'none' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
+
+export const REASONING_EFFORTS: readonly ReasoningEffort[] = ['none', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
+
+export const REASONING_EFFORT_LABELS: Record<ReasoningEffort, string> = {
+  none: '无推理 (None)',
+  low: '低 (Low)',
+  medium: '中 (Medium)',
+  high: '高 (High)',
+  xhigh: '超高 (XHigh)',
+  max: '极限 (Max)',
+  ultra: '极深 (Ultra)',
+};
+
+export const isValidReasoningEffort = (v: unknown): v is ReasoningEffort | '' =>
+  typeof v === 'string' && (v === '' || (REASONING_EFFORTS as readonly string[]).includes(v));
+
+export interface CliModelOption {
+  slug: string; // '' = follow CLI default
+  label: string;
+  desc?: string;
+  group?: string;
+  supportedEfforts?: ReasoningEffort[];
+  defaultEffort?: ReasoningEffort;
+  effortBakedIn?: boolean; // true for agy tiered slugs whose default effort is encoded in the slug
+}
+
+export interface CliModelCatalog {
+  agent: AgentKind;
+  source: 'live' | 'config' | 'curated';
+  sourceNote?: string;
+  currentDefaultModel?: string;
+  currentDefaultEffort?: ReasoningEffort;
+  supportsEffort: boolean;
+  supportedEfforts: ReasoningEffort[];
+  models: CliModelOption[];
+  allowCustomModel: boolean;
+  fetchedAt: number;
+}
 
 const SAFE_AGY_MODEL_RE = /^(?:gemini-4-[a-z0-9-]+|gemini-pro-orchestrator(?:-[a-z0-9-]+)?|claude-(?:opus|sonnet|haiku)-[a-z0-9.-]+|gpt-[a-z0-9.-]+)$/;
 
@@ -97,6 +147,17 @@ export const isValidAgyModel = (slug: unknown): slug is string => {
 export const isAgyClaudeModel = (slug: string | undefined): boolean =>
   typeof slug === 'string' && /^claude-/i.test(slug.trim());
 
+// Allows provider-prefixed slugs such as `codeplan-fast/gpt-6.2-sol` or `auto/gpt-6-astra` while rejecting path traversal & shell chars.
+const SAFE_GENERIC_MODEL_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]*(?:\/[a-zA-Z0-9][a-zA-Z0-9._:-]*){0,3}$/;
+
+export const isValidModelForAgent = (agent: AgentKind, slug: unknown): slug is string => {
+  if (typeof slug !== 'string') return false;
+  if (slug === '') return true;
+  if (slug.length > 120 || slug.includes('..')) return false;
+  if (agent === 'agy') return isValidAgyModel(slug);
+  return SAFE_GENERIC_MODEL_RE.test(slug);
+};
+
 export interface Task {
   id: string;
   projectId: string;
@@ -105,7 +166,8 @@ export interface Task {
   titleAuto: boolean; // true = title was generated and may still be replaced by the first prompt
   color: string; // CSS color, assigned by the server from TASK_COLORS
   agent: AgentKind;
-  model?: string; // optional per-task CLI model slug (currently used for agy --model <slug>)
+  model?: string; // optional per-task CLI model slug (agy --model, claude --model, codex -m)
+  reasoningEffort?: ReasoningEffort; // optional per-task reasoning effort (claude --effort, codex -c model_reasoning_effort, agy --effort)
   permissionMode?: PermissionMode; // effective permission mode of this task's session (inherited by delegated children)
   sessionId: string | null; // current session
   createdAt: number;
@@ -114,6 +176,8 @@ export interface Task {
   lastActiveAt?: number; // ms epoch of the latest user-initiated session/turn activity (sidebar sorts by it within a band)
   lastPrompt?: string; // one-line preview of the latest prompt typed into the current session (see promptPreview); shown under the title
   delegation?: TaskDelegation; // set on a task dispatched by another task's `shoal delegate`
+  roomId?: string; // set on a task backing a member bot inside a multi-agent ChatRoom (excluded from single-task sidebar & peer API)
+  roomRoleId?: string; // BotRole id owned by this room member task
 }
 
 // ---- Cross-CLI delegation ----
@@ -163,6 +227,81 @@ export function delegationState(
   // note is delivered. Only a stop that came after the phase change (Ctrl+C in the child) is the user's to handle.
   if (session.status === 'needs_you' && session.statusSince >= task.phaseSince) return 'needs_you';
   return d.round > 1 ? 'rework' : 'working';
+}
+
+export interface AwaitingDelegationInfo {
+  open: number; // active delegated children still running or waiting for user unblock (working / rework / needs_you)
+  working: number; // working + rework
+  needsYou: number; // child stopped on permission / startup / quota / interrupt
+  queued: number; // main session queued delivery count while an open delegation exists (transition window before main turns working)
+  firstNeedsYouTaskId?: string;
+  firstNeedsYouSessionId?: string;
+}
+
+// Whether a parent task still owns any non-archived delegated child (used to protect parents from auto/bulk archiving).
+export function hasOpenDelegatedChildren(
+  taskId: string,
+  tasks: readonly Pick<Task, 'phase' | 'delegation'>[],
+): boolean {
+  return tasks.some((t) => t.delegation?.parentTaskId === taskId && t.phase !== 'archived');
+}
+
+// Derived, never stored: non-null when a main task finished its turn (phase === 'review') solely to wait on active
+// delegated children (or their just-queued relay back). Terminal child states (review / failed / accepted / canceled)
+// never hold the parent in waiting, preventing deadlocks when a child is canceled, fails without relay, or hits hop cap.
+export function awaitingDelegation(
+  task: Pick<Task, 'id' | 'phase' | 'delegation' | 'roomId' | 'sessionId'>,
+  tasks: readonly Pick<Task, 'id' | 'phase' | 'phaseSince' | 'delegation' | 'sessionId'>[],
+  sessionsById: ReadonlyMap<string, Pick<SessionInfo, 'status' | 'statusSince' | 'blocked' | 'limit' | 'queued'>>,
+): AwaitingDelegationInfo | null {
+  if (task.phase !== 'review' || task.delegation || task.roomId) return null;
+  let open = 0;
+  let working = 0;
+  let needsYou = 0;
+  let hasOpenChild = false;
+  let firstNeedsYouTaskId: string | undefined;
+  let firstNeedsYouSessionId: string | undefined;
+  for (const child of tasks) {
+    if (child.delegation?.parentTaskId !== task.id || child.phase === 'archived') continue;
+    hasOpenChild = true;
+    const childSess = child.sessionId ? sessionsById.get(child.sessionId) : undefined;
+    const st = delegationState(child, childSess);
+    if (st === 'working' || st === 'rework') {
+      open++;
+      working++;
+    } else if (st === 'needs_you') {
+      open++;
+      needsYou++;
+      if (!firstNeedsYouTaskId) {
+        firstNeedsYouTaskId = child.id;
+        firstNeedsYouSessionId = child.sessionId ?? undefined;
+      }
+    }
+  }
+  const mainSess = task.sessionId ? sessionsById.get(task.sessionId) : undefined;
+  const queued = hasOpenChild && (mainSess?.queued ?? 0) > 0 ? mainSess!.queued! : 0;
+  if (open === 0 && queued === 0) return null;
+  return {
+    open,
+    working,
+    needsYou,
+    queued,
+    ...(firstNeedsYouTaskId ? { firstNeedsYouTaskId } : {}),
+    ...(firstNeedsYouSessionId ? { firstNeedsYouSessionId } : {}),
+  };
+}
+
+// Single source of truth for whether a task is genuinely ready for user acceptance (待验收) across desktop, mobile, and
+// notifications: excludes delegated tasks, room tasks, and main tasks currently waiting on active delegated children.
+export function isActionableReview(
+  task: Pick<Task, 'id' | 'phase' | 'delegation' | 'roomId' | 'sessionId'>,
+  tasks: readonly Pick<Task, 'id' | 'phase' | 'phaseSince' | 'delegation' | 'sessionId'>[],
+  sessionsById: ReadonlyMap<string, Pick<SessionInfo, 'status' | 'statusSince' | 'blocked' | 'limit' | 'queued'>>,
+  requireSessionRecord = false,
+): boolean {
+  if (task.phase !== 'review' || task.delegation || task.roomId) return false;
+  if (requireSessionRecord && (!task.sessionId || !sessionsById.has(task.sessionId))) return false;
+  return awaitingDelegation(task, tasks, sessionsById) === null;
 }
 
 // Title of a delegated task for display: strips legacy '委派：' prefix and leading markdown heading hashes.
@@ -414,11 +553,21 @@ export interface Card {
     // Set on a forward card written by delegation: a child's round result, blocked notice or failure notice sent to the
     // main task, or the rework note sent to the child.
     delegation?: 'result' | 'rework' | 'blocked' | 'failed';
+    // Set on a same-CLI lossless phase relay card or an explicit milestone checkpoint card.
+    relay?: boolean;
+    checkpoint?: boolean;
   };
 }
 
 export const CARD_MAX = 50_000;
 export const CARDS_PER_TASK = 20; // older cards of a task are dropped
+
+export interface SessionTurnError {
+  kind: 'error' | 'interrupted';
+  message: string;
+  detail?: string;
+  at: number;
+}
 
 export interface SessionInfo {
   id: string; // workbench session id (also WORKBENCH_SESSION_ID in the child env)
@@ -440,6 +589,8 @@ export interface SessionInfo {
   interrupted?: boolean;
   // The session ran out of quota (resetsAt: ms epoch or null); cleared when the next turn starts.
   limit?: { message: string; resetsAt: number | null; at: number };
+  // The latest turn ended with a runtime/network error or user interruption; cleared when the next turn starts.
+  turnError?: SessionTurnError;
   // Set while paused at an interactive CLI permission or startup folder-trust prompt.
   blocked?: 'startup' | 'permission';
   // Live runtime indicator: user typed uncommitted characters at the PTY prompt (never persisted).
@@ -508,6 +659,9 @@ export interface SessionActivity {
   recentSteps: ActivityStep[]; // newest last, capped by server
   filesRead: string[]; // recent distinct file paths read in this turn
   filesWritten: string[]; // recent distinct file paths written/edited in this turn
+  consecutiveErrors?: number; // consecutive call_id-paired tool errors in the current turn (Phase 3 watchdog)
+  lastErrorTool?: string; // tool name of the latest consecutive error
+  lastErrorSummary?: string; // concise summary of the latest consecutive error
 }
 
 export interface CliToolPreference {
@@ -640,6 +794,8 @@ export interface Snapshot {
   tasks: Task[];
   sessions: SessionInfo[];
   cards: Card[];
+  roles?: BotRole[];
+  rooms?: ChatRoom[];
   agents: AgentKind[]; // enabled & usable agents that can be launched on this machine
   cliTools?: CliToolInfo[]; // full catalog + detected/custom CLIs for labels, badges & Settings
   settings: Settings;
@@ -648,6 +804,225 @@ export interface Snapshot {
   telemetry?: TelemetrySummary; // derived live token / cache / speed telemetry from usage.ts
   context?: Record<string, SessionContext>; // by sessionId: live prompt context occupancy
   activity?: Record<string, SessionActivity>; // by sessionId for currently working sessions
+}
+
+// ---- Multi-Agent Shared Group Chat Hall (Roles + Rooms) ----
+
+export interface BotRole {
+  id: string; // stable slug (e.g. 'ideator', 'frontend', 'backend', 'reviewer')
+  name: string; // display name used for @mention matching (unique)
+  avatar: string; // preset avatar badge key or emoji
+  color: string; // hex color for lanyard & message badge
+  description: string; // short summary on role card & @autocomplete
+  systemPrompt: string; // role persona & standing constraints
+  agent: AgentKind; // bound CLI ('claude' | 'codex' | 'agy' | 'fake' | ...)
+  model?: string; // optional per-role CLI model slug
+  reasoningEffort?: ReasoningEffort; // optional per-role reasoning effort override
+  readOnly: boolean; // true = read-only advisor/reviewer; false = write-capable executor
+  permissionMode?: PermissionMode;
+  builtin?: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface RoomGuardConfig {
+  allowAgentHandoff: boolean; // default false: bots cannot auto-trigger each other unless explicitly enabled
+  maxChainHops: number; // default 2, hard cap 4
+  maxTurnsPerTrigger: number; // default 4, hard cap 8
+  cooldownMs: number; // default 3000ms for non-human triggers to same role
+  autoCompactThresholdPct: number; // default 75% context warning threshold
+}
+
+export const DEFAULT_ROOM_GUARD: RoomGuardConfig = {
+  allowAgentHandoff: false,
+  maxChainHops: 2,
+  maxTurnsPerTrigger: 4,
+  cooldownMs: 3000,
+  autoCompactThresholdPct: 75,
+};
+
+export type RoomMemberStatus = 'idle' | 'queued' | 'working' | 'needs_you' | 'error' | 'exited';
+
+export interface RoomMemberState {
+  roleId: string;
+  taskId: string | null;
+  sessionId: string | null;
+  retiredTaskIds?: string[]; // preserved old task ids after lossless handoff resets (keeps usage history queryable)
+  launchFingerprint?: string; // captures active session's agent/model/effort/readOnly/permission/prompt signature to prevent config drift reuse
+  lastDeliveredSeq: number; // highest contiguous room message seq confirmed delivered to this bot's live session
+  contextResetAtSeq: number; // seq baseline after last lossless handoff reset
+  turnCount: number;
+  status: RoomMemberStatus;
+  queueDepth?: number;
+  queueReason?: 'write_lock' | 'busy' | 'cooldown';
+  lastError?: string;
+}
+
+export interface RoomCheckpoint {
+  id: string;
+  upToSeq: number; // covers messages 1..upToSeq
+  summary: string;
+  sourceMessagesCount: number;
+  originalTokens: number;
+  summaryTokens: number;
+  createdAt: number;
+  createdBy: 'manual' | 'auto';
+  mode: 'deterministic' | 'ai';
+}
+
+export interface RoomStepSummary {
+  toolCount: number;
+  errorCount: number;
+  durationMs: number;
+  blocks: StreamBlock[]; // current-turn execution blocks captured on turn end
+}
+
+export interface RoomSuggestedHandoff {
+  roleId: string;
+  roleName: string;
+  reason?: string;
+  blockedReason?: string;
+}
+
+export interface RoomMessageRoleSnapshot {
+  agent: AgentKind;
+  model?: string;
+  reasoningEffort?: ReasoningEffort;
+  readOnly: boolean;
+}
+
+export interface RoomMessage {
+  id: string;
+  roomId: string;
+  seq: number;
+  senderKind: 'human' | 'bot' | 'system';
+  roleId?: string;
+  senderName: string;
+  roleSnapshot?: RoomMessageRoleSnapshot; // role config at the time this bot message was produced
+  content: string; // full, never truncated
+  attachments?: string[];
+  mentions: string[]; // resolved target roleIds in order
+  triggerId: string;
+  hop: number;
+  taskId?: string;
+  sessionId?: string;
+  stepSummary?: RoomStepSummary;
+  readOnlyViolation?: string[]; // files changed when a readOnly bot ran alone
+  suggestedHandoffs?: RoomSuggestedHandoff[]; // manual 1-click triggers when auto-handoff is off or blocked
+  handoffBlockedReason?: string;
+  createdAt: number;
+}
+
+export interface RoomWriteLockInfo {
+  roleId: string;
+  roomId: string;
+  roomTitle?: string;
+  sessionId?: string | null;
+  startedAt: number;
+  stalled?: boolean; // true if holder is in needs_you, blocked, limited, or wedged by terminal draft
+}
+
+export interface ChatRoom {
+  id: string;
+  projectId: string;
+  title: string;
+  members: Record<string, RoomMemberState>; // ordered keys define room roster
+  guard: RoomGuardConfig;
+  lastSeq: number;
+  latestCheckpointUpToSeq?: number;
+  paused: boolean;
+  writeLock?: RoomWriteLockInfo | null; // derived live lock on this room's repo (not persisted)
+  externalWriteWarning?: string | null; // derived warning when a non-room Workbench task is actively writing same repo
+  createdAt: number;
+  updatedAt: number;
+  archived?: boolean;
+}
+
+export type ContextHealthLevel = 'healthy' | 'warn' | 'critical';
+
+export interface RoomMemberDiagnostic {
+  roleId: string;
+  roleName: string;
+  agent: AgentKind;
+  model?: string;
+  readOnly: boolean;
+  strictReadOnly: boolean; // false for agy (no OS sandbox flag, participates in repo write lock)
+  supportsCompact?: boolean; // true when CLI supports native /compact slash command
+  taskId: string | null;
+  sessionId: string | null;
+  retiredTaskIds: string[];
+  status: RoomMemberStatus;
+  lastDeliveredSeq: number;
+  pendingDeltaCount: number;
+  context: SessionContext | null;
+  quota: QuotaInfo | null;
+  anomalies: TaskUsageAnomaly[];
+  totalTokens: number;
+  peakContextTokens: number;
+  health: ContextHealthLevel;
+  recommendations: string[];
+}
+
+export interface RoomDiagnostics {
+  roomId: string;
+  generatedAt: number;
+  lastSeq: number;
+  uncompactedCount: number;
+  uncompactedTokens: number;
+  totalMessagesCount: number;
+  latestCheckpoint: RoomCheckpoint | null;
+  recommendRoomCompact: boolean;
+  roomHealth: ContextHealthLevel;
+  writeLock: RoomWriteLockInfo | null;
+  externalWriteWarning: string | null;
+  members: RoomMemberDiagnostic[];
+}
+
+export interface CreateRoleBody {
+  name: string;
+  avatar?: string;
+  color?: string;
+  description?: string;
+  systemPrompt: string;
+  agent: AgentKind;
+  model?: string;
+  reasoningEffort?: ReasoningEffort | '';
+  readOnly?: boolean;
+  permissionMode?: PermissionMode;
+}
+
+export interface UpdateRoleBody extends Partial<CreateRoleBody> {}
+
+export interface CreateRoomBody {
+  projectId: string;
+  title?: string;
+  roleIds: string[];
+  guard?: Partial<RoomGuardConfig>;
+}
+
+export interface UpdateRoomBody {
+  title?: string;
+  roleIds?: string[];
+  guard?: Partial<RoomGuardConfig>;
+  archived?: boolean;
+}
+
+export interface SendRoomMessageBody {
+  content: string;
+  attachments?: string[];
+  localFiles?: string[];
+  explicitRoleIds?: string[]; // optional explicit targets (e.g. @全体只读 or UI chips)
+}
+
+export interface TriggerRoomRoleBody {
+  roleId: string;
+  note?: string;
+  sourceMessageId?: string;
+}
+
+export interface CompactRoomBody {
+  keepRecent?: number;
+  useAi?: boolean;
 }
 
 // Nine muted colors that stay distinguishable on a dark background.
@@ -803,6 +1178,18 @@ export type TaskUsageAnomalyCode =
   | 'subagent_spend_spike'
   | 'model_thrashing';
 
+export interface UsageImpactBreakdown {
+  uncachedInput: number;
+  cacheWrite: number;
+  output: number;
+  cacheRead: number;
+  weightedTokens: number; // cost-normalized equivalent input tokens: 1*uncached + 1.25*cacheWrite + 4*output + 0.1*cacheRead
+}
+
+export function usageWeightedCost(c: Pick<UsageCounts, 'input' | 'cacheWrite' | 'output' | 'cacheRead'>): number {
+  return Math.round(c.input + c.cacheWrite * 1.25 + c.output * 4 + c.cacheRead * 0.1);
+}
+
 export interface TaskUsageAnomaly {
   id: string;
   code: TaskUsageAnomalyCode;
@@ -813,6 +1200,8 @@ export interface TaskUsageAnomaly {
   stepIds: string[];
   trackId?: string;
   impactTokens?: number;
+  impactBreakdown?: UsageImpactBreakdown;
+  signature?: string; // stable cross-task grouping key (e.g. 'oversized_tool_output:read_file')
 }
 
 export interface TaskUsageTrack {
@@ -981,6 +1370,99 @@ export interface TaskUsageDetail {
   anomalies: TaskUsageAnomaly[];
   steps: TaskUsageStep[];
   relatedTasks: TaskUsageRelatedTask[];
+  detectorVersion?: number;
+  deduplicatedImpact?: UsageImpactBreakdown; // union of all anomaly-tagged steps (zero double-counting)
+}
+
+export interface UsageAuditCliCoverage {
+  agent: AgentKind;
+  tasks: number;
+  analyzedTasks: number;
+  totalTokens: number;
+  analyzedTokens: number;
+  requests: number;
+  analyzedRequests: number;
+  availableFiles: number;
+  missingFiles: number;
+  coveragePct: number;
+  breakdown: UsageImpactBreakdown;
+}
+
+export type AuditSignatureStatus = 'open' | 'dispatched' | 'resolved' | 'ignored';
+
+export interface AuditSignatureAction {
+  signature: string;
+  status: AuditSignatureStatus;
+  updatedAt: number;
+  resolvedAt?: number;
+  taskId?: string;
+  note?: string;
+}
+
+export interface SetAuditActionBody {
+  signature: string;
+  status: AuditSignatureStatus;
+  taskId?: string;
+  note?: string;
+}
+
+export interface UsageAuditAnomalyGroup {
+  code: TaskUsageAnomalyCode;
+  signature: string;
+  severity: TaskUsageAnomalySeverity;
+  occurrences: number;
+  affectedTasks: number;
+  per100Requests: number;
+  prevPer100Requests?: number | null;
+  trendDeltaPer100?: number | null;
+  impactBreakdown: UsageImpactBreakdown;
+  sampleTitle: string;
+  sampleSummary: string;
+  suggestion: string;
+  action?: AuditSignatureAction;
+  regressedAfterResolve?: boolean;
+  topTasks: Array<{ taskId: string; title: string; project: string; agent: AgentKind; weightedTokens: number }>;
+}
+
+export interface UsageAuditToolHotspot {
+  name: string;
+  calls: number;
+  errors: number;
+  rawTokens: number;
+  amplifiedTokens: number;
+  byCli: Partial<Record<AgentKind, number>>;
+}
+
+export interface UsageAuditReport {
+  detectorVersion: number;
+  generatedAt: number;
+  days: number | null;
+  projectId: string | null;
+  projectName: string | null;
+  totalTasks: number;
+  analyzedTasks: number;
+  pendingTasks: number;
+  totalRequests: number;
+  totalTokens: number;
+  totalBreakdown: UsageImpactBreakdown;
+  deduplicatedAnomalyImpact: UsageImpactBreakdown;
+  cliCoverage: UsageAuditCliCoverage[];
+  anomalyGroups: UsageAuditAnomalyGroup[];
+  topOversizedTools: UsageAuditToolHotspot[];
+  topErrorTools: UsageAuditToolHotspot[];
+  topTasks: Array<{
+    taskId: string;
+    title: string;
+    project: string;
+    agents: AgentKind[];
+    totalTokens: number;
+    requests: number;
+    peakContextTokens: number;
+    highCount: number;
+    warnCount: number;
+    deduplicatedWeightedTokens: number;
+    codes: TaskUsageAnomalyCode[];
+  }>;
 }
 
 export interface TaskUsageContentResponse {
@@ -1128,6 +1610,44 @@ export interface SwitchResult {
   generated: boolean; // false: the target agent could not write the card, an excerpt of the transcript was used
 }
 
+export interface TaskReviewBody {
+  agent: AgentKind;
+  note?: string;
+  title?: string;
+  model?: string;
+  reasoningEffort?: ReasoningEffort;
+}
+
+export interface TaskReviewResult {
+  task: Task;
+  session: SessionInfo;
+}
+
+export interface RelayTaskBody {
+  note?: string;
+  model?: string;
+  reasoningEffort?: ReasoningEffort;
+  cols?: number;
+  rows?: number;
+}
+
+export interface RelayResult {
+  task: Task;
+  session: SessionInfo;
+  card: Card;
+  migratedPending: number;
+  migratedBuffered: number;
+}
+
+export interface CheckpointBody {
+  note: string;
+}
+
+export interface CheckpointResult {
+  taskId: string;
+  card: Card;
+}
+
 export interface ForwardBody {
   to: { taskId: string } | { projectId: string; agent: AgentKind };
   note?: string;
@@ -1190,7 +1710,8 @@ export interface PeerDelegateBody {
   note?: string;
   stdinText?: string;
   filePath?: string;
-  model?: string; // optional agy model slug (e.g. 'claude-opus-5-5-medium' or 'gemini-4-neon-xhigh')
+  model?: string; // optional model slug supported across claude / codex / agy
+  reasoningEffort?: ReasoningEffort; // optional reasoning effort override (low|medium|high|xhigh|max)
   review?: boolean; // dispatch a read-only reviewer instead of an executor
   plan?: boolean; // dispatch a read-only advisor that drafts an independent plan; exclusive with review
 }
@@ -1201,6 +1722,7 @@ export interface DelegationSummary {
   title: string;
   agent: AgentKind;
   model?: string; // requested model slug when explicitly specified
+  reasoningEffort?: ReasoningEffort; // requested reasoning effort when explicitly specified
   actualModel?: string; // observed active model from hook / transcript when available
   state: DelegationState;
   round: number;
@@ -1350,7 +1872,7 @@ export function delegationPrompt(parent: { title: string; agent: AgentKind }, br
   return [
     `你是任务「${parent.title}」（${agentLabel(parent.agent)}）委派的子任务执行者。只做下面「任务」里的事。`,
     '',
-    '- 完成后用一条回复交付：做了什么、改了哪些文件、跑了哪些检查和结果、还有什么没解决。这条回复会自动送回主任务验收，不需要你自己回传。',
+    '- 完成后用一条回复交付：做了什么、改了哪些文件、跑了哪些检查和结果、还有什么没解决。若交付报告很长（超数千字），请在回复最开头写一段不超过 1500 字的 `## 交付摘要` 概括关键改动与验证结果，正文放其后。这条回复会自动送回主任务验收，不需要你自己回传。',
     '- 需求不清楚时直接在回复里提问并结束本轮，主任务会补充。',
     '- 工作目录和主任务共用：只改任务范围内的文件；除非任务明确要求，不要提交、推送或发版。',
     '- 不要再用 `shoal` 把任务委派或转发给其他 CLI。',
@@ -1370,20 +1892,72 @@ function delegationActorLabel(child: { agent: AgentKind; model?: string; actualM
   return base;
 }
 
+export interface DelegationTurnMetrics {
+  durationMs?: number;
+  totalTokens: number;
+  uncachedTokens?: number;
+  cacheWriteTokens?: number;
+  peakContextTokens?: number;
+  contextWindowSize?: number;
+}
+
+function fmtShortTok(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${Math.round(n / 1_000)}K`;
+  return String(Math.round(n));
+}
+
+function fmtDelegationMetricsLine(m?: DelegationTurnMetrics): string | null {
+  if (!m || m.totalTokens <= 0) return null;
+  const parts: string[] = [];
+  if (typeof m.durationMs === 'number' && Number.isFinite(m.durationMs) && m.durationMs > 0) {
+    const sec = Math.round(m.durationMs / 1000);
+    parts.push(sec >= 60 ? `耗时 ${Math.floor(sec / 60)}m${sec % 60}s` : `耗时 ${sec}s`);
+  }
+  parts.push(`消耗 ${fmtShortTok(m.totalTokens)} tok`);
+  const fresh = (m.uncachedTokens ?? 0) + (m.cacheWriteTokens ?? 0);
+  if (fresh > 0) parts.push(`未缓存/写 ${fmtShortTok(fresh)}`);
+  if (m.peakContextTokens && m.peakContextTokens > 0) {
+    const pctStr = m.contextWindowSize && m.contextWindowSize > 0
+      ? ` (${Math.round((m.peakContextTokens / m.contextWindowSize) * 100)}%)`
+      : '';
+    parts.push(`峰值上下文 ${fmtShortTok(m.peakContextTokens)}${pctStr}`);
+  }
+  return `[实测账单：${parts.join(' · ')}]`;
+}
+
+export const EXECUTION_DELIVERY_SUMMARY_THRESHOLD = 10_000;
+const DELIVERY_SUMMARY_MAX_CHARS = 2_000;
+
+// Extracts an explicit `## 交付摘要` section from a long execution reply (never used for review/plan).
+export function extractDeliverySummary(reply: string): string | null {
+  const m = /(?:^|\n)##\s*交付摘要[ \t]*\r?\n([\s\S]*?)(?=\n##\s+\S|$)/.exec(reply);
+  if (!m) return null;
+  const body = m[1].trim();
+  if (body.length < 8) return null;
+  return body.length > DELIVERY_SUMMARY_MAX_CHARS ? body.slice(0, DELIVERY_SUMMARY_MAX_CHARS) + '…' : body;
+}
+
 // Pasted into the main task when a delegated task finishes a round.
 export function delegationResultText(
-  child: { id: string; title: string; agent: AgentKind; round: number; mode?: DelegationMode; model?: string; actualModel?: string; hopLimitReached?: boolean },
+  child: {
+    id: string; title: string; agent: AgentKind; round: number; mode?: DelegationMode;
+    model?: string; actualModel?: string; hopLimitReached?: boolean; metrics?: DelegationTurnMetrics;
+    roundReplyFile?: string;
+  },
   reply: string,
 ): string {
   const h = delegationHandle(child.id);
   const last = child.round >= MAX_DELEGATION_ROUNDS;
   const actor = delegationActorLabel(child);
+  const metricsLine = fmtDelegationMetricsLine(child.metrics);
   const hopNote = child.hopLimitReached
     ? ['- 已达自动委派跳数上限，不能继续自动委派或复核；如需继续请由用户介入']
     : [];
   if (child.mode === 'plan') {
     return [
       `方案顾问「${child.title}」（${actor}，第 ${child.round} 轮）交来了独立方案。它是只读的，不改文件。`,
+      ...(metricsLine ? [metricsLine] : []),
       '',
       '## 方案',
       reply.trim() || '（没有拿到这一轮的回复，请打开子任务的终端查看）',
@@ -1400,6 +1974,7 @@ export function delegationResultText(
   if (child.mode === 'review') {
     return [
       `评审者「${child.title}」（${actor}，第 ${child.round} 轮）给出了评审结论。它是只读的，修改由你来做。`,
+      ...(metricsLine ? [metricsLine] : []),
       '',
       '## 评审结论',
       reply.trim() || '（没有拿到这一轮的回复，请打开子任务的终端查看）',
@@ -1413,11 +1988,26 @@ export function delegationResultText(
       `- 评审结束：\`shoal done ${h}\``,
     ].join('\n');
   }
+  const trimmedReply = reply.trim();
+  const summary = trimmedReply.length > EXECUTION_DELIVERY_SUMMARY_THRESHOLD && child.roundReplyFile
+    ? extractDeliverySummary(trimmedReply)
+    : null;
+  const resultSection = summary
+    ? [
+        '## 交付摘要',
+        summary,
+        '',
+        `> 本轮完整未截断报告（共 ${trimmedReply.length.toLocaleString('en-US')} 字符）已保存至 \`${child.roundReplyFile}\`，如需核查细节请按需分段读取。`,
+      ]
+    : [
+        '## 结果',
+        trimmedReply || '（没有拿到这一轮的回复，请打开子任务的终端查看）',
+      ];
   return [
     `委派任务「${child.title}」（${actor}，第 ${child.round} 轮）交付了结果，请验收。`,
+    ...(metricsLine ? [metricsLine] : []),
     '',
-    '## 结果',
-    reply.trim() || '（没有拿到这一轮的回复，请打开子任务的终端查看）',
+    ...resultSection,
     '',
     '## 下一步',
     `- 通过并关闭：\`shoal done ${h}\``,
@@ -1710,10 +2300,20 @@ export type StreamBlock =
       id: string;
       kind: 'card';
       card: Card;
+    }
+  | {
+      id: string;
+      kind: 'error';
+      severity: 'error' | 'interrupted';
+      summary: string;
+      detail?: string;
+      attempts?: number;
+      recovered?: boolean;
+      at?: number;
     };
 
 export interface LiveStreamTail {
-  phase: 'preparing' | 'thinking' | 'tool' | 'subagent' | 'answering';
+  phase: 'preparing' | 'thinking' | 'tool' | 'subagent' | 'answering' | 'error';
   thinkingText?: string;
   answerText?: string;
   toolSummary?: string;
@@ -1739,7 +2339,8 @@ export type ConversationItem =
   | { id: string; kind: 'user'; text: string }
   | { id: string; kind: 'assistant'; text: string }
   | { id: string; kind: 'tools'; count: number; tools: string[] }
-  | { id: string; kind: 'card'; card: Card };
+  | { id: string; kind: 'card'; card: Card }
+  | { id: string; kind: 'error'; text: string; severity?: 'error' | 'interrupted' };
 
 export interface TaskConversationResponse {
   taskId: string;
@@ -1757,6 +2358,12 @@ export type ServerMsg =
   | { t: 'task-removed'; id: string } // its cards are gone too
   | { t: 'project-removed'; id: string } // sent after a task-removed for each of its tasks
   | { t: 'card'; card: Card }
+  | { t: 'role'; role: BotRole }
+  | { t: 'role-removed'; id: string }
+  | { t: 'room'; room: ChatRoom }
+  | { t: 'room-removed'; id: string }
+  | { t: 'room-message'; roomId: string; message: RoomMessage }
+  | { t: 'room-checkpoint'; roomId: string; checkpoint: RoomCheckpoint }
   | { t: 'settings'; settings: Settings }
   | { t: 'clis'; agents: AgentKind[]; cliTools: CliToolInfo[] }
   | { t: 'git'; projectId: string; git: GitInfo | null } // sent only when the value changed
@@ -1794,3 +2401,56 @@ export type ClientMsg =
   | { t: 'want-replay'; id: string } // saved output of a session that is not running (answered with 'replay', d may be '')
   | { t: 'term-key'; id: string; d: string }
   | { t: 'ping'; ts: number };
+
+// ---- CLI Slash Commands (StreamView autocomplete & execution) ----
+export type SlashCommandSource = 'builtin' | 'user' | 'project';
+
+/**
+ * How a slash command behaves when invoked from StreamView:
+ * - 'chat': starts/continues a normal agent turn (e.g. /plan, /review, custom skills); stays in StreamView.
+ * - 'control': session control command without an interactive TUI picker (e.g. /compact, /clear, /new);
+ *   writes directly to PTY without creating a feedback card or optimistic pending bubble.
+ * - 'terminal': opens an interactive TUI menu/panel (e.g. /model, /config, /permissions, /mcp, /status);
+ *   when run without arguments, sends to PTY and switches the pane to terminal view so the user can interact.
+ */
+export type SlashCommandBehavior = 'chat' | 'control' | 'terminal';
+
+export interface SlashCommandItem {
+  name: string;        // command token without leading '/', e.g. 'compact', 'prompts:review'
+  description: string;
+  source: SlashCommandSource;
+  behavior: SlashCommandBehavior;
+  argHint?: string;    // optional parameter hint, e.g. '<目标>' or '[说明]'
+}
+
+export interface SlashCommandsResult {
+  agent: AgentKind;
+  commands: SlashCommandItem[];
+}
+
+export interface SlashExecuteBody {
+  command: string;
+  expectedSessionId?: string;
+  draftAction?: 'guard' | 'ignore';
+  draftSeq?: number;
+}
+
+export interface SlashExecuteResult {
+  ok: true;
+  command: string;
+}
+
+const SINGLE_LINE_SLASH_RE = /^\/([a-zA-Z0-9][a-zA-Z0-9_.:-]{0,63})(?:[ \t]+([^\r\n]*))?$/;
+
+export function parseSlashCommand(text: string): { name: string; args: string; raw: string } | null {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.includes('\n') || trimmed.includes('\r')) return null;
+  const m = SINGLE_LINE_SLASH_RE.exec(trimmed);
+  if (!m) return null;
+  return { name: m[1], args: (m[2] ?? '').trim(), raw: trimmed };
+}
+
+export function isSingleLineSlashCommand(text: string): boolean {
+  return parseSlashCommand(text) !== null;
+}
+

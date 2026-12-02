@@ -34,11 +34,11 @@ test('smoke: create project and task from the UI, see the reply', async ({ page 
   await page.getByTestId('new-project-btn').click();
   await page.getByTestId('project-name').fill('smoke');
   await page.getByTestId('project-path').fill(path.resolve('.tmp/m1'));
-  await page.getByTestId('project-submit').click();
+  await page.getByTestId('project-submit-only').click();
 
   await page.getByTestId('new-task-btn').click();
   await page.getByTestId('task-title').fill('冒烟任务');
-  await page.getByTestId('task-agent').selectOption('fake');
+  await page.locator('[data-testid="task-agent-option"][data-agent="fake"]').click();
   await page.getByTestId('task-prompt').fill('hello 中文');
   await page.getByTestId('task-submit').click();
 

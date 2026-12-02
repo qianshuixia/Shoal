@@ -150,12 +150,22 @@ describe('activity parser & tracker', () => {
     expect(tracker.get(session.id)?.phase).toBe('subagent');
     expect(tracker.get(session.id)?.summary).toBe('等待子代理或后台任务完成…');
 
-    // Stream error record surfaces error phase.
+    // Stream error record surfaces error phase (supports both legacy `content` and real agy `error` field).
     clock += 1_000;
     fs.appendFileSync(tp, JSON.stringify({ step_index: 4, type: 'ERROR_MESSAGE', content: 'The stream was interrupted' }) + '\n');
     tracker.tick();
     expect(tracker.get(session.id)?.phase).toBe('error');
     expect(tracker.get(session.id)?.summary).toContain('The stream was interrupted');
+
+    clock += 1_000;
+    fs.appendFileSync(tp, JSON.stringify({
+      step_index: 5,
+      type: 'ERROR_MESSAGE',
+      error: 'API error (attempt 3): request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": Post "https://oauth2.googleapis.com/token": EOF',
+    }) + '\n');
+    tracker.tick();
+    expect(tracker.get(session.id)?.phase).toBe('error');
+    expect(tracker.get(session.id)?.summary).toContain('第 3 次重试');
 
     // Terminal Stop clears activity and broadcasts null.
     session.status = 'needs_you';
@@ -269,6 +279,62 @@ describe('activity parser & tracker', () => {
     tracker.tick();
     expect(tracker.get(session.id)?.phase).toBe('tool');
     expect(tracker.get(session.id)?.summary).toBe('浏览目录 repo');
+  });
+
+  it('tracks call_id-paired consecutive tool errors and resets on success across Claude, Codex, and agy', () => {
+    const dir = makeTmp('wb-act-err-');
+    // 1. Claude: 3 consecutive is_error tool_results -> consecutiveErrors === 3, then 1 ok -> resets to 0
+    const clFile = path.join(dir, 'claude.jsonl');
+    fs.writeFileSync(clFile, '');
+    const clSess: SessionInfo = { id: 's-cl-err', taskId: 't-cl', agent: 'claude', status: 'working', statusSince: 1000, startedAt: 1000, exitCode: null, nativeSessionId: null, transcriptPath: clFile, cols: 80, rows: 24 };
+    const tracker = createActivityTracker({ sessions: () => [clSess], onUpdate: () => {}, now: () => 2000 });
+    tracker.onSessionChange(clSess);
+
+    for (let i = 1; i <= 3; i++) {
+      fs.appendFileSync(clFile, JSON.stringify({
+        type: 'assistant',
+        message: { content: [{ type: 'tool_use', id: `tu-${i}`, name: 'Bash', input: { command: `cmd_${i}` } }] },
+      }) + '\n');
+      fs.appendFileSync(clFile, JSON.stringify({
+        type: 'user',
+        message: { content: [{ type: 'tool_result', tool_use_id: `tu-${i}`, is_error: true, content: `Exit code 1 err ${i}` }] },
+      }) + '\n');
+    }
+    tracker.tick();
+    expect(tracker.get(clSess.id)?.consecutiveErrors).toBe(3);
+    expect(tracker.get(clSess.id)?.lastErrorTool).toBe('Bash');
+    expect(tracker.get(clSess.id)?.lastErrorSummary).toContain('Exit code 1');
+
+    fs.appendFileSync(clFile, JSON.stringify({
+      type: 'assistant',
+      message: { content: [{ type: 'tool_use', id: 'tu-4', name: 'Bash', input: { command: 'ok' } }] },
+    }) + '\n');
+    fs.appendFileSync(clFile, JSON.stringify({
+      type: 'user',
+      message: { content: [{ type: 'tool_result', tool_use_id: 'tu-4', is_error: false, content: 'ok' }] },
+    }) + '\n');
+    tracker.tick();
+    expect(tracker.get(clSess.id)?.consecutiveErrors).toBe(0);
+
+    // 2. Codex: 3 consecutive exit code 1 outputs -> consecutiveErrors === 3 with paired exec_command
+    const cxFile = path.join(dir, 'codex.jsonl');
+    fs.writeFileSync(cxFile, '');
+    const cxSess: SessionInfo = { id: 's-cx-err', taskId: 't-cx', agent: 'codex', status: 'working', statusSince: 1000, startedAt: 1000, exitCode: null, nativeSessionId: null, transcriptPath: cxFile, cols: 80, rows: 24 };
+    const cxTracker = createActivityTracker({ sessions: () => [cxSess], onUpdate: () => {}, now: () => 2000 });
+    cxTracker.onSessionChange(cxSess);
+    for (let i = 1; i <= 3; i++) {
+      fs.appendFileSync(cxFile, JSON.stringify({
+        type: 'response_item',
+        payload: { type: 'function_call', call_id: `cx-${i}`, name: 'exec_command', arguments: JSON.stringify({ cmd: 'npm test' }) },
+      }) + '\n');
+      fs.appendFileSync(cxFile, JSON.stringify({
+        type: 'response_item',
+        payload: { type: 'function_call_output', call_id: `cx-${i}`, output: 'Process exited with code 1\nFAIL' },
+      }) + '\n');
+    }
+    cxTracker.tick();
+    expect(cxTracker.get(cxSess.id)?.consecutiveErrors).toBe(3);
+    expect(cxTracker.get(cxSess.id)?.lastErrorTool).toBe('exec_command');
   });
 });
 

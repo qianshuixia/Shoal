@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import type { MobileRouteVia, Snapshot } from '../../../shared/protocol.ts';
-import { agentLabel, quotaVendorOf } from '../../../shared/protocol.ts';
+import { agentLabel, awaitingDelegation, quotaVendorOf } from '../../../shared/protocol.ts';
 import { AgentIcon } from '../agentIcons.tsx';
 import { liveWindows, quotaDisplayAgents, QUOTA_WARN, quotaTitle } from '../quota.ts';
 import { needsList, reviewList, sortProjectTasks, STATUS_LABEL, waitText } from '../util.ts';
@@ -209,6 +209,14 @@ export function MobileHome({
                       const session = task.sessionId ? sessionsById.get(task.sessionId) : undefined;
                       const act = session ? state.activity?.[session.id] : undefined;
                       const stLabel = session ? STATUS_LABEL[session.status] : '未启动';
+                      const awaiting = awaitingDelegation(task, state.tasks, sessionsById);
+                      const pillText = task.phase === 'approved'
+                        ? '已通过'
+                        : awaiting
+                          ? (awaiting.needsYou > 0 ? '子任务需要你' : awaiting.open > 0 ? (awaiting.open > 1 ? `等委派 ${awaiting.open}` : '等委派') : '等回传')
+                          : task.phase === 'review'
+                            ? '待验收'
+                            : stLabel;
                       return (
                         <button
                           key={task.id}
@@ -222,7 +230,7 @@ export function MobileHome({
                             <AgentIcon agent={session?.agent ?? task.agent} fallbackAgent={quotaVendorOf(session?.agent ?? task.agent, state.cliTools)} className="agent-icon" />
                             <span className="mob-task-name" data-private="">{task.title}</span>
                             <span className="mob-pill">
-                              {task.phase === 'approved' ? '已通过' : task.phase === 'review' ? '待验收' : stLabel}
+                              {pillText}
                             </span>
                           </div>
                           {(act?.summary || task.lastPrompt) && (

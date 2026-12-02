@@ -33,6 +33,24 @@ describe('staleApproved & staleTasks', () => {
     const archived = task('arch', { phase: 'archived', phaseSince: 0 });
     expect(staleTasks([recentActive, veryOldActive, review, archived], new Set(), NOW, DAY, 14 * DAY)).toEqual([veryOldActive]);
   });
+
+  it('protects parent tasks that still have non-archived delegated children from auto-archiving', () => {
+    const parentWithOpenChild = task('p-open', { phase: 'active', phaseSince: 0 });
+    const openChild = task('c-open', {
+      phase: 'active',
+      phaseSince: NOW - 1000,
+      delegation: { parentTaskId: 'p-open', brief: 'work', round: 1, createdAt: NOW - 1000 },
+    });
+    const parentWithClosedChild = task('p-closed', { phase: 'approved', phaseSince: 0 });
+    const closedChild = task('c-closed', {
+      phase: 'archived',
+      phaseSince: 0,
+      delegation: { parentTaskId: 'p-closed', brief: 'done', round: 1, createdAt: 0, outcome: 'accepted', settledAt: 0 },
+    });
+    expect(staleTasks([parentWithOpenChild, openChild, parentWithClosedChild, closedChild], new Set(), NOW, DAY, 14 * DAY)).toEqual([
+      parentWithClosedChild,
+    ]);
+  });
 });
 
 describe('autoArchiveMs & autoArchiveInactiveMs', () => {

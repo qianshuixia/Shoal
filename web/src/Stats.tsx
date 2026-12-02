@@ -1,16 +1,17 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { usePrivacy } from './privacy.ts';
-import type { AgentKind, CliToolInfo, QuotaInfo, UsageCounts, UsageReport, UsageRow } from '../../shared/protocol.ts';
+import type { AgentKind, CliToolInfo, Project, QuotaInfo, UsageCounts, UsageReport, UsageRow } from '../../shared/protocol.ts';
 import { agentLabel, quotaKeyOf, usageTotal } from '../../shared/protocol.ts';
 import { AgentIcon } from './agentIcons.tsx';
 import { QuotaDashboard } from './QuotaPanel.tsx';
 import { liveWindows, quotaDisplayAgents, type QuotaDisplayMode } from './quota.ts';
 import { TaskUsageDetail } from './TaskUsageDetail.tsx';
+import { UsageAuditPanel } from './UsageAuditPanel.tsx';
 import { fmtPct, fmtTokens, hitRate } from './util.ts';
 
 type Preset = 'today' | '7d' | '30d' | 'all' | 'custom';
 type Group = 'byTask' | 'byModel' | 'byVendor' | 'byAgent' | 'byProject';
-type StatsSection = 'all' | 'limits' | 'tokens';
+type StatsSection = 'all' | 'limits' | 'tokens' | 'audit';
 
 const PRESETS: [Preset, string][] = [['today', '今天'], ['7d', '近 7 天'], ['30d', '近 30 天'], ['all', '全部'], ['custom', '自定义']];
 const GROUPS: [Group, string][] = [['byTask', '任务'], ['byModel', '模型'], ['byVendor', '厂商'], ['byAgent', 'CLI'], ['byProject', '项目']];
@@ -51,18 +52,22 @@ const clock = (t: number) => new Date(t).toLocaleTimeString('zh-CN', { hour12: f
 const day = (t: number) => { const d = new Date(t); return `${d.getMonth() + 1}/${d.getDate()}`; };
 
 export function StatsView({
-  visible, quota, agents, cliTools, now, quotaMode, refreshingQuota, onQuotaModeChange, onRefreshQuota, onOpenSession,
+  visible, projects = [], quota, agents, cliTools, now, quotaMode, refreshingQuota, focusTask, onQuotaModeChange, onRefreshQuota, onOpenSession, onRelayTask, onNotice,
 }: {
   visible: boolean;
+  projects?: Project[];
   quota: Partial<Record<AgentKind, QuotaInfo>>;
   agents: AgentKind[];
   cliTools?: CliToolInfo[];
   now: number;
   quotaMode: QuotaDisplayMode;
   refreshingQuota: boolean;
+  focusTask?: { taskId: string; seq: number } | null;
   onQuotaModeChange(mode: QuotaDisplayMode): void;
   onRefreshQuota(): void;
   onOpenSession?(sessionId: string): void;
+  onRelayTask?(taskId: string): Promise<void>;
+  onNotice?(msg: string): void;
 }) {
   const [section, setSection] = useState<StatsSection>('all');
   const [providerFilter, setProviderFilter] = useState<string>('all');
@@ -75,6 +80,10 @@ export function StatsView({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [tick, setTick] = useState(0);
+
+  useEffect(() => {
+    if (focusTask?.taskId) setSelectedTaskId(focusTask.taskId);
+  }, [focusTask?.taskId, focusTask?.seq]);
 
   useEffect(() => {
     if (!visible || selectedTaskId) return;
@@ -129,6 +138,7 @@ export function StatsView({
             onBack={() => setSelectedTaskId(null)}
             onSelectTask={(nextId) => setSelectedTaskId(nextId)}
             onOpenInWorkbench={onOpenSession}
+            onRelayTask={onRelayTask}
           />
         ) : (
         <>
@@ -136,7 +146,7 @@ export function StatsView({
         <div className="stats-top-bar">
           <div className="stats-breadcrumb">
             <span className="stats-page-title">用量与配额</span>
-            {section !== 'tokens' && providerOptions.length > 0 && (
+            {section !== 'tokens' && section !== 'audit' && providerOptions.length > 0 && (
               <>
                 <span className="stats-sep">/</span>
                 <select
@@ -154,7 +164,7 @@ export function StatsView({
             )}
           </div>
           <span className="seg stats-section-tabs" role="tablist" aria-label="统计维度">
-            {([['all', '总览'], ['limits', '订阅配额'], ['tokens', 'Token 用量']] as const).map(([k, label]) => (
+            {([['all', '总览'], ['limits', '订阅配额'], ['tokens', 'Token 用量'], ['audit', '异常审计']] as const).map(([k, label]) => (
               <button
                 key={k}
                 type="button"
@@ -169,6 +179,18 @@ export function StatsView({
             ))}
           </span>
         </div>
+
+        {section === 'audit' && (
+          <UsageAuditPanel
+            visible={visible && section === 'audit'}
+            projects={projects}
+            agents={agents}
+            cliTools={cliTools}
+            onSelectTask={(id) => setSelectedTaskId(id)}
+            onOpenSession={onOpenSession}
+            onNotice={onNotice}
+          />
+        )}
 
         {(section === 'all' || section === 'limits') && (
           <QuotaDashboard

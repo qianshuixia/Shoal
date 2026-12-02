@@ -246,4 +246,127 @@ describe('feishu webhook notifications', () => {
       { address: '2606:4700:4700::1111', family: 6 },
     ]);
   });
+
+  it('defers review notification while delegated children run, cancels if main wakes, and flushes if last child closes without waking main', async () => {
+    const sent: Array<{ taskId: string; kind: string }> = [];
+    let mainTask: Task = {
+      id: 't-main',
+      projectId: 'p1',
+      title: '主任务',
+      prompt: 'start',
+      titleAuto: false,
+      color: '#4ea1ff',
+      agent: 'agy',
+      sessionId: 's-main',
+      createdAt: 1,
+      phase: 'active',
+      phaseSince: 1,
+    };
+    let childTask: Task = {
+      id: 't-child',
+      projectId: 'p1',
+      title: '评审子任务',
+      prompt: 'review',
+      titleAuto: false,
+      color: '#f5b971',
+      agent: 'codex',
+      sessionId: 's-child',
+      createdAt: 2,
+      phase: 'active',
+      phaseSince: 2,
+      delegation: { parentTaskId: 't-main', brief: 'review', round: 1, createdAt: 2, mode: 'review' },
+    };
+    let mainSession: SessionInfo = {
+      id: 's-main',
+      taskId: 't-main',
+      agent: 'agy',
+      nativeSessionId: null,
+      resumable: false,
+      status: 'working',
+      startedAt: 1,
+      statusSince: 1,
+      exitCode: null,
+      cols: 80,
+      rows: 24,
+    };
+    let childSession: SessionInfo = {
+      id: 's-child',
+      taskId: 't-child',
+      agent: 'codex',
+      nativeSessionId: null,
+      resumable: false,
+      status: 'working',
+      startedAt: 2,
+      statusSince: 2,
+      exitCode: null,
+      cols: 80,
+      rows: 24,
+    };
+
+    const allTasks = () => [mainTask, childTask];
+    const allSessions = () => [mainSession, childSession];
+
+    const notifier = createMobileNotifier({
+      getSettings: () => ({
+        enabled: true,
+        feishuEnabled: true,
+        feishuWebhookUrl: 'https://open.feishu.cn/open-apis/bot/v2/hook/test',
+        feishuSecret: '',
+        quietWhenDesktopActive: false,
+        deepLinkBase: 'https://shoal.example.com',
+      }),
+      getTask: id => allTasks().find(t => t.id === id),
+      getTasks: allTasks,
+      getSessions: allSessions,
+      getProjectName: () => 'Shoal',
+      lastDesktopActiveAt: () => 0,
+      debounceMs: 30,
+      reviewReleaseDebounceMs: 60,
+      cooldownMs: 30_000,
+      sendFn: async input => {
+        sent.push({ taskId: input.taskId, kind: input.kind });
+      },
+    });
+    notifier.seed(allTasks(), allSessions());
+
+    // 1) Main finishes its turn while child is still working -> neither needs_you nor review is sent.
+    mainSession = { ...mainSession, status: 'needs_you', statusSince: 10 };
+    notifier.onSession(mainSession);
+    mainTask = { ...mainTask, phase: 'review', phaseSince: 10 };
+    notifier.onTask(mainTask);
+    await new Promise(r => setTimeout(r, 100));
+    expect(sent).toEqual([]);
+
+    // 2) Child finishes -> relay wakes main back to active within debounce window -> no flash review notification!
+    childTask = { ...childTask, phase: 'review', phaseSince: 20 };
+    notifier.onTask(childTask);
+    await new Promise(r => setTimeout(r, 20));
+    mainSession = { ...mainSession, status: 'working', statusSince: 25 };
+    notifier.onSession(mainSession);
+    mainTask = { ...mainTask, phase: 'active', phaseSince: 25 };
+    notifier.onTask(mainTask);
+    await new Promise(r => setTimeout(r, 100));
+    expect(sent).toEqual([]);
+
+    // 3) Next round: child reworked, main pauses in review again, then user manually cancels (archives) child without waking main -> deferred review flushes after debounce.
+    childTask = { ...childTask, phase: 'active', phaseSince: 30, delegation: { ...childTask.delegation!, round: 2 } };
+    childSession = { ...childSession, status: 'working', statusSince: 30 };
+    notifier.onTask(childTask);
+    notifier.onSession(childSession);
+    mainSession = { ...mainSession, status: 'needs_you', statusSince: 35 };
+    notifier.onSession(mainSession);
+    mainTask = { ...mainTask, phase: 'review', phaseSince: 35 };
+    notifier.onTask(mainTask);
+    await new Promise(r => setTimeout(r, 90));
+    expect(sent).toEqual([]);
+
+    childTask = { ...childTask, phase: 'archived', phaseSince: 40, delegation: { ...childTask.delegation!, outcome: 'canceled', settledAt: 40 } };
+    childSession = { ...childSession, status: 'exited', statusSince: 40 };
+    notifier.onTask(childTask);
+    notifier.onSession(childSession);
+    await new Promise(r => setTimeout(r, 100));
+    expect(sent).toEqual([{ taskId: 't-main', kind: 'review' }]);
+
+    notifier.dispose();
+  });
 });

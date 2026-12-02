@@ -48,6 +48,16 @@ function sameBlock(a: StreamBlock, b: StreamBlock): boolean {
       a.card.createdAt === b.card.createdAt
     );
   }
+  if (a.kind === 'error' && b.kind === 'error') {
+    return (
+      a.severity === b.severity &&
+      a.summary === b.summary &&
+      a.detail === b.detail &&
+      a.attempts === b.attempts &&
+      a.recovered === b.recovered &&
+      a.at === b.at
+    );
+  }
   if (a.kind === 'step' && b.kind === 'step') {
     if (
       a.thinking !== b.thinking ||

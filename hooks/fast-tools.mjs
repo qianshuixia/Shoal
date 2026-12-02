@@ -7,9 +7,10 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 
+const FAST_TOOLS_VERSION = '1.1.0';
 const SUPPORTED_PROTOCOLS = new Set(['2025-06-18', '2025-03-26', '2024-11-05']);
 const DEFAULT_PROTOCOL = '2025-03-26';
-const DEFAULT_MAX_CHARS = Math.min(48_000, Math.max(4_000, Number(process.env.MAX_OUTPUT_CHARS) || 24_000));
+const DEFAULT_MAX_CHARS = Math.min(48_000, Math.max(4_000, Number(process.env.MAX_OUTPUT_CHARS) || 18_000));
 const SEARCH_TIMEOUT_MS = 10_000;
 const IGNORED_DIRS = new Set([
   '.git', 'node_modules', 'dist', 'build', '.next', '.nuxt', '.svelte-kit',
@@ -113,7 +114,7 @@ function killChild(child) {
 }
 
 async function runFastSearchRg(rgBin, opts, signal) {
-  const { query, targetPath, isFile, literal, caseSensitive, include, exclude, maxResults, contextLines } = opts;
+  const { query, targetPath, isFile, literal, caseSensitive, include, exclude, maxResults, contextLines, maxChars } = opts;
   const args = ['--json', '--line-number', '--color', 'never', '--max-filesize', '2M'];
   if (literal) args.push('--fixed-strings');
   if (caseSensitive === true) args.push('--case-sensitive');
@@ -184,7 +185,7 @@ async function runFastSearchRg(rgBin, opts, signal) {
         matchCount++;
       }
       const formatted = `${rel}${sep}${lineNo}${sep} ${trimmed}`;
-      if (totalChars + formatted.length > DEFAULT_MAX_CHARS) {
+      if (totalChars + formatted.length > maxChars) {
         truncated = true;
         killChild(child);
         return;
@@ -273,7 +274,7 @@ async function runFastSearchFallback(opts, signal) {
       matchCount++;
       const trimmed = fileLines[i].length > 320 ? `${fileLines[i].slice(0, 320)}…` : fileLines[i];
       const formatted = `${rel}:${i + 1}: ${trimmed}`;
-      if (totalChars + formatted.length > DEFAULT_MAX_CHARS) { truncated = true; break; }
+      if (totalChars + formatted.length > opts.maxChars) { truncated = true; break; }
       lines.push(formatted);
       totalChars += formatted.length + 1;
     }
@@ -298,6 +299,7 @@ async function toolFastSearch(args, signal) {
     exclude: typeof args?.exclude === 'string' && args.exclude.trim() ? args.exclude.trim() : undefined,
     maxResults: clampInt(args?.maxResults, 80, 1, 200),
     contextLines: clampInt(args?.contextLines, 0, 0, 3),
+    maxChars: clampInt(args?.maxChars, DEFAULT_MAX_CHARS, 2_000, 48_000),
   };
 
   const res = RG_BIN ? await runFastSearchRg(RG_BIN, opts, signal) : await runFastSearchFallback(opts, signal);
@@ -399,6 +401,25 @@ async function toolFastTree(args, signal) {
   return out.join('\n');
 }
 
+const OUTLINE_SYMBOL_RE = /^(?:export\s+(?:default\s+)?)?(?:async\s+)?(?:function|class|interface|type|enum|const\s+[A-Za-z_]\w*\s*=\s*(?:async\s+)?(?:\([^)]*\)\s*=>|function)|def\s+|func\s+|fn\s+|pub\s+(?:async\s+)?(?:fn|struct|enum|trait)|struct\s+|#{1,3}\s+\S)/;
+
+function buildUnreadOutline(allLines, fromLine1Based, maxEntries = 24) {
+  const out = [];
+  const limit = Math.min(allLines.length, fromLine1Based - 1 + 4_000);
+  for (let i = fromLine1Based - 1; i < limit; i++) {
+    const raw = allLines[i];
+    if (!raw || raw.length > 240) continue;
+    // Focus on top-level or 2-space indented declarations & Markdown headings.
+    if (/^\s{4,}/.test(raw)) continue;
+    const trimmed = raw.trim();
+    if (!OUTLINE_SYMBOL_RE.test(trimmed)) continue;
+    const label = trimmed.length > 90 ? `${trimmed.slice(0, 90)}…` : trimmed;
+    out.push(`L${i + 1}: ${label}`);
+    if (out.length >= maxEntries) break;
+  }
+  return out;
+}
+
 async function readSingleSlice(item, perFileCap) {
   const rawPath = typeof item?.path === 'string' ? item.path.trim() : '';
   if (!rawPath) return '=== [invalid item: missing path] ===';
@@ -427,8 +448,21 @@ async function readSingleSlice(item, perFileCap) {
     chars += numbered.length + 1;
     actualEnd = start + i;
   }
-  const truncNote = actualEnd < end ? ` (truncated at char cap; total ${totalLines} lines)` : ` (of ${totalLines})`;
-  return `=== ${toPosix(abs)} [lines ${start}-${Math.max(start, actualEnd)}${truncNote}] ===\n${body.join('\n')}`;
+  const hitCap = actualEnd < end;
+  const hasUnreadTail = actualEnd < totalLines;
+  const truncNote = hitCap
+    ? ` (truncated at char cap; total ${totalLines} lines)`
+    : hasUnreadTail
+      ? ` (of ${totalLines}; pass startLine=${actualEnd + 1} to continue)`
+      : ` (of ${totalLines})`;
+  let footer = '';
+  if (hasUnreadTail) {
+    const outline = buildUnreadOutline(allLines, actualEnd + 1, 24);
+    if (outline.length > 0) {
+      footer = `\n--- Unread outline (lines ${actualEnd + 1}-${totalLines}; pass startLine/endLine to read) ---\n${outline.join('\n')}`;
+    }
+  }
+  return `=== ${toPosix(abs)} [lines ${start}-${Math.max(start, actualEnd)}${truncNote}] ===\n${body.join('\n')}${footer}`;
 }
 
 async function toolReadFilesBatch(args) {
@@ -471,6 +505,7 @@ const TOOLS = [
         exclude: { type: 'string', description: 'Optional exclude glob filter.' },
         maxResults: { type: 'integer', description: 'Maximum matches to return across all files (default 80, max 200).' },
         contextLines: { type: 'integer', description: 'Context lines around each match (0-3, default 0).' },
+        maxChars: { type: 'integer', description: 'Optional character budget for search output (2000-48000, default 18000).' },
       },
       required: ['query'],
     },
@@ -572,7 +607,7 @@ async function handleRequest(msg) {
     return sendResult(id, {
       protocolVersion,
       capabilities: { tools: {} },
-      serverInfo: { name: 'fast-tools', version: '1.0.0' },
+      serverInfo: { name: 'fast-tools', version: FAST_TOOLS_VERSION },
     });
   }
 

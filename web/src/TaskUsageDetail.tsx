@@ -81,6 +81,49 @@ function sumCounts(steps: readonly TaskUsageStep[]): UsageCounts {
   return c;
 }
 
+function buildDiagnosticBundle(d: TaskUsageDetailData, anomalies: readonly TaskUsageAnomaly[]): string {
+  const tot = usageTotal(d.total);
+  const hit = usageCacheHitRate(d.total);
+  const dedup = d.deduplicatedImpact;
+  const lines: string[] = [
+    `# Shoal 上下文诊断包（检测器 v${d.detectorVersion ?? 1}）`,
+    '',
+    `- 任务：${d.title}（ID: \`${d.taskId.slice(0, 8)}\`）`,
+    `- 项目：${d.project || '未知项目'} · CLI：${d.agents.map(a => agentLabel(a, undefined)).join(' / ')} · 模型：${d.models.join(' / ') || '未知'}`,
+    `- 用量：总计 ${fmt(tot)}（${d.total.requests} 请求 · 未缓存 ${fmt(d.total.input)} · 缓存写入 ${fmt(d.total.cacheWrite)} · 缓存读取 ${fmt(d.total.cacheRead)} · 输出 ${fmt(d.total.output)} · 命中率 ${hit !== null ? pct(hit) : '—'}）`,
+    `- 峰值上下文：${fmt(d.peakContextTokens)} / ${fmt(d.contextWindowSize)}（${d.contextWindowSize > 0 ? Math.round((d.peakContextTokens / d.contextWindowSize) * 100) : 0}%）`,
+    ...(dedup && dedup.weightedTokens > 0
+      ? [`- 去重异常影响（加权等效）：${fmt(dedup.weightedTokens)}（未缓存 ${fmt(dedup.uncachedInput)} · 缓存写 ${fmt(dedup.cacheWrite)} · 输出 ${fmt(dedup.output)} · 缓存读 ${fmt(dedup.cacheRead)}）`]
+      : []),
+    '',
+    `## 命中异常（${anomalies.length} 项）`,
+  ];
+  if (anomalies.length === 0) {
+    lines.push('- 未发现明显异常。');
+  } else {
+    const stepById = new Map(d.steps.map(s => [s.id, s]));
+    for (const a of anomalies) {
+      const bd = a.impactBreakdown;
+      const weightStr = bd
+        ? `加权等效 ~${fmt(bd.weightedTokens)}（未缓存 ${fmt(bd.uncachedInput)} / 写 ${fmt(bd.cacheWrite)} / 出 ${fmt(bd.output)} / 读 ${fmt(bd.cacheRead)}）`
+        : (a.impactTokens ? `影响 ~${fmt(a.impactTokens)}` : '');
+      const seqs = a.stepIds.slice(0, 6).map(id => stepById.get(id)?.seq).filter((n): n is number => !!n).map(n => `#${n}`).join(', ');
+      lines.push(`- **[${severityLabel(a.severity)}]** ${a.title}${a.signature ? ` (\`${a.signature}\`)` : ''}${weightStr ? ` · ${weightStr}` : ''}`);
+      lines.push(`  - 现象：${a.summary}`);
+      lines.push(`  - 建议：${a.suggestion}`);
+      if (seqs) lines.push(`  - 关键步骤：${seqs}`);
+    }
+  }
+  const topTools = d.toolStats.slice(0, 6);
+  if (topTools.length > 0) {
+    lines.push('', '## Top 工具消耗（按放大影响排序）');
+    for (const t of topTools) {
+      lines.push(`- \`${t.name}\`：调用 ${t.calls} 次（报错 ${t.errors} 次）· 原始返回 ${fmt(t.resultTokens)} · 携带放大 ${fmt(t.amplifiedTokens)}`);
+    }
+  }
+  return lines.join('\n');
+}
+
 export function TaskUsageDetail({
   taskId,
   rangeFrom,
@@ -90,6 +133,7 @@ export function TaskUsageDetail({
   onBack,
   onSelectTask,
   onOpenInWorkbench,
+  onRelayTask,
 }: {
   taskId: string;
   rangeFrom: number | null;
@@ -99,6 +143,7 @@ export function TaskUsageDetail({
   onBack(): void;
   onSelectTask(nextTaskId: string): void;
   onOpenInWorkbench?(sessionId: string): void;
+  onRelayTask?(taskId: string): Promise<void>;
 }) {
   const privacy = usePrivacy();
   const hasRange = rangeFrom !== null || rangeTo !== null;
@@ -600,6 +645,34 @@ export function TaskUsageDetail({
                     )}
                   </>
                 )}
+                {detail.deduplicatedImpact && detail.deduplicatedImpact.weightedTokens > 0 && (
+                  <span
+                    className="td-pill info"
+                    title={`去重异常步骤加权等效成本：未缓存 ${full(detail.deduplicatedImpact.uncachedInput)} / 缓存写 ${full(detail.deduplicatedImpact.cacheWrite)} / 输出 ${full(detail.deduplicatedImpact.output)} / 缓存读 ${full(detail.deduplicatedImpact.cacheRead)}`}
+                  >
+                    去重加权 ~{fmt(detail.deduplicatedImpact.weightedTokens)}
+                  </span>
+                )}
+                {detail.liveSessionId && onRelayTask && (
+                  <button
+                    type="button"
+                    className="ghost td-copy-bundle-btn"
+                    data-testid="td-relay-btn"
+                    title="同 CLI 无损阶段接力：生成确定性检查点并轻装开新会话（保留当前任务与用量归属）"
+                    onClick={() => void onRelayTask(detail.taskId)}
+                  >
+                    阶段接力
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="ghost td-copy-bundle-btn"
+                  data-testid="td-copy-bundle"
+                  title="复制脱敏的结构化 Markdown 诊断包（可直接发给 AI 优化，无需截图）"
+                  onClick={() => copyText('diag-bundle', buildDiagnosticBundle(detail, visibleAnomalies))}
+                >
+                  {copiedId === 'diag-bundle' ? '已复制诊断包' : '复制诊断包'}
+                </button>
               </span>
             </div>
             {visibleAnomalies.length === 0 ? (
@@ -611,11 +684,18 @@ export function TaskUsageDetail({
                     <div className="td-anom-top">
                       <span className={`td-sev-badge sev-${a.severity}`}>{severityLabel(a.severity)}</span>
                       <strong className="td-anom-title">{a.title}</strong>
-                      {a.impactTokens !== undefined && a.impactTokens > 0 && (
+                      {a.impactBreakdown && a.impactBreakdown.weightedTokens > 0 ? (
+                        <span
+                          className="td-anom-impact"
+                          title={`加权等效 ${full(a.impactBreakdown.weightedTokens)}（未缓存 ${full(a.impactBreakdown.uncachedInput)} · 缓存写 ${full(a.impactBreakdown.cacheWrite)} · 输出 ${full(a.impactBreakdown.output)} · 缓存读 ${full(a.impactBreakdown.cacheRead)}）`}
+                        >
+                          加权 ~{fmt(a.impactBreakdown.weightedTokens)}
+                        </span>
+                      ) : a.impactTokens !== undefined && a.impactTokens > 0 ? (
                         <span className="td-anom-impact" title={`估算影响 ${full(a.impactTokens)} tokens`}>
                           影响 ~{fmt(a.impactTokens)}
                         </span>
-                      )}
+                      ) : null}
                     </div>
                     <p className="td-anom-summary" data-private="">{a.summary}</p>
                     <p className="td-anom-suggest"><span>优化建议：</span>{a.suggestion}</p>

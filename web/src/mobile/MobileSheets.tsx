@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import type { AgentKind, Card, ForwardBody, Project, Task } from '../../../shared/protocol.ts';
 import { agentLabel, AGY_MODELS, FORWARD_NOTE } from '../../../shared/protocol.ts';
+import { agentShortLabel } from '../agentIcons.tsx';
+import { AgentTilePicker } from '../AgentTilePicker.tsx';
 import { mobilePatch, mobilePost, mobileUploadImage } from './api.ts';
 import { clearDraft, loadDraft, NEW_TASK_DRAFT_KEY, saveDraft } from './drafts.ts';
 
@@ -131,14 +133,17 @@ export function NewTaskSheet({
         </select>
       </label>
 
-      <label className="mob-sub" style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
-        <span>智能体</span>
-        <select className="mob-input" value={agent} onChange={(e) => setAgent(e.target.value as AgentKind)}>
-          {agents.map((a) => (
-            <option key={a} value={a}>{agentLabel(a)}</option>
-          ))}
-        </select>
-      </label>
+      <div className="mob-sub" style={{ display: 'flex', flexDirection: 'column', gap: '0.375rem' }}>
+        <span>启动工具</span>
+        <AgentTilePicker
+          agents={agents}
+          value={agent || null}
+          onChange={(a) => { if (a) setAgent(a); }}
+          compact
+          testId="mobile-new-task-agent"
+          ariaLabel="选择启动工具"
+        />
+      </div>
 
       {agent === 'agy' && (
         <label className="mob-sub" style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
@@ -176,7 +181,7 @@ export function NewTaskSheet({
       {error && <div className="form-error">{error}</div>}
 
       <button type="button" className="mob-btn primary" disabled={busy || !projectId || agents.length === 0} onClick={() => void submit()}>
-        {busy ? '启动中…' : '创建并启动'}
+        {busy ? '启动中…' : agent ? `用 ${agentShortLabel(agent)} 开始` : '创建并启动'}
       </button>
     </Sheet>
   );
@@ -217,14 +222,19 @@ export function SwitchAgentSheet({
 
   return (
     <Sheet testId="mobile-switch-sheet" title="切换智能体接力" onClose={onClose}>
-      <label className="mob-sub" style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
-        <span>接手智能体</span>
-        <select className="mob-input" value={target} onChange={(e) => setTarget(e.target.value as AgentKind)}>
-          {agents.map((a) => (
-            <option key={a} value={a}>{agentLabel(a)}</option>
-          ))}
-        </select>
-      </label>
+      <div className="mob-sub" style={{ display: 'flex', flexDirection: 'column', gap: '0.375rem' }}>
+        <span>接手工具</span>
+        <AgentTilePicker
+          agents={agents}
+          value={target || null}
+          onChange={(a) => { if (a) setTarget(a); }}
+          badgeAgent={task.agent}
+          badgeTitle="当前使用"
+          compact
+          testId="mobile-switch-agent"
+          ariaLabel="选择接手工具"
+        />
+      </div>
       <textarea
         className="mob-textarea"
         value={note}
@@ -301,11 +311,14 @@ export function ForwardSheet({
           ))}
         </select>
       ) : (
-        <select className="mob-input" value={newAgent} onChange={(e) => setNewAgent(e.target.value as AgentKind)}>
-          {agents.map((a) => (
-            <option key={a} value={a}>{agentLabel(a)}</option>
-          ))}
-        </select>
+        <AgentTilePicker
+          agents={agents}
+          value={newAgent || null}
+          onChange={(a) => { if (a) setNewAgent(a); }}
+          compact
+          testId="mobile-forward-agent"
+          ariaLabel="选择启动工具"
+        />
       )}
 
       <textarea className="mob-textarea" value={note} onChange={(e) => setNote(e.target.value)} />

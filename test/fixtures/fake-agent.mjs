@@ -97,6 +97,8 @@ function splitShellArgs(raw) {
   return out;
 }
 
+let hadNetErr = false;
+
 function submit() {
   const text = line;
   line = '';
@@ -117,12 +119,83 @@ function submit() {
   record('user', text);
   hook('UserPromptSubmit', { prompt: text });
   const [cmd, arg, ...rest] = text.trim().split(/\s+/);
-  // `[[sleep N]]` / `[[ask]]` anywhere in the text act like the `sleep N` / `ask` commands, for prompts that wrap the
-  // test's text in other words (a delegated task's brief). The reply drops the marker so the task it is sent back to
-  // does not act on it too.
-  const marker = /\[\[(sleep|ask)(?:\s+(\d+))?\]\]/.exec(text);
+  // `[[sleep N]]` / `[[ask]]` / `[[stream N]]` anywhere in the text act like the `sleep N` / `ask` / `stream` commands,
+  // for prompts that wrap the test's text in other words (a delegated task's brief, a room message). `[[stream N]]`
+  // holds the first tool step N seconds so its live progress can be observed. The reply drops the marker so the task it
+  // is sent back to does not act on it too.
+  const marker = /\[\[(sleep|ask|stream)(?:\s+(\d+))?\]\]/.exec(text);
   const echo = marker ? text.replace(marker[0], '').trim() : text;
-  if (cmd === 'quota') {
+  if (cmd === 'neterr') {
+    // Simulates agy network interruption: partial progress -> 3 ERROR_MESSAGE retries -> Stop with error + terminationReason=ERROR.
+    hadNetErr = true;
+    const t0 = Date.now();
+    const eof = (n) =>
+      `API error (attempt ${n}): request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": Post "https://oauth2.googleapis.com/token": EOF`;
+    fs.appendFileSync(transcript, JSON.stringify({
+      step_index: 1,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: new Date(t0).toISOString(),
+      model: 'gemini-4-neon-high',
+      content: '配置表与多语言词条已导出并同步双端，接下来定义并生成 36 组协议。',
+      tool_calls: [{ name: 'default_api:read_file', args: { Path: '"proto/36.xml"' } }],
+    }) + '\n');
+    fs.appendFileSync(transcript, JSON.stringify({
+      step_index: 2,
+      source: 'MODEL',
+      type: 'GENERIC',
+      status: 'DONE',
+      created_at: new Date(t0 + 200).toISOString(),
+    }) + '\n');
+    workTimer = setTimeout(() => {
+      for (let i = 1; i <= 3; i++) {
+        fs.appendFileSync(transcript, JSON.stringify({
+          step_index: 2 + i,
+          source: 'SYSTEM',
+          type: 'ERROR_MESSAGE',
+          status: 'DONE',
+          error: eof(i),
+          created_at: new Date(t0 + 300 + i * 100).toISOString(),
+        }) + '\n');
+      }
+      mode = 'idle';
+      out('\r\n▲ There was a network issue connecting to the server, please try again.\r\nError ID: fake-neterr-156');
+      hook('Stop', {
+        error: 'generating and executing: request failed: Post "https://oauth2.googleapis.com/token": EOF',
+        terminationReason: 'ERROR',
+        fullyIdle: true,
+      });
+      out('\r\n> ');
+    }, 350);
+  } else if (hadNetErr && text.trim() === '继续') {
+    hadNetErr = false;
+    const t0 = Date.now();
+    workTimer = setTimeout(() => {
+      fs.appendFileSync(transcript, JSON.stringify({
+        step_index: 11,
+        source: 'SYSTEM',
+        type: 'ERROR_MESSAGE',
+        status: 'DONE',
+        error: 'API error (attempt 1): wsasend: An existing connection was forcibly closed',
+        created_at: new Date(t0 + 150).toISOString(),
+      }) + '\n');
+      fs.appendFileSync(transcript, JSON.stringify({
+        step_index: 12,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: new Date(t0 + 350).toISOString(),
+        model: 'gemini-4-neon-high',
+        content: '网络已恢复，36 组双端协议已全部生成并通过校验。',
+        tool_calls: [],
+      }) + '\n');
+      mode = 'idle';
+      out('\r\n网络已恢复，36 组双端协议已全部生成并通过校验。');
+      hook('Stop', { last_assistant_message: '网络已恢复，36 组双端协议已全部生成并通过校验。', fullyIdle: true });
+      out('\r\n> ');
+    }, 350);
+  } else if (cmd === 'quota') {
     workTimer = setTimeout(() => {
       const msg = "You've hit your session limit · resets 5pm";
       mode = 'idle';
@@ -368,9 +441,10 @@ function submit() {
     };
     mode = 'question';
     renderQuestion();
-  } else if (cmd === 'stream') {
+  } else if (cmd === 'stream' || (cmd !== 'shoal' && marker?.[1] === 'stream')) {
     // Simulates an agy-style multi-stage streaming turn: live thinking + todolist -> tool step -> live PTY answer -> lossless Markdown.
-    const fileArg = [arg, ...rest].filter(Boolean).join(' ').trim();
+    const fileArg = cmd === 'stream' ? [arg, ...rest].filter(Boolean).join(' ').trim() : '';
+    const holdMs = cmd === 'stream' ? 0 : (Number(marker?.[2]) || 0) * 1000;
     const t0 = Date.now();
     out('\r\n⣷  1/3 steps · 正在核查系统环境与终端渲染链路...\r\n  ⎿  ✓ 初始化检查任务\r\n     ● 核查系统环境与终端渲染\r\n     ○ 输出结构化验证结论');
     workTimer = setTimeout(() => {
@@ -450,7 +524,7 @@ function submit() {
             out('\r\n> ');
           }, 420);
         }, 280);
-      }, 320);
+      }, 320 + holdMs);
     }, 260);
   } else if (cmd === 'subagent') {
     // Simulates an agy-style async subagent workflow: update_steps + invoke_subagent + child transcript +

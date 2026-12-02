@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { usePrivacy } from './privacy.ts';
-import type { AgentKind, Card, CliToolInfo, CreateProjectBody, CreateTaskBody, DirListing, ForwardBody, Project, SessionInfo, Task } from '../../shared/protocol.ts';
-import { agentLabel, AGY_MODELS, FORWARD_NOTE, forwardText, isDeepAgent } from '../../shared/protocol.ts';
+import type { AgentKind, Card, CliToolInfo, CreateProjectBody, CreateTaskBody, DirListing, ForwardBody, Project, QuotaInfo, SessionInfo, Task } from '../../shared/protocol.ts';
+import { agentLabel, AGY_MODELS, FORWARD_NOTE, forwardText, isDeepAgent, quotaVendorOf } from '../../shared/protocol.ts';
+import { AgentIcon, agentShortLabel } from './agentIcons.tsx';
+import { AgentTilePicker } from './AgentTilePicker.tsx';
+import { compactQuotaHint, type QuotaDisplayMode } from './quota.ts';
 
 // Only for wording (placeholders, the root-list label); the server decides what a path is.
 const IS_MAC = typeof navigator !== 'undefined' && /Mac/.test(navigator.platform || navigator.userAgent);
@@ -84,9 +87,19 @@ function DirBrowser({ start, onSelect }: { start: string; onSelect(dir: string):
   );
 }
 
-function Modal({ title, testId, onClose, onSubmit, children }: {
+function FolderIcon() {
+  return (
+    <svg className="modal-inline-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M1.75 4.25A1.25 1.25 0 0 1 3 3h3.1c.36 0 .7.16.93.44l.72.88c.23.28.57.43.93.43H13a1.25 1.25 0 0 1 1.25 1.25v5.75A1.25 1.25 0 0 1 13 13H3a1.25 1.25 0 0 1-1.25-1.25v-7.5Z" />
+    </svg>
+  );
+}
+
+function Modal({ title, headerRight, testId, className, onClose, onSubmit, children }: {
   title: ReactNode;
+  headerRight?: ReactNode;
   testId?: string;
+  className?: string;
   onClose(): void;
   onSubmit(): void;
   children: ReactNode;
@@ -98,7 +111,7 @@ function Modal({ title, testId, onClose, onSubmit, children }: {
   return (
     <div className="overlay" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div
-        className="modal"
+        className={`modal${className ? ` ${className}` : ''}`}
         data-testid={testId}
         ref={ref}
         onKeyDown={(e) => {
@@ -109,16 +122,35 @@ function Modal({ title, testId, onClose, onSubmit, children }: {
           }
         }}
       >
-        <h3>{title}</h3>
+        <div className="modal-head">
+          <h3>{title}</h3>
+          {headerRight}
+        </div>
         {children}
       </div>
     </div>
   );
 }
 
-export function ProjectDialog({ onClose, onCreated }: { onClose(): void; onCreated(p: Project): void }) {
+export function ProjectDialog({
+  agents = [],
+  cliTools,
+  defaultAgent,
+  onClose,
+  onCreated,
+}: {
+  agents?: AgentKind[];
+  cliTools?: CliToolInfo[];
+  defaultAgent?: AgentKind;
+  onClose(): void;
+  onCreated(p: Project, launchAgent?: AgentKind): void;
+}) {
   const [name, setName] = useState('');
   const [path, setPath] = useState('');
+  const [launchAgent, setLaunchAgent] = useState<AgentKind | null>(() => {
+    if (defaultAgent && agents.includes(defaultAgent)) return defaultAgent;
+    return agents[0] ?? null;
+  });
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [browsing, setBrowsing] = useState(false);
@@ -129,34 +161,99 @@ export function ProjectDialog({ onClose, onCreated }: { onClose(): void; onCreat
     setBrowsing(false);
   };
 
-  const submit = async () => {
+  const submitWith = async (agentToLaunch: AgentKind | null) => {
     if (busy) return;
     setBusy(true);
     setError('');
     try {
       const body: CreateProjectBody = { name: name.trim(), path: path.trim() };
-      onCreated(await post<Project>('/api/projects', body));
+      const project = await post<Project>('/api/projects', body);
+      onCreated(project, agentToLaunch ?? undefined);
     } catch (e) {
       setError((e as Error).message);
       setBusy(false);
     }
   };
 
+  const submit = () => void submitWith(launchAgent);
+
   return (
-    <Modal title="新建项目" onClose={onClose} onSubmit={submit}>
-      <label>名称<input data-testid="project-name" data-private="" value={name} onChange={(e) => setName(e.target.value)} /></label>
-      <label>路径
-        <div className="path-row">
-          <input data-testid="project-path" data-private="" value={path} placeholder={IS_MAC ? '/Users/you/Projects/my-app' : 'C:\\Projects\\my-app'} onChange={(e) => setPath(e.target.value)} />
-          <button type="button" data-testid="project-browse" onClick={() => setBrowsing((b) => !b)}>浏览…</button>
-        </div>
+    <Modal
+      title="新建项目"
+      testId="project-dialog"
+      headerRight={(
+        <button
+          type="button"
+          className={`modal-head-action${browsing ? ' on' : ''}`}
+          data-testid="project-browse"
+          onClick={() => setBrowsing((b) => !b)}
+        >
+          <FolderIcon />
+          <span>打开已有文件夹…</span>
+        </button>
+      )}
+      onClose={onClose}
+      onSubmit={submit}
+    >
+      <div className="modal-input-box">
+        <FolderIcon />
+        <input
+          data-testid="project-name"
+          data-private=""
+          value={name}
+          placeholder="输入项目名称，如 my-app"
+          onChange={(e) => setName(e.target.value)}
+        />
+      </div>
+      <label className="modal-path-field">
+        <span>位置</span>
+        <input
+          data-testid="project-path"
+          data-private=""
+          value={path}
+          placeholder={IS_MAC ? '/Users/you/Projects/my-app' : 'C:\\Projects\\my-app'}
+          onChange={(e) => setPath(e.target.value)}
+        />
       </label>
       {browsing && <DirBrowser start={path} onSelect={pick} />}
+      {agents.length > 0 && (
+        <div className="modal-field">
+          <div className="modal-field-label">
+            <span>启动工具</span>
+            <span className="opt">{launchAgent ? '点击已选图标可仅添加项目' : '未选择，将仅添加项目'}</span>
+          </div>
+          <AgentTilePicker
+            agents={agents}
+            cliTools={cliTools}
+            value={launchAgent}
+            onChange={setLaunchAgent}
+            badgeAgent={defaultAgent}
+            allowClear
+            testId="project-agent"
+            ariaLabel="选择启动工具"
+          />
+        </div>
+      )}
       {error && <div className="form-error" data-testid="project-error">{error}</div>}
-      <div className="actions">
-        <span className="actions-hint"><kbd>Ctrl</kbd><kbd>Enter</kbd> 创建</span>
-        <button onClick={onClose}>取消</button>
-        <button className="primary" data-testid="project-submit" disabled={busy} onClick={submit}>创建</button>
+      <div className="modal-cta-stack">
+        <button
+          type="button"
+          className="modal-cta-btn"
+          data-testid="project-submit"
+          disabled={busy}
+          onClick={submit}
+        >
+          {launchAgent ? `创建并用 ${agentShortLabel(launchAgent, cliTools)} 开始` : '创建项目'}
+        </button>
+        <div className="actions modal-sub-actions">
+          <span className="actions-hint"><kbd>Ctrl</kbd><kbd>Enter</kbd> 创建</span>
+          {launchAgent && (
+            <button type="button" className="ghost" data-testid="project-submit-only" disabled={busy} onClick={() => void submitWith(null)}>
+              仅添加项目
+            </button>
+          )}
+          <button type="button" onClick={onClose}>取消</button>
+        </div>
       </div>
     </Modal>
   );
@@ -224,10 +321,20 @@ export function TaskDialog({ projects, agents, cliTools, defaultProjectId, defau
       <label><span>标题 <span className="opt">可选</span></span>
         <input data-testid="task-title" value={title} placeholder="留空则用第一句需求作标题" onChange={(e) => setTitle(e.target.value)} />
       </label>
-      <label>Agent
-        <select data-testid="task-agent" value={agent} disabled={!agents.length} onChange={(e) => setAgent(e.target.value as AgentKind)}>
-          {agents.map((a) => <option key={a} value={a}>{agentLabel(a, cliTools)}</option>)}
-        </select>
+      <div className="modal-field">
+        <div className="modal-field-label">
+          <span>启动工具</span>
+        </div>
+        <AgentTilePicker
+          agents={agents}
+          cliTools={cliTools}
+          value={agent || null}
+          onChange={(a) => { if (a) setAgent(a); }}
+          badgeAgent={defaultAgent(projectId)}
+          disabled={!agents.length}
+          testId="task-agent"
+          ariaLabel="选择启动工具"
+        />
         {!agents.length && <span className="form-error">当前没有已启用的 CLI，请先在「设置 → CLI 工具与权限」中开启。</span>}
         {selectedTool?.permissionMode === 'normal' && (
           <span className="field-hint">当前以「正常模式」启动，敏感操作会在终端弹确认。</span>
@@ -237,7 +344,7 @@ export function TaskDialog({ projects, agents, cliTools, defaultProjectId, defau
             通用终端模式：不自动生成待验收卡片与 Token 统计{noPromptArg ? '；该 CLI 不支持启动参数传入需求，启动后请直接在终端内输入' : ''}。
           </span>
         )}
-      </label>
+      </div>
       {agent === 'agy' && (
         <label><span>模型档位 <span className="opt">Antigravity</span></span>
           <select data-testid="task-agy-model" value={agyModel} onChange={(e) => setAgyModel(e.target.value)}>
@@ -249,30 +356,49 @@ export function TaskDialog({ projects, agents, cliTools, defaultProjectId, defau
         </label>
       )}
       <label><span>需求 <span className="opt">{noPromptArg ? '该 CLI 将忽略启动参数，请在终端内输入' : '可选，也可以启动后在终端里输入'}</span></span>
-        <textarea data-testid="task-prompt" rows={5} value={prompt} onChange={(e) => setPrompt(e.target.value)} />
+        <textarea data-testid="task-prompt" rows={4} value={prompt} onChange={(e) => setPrompt(e.target.value)} />
       </label>
       {error && <div className="form-error" data-testid="task-error">{error}</div>}
-      <div className="actions">
-        <span className="actions-hint"><kbd>Ctrl</kbd><kbd>Enter</kbd> 创建</span>
-        <button onClick={onClose}>取消</button>
-        <button className="primary" data-testid="task-submit" disabled={busy || !agents.length || !agent} onClick={submit}>创建</button>
+      <div className="modal-cta-stack">
+        <button
+          type="button"
+          className="modal-cta-btn"
+          data-testid="task-submit"
+          disabled={busy || !agents.length || !agent}
+          onClick={submit}
+        >
+          {agent ? `用 ${agentShortLabel(agent, cliTools)} 开始` : '创建'}
+        </button>
+        <div className="actions modal-sub-actions">
+          <span className="actions-hint"><kbd>Ctrl</kbd><kbd>Enter</kbd> 创建</span>
+          <button type="button" onClick={onClose}>取消</button>
+        </div>
       </div>
     </Modal>
   );
 }
 
-export function SwitchDialog({ task, agents, cliTools, onClose, onSwitch }: {
+export function SwitchDialog({ task, agents, cliTools, quota, now, quotaMode, initialAgent, onClose, onSwitch }: {
   task: Task;
   agents: AgentKind[];
   cliTools?: CliToolInfo[];
+  quota?: Partial<Record<AgentKind, QuotaInfo>>;
+  now?: number;
+  quotaMode?: QuotaDisplayMode;
+  initialAgent?: AgentKind;
   onClose(): void;
   onSwitch(agent: AgentKind, note: string): Promise<void>; // throws on failure
 }) {
-  const [agent, setAgent] = useState<AgentKind>(() => agents.find((a) => a !== task.agent) ?? agents[0] ?? task.agent);
+  const [agent, setAgent] = useState<AgentKind>(() => {
+    if (initialAgent && agents.includes(initialAgent)) return initialAgent;
+    return agents.find((a) => a !== task.agent) ?? agents[0] ?? task.agent;
+  });
   const [note, setNote] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const selectedTool = cliTools?.find((t) => t.id === agent);
+  const nowTs = now ?? Date.now();
+  const qMode = quotaMode ?? 'remaining';
 
   const submit = async () => {
     if (busy || !agents.length) return;
@@ -287,25 +413,150 @@ export function SwitchDialog({ task, agents, cliTools, onClose, onSwitch }: {
   };
 
   return (
-    <Modal title={<>换 agent：<span data-private="">{task.title}</span></>} testId="switch-dialog" onClose={onClose} onSubmit={submit}>
-      <label>换成
-        <select data-testid="switch-agent" value={agent} disabled={!agents.length} onChange={(e) => setAgent(e.target.value as AgentKind)}>
-          {agents.map((a) => <option key={a} value={a}>{agentLabel(a, cliTools)}</option>)}
-        </select>
-      </label>
-      <div className="hint">由 {agentLabel(agent, cliTools)} 接手当前进度并生成交接卡片，在这个面板里开新会话继续；原会话会被结束。</div>
-      {selectedTool?.promptArg === 'none' && (
-        <div className="field-hint">提示：该 CLI 不支持启动参数传入交接卡片，启动后请点击顶部「展开」复制交接内容到终端。</div>
-      )}
-      <label><span>补充说明 <span className="opt">可选</span></span>
-        <textarea data-testid="switch-note" rows={4} value={note} onChange={(e) => setNote(e.target.value)} />
+    <Modal title="换 agent" testId="switch-dialog" className="handoff-modal" onClose={onClose} onSubmit={submit}>
+      <div className="handoff-modal-sub">
+        来源「<span data-private="">{task.title}</span>」· 自动整理交接卡片，原会话将被结束
+      </div>
+      <div className="handoff-callout">
+        由 {agentLabel(agent, cliTools)} 读取当前任务需求、结果与对话记录并生成交接卡片，在原面板用新会话无缝接棒继续。
+        {selectedTool?.promptArg === 'none' && (
+          <div className="handoff-callout-warn">提示：该 CLI 不支持启动参数传入交接卡片，启动后请点击顶部「展开」复制交接内容到终端。</div>
+        )}
+      </div>
+      <div className="handoff-field">
+        <div className="handoff-field-label">目标 Agent（默认切换其他，也可同 Agent 重开接棒）</div>
+        <div className="agent-chip-grid" role="radiogroup" aria-label="选择切换的目标工具" data-testid="switch-agent" data-value={agent}>
+          {agents.map((a) => {
+            const active = agent === a;
+            const q = compactQuotaHint(a, quota, nowTs, qMode, cliTools);
+            return (
+              <button
+                key={a}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                className={`agent-chip${active ? ' is-selected' : ''}`}
+                data-testid="switch-agent-option"
+                data-agent={a}
+                disabled={busy}
+                onClick={() => setAgent(a)}
+              >
+                <AgentIcon agent={a} fallbackAgent={quotaVendorOf(a, cliTools)} />
+                <span className="agent-chip-name">{agentLabel(a, cliTools)}</span>
+                {q && <span className={`agent-chip-quota tone-${q.tone}`}>{q.text}</span>}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+      <label className="handoff-field">
+        <span className="handoff-field-label">补充说明（选填）</span>
+        <input
+          type="text"
+          className="handoff-input"
+          data-testid="switch-note"
+          value={note}
+          disabled={busy}
+          placeholder="例如：进入编码阶段，或补齐跨平台回归测试"
+          onChange={(e) => setNote(e.target.value)}
+        />
       </label>
       {error && <div className="form-error" data-testid="switch-error">{error}</div>}
       {busy && <div className="hint" data-testid="switch-pending">正在整理交接卡片…</div>}
       <div className="actions">
-        <span className="actions-hint"><kbd>Ctrl</kbd><kbd>Enter</kbd> 换</span>
-        <button onClick={onClose}>取消</button>
-        <button className="primary" data-testid="switch-submit" disabled={busy || !agents.length} onClick={submit}>换 agent</button>
+        <span className="actions-hint"><kbd>Ctrl</kbd><kbd>Enter</kbd> 换 agent</span>
+        <button type="button" onClick={onClose}>取消</button>
+        <button type="button" className="primary handoff-submit" data-testid="switch-submit" disabled={busy || !agents.length} onClick={submit}>换 agent</button>
+      </div>
+    </Modal>
+  );
+}
+
+export function ReviewDialog({ task, agents, cliTools, quota, now, quotaMode, initialAgent, onClose, onReview }: {
+  task: Task;
+  agents: AgentKind[];
+  cliTools?: CliToolInfo[];
+  quota?: Partial<Record<AgentKind, QuotaInfo>>;
+  now?: number;
+  quotaMode?: QuotaDisplayMode;
+  initialAgent?: AgentKind;
+  onClose(): void;
+  onReview(agent: AgentKind, note: string): Promise<void>; // throws on failure
+}) {
+  const [agent, setAgent] = useState<AgentKind>(() => {
+    if (initialAgent && agents.includes(initialAgent)) return initialAgent;
+    return agents.find((a) => a !== task.agent) ?? agents[0] ?? task.agent;
+  });
+  const [note, setNote] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const nowTs = now ?? Date.now();
+  const qMode = quotaMode ?? 'remaining';
+
+  const submit = async () => {
+    if (busy || !agents.length) return;
+    setBusy(true);
+    setError('');
+    try {
+      await onReview(agent, note.trim());
+    } catch (e) {
+      setError((e as Error).message);
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal title="发起独立审查" testId="review-dialog" className="handoff-modal" onClose={onClose} onSubmit={submit}>
+      <div className="handoff-modal-sub">
+        来源「<span data-private="">{task.title}</span>」· 独立只读评审，不修改代码，完成后自动回传主任务
+      </div>
+      <div className="handoff-callout">
+        启动独立上下文的只读审查子会话，按 <code>结论：PASS / FAIL</code> 与 <code>BLOCKING / NON-BLOCKING</code> 给出带文件行号依据的评审意见；留空范围时自动检查当前变更与主任务最新产出。
+      </div>
+      <div className="handoff-field">
+        <div className="handoff-field-label">选择独立审查 Agent</div>
+        <div className="agent-chip-grid" role="radiogroup" aria-label="选择独立审查 Agent" data-testid="review-agent" data-value={agent}>
+          {agents.map((a) => {
+            const active = agent === a;
+            const q = compactQuotaHint(a, quota, nowTs, qMode, cliTools);
+            return (
+              <button
+                key={a}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                className={`agent-chip${active ? ' is-selected' : ''}`}
+                data-testid="review-agent-option"
+                data-agent={a}
+                disabled={busy}
+                onClick={() => setAgent(a)}
+              >
+                <AgentIcon agent={a} fallbackAgent={quotaVendorOf(a, cliTools)} />
+                <span className="agent-chip-name">{agentLabel(a, cliTools)}</span>
+                {q && <span className={`agent-chip-quota tone-${q.tone}`}>{q.text}</span>}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+      <label className="handoff-field">
+        <span className="handoff-field-label">自定义审查范围与重点（选填）</span>
+        <textarea
+          className="handoff-textarea"
+          data-testid="review-note"
+          rows={3}
+          value={note}
+          disabled={busy}
+          placeholder="例如：重点检查权限校验、并发边界条件，以及是否遗漏回归测试"
+          onChange={(e) => setNote(e.target.value)}
+        />
+      </label>
+      {error && <div className="form-error" data-testid="review-error">{error}</div>}
+      {busy && <div className="hint" data-testid="review-pending">正在启动独立审查会话…</div>}
+      <div className="actions">
+        <span className="actions-hint"><kbd>Ctrl</kbd><kbd>Enter</kbd> 发起</span>
+        <button type="button" onClick={onClose}>取消</button>
+        <button type="button" className="primary handoff-submit" data-testid="review-submit" disabled={busy || !agents.length} onClick={submit}>发起审查</button>
       </div>
     </Modal>
   );
@@ -362,14 +613,23 @@ export function ForwardDialog({ source, card, sourceAgent, projects, tasks, agen
         </select>
       </label>
       {isNew && (
-        <label>Agent
-          <select data-testid="forward-agent" value={agent} disabled={!agents.length} onChange={(e) => setAgent(e.target.value as AgentKind)}>
-            {agents.map((a) => <option key={a} value={a}>{agentLabel(a, cliTools)}</option>)}
-          </select>
+        <div className="modal-field">
+          <div className="modal-field-label"><span>启动工具</span></div>
+          <AgentTilePicker
+            agents={agents}
+            cliTools={cliTools}
+            value={agent || null}
+            onChange={(a) => { if (a) setAgent(a); }}
+            badgeAgent={source.agent}
+            disabled={!agents.length}
+            compact
+            testId="forward-agent"
+            ariaLabel="选择启动工具"
+          />
           {selectedTool?.promptArg === 'none' && (
             <span className="field-hint">提示：该 CLI 不支持启动参数传入文本，启动后请手动粘贴内容。</span>
           )}
-        </label>
+        </div>
       )}
       <label><span>附言 <span className="opt">可选</span></span>
         <textarea data-testid="forward-note" rows={3} value={note} placeholder={FORWARD_NOTE} onChange={(e) => setNote(e.target.value)} />

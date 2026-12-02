@@ -132,6 +132,25 @@ export function buildTaskConversation(opts: {
     }
   }
 
+  if (session && session.status !== 'working') {
+    if (session.turnError && !session.limit) {
+      const te = session.turnError;
+      items.push({
+        id: `session-err-${session.id}-${te.at}`,
+        kind: 'error',
+        severity: te.kind,
+        text: capText(te.detail ? `${te.message}\n${te.detail}` : te.message),
+      });
+    } else if (session.status === 'exited' && session.exitCode !== null && session.exitCode !== 0) {
+      items.push({
+        id: `session-exit-${session.id}-${session.statusSince}`,
+        kind: 'error',
+        severity: 'error',
+        text: `CLI 进程异常退出（退出码 ${session.exitCode}）`,
+      });
+    }
+  }
+
   return {
     taskId: task.id,
     sessionId: session?.id ?? task.sessionId,

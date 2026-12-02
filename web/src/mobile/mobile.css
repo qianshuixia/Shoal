@@ -234,3 +234,22 @@
 }
 .mob-send-status { font-size: 0.75rem; color: var(--text-3); }
 .mob-btn:disabled, .mob-keybar button:disabled { opacity: .5; }
+.mob-turn-error {
+  align-self: stretch;
+  padding: 0.625rem 0.75rem;
+  border-radius: 0.625rem;
+  border: 1px solid color-mix(in srgb, var(--danger) 38%, var(--line));
+  border-left: 3px solid var(--danger);
+  background: color-mix(in srgb, var(--danger) 10%, var(--surface));
+  color: var(--text);
+  font-size: 0.8125rem;
+  line-height: 1.5;
+}
+.mob-turn-error.is-interrupted {
+  border-color: color-mix(in srgb, var(--signal) 38%, var(--line));
+  border-left-color: var(--signal);
+  background: color-mix(in srgb, var(--signal) 10%, var(--surface));
+}
+.mob-turn-error-title { font-weight: 600; margin-bottom: 0.25rem; color: var(--danger); }
+.mob-turn-error.is-interrupted .mob-turn-error-title { color: var(--signal); }
+.mob-turn-error-body { white-space: pre-wrap; word-break: break-word; color: var(--text-2); font-size: 0.75rem; }

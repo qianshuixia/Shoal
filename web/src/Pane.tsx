@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { CSSProperties, DragEvent, RefObject } from 'react';
-import type { ActivityPhase, Card, CliToolInfo, PaneViewMode, Project, SessionActivity, SessionContext, SessionInfo, SessionStreamState, Task, TaskMetrics } from '../../shared/protocol.ts';
+import type { ActivityPhase, AgentKind, AwaitingDelegationInfo, Card, CliToolInfo, PaneViewMode, Project, SessionActivity, SessionContext, SessionInfo, SessionStreamState, Task, TaskMetrics } from '../../shared/protocol.ts';
 import { agentLabel, DELEGATION_LABEL, DELEGATION_MODE_LABEL, canResume, delegationState, isDeepAgent, quotaVendorOf } from '../../shared/protocol.ts';
 import { extractPtyPromptState } from '../../shared/ptyLive.ts';
-import { attach, detach, fitEntry, focusOnly, isReplayEmpty, readTermLiveSnapshot, refreshTerminalCanvas, requestReplay, subscribeReplayEmpty, subscribeTermOutput } from './terms.ts';
-import { send } from './ws.ts';
+import { attach, detach, fitEntry, focusOnly, isAttachedTo, isReplayEmpty, readTermLiveSnapshot, refreshTerminalCanvas, requestReplay, subscribeReplayEmpty, subscribeTermOutput } from './terms.ts';
+import { send, watchStream } from './ws.ts';
 import { EditableTitle, PencilIcon, StatusTag, TelemetryPill } from './bits.tsx';
 import { ContextMiniBar } from './QuotaPanel.tsx';
 import { AgentIcon } from './agentIcons.tsx';
@@ -17,6 +17,7 @@ import { hasStreamDraft, subscribeStreamDrafts } from './streamDrafts.ts';
 
 interface Props {
   index: number;
+  visible?: boolean;
   sessionId: string | null;
   session?: SessionInfo;
   task?: Task;
@@ -48,10 +49,13 @@ interface Props {
   onApprove(): void;
   onFeedback(): void; // open the new-session feedback dialog
   onSwitch(): void; // open the switch-agent dialog
+  onRelay?(): void; // same-CLI lossless phase relay
+  onOpenUsageDetail?(): void; // open TaskUsageDetail diagnostics for this task
   onForward(): void; // open the forward dialog for the result card
   handoff?: Card; // latest handoff card of the task
   onDropSession?(sessionId: string): void; // a sidebar task row was dropped on this pane (dual layout only)
   delegates?: DelegateView[]; // tasks this task delegated to other CLIs (open ones, plus recently closed ones)
+  awaitingDeleg?: AwaitingDelegationInfo | null; // non-null while this main task's review is paused waiting on active delegated children
   onOpenDelegate?(sessionId: string): void;
   parentTask?: Task; // set on a delegated task: the main task that dispatched it (when it still exists)
   onOpenParent?(): void;
@@ -301,13 +305,14 @@ function ActivityHud({ activity, now, suspended = false, onInterrupt, onInspectF
 }
 
 // Floating popover anchored below the header's 待验收 split pill: never alters .pane-body height or triggers PTY resize.
-function ReviewPopover({ card, toggleRef, onClose, onEscape, onFeedback, onForward, onVacate }: {
+function ReviewPopover({ card, toggleRef, onClose, onEscape, onFeedback, onForward, onEarlyApprove, onVacate }: {
   card: Card;
   toggleRef: RefObject<HTMLButtonElement | null>;
   onClose(): void;
   onEscape(): void;
   onFeedback(): void;
   onForward(): void;
+  onEarlyApprove?(): void; // shown only when awaitingDeleg suppresses the top-level 通过 button
   onVacate?(): void;
 }) {
   const [open, setOpen] = useState(false);
@@ -390,6 +395,20 @@ function ReviewPopover({ card, toggleRef, onClose, onEscape, onFeedback, onForwa
           <span className="review-item-title">转发结果…</span>
           <span className="review-item-desc">把本轮回复发给其他任务或新建任务</span>
         </button>
+        {onEarlyApprove && (
+          <button
+            type="button"
+            className="review-item"
+            data-testid="review-early-approve"
+            onClick={() => {
+              onClose();
+              onEarlyApprove();
+            }}
+          >
+            <span className="review-item-title">提前验收通过</span>
+            <span className="review-item-desc">委派尚未全部返回，仍要现在标为已通过</span>
+          </button>
+        )}
       </div>
       <div className="review-card-foot">
         <div className="review-card-head">
@@ -479,7 +498,82 @@ function FolderIcon() {
   );
 }
 
-export function Pane({ index, sessionId, session, task, project, projects, focused, dual, now, connected = true, viewMode = 'term', onViewModeChange, streamState, onSendMessage, onAnswerPrompt, context, onOpenOverview, metrics, activity, onInterrupt, onInspectFile, onNotice, onFsMutation, onSetFsClipboard, onCheckDirtyGuard, onFocus, onRename, onResume, card, onApprove, onFeedback, onSwitch, onForward, handoff, onDropSession, delegates, onOpenDelegate, parentTask, onOpenParent, onOpenPath, cliTools }: Props) {
+const CLI_COLD_CACHE_MIN: Partial<Record<AgentKind, number>> = {
+  agy: 5,
+  claude: 30,
+  codex: 10,
+};
+
+interface ContextHealthSignal {
+  key: string;
+  tone: 'danger' | 'warn';
+  label: string;
+  title: string;
+  primaryAction?: { label: string; onClick: () => void };
+  secondaryAction?: { label: string; onClick: () => void };
+}
+
+function computeContextHealthSignal(opts: {
+  session?: SessionInfo;
+  task?: Task;
+  context?: SessionContext;
+  activity?: SessionActivity;
+  now: number;
+  onInterrupt?: () => void;
+  onRelay?: () => void;
+  onOpenUsageDetail?: () => void;
+}): ContextHealthSignal | null {
+  const { session, task, context, activity, now, onInterrupt, onRelay, onOpenUsageDetail } = opts;
+  if (!session || session.status === 'exited' || !task || task.phase === 'archived') return null;
+
+  // 1. Real-time consecutive tool error alert (UI-only intervention, NEVER auto-injects a turn into PTY)
+  const errStreak = activity?.consecutiveErrors ?? 0;
+  if (session.status === 'working' && errStreak >= 3) {
+    const toolName = activity?.lastErrorTool || 'tool';
+    return {
+      key: `err:${errStreak}:${toolName}`,
+      tone: 'danger',
+      label: `连续报错 ${errStreak} 次 · ${toolName}`,
+      title: activity?.lastErrorSummary
+        ? `最近报错：${activity.lastErrorSummary}（仅 UI 提醒，不自动发新回合）`
+        : '检测到连续 3 次以上工具调用失败，建议人工中断介入',
+      ...(onInterrupt ? { primaryAction: { label: '中断介入', onClick: onInterrupt } } : {}),
+      ...(onOpenUsageDetail ? { secondaryAction: { label: '诊断', onClick: onOpenUsageDetail } } : {}),
+    };
+  }
+
+  if (!context || context.usedTokens < 150_000) return null;
+  const isIdle = session.status === 'idle' || session.status === 'needs_you';
+  if (!isIdle) return null;
+
+  // 2. CLI-calibrated passive cold-cache hint (agy >= 5m, claude >= 30m, codex >= 10m)
+  const ttlMin = CLI_COLD_CACHE_MIN[session.agent];
+  const idleMin = context.updatedAt > 0 ? Math.floor((now - context.updatedAt) / 60_000) : 0;
+  if (ttlMin && idleMin >= ttlMin) {
+    const kStr = `${Math.round(context.usedTokens / 1000)}K`;
+    return {
+      key: `cold:${session.agent}:${Math.floor(idleMin / 5)}`,
+      tone: 'warn',
+      label: `缓存可能已失效（停顿 ${idleMin}m · ${kStr}）`,
+      title: `${session.agent} 已停顿 ${idleMin} 分钟，直接续聊可能重付约 ${kStr} 未缓存/写入输入；推荐一键无损阶段接力（不拦截正常输入）`,
+      ...(onRelay ? { primaryAction: { label: '阶段接力', onClick: onRelay } } : {}),
+    };
+  }
+
+  // 3. High-water compounding suggestion (when >= 180K, >= 45% window, >= 12 turns)
+  if (context.usedTokens >= 180_000 && context.usedPercent >= 45 && (context.turns ?? 0) >= 12) {
+    return {
+      key: `high:${Math.round(context.usedPercent / 5)}`,
+      tone: 'warn',
+      label: `高水位 ${Math.round(context.usedPercent)}% · 建议接力`,
+      title: `当前上下文已达 ${Math.round(context.usedTokens / 1000)}K（${context.turns} 轮），完成里程碑后可用同 CLI 无损阶段接力重开轻装新轨`,
+      ...(onRelay ? { primaryAction: { label: '阶段接力', onClick: onRelay } } : {}),
+    };
+  }
+  return null;
+}
+
+export function Pane({ index, visible = true, sessionId, session, task, project, projects, focused, dual, now, connected = true, viewMode = 'term', onViewModeChange, streamState, onSendMessage, onAnswerPrompt, context, onOpenOverview, metrics, activity, onInterrupt, onInspectFile, onNotice, onFsMutation, onSetFsClipboard, onCheckDirtyGuard, onFocus, onRename, onResume, card, onApprove, onFeedback, onSwitch, onRelay, onOpenUsageDetail, onForward, handoff, onDropSession, delegates, awaitingDeleg, onOpenDelegate, parentTask, onOpenParent, onOpenPath, cliTools }: Props) {
   const bodyRef = useRef<HTMLDivElement>(null);
   const mountedSessionRef = useRef<string | null>(null);
   const repaintFrameRef = useRef(0);
@@ -487,9 +581,13 @@ export function Pane({ index, sessionId, session, task, project, projects, focus
   const [editing, setEditing] = useState(false);
   // Secondary review actions live in a floating popover anchored to the header; Approve sits directly in the header.
   const [openCard, setOpenCard] = useState<string | null>(null);
+  const [dismissedHealthKey, setDismissedHealthKey] = useState<string | null>(null);
+  const healthSignal = computeContextHealthSignal({ session, task, context, activity, now, onInterrupt, onRelay, onOpenUsageDetail });
+  const showHealthHud = Boolean(healthSignal && dismissedHealthKey !== `${sessionId ?? ''}:${healthSignal.key}`);
   const delegState = task ? delegationState(task, session) : null;
   // A delegated task's result is accepted by its main task, not from here.
   const reviewing = task?.phase === 'review' && !!card && !task.delegation;
+  const waitingDeleg = reviewing && !!awaitingDeleg;
   const reviewOpen = reviewing && openCard === card.id;
   const paneAgent = task?.agent ?? session?.agent;
   const canStream = !!sessionId && !!paneAgent && isDeepAgent(paneAgent);
@@ -522,6 +620,16 @@ export function Pane({ index, sessionId, session, task, project, projects, focus
     };
   }, [sessionId]);
 
+  // If this session's xterm element was temporarily borrowed by an embedded view (e.g. RoomHall) while hidden,
+  // re-attach it seamlessly when the workbench becomes visible again.
+  useLayoutEffect(() => {
+    const body = bodyRef.current;
+    if (!visible || !sessionId || !body) return;
+    if (!isAttachedTo(sessionId, body)) {
+      attach(sessionId, body);
+    }
+  }, [visible, sessionId]);
+
   const repaintPane = useCallback(() => {
     if (repaintFrameRef.current || !bodyRef.current) return;
     repaintFrameRef.current = requestAnimationFrame(() => {
@@ -546,10 +654,7 @@ export function Pane({ index, sessionId, session, task, project, projects, focus
   // Watch dual-source stream updates on demand only while this pane is displaying the rich Dialog view.
   useEffect(() => {
     if (effectiveMode !== 'stream' || !sessionId || !connected) return;
-    send({ t: 'watch-stream', id: sessionId });
-    return () => {
-      send({ t: 'unwatch-stream', id: sessionId });
-    };
+    return watchStream(sessionId);
   }, [effectiveMode, sessionId, connected]);
 
   // Terminal-mode complex-draft self-heal: when the user stays in Terminal mode (StreamView unmounted), types,
@@ -703,22 +808,61 @@ export function Pane({ index, sessionId, session, task, project, projects, focus
           )}
           {context && <ContextMiniBar context={context} onClick={onOpenOverview} />}
           {metrics && <TelemetryPill counts={metrics} tps={metrics.tps} label="本任务累计用量" compact testId="pane-metrics" />}
-          {session && !((task?.phase === 'approved' || task?.phase === 'review') && session.status === 'needs_you') && <StatusTag status={session.status} since={session.statusSince} now={now} />}
+          {session && session.turnError && !session.limit ? (
+            <span
+              className={`status ${session.turnError.kind === 'error' ? 'st-error' : 'st-needs_you'}`}
+              data-testid="pane-turn-error"
+              title={session.turnError.detail ? `${session.turnError.message}\n${session.turnError.detail}` : session.turnError.message}
+            >
+              已中断
+            </span>
+          ) : (
+            session && !((task?.phase === 'approved' || task?.phase === 'review') && session.status === 'needs_you') && <StatusTag status={session.status} since={session.statusSince} now={now} />
+          )}
           {reviewing && (
-            <span className="review-split">
-              <button
-                type="button"
-                className="review-pass"
-                data-testid="review-approve"
-                title="验收通过（移出待验收队列，会话保留）"
-                onClick={() => {
-                  setOpenCard(null);
-                  onApprove();
-                }}
-              >
-                <svg className="pass-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5l3 3 6-6.5" /></svg>
-                通过
-              </button>
+            <span className={`review-split ${waitingDeleg ? (awaitingDeleg.needsYou > 0 ? 'is-deleg-attention' : 'is-awaiting') : ''}`}>
+              {waitingDeleg ? (
+                <button
+                  type="button"
+                  className="review-pass review-stage"
+                  data-testid="review-awaiting-delegation"
+                  title={
+                    awaitingDeleg.needsYou > 0
+                      ? '有委派子任务正在等你处理，点击直达该子任务'
+                      : awaitingDeleg.open > 0
+                        ? `本轮为阶段结果，正在等待 ${awaitingDeleg.open} 个委派子任务返回`
+                        : '委派结果正在送回主任务'
+                  }
+                  onClick={() => {
+                    if (awaitingDeleg.needsYou > 0 && awaitingDeleg.firstNeedsYouSessionId && onOpenDelegate) {
+                      setOpenCard(null);
+                      onOpenDelegate(awaitingDeleg.firstNeedsYouSessionId);
+                    } else {
+                      setOpenCard(reviewOpen ? null : card.id);
+                    }
+                  }}
+                >
+                  {awaitingDeleg.needsYou > 0
+                    ? '子任务需要你'
+                    : awaitingDeleg.open > 0
+                      ? `阶段结果 · 等 ${awaitingDeleg.open} 个委派`
+                      : '阶段结果 · 回传中'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="review-pass"
+                  data-testid="review-approve"
+                  title="验收通过（移出待验收队列，会话保留）"
+                  onClick={() => {
+                    setOpenCard(null);
+                    onApprove();
+                  }}
+                >
+                  <svg className="pass-icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5l3 3 6-6.5" /></svg>
+                  通过
+                </button>
+              )}
               <button
                 type="button"
                 ref={reviewToggleRef}
@@ -727,7 +871,7 @@ export function Pane({ index, sessionId, session, task, project, projects, focus
                 aria-label="更多待验收操作"
                 aria-haspopup="true"
                 aria-expanded={reviewOpen}
-                title="新会话继续、转发结果或查看本轮卡片原文"
+                title={waitingDeleg ? '查看阶段原文、新会话继续、转发或提前通过' : '新会话继续、转发结果或查看本轮卡片原文'}
                 onClick={() => setOpenCard(reviewOpen ? null : card.id)}
               >
                 <svg className="chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4" /></svg>
@@ -779,6 +923,7 @@ export function Pane({ index, sessionId, session, task, project, projects, focus
           }}
           onFeedback={onFeedback}
           onForward={onForward}
+          onEarlyApprove={waitingDeleg ? onApprove : undefined}
           onVacate={repaintPane}
         />
       )}
@@ -788,16 +933,45 @@ export function Pane({ index, sessionId, session, task, project, projects, focus
           <button className="btn primary" data-testid="pane-limit-switch" onClick={onSwitch}>换 agent</button>
         </div>
       )}
-      {handoff && handoff.sessionId === sessionId && <HandoffBar key={handoff.id} card={handoff} cliTools={cliTools} onVacate={repaintPane} />}
       <div className="pane-stage">
+        {handoff && handoff.sessionId === sessionId && <HandoffBar key={handoff.id} card={handoff} cliTools={cliTools} onVacate={repaintPane} />}
         <div
-          className="pane-body"
+          className={effectiveMode === 'stream' ? 'pane-body is-stream-hidden' : 'pane-body'}
           ref={bodyRef}
           onMouseDown={(e) => {
             if (sessionId && e.target === e.currentTarget) focusOnly(sessionId);
           }}
         />
         <div className="pane-status" data-testid="pane-status">
+          <div className="pane-status-health" data-occupied={showHealthHud}>
+            {showHealthHud && healthSignal && (
+              <div className={`health-hud is-${healthSignal.tone}`} data-testid="pane-health-hud" title={healthSignal.title}>
+                <span className="health-hud-dot" aria-hidden="true" />
+                <span className="health-hud-label">{healthSignal.label}</span>
+                {healthSignal.primaryAction && (
+                  <button type="button" className="health-hud-btn" onClick={healthSignal.primaryAction.onClick}>
+                    {healthSignal.primaryAction.label}
+                  </button>
+                )}
+                {healthSignal.secondaryAction && (
+                  <button type="button" className="health-hud-btn" onClick={healthSignal.secondaryAction.onClick}>
+                    {healthSignal.secondaryAction.label}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="health-hud-dismiss"
+                  aria-label="忽略提示"
+                  onClick={() => {
+                    setDismissedHealthKey(`${sessionId ?? ''}:${healthSignal.key}`);
+                    repaintPane();
+                  }}
+                >
+                  ×
+                </button>
+              </div>
+            )}
+          </div>
           <div className="pane-status-row pane-status-activity" data-occupied={hasActivity}>
             {hasActivity && activity && (
               <ActivityHud

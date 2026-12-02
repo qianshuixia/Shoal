@@ -45,11 +45,11 @@ test('rows: running, approved, stopped; archive at the bottom; count only when c
 
   await expect(group(page, project.id).locator('.group-count')).toHaveCount(0);
 
-  // Working reads at a glance: bright title, a ring leaving the dot (still under reduced motion), and a folded
-  // project counts its working tasks ahead of its other chips.
+  // Working reads at a glance: bright title, three-bead wave glyph (still under reduced motion), flowing tree branch,
+  // and a folded project counts its working tasks ahead of its other chips.
   await expectStatus(page, busy.session.id, 'working');
   const busyRow = row(page, busy.session.id);
-  const ring = () => busyRow.getByTestId('row-glyph').evaluate((el) => getComputedStyle(el, '::after').animationName);
+  const waveAnim = () => busyRow.locator('.row-glyph.g-working .glyph-wave-dot').first().evaluate((el) => getComputedStyle(el).animationName);
   const brightText = await page.evaluate(() => {
     const probe = document.createElement('i');
     probe.style.color = 'var(--text)';
@@ -59,10 +59,14 @@ test('rows: running, approved, stopped; archive at the bottom; count only when c
     return c;
   });
   await expect(busyRow.locator('.task-title')).toHaveCSS('color', brightText);
-  expect(await ring()).toBe('ping');
+  await expect(busyRow.locator('.row-glyph.g-working .glyph-wave-dot')).toHaveCount(3);
+  await expect(busyRow.locator('.task-tree-branch.is-working .branch-flow-svg')).toHaveCount(1);
+  expect(await waveAnim()).toBe('shoal-wave');
   await page.emulateMedia({ reducedMotion: 'reduce' });
-  expect(await ring()).toBe('none');
+  expect(await waveAnim()).toBe('none');
+  await expect(busyRow.locator('.task-tree-branch.is-working .branch-flow-svg')).toBeHidden();
   await page.emulateMedia({ reducedMotion: 'no-preference' });
+  await busyRow.scrollIntoViewIfNeeded();
   await page.screenshot({ path: path.join(OUT, 'working.png') });
   await group(page, project.id).getByTestId('project-toggle').click();
   await expect(group(page, project.id).getByTestId('group-live')).toHaveText('1 工作中');

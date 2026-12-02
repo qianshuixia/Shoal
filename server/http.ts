@@ -8,10 +8,11 @@ import { pipeline as pipelineAsync } from 'node:stream/promises';
 import { WebSocketServer } from 'ws';
 import type { WebSocket } from 'ws';
 import type {
-  AgentKind, ArchiveStoppedResult, Card, ClientMsg, CreateProjectBody, CreateTaskBody, DirListing, FeedbackBody, FeedbackResult, ForwardBody, ForwardResult, HookBody, InteractiveKey, PeerDelegateBody, PeerDelegationActionBody, PeerQuotaAgent, PeerQuotaResult, PeerQuotaWindow, PeerSendBody, PermissionMode, Project,
-  GitInfo, QuotaInfo, RenameTaskBody, ResumeInterruptedResult, ResumeResult, ResumeTaskBody, ServerMsg, SessionContext, SessionInfo, Settings, Snapshot, SwitchAgentBody, SwitchResult, Task, TaskDelegation, TaskPhase,
+  AgentKind, ArchiveStoppedResult, Card, CheckpointBody, CheckpointResult, ClientMsg, CompactRoomBody, CreateProjectBody, CreateRoleBody, CreateRoomBody, CreateTaskBody, DirListing, FeedbackBody, FeedbackResult, ForwardBody, ForwardResult, HookBody, InteractiveKey, PeerDelegateBody, PeerDelegationActionBody, PeerQuotaAgent, PeerQuotaResult, PeerQuotaWindow, PeerSendBody, PermissionMode, Project,
+  GitInfo, QuotaInfo, RelayResult, RelayTaskBody, RenameTaskBody, ResumeInterruptedResult, ResumeResult, ResumeTaskBody, SendRoomMessageBody, ServerMsg, SessionContext, SessionInfo, SetAuditActionBody, Settings, SlashExecuteBody, SlashExecuteResult, Snapshot, SwitchAgentBody, SwitchResult, Task, TaskDelegation, TaskPhase, TriggerRoomRoleBody, UpdateRoleBody, UpdateRoomBody,
 } from '../shared/protocol.ts';
-import { DEFAULT_DELEGATION_RULES, DELEGATION_RULES_MAX, canResume, composeSessionInstructions, delegationState, feedbackPrompt, forwardText, isDeepAgent, isSystemPromptText, isValidAgyModel, rawPreviewOf } from '../shared/protocol.ts';
+import { DEFAULT_DELEGATION_RULES, DELEGATION_RULES_MAX, canResume, composeSessionInstructions, delegationState, feedbackPrompt, forwardText, isDeepAgent, isSingleLineSlashCommand, isSystemPromptText, isValidAgyModel, isValidModelForAgent, isValidReasoningEffort, rawPreviewOf, usageTotal } from '../shared/protocol.ts';
+import { extractHookTurnError } from '../shared/turnError.ts';
 import { createActivityTracker } from './activity.ts';
 import { readPrompt } from './prompt.ts';
 import { createStreamWatcher } from './stream.ts';
@@ -24,7 +25,7 @@ import {
   resolveCustomCodexHomes, scanCliTools, validateCliPrefsPatch, validateCustomClis,
 } from './cliRegistry.ts';
 import { CollabError, createCollabManager } from './collab.ts';
-import { fallbackCard, generateCard, generatorPrompt, handoffPrompt, runHeadless } from './handoff.ts';
+import { buildDeterministicCheckpointCard, fallbackCard, generateCard, generatorPrompt, handoffPrompt, relayPrompt, runHeadless } from './handoff.ts';
 import type { HandoffInput } from './handoff.ts';
 import { createQuotaStore, detectLimit, parseAgyQuota, parseClaudeRateLimits, parseStatusLineContext, readCodexQuotaInfo, readLatestCodexQuotaFromDiskWithMeta } from './quota.ts';
 import { openLocalMedia } from './localMedia.ts';
@@ -36,6 +37,7 @@ import { pickColor } from './store.ts';
 import type { Store } from './store.ts';
 import type { Usage } from './usage.ts';
 import { createUsageDetailAnalyzer } from './usageDetail.ts';
+import { createUsageAudit } from './usageAudit.ts';
 import { titleFromPrompt, titleFromReply, titlePrompt, promptPreview } from './titles.ts';
 import { gitInfo } from './git.ts';
 import {
@@ -43,6 +45,9 @@ import {
 } from './workspace.ts';
 import { createMobileController } from './mobile.ts';
 import { AgyOptimizeError, applyAgyOptimization, getAgyOptimizeStatus } from './agyOptimize.ts';
+import { discoverCliModels } from './cliModels.ts';
+import { getSlashCommands } from './slashCommands.ts';
+import { createRoomManager, RoomError } from './rooms.ts';
 
 const MAX_BODY = 1024 * 1024;
 const MAX_FILE_BODY = 5 * 1024 * 1024;
@@ -203,7 +208,9 @@ export async function pruneAttachments(stateDir: string, getReferences: () => Se
     const age = now - file.mtime;
     if (referenced.has(file.name) || age < ATTACHMENT_UPLOAD_GRACE_MS) continue;
     if (age <= ATTACHMENT_MAX_AGE_MS && (total <= ATTACHMENT_BUDGET || file.name.endsWith('.tmp'))) continue;
-    await fs.promises.rm(path.join(dir, file.name), { force: true });
+    // Re-check live references and unlink synchronously in the same event-loop turn so no concurrent HTTP send can reference a file being deleted
+    if (getReferences().has(file.name)) continue;
+    try { fs.rmSync(path.join(dir, file.name), { force: true }); } catch { /* ignore */ }
     total -= file.size;
   }
 }
@@ -264,6 +271,7 @@ export function createApp(cfg: AppConfig) {
   // Subscription quota per agent kind: kept in <stateDir>/quota.json, broadcast when the windows change.
   const quota = createQuotaStore(path.join(cfg.stateDir, 'quota.json'));
   const usageDetail = createUsageDetailAnalyzer(cfg.usage);
+  const usageAudit = createUsageAudit({ stateDir: cfg.stateDir, usage: cfg.usage, usageDetail });
   // Live prompt context occupancy per session: merged from statusLine payloads (Claude/Agy) and usage transcript scans.
   const statusLineContexts = new Map<string, SessionContext>();
   const lastBroadcastContexts = new Map<string, string>();
@@ -432,6 +440,7 @@ export function createApp(cfg: AppConfig) {
     const cliTools = buildCliTools(settings);
     return {
       projects: store.projects(), tasks: store.tasks(), sessions: sessions.list(), cards: store.cards(),
+      roles: rooms.listRoles(), rooms: rooms.listRooms(),
       agents: enabledAgentsFrom(settings, cliTools), cliTools, settings,
       git: Object.fromEntries(gitMap), quota: quota.all(), telemetry, context, activity: activity.all(),
     };
@@ -470,6 +479,13 @@ export function createApp(cfg: AppConfig) {
     getPendingInputs: id => sessions.getPendingInputs(id),
   });
   const desktopPromptLocks = new Map<string, Promise<void>>();
+  interface RelayBufferedDelivery {
+    id: string;
+    text: string;
+    system: boolean;
+    onDelivered?: () => void;
+  }
+  const relayBuffers = new Map<string, RelayBufferedDelivery[]>();
 
   const activity = createActivityTracker({
     sessions: () => sessions.list(),
@@ -486,15 +502,43 @@ export function createApp(cfg: AppConfig) {
     sessions,
     availableAgents: currentAgents,
     delegatableAgents: currentDelegatableAgents,
-    createPeerTask: ({ projectId, agent, title, prompt, model, delegation, retitleFrom, permissionMode }) => {
-      const created = createTask({ projectId, agent, title, prompt, ...(model !== undefined ? { model } : {}) }, { delegation, permissionMode });
+    createPeerTask: ({ projectId, agent, title, prompt, model, reasoningEffort, delegation, retitleFrom, permissionMode }) => {
+      const created = createTask(
+        { projectId, agent, title, prompt, ...(model !== undefined ? { model } : {}), ...(reasoningEffort !== undefined ? { reasoningEffort } : {}) },
+        { delegation, permissionMode },
+      );
       if (retitleFrom) aiRetitle(created.task.id, created.task.title, retitleFrom);
       return created;
     },
     getActivityModel: sid => activity.get(sid)?.model,
+    getDelegationMetrics: (task, session) => {
+      try {
+        const snap = cfg.usage.taskSnapshot(task.id, null, null);
+        const tot = usageTotal(snap.bucketTotal);
+        if (tot <= 0) return undefined;
+        const ctx = currentContexts()[session.id];
+        const durationMs = session.startedAt ? Math.max(0, Date.now() - session.startedAt) : undefined;
+        return {
+          ...(durationMs ? { durationMs } : {}),
+          totalTokens: tot,
+          uncachedTokens: snap.bucketTotal.input,
+          cacheWriteTokens: snap.bucketTotal.cacheWrite,
+          ...(ctx?.usedTokens ? { peakContextTokens: ctx.usedTokens, contextWindowSize: ctx.contextWindowSize } : {}),
+        };
+      } catch {
+        return undefined;
+      }
+    },
     closeDelegation,
     deliverToTask: ({ targetTask, project, text, system, onDelivered, cardMeta }) => {
       const prev = targetTask.sessionId ? sessions.list().find(s => s.id === targetTask.sessionId) : undefined;
+      const buf = relayBuffers.get(targetTask.id);
+      if (buf && prev) {
+        // Task is mid-relay: buffer by message ID so delegation callbacks are NEVER dropped into a dying queue.
+        buf.push({ id: crypto.randomUUID(), text, system, onDelivered });
+        const card = addCard(targetTask, prev.id, 'forward', text, cardMeta);
+        return { task: targetTask, session: prev, card };
+      }
       const msg = '目标任务没有可续接的对话，无法投递协作消息';
       const { task: next, session } = pasteIntoTask(
         targetTask, project, prev, text, {},
@@ -507,6 +551,27 @@ export function createApp(cfg: AppConfig) {
     },
   });
 
+  const rooms = createRoomManager({
+    stateDir: cfg.stateDir,
+    store,
+    sessions,
+    availableAgents: currentAgents,
+    broadcast,
+    getContexts: currentContexts,
+    getQuotas: () => quota.all(),
+    getUsageDetail: taskId => usageDetail.getDetail(taskId, null, null),
+    getStreamSnapshot: (task, session) => streamWatcher.snapshotFor(task, session),
+    resolvePermissionMode: (agent, override) => override ?? effectivePermissionMode(agent, store.settings().cliPrefs),
+    resolveCliMeta: agent => getCliTool(agent, store.settings()),
+    refreshGit: projectId => { void refreshGit(projectId); },
+    onBeforeDeleteTasks: () => { cfg.usage.scan(); },
+    onCleanupSession: sid => {
+      collab.clearSessionState(sid);
+      activity.onRemove(sid);
+      streamWatcher.onRemoveSession(sid);
+    },
+  });
+
   sessions.subscribe(m => {
     if (m.t === 'session') {
       // Skip rewriting state.json for volatile runtime-only fields (cols/rows, queued count, terminal draft seq).
@@ -514,12 +579,16 @@ export function createApp(cfg: AppConfig) {
       if (!transientOnly(saved, m.session)) store.saveSession(m.session);
       activity.onSessionChange(m.session);
       streamWatcher.onSessionChange(m.session);
+      rooms.onSessionChange(m.session);
       broadcast(m);
       // Typing a follow-up in the terminal takes the task out of 待验收 / 已通过 / 已归档.
       const task = store.getTask(m.session.taskId);
       if (task && task.sessionId === m.session.id) {
         if (m.session.status === 'working' && task.phase !== 'active') setPhase(task, 'active');
         else if (saved?.status !== m.session.status) collab.syncProjectPeers(task.projectId);
+        if (!task.roomId && saved?.status !== m.session.status && (saved?.status === 'working' || m.session.status === 'working')) {
+          rooms.onExternalSessionChange(task.projectId);
+        }
         if (task.delegation && m.session.blocked) collab.onChildBlocked(task, m.session);
         if (
           saved?.status !== 'exited'
@@ -598,6 +667,7 @@ export function createApp(cfg: AppConfig) {
       if (t.sessionId) for (const item of sessions.getPendingInputs(t.sessionId)) scan(item.text);
     }
     for (const c of store.cards()) if (taskIds.has(c.taskId)) scan(c.body);
+    for (const ref of rooms.getReferencedAttachments()) refs.add(ref);
     return refs;
   }
 
@@ -679,12 +749,19 @@ export function createApp(cfg: AppConfig) {
     if (!project) throw new HttpError(400, '项目不存在');
     const agent = body.agent as AgentKind;
     if (!currentAgents().includes(agent)) throw new HttpError(400, `智能体不可用：${String(body.agent)}`);
-    if (body.model !== undefined && (typeof body.model !== 'string' || !isValidAgyModel(body.model))) {
+    if (body.model !== undefined && !isValidModelForAgent(agent, body.model)) {
       throw new HttpError(400, '模型档位无效');
     }
+    const rawEffort = typeof (b as { reasoningEffort?: unknown }).reasoningEffort === 'string'
+      ? (b as { reasoningEffort: string }).reasoningEffort.trim().toLowerCase()
+      : '';
+    if (rawEffort && !isValidReasoningEffort(rawEffort)) {
+      throw new HttpError(400, '推理档位无效');
+    }
+    const reasoningEffort = rawEffort && isValidReasoningEffort(rawEffort) && rawEffort !== '' ? rawEffort : undefined;
     const settings = store.settings();
-    const rawModel = body.model !== undefined ? body.model : settings.agyModel;
-    const model = agent === 'agy' && rawModel ? rawModel : undefined;
+    const rawModel = body.model !== undefined ? body.model : (agent === 'agy' ? settings.agyModel : '');
+    const model = rawModel ? rawModel : undefined;
     const rawPrompt = typeof body.prompt === 'string' ? body.prompt : '';
     const files = resolveAttachments(body.attachments);
     const prompt = files.length
@@ -696,7 +773,7 @@ export function createApp(cfg: AppConfig) {
     let fromPrompt = false;
     if (!title && rawPrompt.trim()) { title = titleFromPrompt(rawPrompt); fromPrompt = !!title; }
     if (!title) {
-      const used = new Set(store.tasks().filter(t => t.projectId === project.id).map(t => t.title));
+      const used = new Set(store.tasks().filter(t => t.projectId === project.id && !t.roomId).map(t => t.title));
       let n = 1;
       while (used.has(`新任务 ${n}`)) n++;
       title = `新任务 ${n}`;
@@ -707,14 +784,14 @@ export function createApp(cfg: AppConfig) {
     const cliMeta = getCliTool(agent, settings);
     const task: Task = {
       id: crypto.randomUUID(), projectId: project.id, title, titleAuto, prompt, color: pickColor(store.tasks()),
-      agent, ...(model && { model }), permissionMode, sessionId: null, createdAt: now,
+      agent, ...(model && { model }), ...(reasoningEffort && { reasoningEffort }), permissionMode, sessionId: null, createdAt: now,
       phase: 'active', phaseSince: now, lastActiveAt: now, ...(lastPrompt && { lastPrompt }),
       ...(extra?.delegation && { delegation: extra.delegation }),
     };
     let session;
     try {
       session = sessions.spawn({
-        taskId: task.id, projectId: project.id, agent, cwd: project.path, prompt, model,
+        taskId: task.id, projectId: project.id, agent, cwd: project.path, prompt, model, reasoningEffort,
         permissionMode, cliMeta,
         instructions: delegationInstructions(task),
         cols: typeof body.cols === 'number' ? body.cols : undefined,
@@ -777,6 +854,7 @@ export function createApp(cfg: AppConfig) {
   function archiveTask(id: string): Task {
     const task = store.getTask(id);
     if (!task) throw new HttpError(404, '任务不存在');
+    if (task.roomId) throw new HttpError(409, '群聊大厅成员任务请在大厅内操作');
     let archived: Task;
     if (task.delegation && task.phase !== 'archived') {
       archived = closeDelegation(task, 'canceled');
@@ -814,8 +892,18 @@ export function createApp(cfg: AppConfig) {
     if (!project) throw new HttpError(404, '项目不存在');
     const now = Date.now();
     const live = new Set(sessions.list().filter(s => s.status !== 'exited').map(s => s.id));
-    const targets = store.tasks().filter(
-      t => t.projectId === project.id && t.phase !== 'archived' && t.phase !== 'review' && !(t.sessionId && live.has(t.sessionId)),
+    const allTasks = store.tasks();
+    const parentsWithOpenKids = new Set<string>();
+    for (const t of allTasks) {
+      if (t.delegation && t.phase !== 'archived') parentsWithOpenKids.add(t.delegation.parentTaskId);
+    }
+    const targets = allTasks.filter(
+      t => !t.roomId
+        && t.projectId === project.id
+        && t.phase !== 'archived'
+        && t.phase !== 'review'
+        && !parentsWithOpenKids.has(t.id)
+        && !(t.sessionId && live.has(t.sessionId)),
     );
     const updated = targets.map(t => ({ ...t, phase: 'archived' as const, phaseSince: now }));
     store.updateTasks(updated);
@@ -828,33 +916,38 @@ export function createApp(cfg: AppConfig) {
   // Spawns a session for the task and makes it the current one; the old session is killed and forgotten so a task never piles up dead ones.
   function replaceSession(
     task: Task, project: Project, prev: SessionInfo | undefined,
-    o: { prompt: string; resume?: string; cols?: number; rows?: number }, patch: Partial<Task> = {},
+    o: { prompt: string; resume?: string; cols?: number; rows?: number; migrateCollab?: boolean }, patch: Partial<Task> = {},
   ): { task: Task; session: SessionInfo } {
     const merged = { ...task, ...patch };
     const settings = store.settings();
-    const model = merged.agent === 'agy'
-      ? (patch.agent && patch.agent !== task.agent ? settings.agyModel : merged.model) || undefined
-      : undefined;
+    const switchedAgent = Boolean(patch.agent && patch.agent !== task.agent);
+    const candidateModel = switchedAgent
+      ? (merged.agent === 'agy' ? settings.agyModel : undefined)
+      : merged.model;
+    const model = candidateModel && isValidModelForAgent(merged.agent, candidateModel) ? candidateModel : undefined;
+    const reasoningEffort = switchedAgent ? undefined : merged.reasoningEffort;
     const permissionMode = resolveTaskPermissionMode(merged);
     const cliMeta = getCliTool(merged.agent, settings);
     let session;
     try {
       session = sessions.spawn({
-        taskId: task.id, projectId: project.id, agent: merged.agent, cwd: project.path, model,
-        permissionMode, cliMeta, instructions: delegationInstructions(merged), ...o,
+        taskId: task.id, projectId: project.id, agent: merged.agent, cwd: project.path, model, reasoningEffort,
+        permissionMode, cliMeta, instructions: delegationInstructions(merged),
+        prompt: o.prompt, resume: o.resume, cols: o.cols, rows: o.rows,
       });
     } catch (e) {
       throw new HttpError(500, `启动失败：${(e as Error).message}`);
     }
     if (prev) {
-      collab.clearSessionState(prev.id);
+      if (o.migrateCollab) collab.migrateSessionState(prev.id, session.id);
+      else collab.clearSessionState(prev.id);
       activity.onRemove(prev.id);
       streamWatcher.onRemoveSession(prev.id);
       sessions.remove(prev.id);
       store.removeSession(prev.id);
     }
     const next: Task = { ...merged, ...(model ? { model } : {}), permissionMode, sessionId: session.id, lastActiveAt: session.startedAt };
-    if (merged.agent !== 'agy') delete next.model;
+    if (!model) delete next.model;
     store.updateTask(next);
     store.saveSession(session);
     collab.syncProjectPeers(project.id);
@@ -878,6 +971,7 @@ export function createApp(cfg: AppConfig) {
     const body = b as Partial<ResumeTaskBody>;
     const task = store.getTask(id);
     if (!task) throw new HttpError(404, '任务不存在');
+    if (task.roomId) throw new HttpError(409, '群聊大厅成员会话由大厅自动托管，请在群聊内直接 @ 唤醒');
     const project = store.getProject(task.projectId);
     if (!project) throw new HttpError(400, '项目不存在');
     if (!currentAgents().includes(task.agent)) throw new HttpError(400, `智能体不可用：${task.agent}`);
@@ -907,7 +1001,7 @@ export function createApp(cfg: AppConfig) {
     const avail = new Set(currentAgents());
     const candidates = store.tasks()
       .filter(t => {
-        if (t.phase === 'archived' || !t.sessionId) return false;
+        if (t.roomId || t.phase === 'archived' || !t.sessionId) return false;
         const s = byId.get(t.sessionId);
         return !!s && s.status === 'exited' && s.interrupted === true;
       })
@@ -978,6 +1072,7 @@ export function createApp(cfg: AppConfig) {
     const body = b as Partial<FeedbackBody>;
     const task = store.getTask(id);
     if (!task) throw new HttpError(404, '任务不存在');
+    if (task.roomId) throw new HttpError(409, '群聊大厅成员请在大厅内通过 @ 发送消息');
     if (body.clientMsgId !== undefined && (typeof body.clientMsgId !== 'string' || !/^[\w-]{1,64}$/.test(body.clientMsgId))) {
       throw new HttpError(400, 'clientMsgId 格式无效');
     }
@@ -1045,6 +1140,7 @@ export function createApp(cfg: AppConfig) {
     if (!currentAgents().includes(agent)) throw new HttpError(400, `智能体不可用：${String(body.agent)}`);
     const first = store.getTask(id);
     if (!first) throw new HttpError(404, '任务不存在');
+    if (first.roomId) throw new HttpError(409, '群聊成员的 CLI 绑定请在「职位工牌」中调整');
     const project = store.getProject(first.projectId);
     if (!project) throw new HttpError(400, '项目不存在');
     if (switching.has(id)) throw new HttpError(409, '正在换 agent');
@@ -1095,6 +1191,112 @@ export function createApp(cfg: AppConfig) {
     }
   }
 
+  // Same-CLI lossless phase relay: preserves taskId, buffers concurrent delegation callbacks & pending inputs,
+  // flushes usage attribution before detaching the old session, migrates collab obligations/hops, and rolls back cleanly on spawn failure.
+  function relayTask(id: string, b: Record<string, unknown>): RelayResult {
+    const body = b as Partial<RelayTaskBody>;
+    const first = store.getTask(id);
+    if (!first) throw new HttpError(404, '任务不存在');
+    if (first.roomId) throw new HttpError(409, '群聊成员请在大厅诊断栏使用「无损重置」接力');
+    if (first.phase === 'archived') throw new HttpError(409, '已归档任务无法阶段接力');
+    const project = store.getProject(first.projectId);
+    if (!project) throw new HttpError(400, '项目不存在');
+    const agent = first.agent;
+    if (!currentAgents().includes(agent)) throw new HttpError(400, `智能体不可用：${agent}`);
+    if (body.model !== undefined && body.model !== '' && !isValidModelForAgent(agent, body.model)) {
+      throw new HttpError(400, '模型档位无效');
+    }
+    const rawEffort = typeof body.reasoningEffort === 'string' ? body.reasoningEffort.trim().toLowerCase() : '';
+    if (rawEffort && (!isValidReasoningEffort(rawEffort) || rawEffort === '')) {
+      throw new HttpError(400, '推理档位无效');
+    }
+    const nextEffort = rawEffort && isValidReasoningEffort(rawEffort) && rawEffort !== '' ? rawEffort : first.reasoningEffort;
+    if (switching.has(id)) throw new HttpError(409, '任务正在切换或接力中，请稍候');
+
+    switching.add(id);
+    const buffer: RelayBufferedDelivery[] = [];
+    relayBuffers.set(id, buffer);
+    let frozenSessionId: string | undefined;
+    let newSessionId: string | undefined;
+
+    try {
+      const prev = first.sessionId ? sessions.list().find(s => s.id === first.sessionId) : undefined;
+      if (prev) {
+        sessions.setQueuePaused(prev.id, true);
+        frozenSessionId = prev.id;
+      }
+
+      // Flush usage accounting BEFORE detaching prev so its final transcript segment stays bound to this taskId.
+      try { cfg.usage.scan(); } catch { /* best-effort */ }
+
+      const pendingTexts = prev
+        ? sessions.getPendingInputs(prev.id).filter(p => p.state === 'queued' || p.state === 'sending').map(p => p.text.trim()).filter(Boolean)
+        : [];
+      const rawNote = typeof body.note === 'string' ? body.note.trim() || undefined : undefined;
+      const healedAgyId = agent === 'agy' && prev ? agyResumeId(prev.nativeSessionId, prev.transcriptPath) : undefined;
+      const tp = (healedAgyId ? agyTranscriptFile(healedAgyId) : undefined) ?? prev?.transcriptPath;
+      const cardText = buildDeterministicCheckpointCard({
+        task: first,
+        cwd: project.path,
+        cards: store.cards().filter(c => c.taskId === id),
+        turns: tp ? readTranscript(agent, tp) : [],
+        transcriptPath: tp,
+        children: collab.listChildSnapshots(id),
+        note: rawNote,
+        pendingInputs: pendingTexts,
+      });
+
+      const patch: Partial<Task> = {
+        phase: 'active',
+        phaseSince: Date.now(),
+        ...(body.model !== undefined ? { model: body.model || undefined } : {}),
+        ...(nextEffort !== undefined ? { reasoningEffort: nextEffort } : {}),
+      };
+      const { task: next, session } = replaceSession(
+        first, project, prev,
+        {
+          prompt: relayPrompt(first, cardText, { transcriptPath: tp }),
+          cols: typeof body.cols === 'number' ? body.cols : undefined,
+          rows: typeof body.rows === 'number' ? body.rows : undefined,
+          migrateCollab: true,
+        },
+        patch,
+      );
+      newSessionId = session.id;
+      const saved = addCard(next, session.id, 'handoff', cardText, { from: agent, to: agent, generated: true, relay: true });
+      const bufferedCount = buffer.length;
+      if (bufferedCount > 0) {
+        for (const item of buffer.splice(0)) {
+          sessions.enqueue(session.id, item.text, { system: item.system, onDelivered: item.onDelivered });
+        }
+      }
+      return { task: next, session, card: saved, migratedPending: pendingTexts.length, migratedBuffered: bufferedCount };
+    } catch (e) {
+      // Spawn failed: old session was untouched; restore queue and drain any buffered callbacks back into prev.
+      if (frozenSessionId) {
+        sessions.setQueuePaused(frozenSessionId, false);
+        for (const item of buffer.splice(0)) {
+          sessions.enqueue(frozenSessionId, item.text, { system: item.system, onDelivered: item.onDelivered });
+        }
+      }
+      throw e;
+    } finally {
+      relayBuffers.delete(id);
+      if (frozenSessionId && !newSessionId) sessions.setQueuePaused(frozenSessionId, false);
+      switching.delete(id);
+    }
+  }
+
+  function saveCheckpoint(taskId: string, rawNote: unknown): CheckpointResult {
+    const task = store.getTask(taskId);
+    if (!task) throw new HttpError(404, '任务不存在');
+    const note = typeof rawNote === 'string' ? rawNote.trim() : '';
+    if (!note) throw new HttpError(400, '检查点说明不能为空');
+    const sid = task.sessionId ?? '';
+    const card = addCard(task, sid, 'handoff', capBody(note), { from: task.agent, to: task.agent, checkpoint: true });
+    return { taskId: task.id, card };
+  }
+
   // Sends a card to another task (queued like feedback 'same') or to a new task.
   function forward(cardId: string, b: Record<string, unknown>): ForwardResult {
     const body = b as Partial<ForwardBody>;
@@ -1118,6 +1320,7 @@ export function createApp(cfg: AppConfig) {
     if (to && typeof to.taskId === 'string') {
       const target = store.getTask(to.taskId);
       if (!target) throw new HttpError(404, '目标任务不存在');
+      if (target.roomId) throw new HttpError(409, '不能将普通卡片直接转发到群聊大厅成员任务');
       if (target.id === source.id) throw new HttpError(400, '不能转发给同一个任务');
       if (switching.has(target.id)) throw new HttpError(409, '目标任务正在切换智能体，请稍候重试', 'switching');
       const project = store.getProject(target.projectId);
@@ -1181,20 +1384,47 @@ export function createApp(cfg: AppConfig) {
     if (!session || !task || task.sessionId !== session.id) return;
     const p = (body.payload ?? {}) as Record<string, unknown>;
     const lim = detectLimit(session.agent, 'Stop', p);
+    const turnErr = lim ? null : extractHookTurnError('Stop', p);
+    if (task.roomId) {
+      const canceled = Boolean(turnErr) || (typeof p.error === 'string' && p.error.trim() !== '');
+      const replyText = lim ? null : (lastReply(session.agent, body.payload) ?? null);
+      void rooms.onMemberStop({
+        task,
+        session,
+        replyText,
+        canceledOrLimit: Boolean(lim || canceled),
+        ...(lim
+          ? { failure: { kind: 'limit', message: lim.message } }
+          : turnErr
+            ? { failure: { kind: 'error', message: turnErr.detail ? `${turnErr.message}：${turnErr.detail}` : turnErr.message } }
+            : {}),
+      });
+      return;
+    }
     if (lim) {
       collab.onPrimaryStop({ task, session, replyText: '', canceledOrLimit: true, failure: { kind: 'limit', message: lim.message } });
       return; // out of quota, not a result
     }
+    if (turnErr) {
+      const errMsg = turnErr.detail ? `${turnErr.message}：${turnErr.detail}` : turnErr.message;
+      collab.onPrimaryStop({
+        task,
+        session,
+        replyText: '',
+        canceledOrLimit: true,
+        failure: { kind: 'error', message: errMsg },
+      });
+      return; // runtime/network error or canceled turn: keep task active (needs_you), never mark 待验收
+    }
     const replyText = lastReply(session.agent, body.payload);
     const card = addCard(task, session.id, 'result', replyText ?? '（没有拿到这一轮的最后回复，请看终端）');
     setPhase(task, 'review');
-    const canceled = typeof p.error === 'string' && p.error.trim() !== '';
     collab.onPrimaryStop({
       task,
       session,
       replyText: replyText ?? card.body,
       resultCardId: card.id,
-      canceledOrLimit: canceled,
+      canceledOrLimit: false,
     });
     void refreshGit(task.projectId); // the turn probably changed files
   }
@@ -1462,6 +1692,40 @@ export function createApp(cfg: AppConfig) {
       };
       return send(res, 200, cfg.usage.report(at('from'), at('to')));
     }
+    if (method === 'GET' && pathname === '/api/usage/audit') {
+      const q = new URL(req.url ?? '/', 'http://x').searchParams;
+      const daysRaw = q.get('days');
+      const days = daysRaw && daysRaw !== 'all' ? Number(daysRaw) : null;
+      if (days !== null && (!Number.isFinite(days) || days <= 0 || days > 3650)) {
+        throw new HttpError(400, 'days 参数无效');
+      }
+      const projectId = q.get('projectId')?.trim() || null;
+      const projectName = projectId ? (store.getProject(projectId)?.name ?? null) : null;
+      const agentRaw = q.get('agent')?.trim() || null;
+      const agent = agentRaw ? (agentRaw as AgentKind) : null;
+      const limit = q.get('limit') ? Number(q.get('limit')) : 25;
+      const offset = q.get('offset') ? Number(q.get('offset')) : 0;
+      const refresh = q.get('refresh') === '1' || q.get('refresh') === 'true';
+      const queryOpts = { days, projectId, projectName, agent, limit: Number.isFinite(limit) ? limit : 25, offset: Number.isFinite(offset) ? offset : 0 };
+      const payload = refresh ? await usageAudit.queryAsync({ ...queryOpts, maxRefresh: 80 }) : usageAudit.query(queryOpts);
+      return send(res, 200, payload);
+    }
+    if (method === 'POST' && pathname === '/api/usage/audit/status') {
+      const b = body as Partial<SetAuditActionBody>;
+      const sig = typeof b.signature === 'string' ? b.signature.trim() : '';
+      const status = b.status;
+      if (!sig) throw new HttpError(400, '缺少 signature');
+      if (status !== 'open' && status !== 'dispatched' && status !== 'resolved' && status !== 'ignored') {
+        throw new HttpError(400, 'status 无效');
+      }
+      const action = usageAudit.setAction({
+        signature: sig,
+        status,
+        ...(typeof b.taskId === 'string' && b.taskId.trim() ? { taskId: b.taskId.trim() } : {}),
+        ...(typeof b.note === 'string' && b.note.trim() ? { note: b.note.trim().slice(0, 300) } : {}),
+      });
+      return send(res, 200, { action });
+    }
     const usageTaskContentMatch = method === 'GET' ? pathname.match(/^\/api\/usage\/tasks\/([^/]+)\/content$/) : null;
     if (usageTaskContentMatch) {
       const taskId = safeDecode(usageTaskContentMatch[1], '任务 ID 编码无效');
@@ -1595,6 +1859,61 @@ export function createApp(cfg: AppConfig) {
     }
     if (method === 'POST' && pathname === '/api/projects') return send(res, 200, createProject(body));
     if (method === 'POST' && pathname === '/api/tasks') return send(res, 200, createTask(body));
+    // ---- Multi-Agent Group Chat Hall (Roles & Rooms) ----
+    if (method === 'GET' && pathname === '/api/cli/models') {
+      const q = new URL(req.url ?? '/', 'http://x').searchParams;
+      const targetAgent = (q.get('agent') || '').trim();
+      if (!targetAgent) throw new HttpError(400, '缺少 agent 参数');
+      const refresh = q.get('refresh') === '1';
+      return send(res, 200, await discoverCliModels(targetAgent, { refresh }));
+    }
+    if (method === 'GET' && pathname === '/api/roles') return send(res, 200, { roles: rooms.listRoles() });
+    if (method === 'POST' && pathname === '/api/roles') return send(res, 200, rooms.createRole(body as unknown as CreateRoleBody));
+    if (method === 'POST' && pathname === '/api/roles/reset') return send(res, 200, { roles: rooms.resetDefaultRoles() });
+    const roleMatch = pathname.match(/^\/api\/roles\/([^/]+)$/);
+    if (roleMatch) {
+      const roleId = safeDecode(roleMatch[1]);
+      if (method === 'PATCH' || method === 'PUT') return send(res, 200, rooms.updateRole(roleId, body as unknown as UpdateRoleBody));
+      if (method === 'DELETE') { rooms.deleteRole(roleId); return send(res, 200, { ok: true }); }
+    }
+    if (method === 'GET' && pathname === '/api/rooms') return send(res, 200, { rooms: rooms.listRooms() });
+    if (method === 'POST' && pathname === '/api/rooms') return send(res, 200, rooms.createRoom(body as unknown as CreateRoomBody));
+    const roomMatch = pathname.match(/^\/api\/rooms\/([^/]+)$/);
+    if (roomMatch) {
+      const roomId = safeDecode(roomMatch[1]);
+      if (method === 'GET') return send(res, 200, rooms.getRoom(roomId));
+      if (method === 'PATCH') return send(res, 200, rooms.updateRoom(roomId, body as unknown as UpdateRoomBody));
+      if (method === 'DELETE') { rooms.deleteRoom(roomId); return send(res, 200, { ok: true }); }
+    }
+    const roomSub = pathname.match(/^\/api\/rooms\/([^/]+)\/(messages|trigger|pause|resume|release-lock|diagnostics|compact)$/);
+    if (roomSub) {
+      const roomId = safeDecode(roomSub[1]);
+      const action = roomSub[2];
+      if (action === 'messages' && method === 'GET') return send(res, 200, rooms.getRoomHistory(roomId));
+      if (action === 'messages' && method === 'POST') {
+        const msgBody = body as unknown as SendRoomMessageBody;
+        const files = [
+          ...resolveAttachments(msgBody.attachments, { allowGeneral: true }),
+          ...resolveLocalFilePaths(msgBody.localFiles),
+        ];
+        return send(res, 200, rooms.sendHumanMessage(roomId, msgBody, files));
+      }
+      if (action === 'trigger' && method === 'POST') return send(res, 200, rooms.triggerRoleManually(roomId, body as unknown as TriggerRoomRoleBody));
+      if (action === 'pause' && method === 'POST') return send(res, 200, rooms.pauseRoom(roomId));
+      if (action === 'resume' && method === 'POST') return send(res, 200, rooms.resumeRoom(roomId));
+      if (action === 'release-lock' && method === 'POST') return send(res, 200, rooms.releaseWriteLock(roomId));
+      if (action === 'diagnostics' && method === 'GET') return send(res, 200, rooms.getDiagnostics(roomId));
+      if (action === 'compact' && method === 'POST') return send(res, 200, await rooms.compactRoom(roomId, body as unknown as CompactRoomBody));
+    }
+    const roomMemberSub = pathname.match(/^\/api\/rooms\/([^/]+)\/members\/([^/]+)\/(compact|reset|stop)$/);
+    if (roomMemberSub && method === 'POST') {
+      const roomId = safeDecode(roomMemberSub[1]);
+      const roleId = safeDecode(roomMemberSub[2]);
+      const action = roomMemberSub[3];
+      if (action === 'compact') return send(res, 200, rooms.compactMember(roomId, roleId));
+      if (action === 'reset') return send(res, 200, await rooms.resetMemberContext(roomId, roleId));
+      if (action === 'stop') return send(res, 200, rooms.stopMember(roomId, roleId));
+    }
     if (method === 'POST' && pathname === '/api/sessions/resume-interrupted') return send(res, 200, resumeInterrupted(body));
     if (method === 'POST' && pathname === '/api/sessions/dismiss-interrupted') return send(res, 200, dismissInterrupted());
     const pas = pathname.match(/^\/api\/projects\/([^/]+)\/archive-stopped$/);
@@ -1605,6 +1924,44 @@ export function createApp(cfg: AppConfig) {
       if (!task) throw new HttpError(404, '任务不存在');
       const session = task.sessionId ? sessions.list().find(s => s.id === task.sessionId) : undefined;
       return send(res, 200, await streamWatcher.snapshotFor(task, session));
+    }
+    const sc = pathname.match(/^\/api\/tasks\/([^/]+)\/slash-commands$/);
+    if (method === 'GET' && sc) {
+      const task = store.getTask(safeDecode(sc[1]));
+      if (!task) throw new HttpError(404, '任务不存在');
+      const project = store.getProject(task.projectId);
+      const session = task.sessionId ? sessions.list().find(s => s.id === task.sessionId) : undefined;
+      const agent = session?.agent ?? task.agent;
+      return send(res, 200, getSlashCommands(agent, project?.path));
+    }
+    const sx = pathname.match(/^\/api\/tasks\/([^/]+)\/slash$/);
+    if (method === 'POST' && sx) {
+      const task = store.getTask(safeDecode(sx[1]));
+      if (!task) throw new HttpError(404, '任务不存在');
+      const sb = body as Partial<SlashExecuteBody>;
+      const cmd = typeof sb.command === 'string' ? sb.command.trim() : '';
+      if (!isSingleLineSlashCommand(cmd)) throw new HttpError(400, '斜杠命令格式无效');
+      if (typeof sb.expectedSessionId === 'string' && sb.expectedSessionId && task.sessionId && sb.expectedSessionId !== task.sessionId) {
+        throw new HttpError(409, '会话已切换，请刷新后重试', 'session-changed');
+      }
+      const session = task.sessionId ? sessions.list().find(s => s.id === task.sessionId) : undefined;
+      if (!session || session.status === 'exited') throw new HttpError(409, '当前会话已退出，请先续接或新开会话');
+      const lockCheck = rooms.checkTerminalInputLock(session.id);
+      if (!lockCheck.allowed) throw new HttpError(409, lockCheck.reason ?? '当前写锁不可用');
+      if (session.status === 'working' || session.blocked) {
+        throw new HttpError(409, '智能体正在执行或等待确认，请等待本轮结束后再执行该斜杠命令', 'busy');
+      }
+      const draftAction = sb.draftAction === 'ignore' ? 'ignore' : 'guard';
+      const draftSeq = typeof sb.draftSeq === 'number' && Number.isInteger(sb.draftSeq) && sb.draftSeq >= 0
+        ? sb.draftSeq
+        : undefined;
+      if (session.hasTerminalDraft && !(draftAction === 'ignore' && draftSeq !== undefined && draftSeq === session.terminalDraftSeq)) {
+        throw new HttpError(409, '终端输入框中仍有未发送内容，请先处理后再执行斜杠命令', 'terminal-draft');
+      }
+      const ok = sessions.enqueue(session.id, cmd, { immediate: true, silent: true, draftAction, draftSeq });
+      if (!ok) throw new HttpError(409, '无法向终端发送斜杠命令，请检查会话状态');
+      const result: SlashExecuteResult = { ok: true, command: cmd };
+      return send(res, 200, result);
     }
     const pa = pathname.match(/^\/api\/tasks\/([^/]+)\/prompt-answer$/);
     if (method === 'POST' && pa) {
@@ -1633,6 +1990,8 @@ export function createApp(cfg: AppConfig) {
           }
           if (!r.view.keys.some(k => k.data === data)) throw new HttpError(400, '这个按键不在当前提示的选项里');
           if (store.getTask(taskId)?.sessionId !== sessionId) throw new HttpError(409, '已在别处处理', 'stale');
+          const lockCheck = rooms.checkTerminalInputLock(sessionId);
+          if (!lockCheck.allowed) throw new HttpError(409, lockCheck.reason ?? '当前写锁不可用');
           const answered = sessions.answerPrompt(sessionId, r.waitSeq, r.outSeq, data);
           if (answered === 'ok') return;
           if (answered === 'stale') throw new HttpError(409, '已在别处处理', 'stale');
@@ -1651,6 +2010,12 @@ export function createApp(cfg: AppConfig) {
     if (method === 'POST' && r) return send(res, 200, resumeTask(safeDecode(r[1]), body));
     const sw = pathname.match(/^\/api\/tasks\/([^/]+)\/switch$/);
     if (method === 'POST' && sw) return send(res, 200, await switchAgent(safeDecode(sw[1]), body));
+    const rv = pathname.match(/^\/api\/tasks\/([^/]+)\/review$/);
+    if (method === 'POST' && rv) return send(res, 200, collab.reviewTask(safeDecode(rv[1]), body as unknown as Parameters<typeof collab.reviewTask>[1]));
+    const rl = pathname.match(/^\/api\/tasks\/([^/]+)\/relay$/);
+    if (method === 'POST' && rl) return send(res, 200, relayTask(safeDecode(rl[1]), body));
+    const cp = pathname.match(/^\/api\/tasks\/([^/]+)\/checkpoint$/);
+    if (method === 'POST' && cp) return send(res, 200, saveCheckpoint(safeDecode(cp[1]), (body as Partial<CheckpointBody>).note));
     const fw = pathname.match(/^\/api\/cards\/([^/]+)\/forward$/);
     if (method === 'POST' && fw) return send(res, 200, forward(safeDecode(fw[1]), body));
     const act = pathname.match(/^\/api\/tasks\/([^/]+)\/(approve|archive|unarchive|feedback)$/);
@@ -1661,6 +2026,11 @@ export function createApp(cfg: AppConfig) {
       const task = store.getTask(safeDecode(act[1]));
       if (!task) throw new HttpError(404, '任务不存在');
       if (act[2] === 'archive') return send(res, 200, archiveTask(task.id));
+      if (act[2] === 'approve' && typeof body.phaseSince === 'number') {
+        if (task.phase !== 'review' || body.phaseSince !== task.phaseSince) {
+          throw new HttpError(409, '该任务状态已变化，请刷新后再操作');
+        }
+      }
       let base = task;
       if (act[2] === 'unarchive' && task.delegation) {
         const { outcome: _o, settledAt: _s, ...open } = task.delegation;
@@ -1674,6 +2044,7 @@ export function createApp(cfg: AppConfig) {
     if (method === 'DELETE' && m) {
       const task = store.getTask(safeDecode(m[1]));
       if (!task) throw new HttpError(404, '任务不存在');
+      if (task.roomId) throw new HttpError(409, '群聊大厅成员任务请通过删除或调整群聊成员管理');
       cfg.usage.scan(); // records which task its sessions belonged to before they are dropped
       cancelChildrenOf(new Set([task.id]));
       if (task.sessionId) {
@@ -1764,6 +2135,7 @@ export function createApp(cfg: AppConfig) {
           sessions.remove(t.sessionId);
         }
       }
+      rooms.cleanupProjectRooms(project.id);
       store.removeProject(project.id);
       collab.removeProjectCollab(project.id);
       gitMap.delete(project.id);
@@ -1874,6 +2246,37 @@ export function createApp(cfg: AppConfig) {
     if (method === 'GET' && pathname === '/api/peer/quota') {
       return send(res, 200, buildPeerQuota());
     }
+    if (method === 'GET' && pathname === '/api/peer/audit') {
+      const callerTask = store.getTask(caller.session.taskId);
+      const callerProject = callerTask ? store.getProject(callerTask.projectId) : undefined;
+      if (!callerTask || !callerProject) throw new HttpError(403, '无法确认当前会话所属项目');
+      const q = new URL(req.url ?? '/', 'http://x').searchParams;
+      const reqProject = q.get('projectId')?.trim();
+      if (reqProject && reqProject !== callerProject.id) {
+        throw new HttpError(403, '会话令牌仅允许查询当前所属项目的脱敏审计摘要');
+      }
+      const daysRaw = q.get('days');
+      const days = daysRaw && daysRaw !== 'all' ? Number(daysRaw) : 7;
+      if (days !== null && (!Number.isFinite(days) || days <= 0 || days > 365)) {
+        throw new HttpError(400, 'days 参数无效（1–365 或 all）');
+      }
+      const limitRaw = q.get('limit') ? Number(q.get('limit')) : 15;
+      const report = await usageAudit.queryAsync({
+        days,
+        projectId: callerProject.id,
+        projectName: callerProject.name,
+        limit: Number.isFinite(limitRaw) ? Math.min(50, Math.max(1, limitRaw)) : 15,
+        maxRefresh: 60,
+      });
+      return send(res, 200, report);
+    }
+    if (method === 'POST' && pathname === '/api/peer/checkpoint') {
+      if (!(req.headers['content-type'] ?? '').toLowerCase().startsWith('application/json')) throw new HttpError(415, '需要 application/json');
+      const body = parseJson(await readBody(req)) as Partial<CheckpointBody>;
+      const callerTask = store.getTask(caller.session.taskId);
+      if (!callerTask) throw new HttpError(404, '当前任务不存在');
+      return send(res, 200, saveCheckpoint(callerTask.id, body.note));
+    }
     if (method === 'POST' && pathname === '/api/peer/send') {
       if (!(req.headers['content-type'] ?? '').toLowerCase().startsWith('application/json')) throw new HttpError(415, '需要 application/json');
       const body = parseJson(await readBody(req)) as unknown as PeerSendBody;
@@ -1950,13 +2353,23 @@ export function createApp(cfg: AppConfig) {
             const lim = detectLimit(latest.agent, 'StopFailure', p);
             const isLimit = Boolean(lim) || err === 'rate_limit' || err === 'billing_error' || err === 'quota_exceeded';
             const message = lim?.message || last || (err ? `API 返回 ${err}` : undefined);
-            collab.onPrimaryStop({
-              task,
-              session: latest,
-              replyText: '',
-              canceledOrLimit: true,
-              failure: { kind: isLimit ? 'limit' : 'error', ...(message ? { message } : {}) },
-            });
+            if (task.roomId) {
+              void rooms.onMemberStop({
+                task,
+                session: latest,
+                replyText: null,
+                canceledOrLimit: true,
+                failure: { kind: isLimit ? 'limit' : 'error', message: message ?? 'API 调用失败' },
+              });
+            } else {
+              collab.onPrimaryStop({
+                task,
+                session: latest,
+                replyText: '',
+                canceledOrLimit: true,
+                failure: { kind: isLimit ? 'limit' : 'error', ...(message ? { message } : {}) },
+              });
+            }
           }
         }
         if (hookBody.event === 'Stop' || hookBody.event === 'PostInvocation') needTelemetry = true;
@@ -2024,7 +2437,7 @@ export function createApp(cfg: AppConfig) {
     },
     forwardHttpError(err) {
       if (err instanceof HttpError) return { status: err.status, message: err.message, code: err.code };
-      if (err instanceof WorkspaceError || err instanceof CollabError) return { status: err.status, message: err.message };
+      if (err instanceof WorkspaceError || err instanceof CollabError || err instanceof RoomError) return { status: err.status, message: err.message };
       return null;
     },
   });
@@ -2054,7 +2467,7 @@ export function createApp(cfg: AppConfig) {
         send(res, mobErr.status, { error: mobErr.message, ...(mobErr.code && { code: mobErr.code }) });
         return;
       }
-      if (e instanceof HttpError || e instanceof WorkspaceError || e instanceof CollabError) {
+      if (e instanceof HttpError || e instanceof WorkspaceError || e instanceof CollabError || e instanceof RoomError) {
         const extra = e instanceof HttpError ? { ...(e.code && { code: e.code }), ...e.extra } : {};
         send(res, e.status, { error: e.message, ...extra });
       } else {
@@ -2143,7 +2556,11 @@ export function createApp(cfg: AppConfig) {
       let m: ClientMsg;
       try { m = JSON.parse(raw.toString()) as ClientMsg; } catch { return; }
       if (!m || typeof m !== 'object') return;
-      if (m.t === 'in' && typeof m.id === 'string' && typeof m.d === 'string') sessions.input(m.id, m.d);
+      if (m.t === 'in' && typeof m.id === 'string' && typeof m.d === 'string') {
+        if (m.d === '\x03' || m.d === '\x1b' || rooms.checkTerminalInputLock(m.id).allowed) {
+          sessions.input(m.id, m.d);
+        }
+      }
       else if (m.t === 'interactive-input' && typeof m.id === 'string') {
         const reqId = typeof m.reqId === 'string' ? m.reqId : undefined;
         const reply = (result: { ok: boolean; reason?: 'busy' | 'blocked' | 'invalid' | 'exited' | 'too-large' | 'aborted' }) => {
@@ -2160,6 +2577,8 @@ export function createApp(cfg: AppConfig) {
           reply({ ok: false, reason: 'invalid' });
         } else if (m.text !== undefined && typeof m.text !== 'string') {
           reply({ ok: false, reason: 'invalid' });
+        } else if (!rooms.checkTerminalInputLock(m.id).allowed) {
+          reply({ ok: false, reason: 'blocked' });
         } else {
           sessions.interactiveInput(
             m.id,
@@ -2177,8 +2596,12 @@ export function createApp(cfg: AppConfig) {
       }
       else if (m.t === 'confirm-empty-draft' && typeof m.id === 'string' && typeof m.draftSeq === 'number') sessions.confirmEmptyDraft(m.id, m.draftSeq);
       else if (m.t === 'send-draft' && typeof m.id === 'string') {
-        const result = sessions.sendDraft(m.id, m.draftSeq, true);
-        ws.send(JSON.stringify({ t: 'draft-action-result', id: m.id, action: 'send', ...result } satisfies ServerMsg));
+        if (!rooms.checkTerminalInputLock(m.id).allowed) {
+          ws.send(JSON.stringify({ t: 'draft-action-result', id: m.id, action: 'send', ok: false, reason: 'busy' } satisfies ServerMsg));
+        } else {
+          const result = sessions.sendDraft(m.id, m.draftSeq, true);
+          ws.send(JSON.stringify({ t: 'draft-action-result', id: m.id, action: 'send', ...result } satisfies ServerMsg));
+        }
       }
       else if (m.t === 'cancel-pending-input' && typeof m.id === 'string' && typeof m.pendingId === 'string') sessions.cancelPendingInput(m.id, m.pendingId);
       else if (m.t === 'retry-pending-input' && typeof m.id === 'string' && typeof m.pendingId === 'string') sessions.retryPendingInput(m.id, m.pendingId);

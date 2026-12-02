@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { AgentKind, SessionInfo, SessionStatus, Task, TaskPhase } from '../../shared/protocol.ts';
+import { awaitingDelegation, isActionableReview } from '../../shared/protocol.ts';
 import { activeFilterTasks, isActiveFilterTask, isTitleShimmering, needsList, nestDelegated, reviewList, sortProjectTasks, splitModelEffort, taskActivityAt } from './util.ts';
 
 function mkTask(id: string, o: {
@@ -143,6 +144,67 @@ describe('needsList / reviewList', () => {
     ];
     expect(needsList({ tasks, sessions })).toEqual(['s-ask-early', 's-ask-late']);
     expect(reviewList({ tasks, sessions })).toEqual(['s-review-old', 's-review-new']);
+  });
+
+  it('suppresses review on main tasks awaiting active delegated children without misreporting them as 需要你', () => {
+    const mkDeleg = (id: string, parent: string, o: { phase?: TaskPhase; phaseSince?: number; round?: number; outcome?: 'accepted' | 'canceled' } = {}): Task => ({
+      ...mkTask(id, { createdAt: 10, phase: o.phase ?? 'active', phaseSince: o.phaseSince ?? 10 }),
+      delegation: { parentTaskId: parent, brief: id, round: o.round ?? 1, createdAt: 10, ...(o.outcome ? { outcome: o.outcome, settledAt: 20 } : {}) },
+    });
+
+    // Main paused in review while child-1 is working and child-2 is blocked on permission (needs_you).
+    const main = mkTask('main', { createdAt: 1, phase: 'review', phaseSince: 100 });
+    const childRun = mkDeleg('c-run', 'main', { phase: 'active', phaseSince: 10 });
+    const childBlocked = mkDeleg('c-blk', 'main', { phase: 'active', phaseSince: 10 });
+    const tasks = [main, childRun, childBlocked];
+    const sessions = [
+      mkSession('s-main', 'main', { status: 'needs_you', startedAt: 1, statusSince: 100 }),
+      mkSession('s-c-run', 'c-run', { status: 'working', startedAt: 10 }),
+      { ...mkSession('s-c-blk', 'c-blk', { status: 'needs_you', startedAt: 10, statusSince: 20 }), blocked: 'permission' as const },
+    ];
+    const byId = new Map(sessions.map((s) => [s.id, s]));
+
+    expect(awaitingDelegation(main, tasks, byId)).toEqual({
+      open: 2,
+      working: 1,
+      needsYou: 1,
+      queued: 0,
+      firstNeedsYouTaskId: 'c-blk',
+      firstNeedsYouSessionId: 's-c-blk',
+    });
+    expect(isActionableReview(main, tasks, byId, true)).toBe(false);
+    // Main is neither in reviewList nor falsely pushed into needsList; the blocked child is in needsList.
+    expect(reviewList({ tasks, sessions })).toEqual([]);
+    expect(needsList({ tasks, sessions })).toEqual(['s-c-blk']);
+
+    // Once all children are in terminal/settled states (review / failed / archived) and main queue is empty, review releases (no deadlock).
+    const settledTasks = [
+      main,
+      mkDeleg('c-run', 'main', { phase: 'review', phaseSince: 30 }),
+      mkDeleg('c-blk', 'main', { phase: 'active', phaseSince: 10 }), // session exited -> failed
+    ];
+    const settledSessions = [
+      mkSession('s-main', 'main', { status: 'needs_you', startedAt: 1, statusSince: 100 }),
+      mkSession('s-c-run', 'c-run', { status: 'needs_you', startedAt: 10, statusSince: 30 }),
+      mkSession('s-c-blk', 'c-blk', { status: 'exited', startedAt: 10, statusSince: 40 }),
+    ];
+    const settledById = new Map(settledSessions.map((s) => [s.id, s]));
+    expect(awaitingDelegation(main, settledTasks, settledById)).toBeNull();
+    expect(reviewList({ tasks: settledTasks, sessions: settledSessions })).toEqual(['s-main']);
+
+    // Transition window: child already entered review and queued its relay into main (queued > 0) -> still suppressed.
+    const queuedSessions = [
+      { ...mkSession('s-main', 'main', { status: 'needs_you', startedAt: 1, statusSince: 100 }), queued: 1 },
+      settledSessions[1],
+      settledSessions[2],
+    ];
+    expect(awaitingDelegation(main, settledTasks, new Map(queuedSessions.map((s) => [s.id, s])))).toEqual({
+      open: 0,
+      working: 0,
+      needsYou: 0,
+      queued: 1,
+    });
+    expect(reviewList({ tasks: settledTasks, sessions: queuedSessions })).toEqual([]);
   });
 });
 

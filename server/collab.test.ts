@@ -1060,10 +1060,14 @@ describe('cross-CLI delegation', () => {
       const p = (await h.api('POST', '/api/projects', { name: 'Guards', path: h.projDir })).json;
       const main = await startMain(h, p.id, 'Main G');
 
-      // --model is rejected on non-agy agents
+      // --model and --effort are rejected on unsupported agents (fake)
       const badModelAgent = await delegate(h, main, { title: 'BadModel', note: 'hi', model: 'claude-opus-5-5-medium' });
       expect(badModelAgent.status).toBe(400);
-      expect(badModelAgent.json.error).toContain('仅 agy 委派支持 --model');
+      expect(badModelAgent.json.error).toContain('不支持 --model');
+
+      const badEffortAgent = await delegate(h, main, { title: 'BadEffort', note: 'hi', reasoningEffort: 'medium' });
+      expect(badEffortAgent.status).toBe(400);
+      expect(badEffortAgent.json.error).toContain('不支持 --effort');
 
       const d = (await delegate(h, main, { title: 'Rev Guard', note: 'check code', review: true })).json.task;
       const child = childOf(h, d.id);
@@ -1119,6 +1123,102 @@ describe('cross-CLI delegation', () => {
       const cliText = await runCli(process.execPath, [cli, 'quota'], { cwd: h.projDir, env: main.rec.env });
       expect(cliText.code).toBe(0);
       expect(cliText.stdout).toContain('agy-Claude (3p 池) 建议');
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('Phase 2: same-CLI lossless relay preserves taskId, carries shoal checkpoint & per-round archives, receives post-relay child results, and enforces /api/peer/audit project isolation', { timeout: 30_000 }, async () => {
+    process.env.WORKBENCH_FAKE_AGENT = '1';
+    const h = await setupHarness();
+    try {
+      const p1 = (await h.api('POST', '/api/projects', { name: 'RelayP1', path: h.projDir })).json;
+      const p2Dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-relay-p2-'));
+      const p2 = (await h.api('POST', '/api/projects', { name: 'RelayP2', path: p2Dir })).json;
+      const main = await startMain(h, p1.id, 'Main Relay');
+      const cli = path.join(h.stateDir, 'bin', 'shoal-cli.mjs');
+
+      // 1. /api/peer/audit enforces strict project isolation (403 on cross-project query)
+      const forbiddenAudit = await h.peer('GET', `/api/peer/audit?projectId=${encodeURIComponent(p2.id)}`, main.rec.peerToken);
+      expect(forbiddenAudit.status).toBe(403);
+      const ownAudit = await runCli(process.execPath, [cli, 'audit', '--days', '7', '--json'], { cwd: h.projDir, env: main.rec.env });
+      expect(ownAudit.code).toBe(0);
+      expect(JSON.parse(ownAudit.stdout).projectId).toBe(p1.id);
+
+      // 2. Save a milestone checkpoint via `shoal checkpoint`
+      const cpCli = await runCli(process.execPath, [cli, 'checkpoint', '-m', 'M1 支付核验已完成，下一阶段对接退款'], { cwd: h.projDir, env: main.rec.env });
+      expect(cpCli.code).toBe(0);
+      expect(cpCli.stdout).toContain('已保存阶段检查点');
+      const cpCards = h.store.cards().filter(c => c.taskId === main.id && c.meta?.checkpoint === true);
+      expect(cpCards).toHaveLength(1);
+
+      // 3. Delegate a child task BEFORE relaying main
+      const d = (await delegate(h, main, { title: 'Child Exec', note: 'do work' })).json.task;
+      const child = childOf(h, d.id);
+
+      // 4. Perform same-CLI lossless phase relay on main task (preserves taskId!)
+      const rel = await h.api('POST', `/api/tasks/${main.id}/relay`, { note: '进入下一阶段' });
+      expect(rel.status).toBe(200);
+      expect(rel.json.task.id).toBe(main.id);
+      expect(rel.json.session.id).not.toBe(main.sid);
+      expect(rel.json.card.meta?.relay).toBe(true);
+      expect(rel.json.card.body).toContain('M1 支付核验已完成，下一阶段对接退款');
+      expect(rel.json.card.body).toContain('进入下一阶段');
+
+      const newMainRec = h.spawnBySession.get(rel.json.session.id)!;
+      expect(newMainRec).toBeDefined();
+      await h.hook(rel.json.session.id, 'fake', 'Stop', { last_assistant_message: 'relayed main ready' });
+
+      // 5. Child finishes AFTER main relayed -> result MUST still deliver to the NEW main session and write un-truncated per-round archive!
+      const longBody = `## 交付摘要\n已完成核心实现并通过 12 项测试。\n\n## 详细说明\n${'完整细节内容。'.repeat(2000)}`;
+      await h.hook(child.sid, 'fake', 'Stop', { last_assistant_message: longBody });
+      const roundArchive = path.join(h.stateDir, 'collab', p1.id, 'turns', `${d.id}-r1.md`);
+      expect(fs.existsSync(roundArchive)).toBe(true);
+      expect(fs.readFileSync(roundArchive, 'utf8')).toContain('完整细节内容。');
+
+      await waitDelivered(newMainRec, '已完成核心实现并通过 12 项测试');
+      const relayedText = newMainRec.written.join('');
+      expect(relayedText).toContain('## 交付摘要');
+      expect(relayedText).toContain(`${d.id}-r1.md`);
+
+      fs.rmSync(p2Dir, { recursive: true, force: true });
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('POST /api/tasks/:id/review spawns a read-only review child (default & custom focus) and blocks archived/delegated tasks', async () => {
+    process.env.WORKBENCH_FAKE_AGENT = '1';
+    const h = await setupHarness();
+    try {
+      const p = (await h.api('POST', '/api/projects', { name: 'ReviewProj', path: h.projDir })).json;
+      const main = await startMain(h, p.id, '支付重构');
+      await h.hook(main.sid, 'fake', 'Stop', { last_assistant_message: '已完成支付状态机第一版改动' });
+
+      // Default one-click review (no custom note)
+      const r1 = await h.api('POST', `/api/tasks/${main.id}/review`, { agent: 'fake' });
+      expect(r1.status).toBe(200);
+      expect(r1.json.task.delegation?.parentTaskId).toBe(main.id);
+      expect(r1.json.task.delegation?.mode).toBe('review');
+      expect(r1.json.task.title).toContain('审查：支付重构');
+      const c1 = childOf(h, r1.json.task.id);
+      expect(c1.rec.args.some(a => a.includes('只读') && a.includes('结论：PASS') && a.includes('支付重构'))).toBe(true);
+
+      // Custom review scope & focus
+      const r2 = await h.api('POST', `/api/tasks/${main.id}/review`, { agent: 'fake', note: '重点检查幂等退款与并发锁' });
+      expect(r2.status).toBe(200);
+      expect(r2.json.task.delegation?.mode).toBe('review');
+      const c2 = childOf(h, r2.json.task.id);
+      expect(c2.rec.args.some(a => a.includes('重点检查幂等退款与并发锁'))).toBe(true);
+
+      // Delegated child cannot spawn nested review
+      const nested = await h.api('POST', `/api/tasks/${r1.json.task.id}/review`, { agent: 'fake' });
+      expect(nested.status).toBe(403);
+
+      // Archived task cannot spawn review
+      await h.api('POST', `/api/tasks/${main.id}/archive`, {});
+      const archived = await h.api('POST', `/api/tasks/${main.id}/review`, { agent: 'fake' });
+      expect(archived.status).toBe(404);
     } finally {
       await h.close();
     }

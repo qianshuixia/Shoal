@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { ActivityPhase, ActivityStep, AgentKind, SessionActivity, SessionInfo } from '../shared/protocol.ts';
+import { classifyTurnError } from '../shared/turnError.ts';
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -273,8 +274,37 @@ interface TrackedSession {
   file?: string;
   offset: number;
   pendingTools: number;
+  pendingCalls: Map<string, { name: string; summary: string }>;
   seenKeys: Set<string>;
   lastBroadcastJson: string;
+}
+
+const CODEX_TOOL_ERR_RE = /"exit_code"\s*:\s*[1-9]|(?:Process exited with code|Exit code:?)\s*[1-9]|^Error:/i;
+
+function recordPendingCall(t: TrackedSession, callId: string, name: string, summary: string) {
+  if (!callId) return;
+  if (t.pendingCalls.size >= 64) {
+    const oldest = t.pendingCalls.keys().next().value;
+    if (oldest) t.pendingCalls.delete(oldest);
+  }
+  t.pendingCalls.set(callId, { name, summary });
+}
+
+function recordToolOutcome(t: TrackedSession, callId: string, isErr: boolean, fallbackName?: string, errPreview?: string) {
+  const st = t.state;
+  const paired = callId ? t.pendingCalls.get(callId) : undefined;
+  if (callId) t.pendingCalls.delete(callId);
+  if (isErr) {
+    st.consecutiveErrors = (st.consecutiveErrors ?? 0) + 1;
+    st.lastErrorTool = paired?.name || fallbackName || st.lastErrorTool || 'tool';
+    if (errPreview) st.lastErrorSummary = cut(errPreview, 90);
+    else if (paired?.summary) st.lastErrorSummary = cut(paired.summary, 90);
+  } else {
+    st.consecutiveErrors = 0;
+    delete st.lastErrorTool;
+    delete st.lastErrorSummary;
+  }
+  return paired;
 }
 
 const addUnique = (arr: string[], items: string[], cap: number) => {
@@ -295,11 +325,15 @@ const pushStep = (arr: ActivityStep[], step: ActivityStep) => {
 const resetForNewUserTurn = (t: TrackedSession, at: number) => {
   const st = t.state;
   t.pendingTools = 0;
+  t.pendingCalls.clear();
   st.stepCount = 0;
   st.recentSteps = [];
   st.filesRead = [];
   st.filesWritten = [];
   delete st.thinkingSnippet;
+  st.consecutiveErrors = 0;
+  delete st.lastErrorTool;
+  delete st.lastErrorSummary;
   st.phase = 'thinking';
   st.summary = '正在分析需求与规划…';
   st.lastProgressAt = Math.max(st.lastProgressAt, at);
@@ -336,9 +370,11 @@ function applyAgyRecord(v: Obj, tracked: TrackedSession, nowMs: number) {
     const calls = Array.isArray(v.tool_calls) ? v.tool_calls.filter(isObj) : [];
     tracked.pendingTools = calls.length;
     if (calls.length > 0) {
-      const parsed = calls.map(c => summarizeToolCall(str(c.name), c.args));
+      const parsed = calls.map(c => ({ id: str(c.id), name: str(c.name) || 'tool', info: summarizeToolCall(str(c.name), c.args) }));
       let anySubagent = false;
-      for (const p of parsed) {
+      for (const item of parsed) {
+        const p = item.info;
+        recordPendingCall(tracked, item.id, item.name, p.summary);
         if (p.subagent) anySubagent = true;
         addUnique(st.filesRead, p.filesRead, MAX_FILES);
         addUnique(st.filesWritten, p.filesWritten, MAX_FILES);
@@ -347,8 +383,8 @@ function applyAgyRecord(v: Obj, tracked: TrackedSession, nowMs: number) {
       }
       st.phase = anySubagent ? 'subagent' : 'tool';
       st.summary = parsed.length === 1
-        ? parsed[0].summary
-        : `并行调用 ${parsed.length} 个工具：${cut(parsed[0].summary, 24)} 等`;
+        ? parsed[0].info.summary
+        : `并行调用 ${parsed.length} 个工具：${cut(parsed[0].info.summary, 24)} 等`;
     } else {
       st.stepCount++;
       st.phase = 'thinking';
@@ -362,15 +398,20 @@ function applyAgyRecord(v: Obj, tracked: TrackedSession, nowMs: number) {
   if (type === 'GENERIC') {
     st.lastProgressAt = nowMs;
     if (tracked.pendingTools > 0) tracked.pendingTools--;
-    const running = st.recentSteps.find(s => s.kind === 'tool' && s.status === 'running');
-    if (running) running.status = status === 'ERROR' ? 'error' : 'done';
+    const isErr = status === 'ERROR' || status === 'FAILED';
+    const callId = (str(v.tool_call_id) || str(v.call_id)).trim();
+    const errSnippet = isErr ? str(v.content).trim() : undefined;
+    const paired = recordToolOutcome(tracked, callId, isErr, undefined, errSnippet);
+    const running = (paired && st.recentSteps.find(s => s.kind === 'tool' && s.status === 'running' && s.summary === paired.summary))
+      ?? st.recentSteps.find(s => s.kind === 'tool' && s.status === 'running');
+    if (running) running.status = isErr ? 'error' : 'done';
     const stillRunning = st.recentSteps.filter(s => s.kind === 'tool' && s.status === 'running');
     if (tracked.pendingTools > 0) {
       st.summary = tracked.pendingTools === 1 && stillRunning[0]
         ? stillRunning[0].summary
         : `剩余 ${tracked.pendingTools} 个并行工具${stillRunning[0] ? `：${cut(stillRunning[0].summary, 24)}` : ''}`;
     } else {
-      for (const s of stillRunning) s.status = status === 'ERROR' ? 'error' : 'done';
+      for (const s of stillRunning) s.status = isErr ? 'error' : 'done';
       if (st.phase === 'tool' || st.phase === 'subagent') {
         st.phase = 'thinking';
         st.summary = '工具已返回，正在推理下一步…';
@@ -390,8 +431,14 @@ function applyAgyRecord(v: Obj, tracked: TrackedSession, nowMs: number) {
   if (type === 'ERROR_MESSAGE') {
     st.lastProgressAt = nowMs;
     st.phase = 'error';
-    const errText = cut(str(v.content) || '流连接或请求异常', 42);
-    st.summary = `异常恢复中：${errText}`;
+    const rawErr = (str(v.error) || str(v.content) || str(v.message)).trim();
+    const parsed = classifyTurnError(rawErr);
+    if (parsed.attempt) {
+      st.summary = `${parsed.summary}（第 ${parsed.attempt} 次重试）`;
+    } else {
+      const errText = cut(rawErr || '流连接或请求异常', 42);
+      st.summary = `异常恢复中：${errText}`;
+    }
     pushStep(st.recentSteps, { at: obsAt, kind: 'error', summary: st.summary, status: 'error' });
   }
 }
@@ -402,10 +449,23 @@ function applyClaudeRecord(v: Obj, tracked: TrackedSession, nowMs: number) {
   const msg = isObj(v.message) ? v.message : {};
   const content = msg.content;
   if (v.type === 'user') {
-    const hasToolResult = Array.isArray(content) && content.some(b => isObj(b) && b.type === 'tool_result');
-    if (hasToolResult) {
+    const toolResults = Array.isArray(content) ? content.filter((b): b is Obj => isObj(b) && b.type === 'tool_result') : [];
+    if (toolResults.length > 0) {
       st.lastProgressAt = nowMs;
       tracked.pendingTools = 0;
+      for (const tr of toolResults) {
+        const callId = str(tr.tool_use_id);
+        const isErr = tr.is_error === true;
+        const preview = typeof tr.content === 'string'
+          ? tr.content.trim()
+          : Array.isArray(tr.content)
+            ? tr.content.filter((x): x is Obj => isObj(x) && typeof x.text === 'string').map(x => str(x.text)).join(' ').trim()
+            : '';
+        const paired = recordToolOutcome(tracked, callId, isErr, undefined, isErr ? preview : undefined);
+        const targetStep = (paired && st.recentSteps.find(s => s.kind === 'tool' && s.status === 'running' && s.summary === paired.summary))
+          ?? st.recentSteps.find(s => s.kind === 'tool' && s.status === 'running');
+        if (targetStep) targetStep.status = isErr ? 'error' : 'done';
+      }
       for (const s of st.recentSteps) if (s.status === 'running') s.status = 'done';
       if (st.phase === 'tool' || st.phase === 'subagent') {
         st.phase = 'thinking';
@@ -414,6 +474,17 @@ function applyClaudeRecord(v: Obj, tracked: TrackedSession, nowMs: number) {
     } else if (v.isMeta !== true) {
       resetForNewUserTurn(tracked, nowMs);
     }
+    return;
+  }
+  if (v.type === 'assistant' && v.isApiErrorMessage === true) {
+    st.lastProgressAt = nowMs;
+    st.phase = 'error';
+    const text = Array.isArray(content)
+      ? content.filter((b): b is Obj => isObj(b) && b.type === 'text').map(b => str(b.text)).join(' ').trim()
+      : '';
+    const parsed = classifyTurnError(text || str(v.apiError) || str(v.error), { code: str(v.error) || str(v.apiError) });
+    st.summary = parsed.summary;
+    pushStep(st.recentSteps, { at: nowMs, kind: 'error', summary: st.summary, status: 'error' });
     return;
   }
   if (v.type === 'assistant' && Array.isArray(content)) {
@@ -425,15 +496,17 @@ function applyClaudeRecord(v: Obj, tracked: TrackedSession, nowMs: number) {
     if (texts.length) st.thinkingSnippet = cut(str(texts.at(-1)!.text), 140);
     tracked.pendingTools = tools.length;
     if (tools.length) {
-      const parsed = tools.map(t => summarizeToolCall(str(t.name), t.input));
-      for (const p of parsed) {
+      const parsed = tools.map(t => ({ id: str(t.id), name: str(t.name) || 'tool', info: summarizeToolCall(str(t.name), t.input) }));
+      for (const item of parsed) {
+        const p = item.info;
+        recordPendingCall(tracked, item.id, item.name, p.summary);
         addUnique(st.filesRead, p.filesRead, MAX_FILES);
         addUnique(st.filesWritten, p.filesWritten, MAX_FILES);
         st.stepCount++;
         pushStep(st.recentSteps, { at: nowMs, kind: 'tool', summary: p.summary, detail: p.detail, status: 'running' });
       }
-      st.phase = parsed.some(p => p.subagent) ? 'subagent' : 'tool';
-      st.summary = parsed.length === 1 ? parsed[0].summary : `并行调用 ${parsed.length} 个工具：${cut(parsed[0].summary, 24)} 等`;
+      st.phase = parsed.some(x => x.info.subagent) ? 'subagent' : 'tool';
+      st.summary = parsed.length === 1 ? parsed[0].info.summary : `并行调用 ${parsed.length} 个工具：${cut(parsed[0].info.summary, 24)} 等`;
     } else if (texts.length) {
       st.phase = 'thinking';
       st.summary = cut(str(texts.at(-1)!.text), 42);
@@ -452,6 +525,15 @@ function applyCodexRecord(v: Obj, tracked: TrackedSession, nowMs: number) {
     resetForNewUserTurn(tracked, nowMs);
     return;
   }
+  if (v.type === 'event_msg' && p && (p.type === 'turn_aborted' || p.type === 'error' || p.type === 'stream_error')) {
+    st.lastProgressAt = nowMs;
+    st.phase = 'error';
+    const rawErr = str(p.message) || str(p.error) || str(p.reason);
+    const parsed = classifyTurnError(rawErr, { reason: str(p.reason) });
+    st.summary = parsed.summary;
+    pushStep(st.recentSteps, { at: nowMs, kind: 'error', summary: st.summary, status: 'error' });
+    return;
+  }
   if (v.type !== 'response_item' || !p) return;
   if (p.type === 'function_call' || p.type === 'custom_tool_call') {
     st.lastProgressAt = nowMs;
@@ -464,6 +546,7 @@ function applyCodexRecord(v: Obj, tracked: TrackedSession, nowMs: number) {
       parsedArgs = { cmd: p.input };
     }
     const info = summarizeToolCall(str(p.name), parsedArgs);
+    recordPendingCall(tracked, str(p.call_id), str(p.name) || 'tool', info.summary);
     addUnique(st.filesRead, info.filesRead, MAX_FILES);
     addUnique(st.filesWritten, info.filesWritten, MAX_FILES);
     st.stepCount++;
@@ -473,6 +556,13 @@ function applyCodexRecord(v: Obj, tracked: TrackedSession, nowMs: number) {
   } else if (p.type === 'function_call_output' || p.type === 'custom_tool_call_output') {
     st.lastProgressAt = nowMs;
     if (tracked.pendingTools > 0) tracked.pendingTools--;
+    const callId = str(p.call_id);
+    const outText = typeof p.output === 'string' ? p.output : '';
+    const isErr = CODEX_TOOL_ERR_RE.test(outText.slice(0, 400));
+    const paired = recordToolOutcome(tracked, callId, isErr, undefined, isErr ? outText.trim() : undefined);
+    const targetStep = (paired && st.recentSteps.find(s => s.kind === 'tool' && s.status === 'running' && s.summary === paired.summary))
+      ?? st.recentSteps.find(s => s.kind === 'tool' && s.status === 'running');
+    if (targetStep) targetStep.status = isErr ? 'error' : 'done';
     for (const s of st.recentSteps) if (s.status === 'running') s.status = 'done';
     if (tracked.pendingTools === 0 && (st.phase === 'tool' || st.phase === 'subagent')) {
       st.phase = 'thinking';
@@ -552,6 +642,7 @@ export function createActivityTracker(opts: {
         },
         offset: 0,
         pendingTools: 0,
+        pendingCalls: new Map(),
         seenKeys: new Set(),
         lastBroadcastJson: '',
       };

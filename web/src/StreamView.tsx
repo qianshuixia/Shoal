@@ -1,8 +1,8 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent, ClipboardEvent, DragEvent } from 'react';
 import { createPortal } from 'react-dom';
-import type { FsDeleteResult, FsRenameResult, InteractiveKey, OpenMode, Project, SessionActivity, SessionContext, SessionInfo, SessionStreamState, StreamBlock, Task } from '../../shared/protocol.ts';
-import { MAX_INTERACTIVE_TEXT } from '../../shared/protocol.ts';
+import type { FsDeleteResult, FsRenameResult, InteractiveKey, OpenMode, Project, SessionActivity, SessionContext, SessionInfo, SessionStreamState, SlashCommandItem, SlashCommandsResult, StreamBlock, Task } from '../../shared/protocol.ts';
+import { agentLabel, MAX_INTERACTIVE_TEXT } from '../../shared/protocol.ts';
 import {
   composeLiveTail, extractPtyInteractivePrompt, extractPtyLiveFromLines, extractPtyPromptState,
   type PtyInteractivePrompt, type PtyLiveExtract, type PtyPromptState,
@@ -24,10 +24,13 @@ import { send } from './ws.ts';
 import { AssistantMessage } from './stream/AssistantMessage.tsx';
 import { CardBlock } from './stream/CardBlock.tsx';
 import { DockTray } from './stream/DockTray.tsx';
+import { ErrorBlock } from './stream/ErrorBlock.tsx';
 import { LiveTail } from './stream/LiveTail.tsx';
 import { createPtyLiveHoldBuffer, samePtyLiveExtract } from './stream/ptyHold.ts';
 import { PromptBanner } from './stream/PromptBanner.tsx';
 import { QuestionCard } from './stream/QuestionCard.tsx';
+import { SlashCommandMenu } from './stream/SlashCommandMenu.tsx';
+import { extractSlashQuery, filterSlashCommands, resolveSlashExecution, shouldAutoFillArgsOnEnter } from './stream/slashCommands.ts';
 import { StepBlockView, StepGroup } from './stream/StepGroup.tsx';
 import { StreamComposer } from './stream/StreamComposer.tsx';
 import { TermDraftBar, type TermGuard } from './stream/TermDraftBar.tsx';
@@ -157,6 +160,10 @@ function StreamViewImpl({
   const [uploadingCount, setUploadingCount] = useState(0);
   const [dragOver, setDragOver] = useState(false);
   const [sending, setSending] = useState(false);
+  const [slashCommands, setSlashCommands] = useState<SlashCommandItem[]>([]);
+  const [slashLoading, setSlashLoading] = useState(false);
+  const [slashDismissed, setSlashDismissed] = useState(false);
+  const [slashIndex, setSlashIndex] = useState(0);
   const [sendErr, setSendErr] = useState('');
   const [sendErrGoto, setSendErrGoto] = useState(false); // offer a 「查看终端」 shortcut next to terminal-related errors
   const [promptBusy, setPromptBusy] = useState(false);
@@ -465,7 +472,9 @@ function StreamViewImpl({
       ? (tailBlock.thinking?.length ?? 0) + tailBlock.tools.length * 32 + (tailBlock.active ? 1 : 0)
       : tailBlock.kind === 'card'
         ? tailBlock.card.body.length
-        : tailBlock.text.length;
+        : tailBlock.kind === 'error'
+          ? tailBlock.summary.length + (tailBlock.detail?.length ?? 0) + (tailBlock.attempts ?? 0) + (tailBlock.recovered ? 1 : 0)
+          : tailBlock.text.length;
   const contentKey = `${blocks.length}:${tailBlock?.id ?? ''}:${tailContentLen}:${live?.phase ?? ''}:${live?.answerText?.length ?? 0}:${live?.thinkingText?.length ?? 0}:${prompt?.fingerprint ?? ''}:${activeQuestion?.fingerprint ?? ''}`;
   const replySignal = useMemo(
     () => ({
@@ -809,7 +818,7 @@ function StreamViewImpl({
     }
   };
 
-  const submit = async () => {
+  const submit = async (overrideText?: string) => {
     // Re-sample the live xterm buffer synchronously right before sending so stale cached state can never slip past.
     let livePrompt = ptyPrompt;
     if (sessionId && !exited && !session?.blocked) {
@@ -835,10 +844,12 @@ function StreamViewImpl({
       flashTermGuard();
       return;
     }
-    const text = input.trim();
-    if ((!text && attachments.length === 0) || sending || uploadingCount > 0) return;
-    const sentText = input;
-    const sentFiles = attachments;
+    const rawInput = overrideText !== undefined ? overrideText : input;
+    const text = rawInput.trim();
+    const curAttachments = overrideText !== undefined ? [] : attachments;
+    if ((!text && curAttachments.length === 0) || sending || uploadingCount > 0) return;
+    const sentText = rawInput;
+    const sentFiles = curAttachments;
     const targetSid = sessionId;
     const uploadedNames = sentFiles.filter((a) => a.kind === 'uploaded').map((a) => a.value);
     const localPaths = sentFiles.filter((a) => a.kind === 'local').map((a) => a.value);
@@ -850,6 +861,56 @@ function StreamViewImpl({
         observedDraftSeq !== undefined &&
         ((livePrompt.found && !livePrompt.draft) || dismissedDraftSeq === observedDraftSeq),
     );
+
+    const slashExec = sentFiles.length === 0 ? resolveSlashExecution(text, slashCommands) : null;
+    if (slashExec && (slashExec.mode === 'control' || slashExec.mode === 'terminal')) {
+      if (!task?.id) {
+        setError('任务不存在或已移除');
+        return;
+      }
+      clearStreamDraft(targetSid);
+      setSending(true);
+      setError('');
+      setInput('');
+      setSlashDismissed(false);
+      try {
+        const res = await fetch(`/api/tasks/${encodeURIComponent(task.id)}/slash`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            command: slashExec.command,
+            draftAction: shouldIgnoreStaleServerDraft ? 'ignore' : 'guard',
+            ...(shouldIgnoreStaleServerDraft ? { draftSeq: observedDraftSeq } : {}),
+            ...(targetSid ? { expectedSessionId: targetSid } : {}),
+          }),
+        });
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({})) as { error?: string };
+          throw new Error(data.error || `斜杠命令执行失败 (${res.status})`);
+        }
+        if (slashExec.mode === 'terminal') {
+          onNotice?.(`已发送 ${slashExec.command}，已切到终端操作`);
+          onSwitchToTerminal();
+        } else {
+          onNotice?.(`已向终端发送 ${slashExec.command}`);
+        }
+      } catch (e) {
+        const cur = getStreamDraft(targetSid);
+        const nextText = cur.text ? `${sentText}\n${cur.text}` : sentText;
+        setStreamDraft(targetSid, { text: nextText, attachments: cur.attachments });
+        if (mountedRef.current) {
+          setInput(nextText);
+          setError((e as Error).message);
+        }
+      } finally {
+        if (mountedRef.current) {
+          setSending(false);
+          if (slashExec.mode !== 'terminal') composerRef.current?.focus();
+        }
+      }
+      return;
+    }
+
     // Clear persistent draft BEFORE awaiting so remounting mid-request never resurrects already-submitted text
     // for double-send, and a slow success never wipes a newer draft typed after remount!
     clearStreamDraft(targetSid);
@@ -857,6 +918,7 @@ function StreamViewImpl({
     setError('');
     setInput('');
     setAttachments([]);
+    setSlashDismissed(false);
     scroll.stickToBottom(true);
     const sendKey = JSON.stringify([targetSid, text, uploadedNames, localPaths]);
     const clientMsgId = resolveStreamSendId(targetSid, sendKey, newClientMsgId);
@@ -889,8 +951,117 @@ function StreamViewImpl({
     }
   };
 
+  useEffect(() => {
+    const taskId = task?.id;
+    if (!taskId) {
+      setSlashCommands([]);
+      return;
+    }
+    const ac = new AbortController();
+    setSlashLoading(true);
+    fetch(`/api/tasks/${encodeURIComponent(taskId)}/slash-commands`, { signal: ac.signal })
+      .then((res) => (res.ok ? res.json() as Promise<SlashCommandsResult> : Promise.resolve(null)))
+      .then((data) => {
+        if (!ac.signal.aborted && data?.commands) setSlashCommands(data.commands);
+      })
+      .catch(() => { /* ignore abort or transient network errors */ })
+      .finally(() => {
+        if (!ac.signal.aborted) setSlashLoading(false);
+      });
+    return () => ac.abort();
+  }, [task?.id, agent]);
+
+  const slashQuery = useMemo(() => extractSlashQuery(input), [input]);
+  const filteredSlash = useMemo(
+    () => (slashQuery === null ? [] : filterSlashCommands(slashCommands, slashQuery)),
+    [slashCommands, slashQuery],
+  );
+  const slashMenuOpen = slashQuery !== null && !slashDismissed && !exited && !sending && !termBusy;
+  const activeSlashIdx = filteredSlash.length > 0 ? Math.min(slashIndex, filteredSlash.length - 1) : 0;
+
+  useEffect(() => {
+    setSlashIndex(0);
+  }, [slashQuery, agent]);
+
+  const handleInputChange = (val: string) => {
+    setInput(val);
+    setSlashDismissed(false);
+  };
+
+  const applySlashCompletion = (item: SlashCommandItem, withTrailingSpace: boolean) => {
+    const next = `/${item.name}${withTrailingSpace ? ' ' : ''}`;
+    setInput(next);
+    setSlashDismissed(!withTrailingSpace);
+    requestAnimationFrame(() => {
+      const el = composerRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(next.length, next.length);
+      }
+    });
+  };
+
+  const selectSlashItem = (item: SlashCommandItem, trigger: 'click' | 'enter' | 'tab') => {
+    if (trigger === 'tab') {
+      const needSpace = item.behavior === 'chat' || Boolean(item.argHint);
+      applySlashCompletion(item, needSpace);
+      return;
+    }
+    if (shouldAutoFillArgsOnEnter(item)) {
+      applySlashCompletion(item, true);
+      return;
+    }
+    void submit(`/${item.name}`);
+  };
+
+  const triggerSlashMenu = () => {
+    if (slashMenuOpen && input === '/') {
+      setInput('');
+      setSlashDismissed(false);
+      composerRef.current?.focus();
+      return;
+    }
+    setSlashDismissed(false);
+    const next = input.startsWith('/') ? input : `/${input.replace(/^\s+/, '')}`;
+    setInput(next);
+    requestAnimationFrame(() => {
+      const el = composerRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(next.length, next.length);
+      }
+    });
+  };
+
   const onComposerKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (slashMenuOpen) {
+      if (e.key === 'ArrowDown' && filteredSlash.length > 0) {
+        e.preventDefault();
+        setSlashIndex((i) => (i + 1) % filteredSlash.length);
+        return;
+      }
+      if (e.key === 'ArrowUp' && filteredSlash.length > 0) {
+        e.preventDefault();
+        setSlashIndex((i) => (i - 1 + filteredSlash.length) % filteredSlash.length);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setSlashDismissed(true);
+        return;
+      }
+      if (e.key === 'Tab' && filteredSlash.length > 0) {
+        e.preventDefault();
+        selectSlashItem(filteredSlash[activeSlashIdx], 'tab');
+        return;
+      }
+      if (e.key === 'Enter' && !e.shiftKey && filteredSlash.length > 0) {
+        e.preventDefault();
+        selectSlashItem(filteredSlash[activeSlashIdx], 'enter');
+        return;
+      }
+    }
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       void submit();
@@ -1061,6 +1232,46 @@ function StreamViewImpl({
     }
   }, [sessionId, reuseText]);
   const focusSubagents = useCallback(() => setFocusSubagentTick((t) => t + 1), []);
+  const handleQuickContinue = useCallback(async () => {
+    if (!sessionId || sending || termBusy || working || exited || session?.blocked) return;
+    let livePrompt = ptyPrompt;
+    const snap = readTermLiveSnapshot(sessionId);
+    if (snap) {
+      livePrompt = extractPtyPromptState(agent, snap.lines, snap.isAlternate);
+    }
+    const blockedByLiveDraft =
+      (livePrompt.found && !!livePrompt.draft) ||
+      (!livePrompt.found && !!session?.hasTerminalDraft && !fallbackDismissed);
+    if (blockedByLiveDraft) {
+      setError(TERM_GUARD_MSG, true);
+      flashTermGuard();
+      return;
+    }
+    const observedDraftSeq = session?.terminalDraftSeq;
+    const shouldIgnoreStaleServerDraft = Boolean(
+      session?.hasTerminalDraft &&
+        observedDraftSeq !== undefined &&
+        ((livePrompt.found && !livePrompt.draft) || dismissedDraftSeq === observedDraftSeq),
+    );
+    setSending(true);
+    setError('');
+    scroll.stickToBottom(true);
+    try {
+      await onSendMessage('继续', [], {
+        draftAction: shouldIgnoreStaleServerDraft ? 'ignore' : 'guard',
+        ...(shouldIgnoreStaleServerDraft ? { draftSeq: observedDraftSeq } : {}),
+        expectedSessionId: sessionId,
+      });
+    } catch (e) {
+      if (mountedRef.current) setError((e as Error).message || '发送失败', true);
+    } finally {
+      if (mountedRef.current) setSending(false);
+    }
+  }, [
+    sessionId, sending, termBusy, working, exited, session?.blocked, session?.hasTerminalDraft,
+    session?.terminalDraftSeq, ptyPrompt, agent, fallbackDismissed, dismissedDraftSeq,
+    setError, flashTermGuard, scroll, onSendMessage,
+  ]);
   const removeAttachment = useCallback((index: number) => {
     setAttachments((prev) => prev.filter((_, idx) => idx !== index));
   }, []);
@@ -1351,6 +1562,14 @@ function StreamViewImpl({
 
   const flow = useMemo(() => buildFlow(blocks), [blocks]);
   const windowed = windowFlow(flow, visibleLimit);
+  const lastNonPendingBlockId = useMemo(() => {
+    for (let i = blocks.length - 1; i >= 0; i--) {
+      const b = blocks[i];
+      if (b.kind === 'user' && b.pending) continue;
+      return b.id;
+    }
+    return undefined;
+  }, [blocks]);
   const shownErr = privacy ? redactLocalPaths(sendErr) : sendErr;
 
   const blockTimeOf = (id: string, explicitAt?: number): number => {
@@ -1491,6 +1710,22 @@ function StreamViewImpl({
                 />
               );
             }
+            if (block.kind === 'error') {
+              return (
+                <ErrorBlock
+                  key={block.id}
+                  block={block}
+                  isLatest={block.id === lastNonPendingBlockId}
+                  working={!!working}
+                  exited={!!exited}
+                  canContinue={!hasDraftBlock && !session?.blocked && !activeQuestion}
+                  continuing={sending}
+                  privacy={privacy}
+                  onContinue={() => void handleQuickContinue()}
+                  onOpenTerminal={onSwitchToTerminal}
+                />
+              );
+            }
             return (
               <CardBlock
                 key={block.id}
@@ -1593,8 +1828,33 @@ function StreamViewImpl({
           </div>
         )}
 
+        {exited && (
+          <div className={`sv-exited-bar ${session?.exitCode !== null && session?.exitCode !== 0 ? 'is-abnormal' : ''}`} data-testid="sv-exited-bar">
+            <span className="sv-exited-text">
+              {session?.exitCode !== null && session?.exitCode !== undefined && session.exitCode !== 0
+                ? `底层 CLI 进程已异常退出（退出码 ${session.exitCode}），可续接会话或切到终端查看`
+                : '当前会话已结束，可在左侧点「续接」重新打开'}
+            </span>
+            <button type="button" className="sv-error-btn" data-testid="sv-exited-terminal" onClick={onSwitchToTerminal}>
+              查看终端
+            </button>
+          </div>
+        )}
+
         {!exited && (
           <StreamComposer
+            slashMenu={
+              slashMenuOpen && (
+                <SlashCommandMenu
+                  agentLabel={agent ? agentLabel(agent) : ''}
+                  items={filteredSlash}
+                  activeIndex={activeSlashIdx}
+                  loading={slashLoading}
+                  onHover={setSlashIndex}
+                  onSelect={(item) => selectSlashItem(item, 'click')}
+                />
+              )
+            }
             termBar={
               termGuard && (
                 <TermDraftBar
@@ -1624,9 +1884,10 @@ function StreamViewImpl({
             thumbFor={thumbs.thumbFor}
             onRemoveAttachment={removeAttachment}
             onPickFiles={(files) => void uploadFiles(files)}
+            onTriggerSlash={triggerSlashMenu}
             textareaRef={composerRef}
             input={input}
-            onInputChange={setInput}
+            onInputChange={handleInputChange}
             onKeyDown={onComposerKeyDown}
             onPaste={handlePaste}
             disabled={sending || termBusy}

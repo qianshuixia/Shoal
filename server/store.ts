@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import type { Card, Project, SessionInfo, Settings, Task } from '../shared/protocol.ts';
+import type { BotRole, Card, ChatRoom, Project, SessionInfo, Settings, Task } from '../shared/protocol.ts';
 import { CARDS_PER_TASK, DEFAULT_SETTINGS, isValidAgyModel, TASK_COLORS } from '../shared/protocol.ts';
 import { sanitizeCliPrefs, sanitizeStoredCustomClis } from './cliRegistry.ts';
 import { cleanTitle } from './titles.ts';
@@ -15,11 +15,15 @@ export interface Store {
   tasks(): Task[];
   sessions(): SessionInfo[];
   cards(): Card[];
+  roles(): BotRole[];
+  rooms(): ChatRoom[];
   settings(): Settings;
   setSettings(s: Settings): void;
   getProject(id: string): Project | undefined;
   getTask(id: string): Task | undefined;
   getSession(id: string): SessionInfo | undefined;
+  getRole(id: string): BotRole | undefined;
+  getRoom(id: string): ChatRoom | undefined;
   addProject(p: Project): void;
   addTask(t: Task): void;
   updateTask(t: Task): void;
@@ -30,6 +34,12 @@ export interface Store {
   saveSessions(ss: SessionInfo[]): void;
   removeSession(id: string): void;
   addCard(c: Card): void; // keeps only the newest CARDS_PER_TASK cards of the task
+  upsertRole(r: BotRole): void;
+  setRoles(rs: BotRole[]): void;
+  removeRole(id: string): void;
+  addRoom(r: ChatRoom): void;
+  updateRoom(r: ChatRoom): void;
+  removeRoom(id: string): void;
 }
 
 interface StateFile {
@@ -38,6 +48,8 @@ interface StateFile {
   tasks: Task[];
   sessions: SessionInfo[];
   cards?: Card[]; // missing in files saved before M2
+  roles?: BotRole[];
+  rooms?: ChatRoom[];
   settings?: Settings; // missing in older files
 }
 
@@ -46,6 +58,8 @@ function createStore(onChange: (s: Store) => void, init?: Partial<StateFile>): S
   const tasks = new Map<string, Task>((init?.tasks ?? []).map(t => [t.id, t]));
   const sessions = new Map<string, SessionInfo>((init?.sessions ?? []).map(s => [s.id, s]));
   const cards = new Map<string, Card>((init?.cards ?? []).map(c => [c.id, c]));
+  const roles = new Map<string, BotRole>((init?.roles ?? []).map(r => [r.id, r]));
+  const rooms = new Map<string, ChatRoom>((init?.rooms ?? []).map(r => [r.id, r]));
   let settings: Settings = { ...DEFAULT_SETTINGS };
   if (typeof init?.settings?.aiTitles === 'boolean') settings.aiTitles = init.settings.aiTitles;
   if (init?.settings?.closeAction === 'tray' || init?.settings?.closeAction === 'quit') settings.closeAction = init.settings.closeAction;
@@ -64,9 +78,13 @@ function createStore(onChange: (s: Store) => void, init?: Partial<StateFile>): S
     tasks: () => [...tasks.values()],
     sessions: () => [...sessions.values()],
     cards: () => [...cards.values()],
+    roles: () => [...roles.values()],
+    rooms: () => [...rooms.values()],
     getProject: id => projects.get(id),
     getTask: id => tasks.get(id),
     getSession: id => sessions.get(id),
+    getRole: id => roles.get(id),
+    getRoom: id => rooms.get(id),
     addProject: p => { projects.set(p.id, p); onChange(store); },
     addTask: t => { tasks.set(t.id, t); onChange(store); },
     updateTask: t => { tasks.set(t.id, t); onChange(store); },
@@ -86,9 +104,20 @@ function createStore(onChange: (s: Store) => void, init?: Partial<StateFile>): S
       for (const [tid, t] of tasks) if (t.projectId === id) { gone.add(tid); tasks.delete(tid); }
       for (const [sid, s] of sessions) if (gone.has(s.taskId)) sessions.delete(sid);
       for (const [cid, c] of cards) if (gone.has(c.taskId)) cards.delete(cid);
+      for (const [rid, r] of rooms) if (r.projectId === id) rooms.delete(rid);
       projects.delete(id);
       onChange(store);
     },
+    upsertRole: r => { roles.set(r.id, r); onChange(store); },
+    setRoles: rs => {
+      roles.clear();
+      for (const r of rs) roles.set(r.id, r);
+      onChange(store);
+    },
+    removeRole: id => { roles.delete(id); onChange(store); },
+    addRoom: r => { rooms.set(r.id, r); onChange(store); },
+    updateRoom: r => { rooms.set(r.id, r); onChange(store); },
+    removeRoom: id => { rooms.delete(id); onChange(store); },
     saveSession: s => { sessions.set(s.id, { ...s }); onChange(store); },
     saveSessions: ss => {
       if (!ss.length) return;
@@ -169,7 +198,17 @@ export function createFileStore(file: string): Store {
   }
   const flush = (store: Store) => {
     const sessions = store.sessions().map(({ queued: _q, hasTerminalDraft: _d, terminalDraftSeq: _ds, ...s }) => s);
-    const data: StateFile = { version: 1, projects: store.projects(), tasks: store.tasks(), sessions, cards: store.cards(), settings: store.settings() };
+    const rooms = store.rooms().map(({ writeLock: _wl, externalWriteWarning: _ew, ...r }) => r);
+    const data: StateFile = {
+      version: 1,
+      projects: store.projects(),
+      tasks: store.tasks(),
+      sessions,
+      cards: store.cards(),
+      roles: store.roles(),
+      rooms,
+      settings: store.settings(),
+    };
     const tmp = `${file}.tmp`;
     try {
       fs.writeFileSync(tmp, JSON.stringify(data, null, 2));

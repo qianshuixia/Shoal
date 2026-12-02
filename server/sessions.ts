@@ -3,13 +3,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import pty from 'node-pty';
-import type { AgentKind, HookBody, InteractiveInputReason, InteractiveKey, PendingInputReason, PendingInputState, PermissionMode, ServerMsg, SessionInfo } from '../shared/protocol.ts';
-import { isDeepAgent, MAX_INTERACTIVE_TEXT } from '../shared/protocol.ts';
+import type { AgentKind, HookBody, InteractiveInputReason, InteractiveKey, PendingInputReason, PendingInputState, PermissionMode, ReasoningEffort, ServerMsg, SessionInfo } from '../shared/protocol.ts';
+import { isDeepAgent, isSingleLineSlashCommand, MAX_INTERACTIVE_TEXT } from '../shared/protocol.ts';
 import { agyConversationState, agyUserStatusLine, buildLaunch, userStatusLine } from './agents.ts';
 import type { LaunchCliMeta } from './agents.ts';
 import { detectLimit, readResetsAt } from './quota.ts';
 import { isStatusHook, isWorkingHook, reduceStatus } from './status.ts';
 import type { StatusEvent } from './status.ts';
+import { extractHookTurnError } from '../shared/turnError.ts';
 
 const BUF_KEEP = 1024 * 1024;
 const BUF_MAX = BUF_KEEP + 256 * 1024; // trim in batches so we do not re-slice on every chunk
@@ -108,6 +109,7 @@ export function prependEnvPath(env: Record<string, string>, dir: string): void {
 
 export interface EnqueueOptions {
   system?: boolean;
+  silent?: boolean; // direct slash/control command: never creates optimistic pending bubble or system-injection marker
   immediate?: boolean; // explicit desktop StreamView submit: skip stale terminal TYPING_QUIET_MS wait
   draftAction?: 'guard' | 'ignore'; // 'guard' keeps server hasDraft collision lock active instead of clearing it
   draftSeq?: number; // inputSeq observed when client verified empty / confirmed ignore; mismatch keeps lock intact
@@ -151,6 +153,7 @@ interface QueuedMessage {
   id: string;
   text: string;
   system: boolean;
+  silent?: boolean;
   queuedAt: number;
   onDelivered?: () => void;
 }
@@ -166,6 +169,7 @@ interface Live {
   info: SessionInfo;
   cwd: string;
   collabDir?: string; // `<stateDir>/collab/<projectId>`, passed to the CLI as an extra workspace folder
+  extraDirs?: string[]; // additional Shoal-managed `--add-dir` paths (e.g. room dir, agy-roles/<roleId>)
   peerToken: string;
   proc: pty.IPty;
   buf: string;
@@ -244,11 +248,16 @@ export interface SpawnOptions {
   agent: AgentKind;
   cwd: string;
   prompt: string;
-  model?: string; // optional CLI model slug (for agy)
+  model?: string; // optional CLI model slug (agy --model, claude --model, codex -m)
+  reasoningEffort?: ReasoningEffort; // optional CLI reasoning effort override
   cols?: number;
   rows?: number;
   resume?: string; // native session id to reopen
   instructions?: string; // standing instructions appended to the CLI's system prompt (see buildLaunch)
+  instructionsDir?: string; // custom directory for agy per-role AGENTS.md
+  extraDirs?: string[]; // additional workspace folders granted via --add-dir
+  readOnly?: boolean; // enforce CLI-native read-only mode where supported
+  disablePeerToken?: boolean; // do not issue WORKBENCH_PEER_TOKEN / collab env (used by room bots)
   permissionMode?: PermissionMode; // default 'full'; 'normal' omits skip-permission flags
   cliMeta?: LaunchCliMeta; // resolved executable & flags for generic/custom CLIs
 }
@@ -278,14 +287,25 @@ const normPath = (p: string) => {
 // agy leaves a folder it does not trust yet out of workspacePaths, so a session started in a new folder lists only the
 // folders Shoal added (agy-hooks, the project's collab folder, agy-instructions). It counts as primary only when it
 // lists our collab folder and nothing else: a branched worker lists its copy of the project.
-export function agyPrimaryWorkspaces(cwd: string, stateDir: string, workspacePaths: unknown, collabDir?: string): boolean {
+export function agyPrimaryWorkspaces(
+  cwd: string,
+  stateDir: string,
+  workspacePaths: unknown,
+  collabDir?: string,
+  extraDirs?: string[],
+): boolean {
   if (!Array.isArray(workspacePaths)) return true;
   const have = new Set(workspacePaths.filter((x): x is string => typeof x === 'string' && x.length > 0).map(normPath));
   const hooks = normPath(path.join(stateDir, 'agy-hooks'));
   if (!have.has(hooks)) return false;
   if (have.has(normPath(cwd))) return true;
-  if (!collabDir || !have.has(normPath(collabDir))) return false;
-  const ours = new Set([hooks, normPath(collabDir), normPath(path.join(stateDir, 'agy-instructions'))]);
+  const normExtras = (extraDirs ?? []).filter(Boolean).map(normPath);
+  const anchorDirs = [
+    ...(collabDir ? [normPath(collabDir)] : []),
+    ...normExtras,
+  ];
+  if (anchorDirs.length === 0 || !anchorDirs.some(d => have.has(d))) return false;
+  const ours = new Set([hooks, normPath(path.join(stateDir, 'agy-instructions')), ...anchorDirs]);
   return [...have].every(p => ours.has(p));
 }
 
@@ -312,20 +332,21 @@ export function agyHookDisposition(opts: {
   cwd: string;
   stateDir: string;
   collabDir?: string;
+  extraDirs?: string[];
 }): AgyHookAction {
-  const { currentId, event, payload: p, cwd, stateDir, collabDir } = opts;
+  const { currentId, event, payload: p, cwd, stateDir, collabDir, extraDirs } = opts;
   if (event === 'RateLimits') return { kind: 'primary' };
   const conv = typeof p.conversationId === 'string' ? p.conversationId : '';
   if (!conv) return { kind: 'ignore' };
   if (currentId === null) {
-    if (!agyPrimaryWorkspaces(cwd, stateDir, p.workspacePaths, collabDir)) return { kind: 'ignore' };
+    if (!agyPrimaryWorkspaces(cwd, stateDir, p.workspacePaths, collabDir, extraDirs)) return { kind: 'ignore' };
     if (agyConversationState(conv).kind === 'subagent') return { kind: 'ignore' };
     if (event === 'Stop' && isAgyIntermediateStop(p)) return { kind: 'intermediate-stop', nativeId: conv };
     return { kind: 'primary', nativeId: conv };
   }
   if (conv !== currentId) {
     if (event !== 'SessionStart' && event !== 'PreInvocation') return { kind: 'ignore' };
-    if (!agyPrimaryWorkspaces(cwd, stateDir, p.workspacePaths, collabDir)) return { kind: 'ignore' };
+    if (!agyPrimaryWorkspaces(cwd, stateDir, p.workspacePaths, collabDir, extraDirs)) return { kind: 'ignore' };
     if (typeof p.lastUserInput !== 'string' || p.lastUserInput.trim() === '') return { kind: 'ignore' };
     const st = agyConversationState(conv);
     if (st.kind === 'subagent' && !st.hasUserTurn) return { kind: 'ignore' };
@@ -787,11 +808,19 @@ export class SessionManager {
     const id = crypto.randomUUID();
     const deep = isDeepAgent(o.agent);
     const permissionMode: PermissionMode = o.permissionMode === 'normal' ? 'normal' : 'full';
-    const peerToken = deep ? crypto.randomBytes(32).toString('hex') : '';
-    const collabDir = deep && o.projectId ? path.join(this.cfg.stateDir, 'collab', o.projectId) : undefined;
+    const allowPeer = deep && !o.disablePeerToken;
+    const peerToken = allowPeer ? crypto.randomBytes(32).toString('hex') : '';
+    const collabDir = allowPeer && o.projectId ? path.join(this.cfg.stateDir, 'collab', o.projectId) : undefined;
+    const extraDirs = [
+      ...(o.extraDirs ?? []),
+      ...(o.instructionsDir && o.instructions ? [o.instructionsDir] : []),
+    ].filter(Boolean);
     const launch = buildLaunch({
       agent: o.agent, sessionId: id, prompt: o.prompt, stateDir: this.cfg.stateDir,
-      resume: o.resume, model: o.model, collabDir, instructions: deep ? o.instructions : undefined,
+      resume: o.resume, model: o.model, reasoningEffort: o.reasoningEffort, collabDir,
+      extraDirs: o.extraDirs, instructionsDir: o.instructionsDir,
+      instructions: deep ? o.instructions : undefined,
+      readOnly: o.readOnly,
       permissionMode, cliMeta: o.cliMeta,
     });
     const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !ENV_STRIP.test(k))) as Record<string, string>;
@@ -800,7 +829,11 @@ export class SessionManager {
       COLORTERM: 'truecolor',
     });
     if (deep) {
+      // Always on PATH: agy resolves its hook and status line commands (`shoal-hook`, `shoal-statusline`) through PATH,
+      // so without it room bots never report lifecycle hooks. `shoal` itself still refuses to run without a peer token.
       prependEnvPath(env, path.join(this.cfg.stateDir, 'bin'));
+      // A server started from inside a Shoal session inherits that session's peer env; room bots must not.
+      if (!allowPeer) for (const k of ['WORKBENCH_PEER_TOKEN', 'WORKBENCH_COLLAB_DIR', 'WORKBENCH_PEERS_FILE']) delete env[k];
       Object.assign(env, {
         // Claude Code only turns on synchronized output (DEC 2026) for terminals it recognizes; xterm.js supports it, and
         // without it half-drawn frames show the cursor jumping around the spinner and status lines.
@@ -808,7 +841,7 @@ export class SessionManager {
         WORKBENCH_SESSION_ID: id,
         WORKBENCH_PORT: String(this.cfg.port),
         WORKBENCH_HOOK_TOKEN: this.cfg.token,
-        WORKBENCH_PEER_TOKEN: peerToken,
+        ...(peerToken ? { WORKBENCH_PEER_TOKEN: peerToken } : {}),
         WORKBENCH_NODE: process.execPath,
         ...(collabDir ? { WORKBENCH_COLLAB_DIR: collabDir, WORKBENCH_PEERS_FILE: path.join(collabDir, 'PEERS.md') } : {}),
       });
@@ -827,7 +860,7 @@ export class SessionManager {
         permissionMode,
         status: 'starting', statusSince: now, startedAt: now, exitCode: null, cols, rows,
       },
-      cwd: o.cwd, collabDir, peerToken, proc, buf: '', quiet: null, removed: false, exitWaiters: [],
+      cwd: o.cwd, collabDir, extraDirs: extraDirs.length ? extraDirs : undefined, peerToken, proc, buf: '', quiet: null, removed: false, exitWaiters: [],
       queue: [], recentDeliveries: [], pendingSeq: 0, permBlocked: false, startupBlocked: false, firstTurnSeen: false, startupTail: '', codexTail: '', inputDisabledUntil: 0,
       hasDraft: false, draftLen: 0, draftComplex: false, draftTimer: null,
       interruptedByUser: false, lastInputAt: 0, lastDeliveryAt: 0, deliveringUntil: 0,
@@ -968,6 +1001,7 @@ export class SessionManager {
         cwd: s.cwd,
         stateDir: this.cfg.stateDir,
         collabDir: s.collabDir,
+        extraDirs: s.extraDirs,
       });
       if (act.kind === 'ignore') return false;
       if (act.nativeId && act.nativeId !== s.info.nativeSessionId) {
@@ -1040,12 +1074,21 @@ export class SessionManager {
       s.initialPromptPending = false;
     }
     const lim = detectLimit(s.info.agent, body.event, p);
+    const turnErr = lim ? null : extractHookTurnError(body.event, p, Date.now());
     if (lim) {
       if (s.info.agent === 'claude' && lim.resetsAt === null && s.info.transcriptPath) lim.resetsAt = readResetsAt(s.info.transcriptPath);
       s.info.limit = { ...lim, at: Date.now() };
+      if (s.info.turnError) delete s.info.turnError;
       changed = true;
     } else if (s.info.limit && isWorkingHook(body.event)) {
       delete s.info.limit;
+      changed = true;
+    }
+    if (turnErr) {
+      s.info.turnError = turnErr;
+      changed = true;
+    } else if (s.info.turnError && (isWorkingHook(body.event) || body.event === 'Stop')) {
+      delete s.info.turnError;
       changed = true;
     }
     if (body.event === 'PermissionRequest') {
@@ -1234,11 +1277,16 @@ export class SessionManager {
     const isSubmitEnter = !paste && (d === '\r' || d === '\n' || d === '\r\n');
     const queuingBehindInputPaste = s.pasteWriter?.source === 'input' && !d.includes('\x03');
     const chunks = this.conptyChunks(d);
+    let turnErrChanged = false;
     if (d.includes('\x03')) {
       this.cancelPasteWriter(s, true);
       this.resetDraft(s);
       s.deliveringUntil = 0;
       if (s.queue.length > 0) s.interruptedByUser = true;
+      if (s.info.status === 'working') {
+        s.info.turnError = { kind: 'interrupted', message: '已手动中断当前任务', at: Date.now() };
+        turnErrChanged = true;
+      }
     } else if (queuingBehindInputPaste) {
       // Defer draft state transitions until each queued chunk actually reaches the PTY so mid-paste PermissionRequest
       // or a UserPromptSubmit from an earlier queued Enter can never leave stale or missing draft flags.
@@ -1286,7 +1334,7 @@ export class SessionManager {
     }
     const blockedChanged = this.syncBlocked(s);
     const draftChanged = this.syncDraft(s, true);
-    const metaChanged = blockedChanged || draftChanged || interrupted;
+    const metaChanged = blockedChanged || draftChanged || interrupted || turnErrChanged;
     const prevStatus = s.info.status;
     if (!queuingBehindInputPaste) {
       this.writePaced(s, chunks, 'input', {
@@ -1562,6 +1610,22 @@ export class SessionManager {
     return { ok: true, draftSeq: s.inputSeq };
   }
 
+  // Clears prior Ctrl+C pause so explicit room resume / next human trigger is never wedged.
+  clearInterrupt(id: string): void {
+    const s = this.live.get(id);
+    if (!s || s.info.status === 'exited') return;
+    s.interruptedByUser = false;
+    this.drain();
+  }
+
+  // Drops pending queued messages for a session (used by room panic-stop before sending Ctrl+C to busy sessions).
+  dropQueued(id: string): void {
+    const s = this.live.get(id);
+    if (!s || s.queue.length === 0) return;
+    s.queue = [];
+    this.emitQueue(s);
+  }
+
   // Queues text to be pasted into the session once it is idle (see deliverable). False if the session is not running.
   enqueue(id: string, text: string, opts?: EnqueueOptions): boolean {
     const s = this.live.get(id);
@@ -1583,7 +1647,7 @@ export class SessionManager {
       }
     }
     const idSeq = `p-${++s.pendingSeq}`;
-    s.queue.push({ id: idSeq, text, system, queuedAt: Date.now(), onDelivered: opts?.onDelivered });
+    s.queue.push({ id: idSeq, text, system, silent: opts?.silent === true, queuedAt: Date.now(), onDelivered: opts?.onDelivered });
     s.info.queued = s.queue.length;
     this.emit({ t: 'session', session: s.info });
     this.queueTimer ??= setInterval(() => this.drain(), QUEUE_TICK_MS);
@@ -1599,7 +1663,7 @@ export class SessionManager {
     const out = s.recentDeliveries.filter(d => d === s.enteringInput || deliveryIsRecent(d, now));
     const reason = s.hasDraft ? 'terminal-draft' : s.permBlocked || s.startupBlocked ? 'blocked' : 'working';
     for (const q of s.queue) {
-      if (!q.system) out.push({ id: q.id, text: q.text, at: q.queuedAt, state: 'queued', reason });
+      if (!q.system && !q.silent) out.push({ id: q.id, text: q.text, at: q.queuedAt, state: 'queued', reason });
     }
     return out;
   }
@@ -1681,9 +1745,15 @@ export class SessionManager {
   private deliver(s: Live, now: number) {
     this.abortInteractiveSteps(s, 'aborted');
     const item = s.queue.shift()!;
-    const { text, system, onDelivered } = item;
-    const cleanChars = sanitizePaste(text).length;
-    const frame = pasteFrame(text, s.modes.get(2004) === true, s.info.agent === 'codex' && process.platform === 'win32' ? CODEX_NEWLINE : '\n');
+    const { text, system, silent, onDelivered } = item;
+    const rawSlash = isSingleLineSlashCommand(text);
+    const cleanText = rawSlash ? sanitizePaste(text.trim()) : sanitizePaste(text);
+    const cleanChars = cleanText.length;
+    // Single-line CLI slash commands must be typed directly rather than wrapped in bracketed paste,
+    // otherwise TUI input handlers (Claude Code / Codex / agy) treat them as pasted text instead of commands.
+    const frame = rawSlash
+      ? cleanText
+      : pasteFrame(text, s.modes.get(2004) === true, s.info.agent === 'codex' && process.platform === 'win32' ? CODEX_NEWLINE : '\n');
     const chunks = this.conptyChunks(frame);
     const estChunkMs = chunks.length > 1 ? (chunks.length - 1) * CONPTY_WRITE_GAP_MS + CONPTY_PASTE_END_GAP_MS : 0;
     const initialEst = enterReady({ agent: s.info.agent, chars: cleanChars, injectAt: now, lastOutAt: s.lastOutAt, now });
@@ -1692,7 +1762,7 @@ export class SessionManager {
     s.permBlocked = false;
     s.waitSeq++;
     this.syncBlocked(s);
-    if (!system) {
+    if (!system && !silent) {
       s.enteringInput = { id: item.id, text, at: now, state: 'sending' };
       s.recentDeliveries.push(s.enteringInput);
     }

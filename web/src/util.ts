@@ -1,5 +1,5 @@
 import type { SessionInfo, SessionStatus, Snapshot, Task, UsageCounts } from '../../shared/protocol.ts';
-import { usageCacheHitRate } from '../../shared/protocol.ts';
+import { isActionableReview, usageCacheHitRate } from '../../shared/protocol.ts';
 
 // 0: live active/review/idle/starting, 1: live approved, 2: exited.
 export function taskBand(task: Pick<Task, 'phase'>, session?: Pick<SessionInfo, 'status'>): 0 | 1 | 2 {
@@ -133,17 +133,20 @@ export function waitText(ms: number): string {
 // Sessions that want the user, oldest first: asked a question (需要你, task still active) / finished a task (待验收).
 // A delegated task's finished round is the main task's to review, so it never counts as 待验收.
 export function needsList(d: Pick<Snapshot, 'tasks' | 'sessions'>): string[] {
-  const phase = new Map(d.tasks.map((t) => [t.id, t.phase]));
+  const byId = new Map(d.tasks.map((t) => [t.id, t]));
   return d.sessions
-    .filter((s) => s.status === 'needs_you' && phase.get(s.taskId) === 'active')
+    .filter((s) => {
+      const t = byId.get(s.taskId);
+      return s.status === 'needs_you' && t?.phase === 'active' && !t.roomId;
+    })
     .sort((a, b) => a.statusSince - b.statusSince)
     .map((s) => s.id);
 }
 
 export function reviewList(d: Pick<Snapshot, 'tasks' | 'sessions'>): string[] {
-  const ids = new Set(d.sessions.map((s) => s.id));
+  const sessionsById = new Map(d.sessions.map((s) => [s.id, s]));
   return d.tasks
-    .filter((t) => t.phase === 'review' && !t.delegation && t.sessionId && ids.has(t.sessionId))
+    .filter((t) => isActionableReview(t, d.tasks, sessionsById, true))
     .sort((a, b) => a.phaseSince - b.phaseSince)
     .map((t) => t.sessionId!);
 }

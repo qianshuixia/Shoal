@@ -141,16 +141,16 @@ test('default none backdrop has zero overhead, hover previews cleanly, and enabl
   expect(frameStyle.backdropFilter).toBe('none');
   expect(frameStyle.animationName).toBe('none');
 
-  // 3. Select aurora + vivid via quick popover and verify persistence across reload.
+  // 3. Select abyss + vivid via quick popover and verify persistence across reload.
   await page.getByTestId('backdrop-toggle').click();
   await expect(pop).toBeVisible();
-  await pop.getByTestId('backdrop-quick-aurora').click();
+  await pop.getByTestId('backdrop-quick-abyss').click();
   await pop.getByTestId('backdrop-quick-intensity-vivid').click();
-  await expect(canvas).toHaveAttribute('data-effect', 'aurora');
+  await expect(canvas).toHaveAttribute('data-effect', 'abyss');
   await expect(canvas).toHaveAttribute('data-intensity', 'vivid');
 
   await page.reload();
-  await expect(page.getByTestId('ambient-backdrop')).toHaveAttribute('data-effect', 'aurora');
+  await expect(page.getByTestId('ambient-backdrop')).toHaveAttribute('data-effect', 'abyss');
   await expect(page.getByTestId('ambient-backdrop')).toHaveAttribute('data-intensity', 'vivid');
 
   // 4. Turning off ("纯净") unmounts both canvas and atmospheric frame completely (zero overhead) while terminal remains interactive.
@@ -191,11 +191,11 @@ test('Settings 外观与氛围 tab previews all effects across Midnight & Obsidi
   await expect(apSec).toBeVisible();
 
   // Preview stage switches between Terminal and Conversation perspectives and responds to card hover.
-  await apSec.getByTestId('setting-backdrop-fireflies').hover();
-  await expect(apSec.getByTestId('appearance-preview-stage')).toHaveAttribute('data-preview-effect', 'fireflies');
+  await apSec.getByTestId('setting-backdrop-embers').hover();
+  await expect(apSec.getByTestId('appearance-preview-stage')).toHaveAttribute('data-preview-effect', 'embers');
   await apSec.getByTestId('appearance-preview-mode-stream').click();
   await page.waitForTimeout(300);
-  await page.screenshot({ path: path.join(OUT, '03-settings-appearance-fireflies-stream.png') });
+  await page.screenshot({ path: path.join(OUT, '03-settings-appearance-embers-stream.png') });
   await apSec.getByTestId('appearance-preview-mode-term').click();
 
   // Apply and capture Snow across Low / Mid / High tiers + every other effect at High (vivid) tier for visual review.
@@ -219,11 +219,11 @@ test('Settings 外观与氛围 tab previews all effects across Midnight & Obsidi
     if (tier !== 'vivid') await page.getByTestId('backdrop-toggle').click();
   }
 
-  for (const fx of ['rain', 'aurora', 'fireflies', 'meteors'] as const) {
+  for (const fx of ['rain', 'embers', 'abyss', 'meteors'] as const) {
     await page.getByTestId('backdrop-toggle').click();
     await page.getByTestId(`backdrop-quick-${fx}`).click();
     await page.keyboard.press('Escape');
-    await page.waitForTimeout(550);
+    await page.waitForTimeout(fx === 'rain' ? 1200 : 550);
     const st = await sampleCanvasStats(page, 'ambient-backdrop');
     expect(st.nonZero).toBeGreaterThan(15);
     expect(st.meanAlpha).toBeLessThan(68);

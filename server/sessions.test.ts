@@ -235,6 +235,32 @@ describe('PTY input guards & env Path normalization', () => {
     expect(env[pathKeys[0]]).toBe(`${shoal}${path.delimiter}${sys}`);
   });
 
+  it('room bots (disablePeerToken) keep the hook shim dir on PATH but get no peer token', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-sess-roompath-'));
+    let env: Record<string, string> = {};
+    vi.spyOn(pty, 'spawn').mockImplementation(((_f: string, _a: string[], opts: { env: Record<string, string> }) => {
+      env = opts.env;
+      return {
+        pid: 9002, cols: 120, rows: 36, process: 'fake', handleFlowControl: false,
+        onData: () => ({ dispose() {} }), onExit: () => ({ dispose() {} }),
+        write() {}, resize() {}, kill() {}, pause() {}, resume() {}, clear() {},
+      };
+    }) as unknown as typeof pty.spawn);
+    const mgr = new SessionManager({ port: 47897, token: 't', stateDir: tmp });
+    try {
+      mgr.spawn({ taskId: 't-room', projectId: 'p-room', agent: 'fake', cwd: tmp, prompt: '', disablePeerToken: true });
+      const pathKey = Object.keys(env).find(k => k.toLowerCase() === 'path')!;
+      expect(env[pathKey].split(path.delimiter)[0]).toBe(path.join(tmp, 'bin'));
+      expect(env.WORKBENCH_HOOK_TOKEN).toBe('t');
+      expect(env.WORKBENCH_PEER_TOKEN).toBeUndefined();
+      expect(env.WORKBENCH_COLLAB_DIR).toBeUndefined();
+    } finally {
+      vi.restoreAllMocks();
+      await mgr.killAll();
+      fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+    }
+  });
+
   it('blocks queued delivery on Ctrl+C / startup prompt, cancels 300ms Enter on typing, and marks systemInjected', async () => {
     vi.useFakeTimers();
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-sess-guard-'));
@@ -480,6 +506,13 @@ describe('agy hook filtering, intermediate Stop, and self-healing resume', () =>
     expect(agyPrimaryWorkspaces(game, state, untrusted)).toBe(false);
     expect(agyPrimaryWorkspaces(game, state, [...untrusted, `${fwd(game)}-share-1`], collab)).toBe(false);
     expect(agyPrimaryWorkspaces(game, state, [`${fwd(state)}/collab/p1`], collab)).toBe(false);
+    // Room bot extraDirs (per-role AGENTS.md dir + room dir) are accepted in untrusted projects without collabDir.
+    const roleDir = `${state}${win ? '\\' : '/'}agy-roles${win ? '\\' : '/'}ideator`;
+    const roomDir = `${state}${win ? '\\' : '/'}rooms${win ? '\\' : '/'}r1`;
+    const roomUntrusted = [hooks, fwd(roleDir), fwd(roomDir)];
+    expect(agyPrimaryWorkspaces(game, state, roomUntrusted, undefined, [roleDir, roomDir])).toBe(true);
+    expect(agyPrimaryWorkspaces(game, state, [...roomUntrusted, `${fwd(game)}-share-1`], undefined, [roleDir, roomDir])).toBe(false);
+    expect(agyPrimaryWorkspaces(game, state, roomUntrusted, undefined, [roleDir])).toBe(false);
     expect(isAgyIntermediateStop({ fullyIdle: false, continuationActive: false, error: '' })).toBe(true);
     expect(isAgyIntermediateStop({ fullyIdle: true, continuationActive: true, error: '' })).toBe(true);
     expect(isAgyIntermediateStop({ fullyIdle: false, error: 'RESOURCE_EXHAUSTED (code 429)' })).toBe(false);

@@ -4,7 +4,13 @@ export const PENDING_USER_CLOCK_SKEW_MS = 2_500;
 export const PENDING_TRANSCRIPT_ADVANCE_MS = 1_500;
 export const FALLBACK_CARD_SKEW_MS = 2_000;
 
-export const normalizeUserTextForMatch = (s: string): string => s.replace(/\s+/g, ' ').trim();
+// Strip invisible Unicode format characters (e.g. ZWNJ \u200c, ZWSP \u200b, BOM \ufeff, bidi marks)
+// and non-whitespace control chars that ConPTY / CLI TUI editors strip on paste, so pending-input
+// deduplication still matches the persisted transcript turn immediately.
+const INVISIBLE_OR_CTRL_RE = /[\p{Cf}\x00-\x08\x0b-\x1f\x7f-\x9f]/gu;
+
+export const normalizeUserTextForMatch = (s: string): string =>
+  s.replace(INVISIBLE_OR_CTRL_RE, '').normalize('NFC').replace(/\s+/g, ' ').trim();
 
 export function feedbackMatchesUserText(feedbackText: string, transcriptUserText: string): boolean {
   const normFb = normalizeUserTextForMatch(feedbackText);

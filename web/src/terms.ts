@@ -516,6 +516,11 @@ export function detach(id: string, host?: HTMLElement): void {
   glRecent = glRecent.filter((e) => e !== entry);
 }
 
+export function isAttachedTo(id: string, host: HTMLElement): boolean {
+  const entry = registry.get(id);
+  return !!entry && entry.el.parentElement === host;
+}
+
 // Browsers cap live WebGL contexts (Chrome: 16 per page) and past that silently kill the oldest, which may be a terminal
 // on screen (blank, then the DOM renderer). Keep WebGL only for terminals currently mounted in the DOM (up to MAX_GL).
 const MAX_GL = 2;

@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react';
 
-export type BackdropEffect = 'none' | 'meteors' | 'snow' | 'aurora' | 'fireflies' | 'rain';
+export type BackdropEffect = 'none' | 'meteors' | 'snow' | 'rain' | 'embers' | 'abyss';
 export type BackdropIntensity = 'subtle' | 'balanced' | 'vivid';
 
 export interface BackdropPresetMeta {
@@ -30,44 +30,44 @@ export const BACKDROP_PRESETS: readonly BackdropPresetMeta[] = [
     mood: '极致专注',
   },
   {
+    id: 'rain',
+    label: '雨夜窗棂',
+    shortLabel: '细雨',
+    desc: '屏幕玻璃黏滞滑滴与微珠水痕、细锐斜雨和偶发远方片状闪电，高档配湿润水汽微光与积水涟漪',
+    uiTrait: '玻璃滑滴、远方微闪与湿润水痕',
+    mood: '雨夜观窗',
+  },
+  {
+    id: 'snow',
+    label: '静夜落雪',
+    shortLabel: '落雪',
+    desc: '柳絮绒雪与多变碎玉随阵风涡流翻飞，暖黄街灯柔光穿雪，窗檐披白纱偶有雪团扑簌跌落，支持可选冬夜听雪',
+    uiTrait: '暖灯穿雪、窗檐白纱、雪团扑簌与轻拂微融',
+    mood: '童话冬夜',
+  },
+  {
+    id: 'embers',
+    label: '壁炉余烬',
+    shortLabel: '余烬',
+    desc: '底部热对流升腾火星随气流卷旋并冷却由金白转暗红熄灭，高档叠加暖炉微光与古铜细边',
+    uiTrait: '热对流火星、暖炉微光与古铜细边',
+    mood: '深夜暖炉',
+  },
+  {
+    id: 'abyss',
+    label: '深海微光',
+    shortLabel: '深海',
+    desc: '顶幕慢速水波折射焦散、暗流悬浮微尘与浮力摇摆微气泡，营造低干扰深潜心流空间',
+    uiTrait: '折射焦散、悬浮微尘与静谧水纹',
+    mood: '深潜专注',
+  },
+  {
     id: 'meteors',
     label: '星夜流星',
     shortLabel: '流星',
     desc: '深空银河、微弱呼吸星座与烧蚀星烬流星，高档叠加冷蓝暮光天穹与星光细边',
     uiTrait: '呼吸星座与深空星光细边',
     mood: '深邃诗意',
-  },
-  {
-    id: 'snow',
-    label: '静夜落雪',
-    shortLabel: '落雪',
-    desc: '轻风四层飞雪落向底边积起柔和月光雪坡与窗檐微雪，高档呈现窗角凝霜雾化与冷冽霜釉微光',
-    uiTrait: '窗角薄霜、冷釉微光与月光雪坡',
-    mood: '冬夜积雪',
-  },
-  {
-    id: 'aurora',
-    label: '极光微幕',
-    shortLabel: '极光',
-    desc: '极地亮裙光幕与垂帘光柱流转，高档叠加冰湖微光倒影与极地虹彩边缘光晕',
-    uiTrait: '极地光幕、虹彩细边与冰湖倒影',
-    mood: '极地光幕',
-  },
-  {
-    id: 'fireflies',
-    label: '林间流萤',
-    shortLabel: '流萤',
-    desc: '暖金流萤划出微光弧线并偶停于窗沿呼吸闪烁，高档呈现夏夜暖雾光晕与温润琥珀细边',
-    uiTrait: '暖雾微光、流萤弧线与栖息光点',
-    mood: '温润治愈',
-  },
-  {
-    id: 'rain',
-    label: '细雨微澜',
-    shortLabel: '细雨',
-    desc: '三层斜雨敲打卡片檐口溅起微花并落入底边积水涟漪，高档配玻璃滑滴流痕与湿润水汽微光',
-    uiTrait: '玻璃滑滴、湿润水汽与积水涟漪',
-    mood: '雨夜白噪',
   },
 ] as const;
 
@@ -106,8 +106,15 @@ const VALID_INTENSITIES = new Set<string>(BACKDROP_INTENSITIES.map((i) => i.id))
 
 const listeners = new Set<() => void>();
 
+const LEGACY_EFFECT_MIGRATION: Record<string, BackdropEffect> = {
+  aurora: 'abyss',
+  fireflies: 'embers',
+};
+
 export function parseBackdropEffect(raw: string | null | undefined): BackdropEffect {
-  return raw && VALID_EFFECTS.has(raw) ? (raw as BackdropEffect) : DEFAULT_BACKDROP_EFFECT;
+  if (!raw) return DEFAULT_BACKDROP_EFFECT;
+  if (VALID_EFFECTS.has(raw)) return raw as BackdropEffect;
+  return LEGACY_EFFECT_MIGRATION[raw] ?? DEFAULT_BACKDROP_EFFECT;
 }
 
 export function parseBackdropIntensity(raw: string | null | undefined): BackdropIntensity {
@@ -141,6 +148,8 @@ function readStoredIntensity(): BackdropIntensity {
 let currentEffect: BackdropEffect = readStoredEffect();
 let currentIntensity: BackdropIntensity = readStoredIntensity();
 let previewEffect: BackdropEffect | null = null;
+let overlayOpenCount = 0;
+let popoverOpenCount = 0;
 
 function effectiveOf(): BackdropEffect {
   return previewEffect ?? currentEffect;
@@ -149,9 +158,13 @@ function effectiveOf(): BackdropEffect {
 function applyDomBackdrop(): void {
   if (typeof document === 'undefined') return;
   const el = document.documentElement;
-  el.dataset.backdrop = effectiveOf();
+  // Keep :root[data-backdrop] bound strictly to the committed effect so hover preview
+  // never triggers full-document custom-property style recalculation or card repaints.
+  el.dataset.backdrop = currentEffect;
   el.dataset.backdropSaved = currentEffect;
   el.dataset.backdropIntensity = currentIntensity;
+  if (previewEffect !== null) el.dataset.backdropPreview = previewEffect;
+  else delete el.dataset.backdropPreview;
 }
 
 function emit(): void {
@@ -181,6 +194,35 @@ export function getBackdropPreview(): BackdropEffect | null {
 
 export function getEffectiveBackdropEffect(): BackdropEffect {
   return effectiveOf();
+}
+
+export function isBackdropOverlayOpen(): boolean {
+  return overlayOpenCount > 0;
+}
+
+export function isBackdropPopoverOpen(): boolean {
+  return popoverOpenCount > 0;
+}
+
+// Tracks open preview surfaces (quick popover / Settings Appearance tab) so the fullscreen
+// canvas can pause its continuous loop while a preview stage is actively animating.
+// Passing isPopover=true also pauses the Settings preview stage if both are open simultaneously.
+export function acquireBackdropOverlay(isPopover = false): () => void {
+  overlayOpenCount++;
+  if (isPopover) popoverOpenCount++;
+  if (overlayOpenCount === 1 || (isPopover && popoverOpenCount === 1)) {
+    for (const fn of listeners) fn();
+  }
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    overlayOpenCount = Math.max(0, overlayOpenCount - 1);
+    if (isPopover) popoverOpenCount = Math.max(0, popoverOpenCount - 1);
+    if (overlayOpenCount === 0 || (isPopover && popoverOpenCount === 0)) {
+      for (const fn of listeners) fn();
+    }
+  };
 }
 
 export function setBackdropEffect(next: BackdropEffect): void {
@@ -241,4 +283,12 @@ export function useBackdropPreview(): BackdropEffect | null {
 
 export function useEffectiveBackdropEffect(): BackdropEffect {
   return useSyncExternalStore(subscribe, getEffectiveBackdropEffect, getEffectiveBackdropEffect);
+}
+
+export function useBackdropOverlayOpen(): boolean {
+  return useSyncExternalStore(subscribe, isBackdropOverlayOpen, isBackdropOverlayOpen);
+}
+
+export function useBackdropPopoverOpen(): boolean {
+  return useSyncExternalStore(subscribe, isBackdropPopoverOpen, isBackdropPopoverOpen);
 }

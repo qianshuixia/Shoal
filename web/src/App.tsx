@@ -2,17 +2,17 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import type { CSSProperties, RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import type {
-  AgentKind, ArchiveStoppedResult, Card, CliToolInfo, CreateTaskBody, FeedbackBody, FeedbackResult, FilePayload, ForwardBody, ForwardResult, FsPasteResult, GitInfo, OpenMode, PaneViewMode, Project, ResumeInterruptedResult, ResumeResult, ServerMsg, SessionActivity, SessionContext, SessionInfo, SessionStreamState, Settings, Snapshot, SwitchResult, Task,
+  AgentKind, ArchiveStoppedResult, AwaitingDelegationInfo, BotRole, Card, ChatRoom, CliToolInfo, CreateTaskBody, FeedbackBody, FeedbackResult, FilePayload, ForwardBody, ForwardResult, FsPasteResult, GitInfo, OpenMode, PaneViewMode, Project, ResumeInterruptedResult, ResumeResult, RoomCheckpoint, RoomMessage, ServerMsg, SessionActivity, SessionContext, SessionInfo, SessionStreamState, Settings, Snapshot, SwitchResult, Task, TaskReviewResult,
 } from '../../shared/protocol.ts';
-import { agentLabel, cleanPreviewText, DEFAULT_SETTINGS, DELEGATION_LABEL, DELEGATION_MODE_LABEL, DELEGATION_MODE_SHORT, canResume, delegationDisplayTitle, delegationState, isDeepAgent, quotaVendorOf } from '../../shared/protocol.ts';
+import { agentLabel, awaitingDelegation, cleanPreviewText, DEFAULT_SETTINGS, DELEGATION_LABEL, DELEGATION_MODE_LABEL, DELEGATION_MODE_SHORT, canResume, delegationDisplayTitle, delegationState, isActionableReview, isDeepAgent, quotaVendorOf } from '../../shared/protocol.ts';
 import { connect, send } from './ws.ts';
 import { disposeExcept, dispose, fitEntry, focusOnly, forgetSentSizes, isInspectKey, isJumpKey, isModeKey, isNewTaskKey, isPaneKey, isSearchKey, pasteToTerminal, replay, resendWantedReplays, zoomKey, setTermFileLinkHandler, setTermNotice, setTermScale, sizeOf, termFontSize, termGlDebug, termText, writeOut } from './terms.ts';
 import type { TermGlDebug } from './terms.ts';
 import { ACTIVITY_STALL_MS, Pane, SESSION_DRAG_TYPE } from './Pane.tsx';
 import { Inspector, type InspectOpenRequest, type InspectorTab } from './Inspector.tsx';
 import {
-  ContextMenu, contextMenuPointForElement, copyText, formatPathForTerminal, isContextMenuKey, isMacClient,
-  type ContextMenuEntry, type ContextMenuState, type FsClipboardItem, type FsMutationEvent,
+  ContextMenu, NamePromptDialog, contextMenuPointForElement, copyText, formatPathForTerminal, isContextMenuKey, isMacClient,
+  type ContextMenuEntry, type ContextMenuState, type FsClipboardItem, type FsMutationEvent, type NamePromptConfig,
 } from './ContextMenu.tsx';
 import { matchProjectFileLink } from './linkParse.ts';
 import { redactLocalPaths } from './stream/format.ts';
@@ -20,13 +20,14 @@ import { setPrivacy, usePrivacy } from './privacy.ts';
 import { toggleUiTheme, useUiTheme } from './theme.ts';
 import { presetMetaOf, useBackdropEffect } from './backdrop.ts';
 import { AmbientBackdrop, BackdropIcon, BackdropPopover } from './AmbientBackdrop.tsx';
-import { FeedbackDialog, ForwardDialog, ProjectDialog, SwitchDialog, TaskDialog, post } from './Dialogs.tsx';
+import { FeedbackDialog, ForwardDialog, ProjectDialog, ReviewDialog, SwitchDialog, TaskDialog, post } from './Dialogs.tsx';
 import { EditableTitle, PencilIcon, StatusTag, TelemetryPill } from './bits.tsx';
-import { AgentIcon } from './agentIcons.tsx';
+import { AgentIcon, agentShortLabel } from './agentIcons.tsx';
 import { QuotaPopover, TopQuotaBar } from './QuotaPanel.tsx';
-import { fmtRelativeAge, loadQuotaMode, saveQuotaMode, type QuotaDisplayMode } from './quota.ts';
+import { compactQuotaHint, fmtRelativeAge, loadQuotaMode, saveQuotaMode, type QuotaDisplayMode } from './quota.ts';
 import { SettingsView, type SettingsSectionId } from './SettingsView.tsx';
 import { StatsView } from './Stats.tsx';
+import { RoomHall } from './RoomHall.tsx';
 import { TaskSearch } from './TaskSearch.tsx';
 import { isFlowingDelegationState, TaskFamily } from './TaskTreeLink.tsx';
 import type { DelegateView } from './DelegationHud.tsx';
@@ -42,9 +43,9 @@ const INSPECTABLE_KINDS: ReadonlySet<FilePayload['kind']> = new Set(['text', 'im
 
 type PaneSessions = [string | null, string | null];
 type LayoutMode = 1 | 2 | 'inspect';
-type Dialog = 'project' | 'task' | 'switch' | 'forward' | 'feedback' | 'search' | null;
+type Dialog = 'project' | 'task' | 'switch' | 'review' | 'forward' | 'feedback' | 'search' | null;
 type SideFilter = 'active' | 'all';
-type View = 'work' | 'stats' | 'settings';
+type View = 'work' | 'rooms' | 'stats' | 'settings';
 
 const paneCount = (l: LayoutMode): 1 | 2 => (l === 2 ? 2 : 1);
 
@@ -207,6 +208,15 @@ export function App() {
     setView('settings');
     setSettingsFocusSec({ id, seq: ++settingsFocusSeqRef.current });
   }, []);
+  const [statsFocusTask, setStatsFocusTask] = useState<{ taskId: string; seq: number } | null>(null);
+  const statsFocusSeqRef = useRef(0);
+  const openUsageDetail = useCallback((taskId: string) => {
+    setView('stats');
+    setStatsFocusTask({ taskId, seq: ++statsFocusSeqRef.current });
+  }, []);
+  const [liveRoomMessages, setLiveRoomMessages] = useState<Record<string, RoomMessage[]>>({});
+  const [liveRoomCheckpoints, setLiveRoomCheckpoints] = useState<Record<string, RoomCheckpoint[]>>({});
+  const [roomEventTick, setRoomEventTick] = useState<{ roomId: string; seq: number } | null>(null);
   const [order, setOrder] = useState(loadOrder);
   const [pinned, setPinned] = useState<Set<string>>(loadPinned);
   const [sideCollapsed, setSideCollapsed] = useState(loadSideCollapsed);
@@ -227,7 +237,8 @@ export function App() {
   const fsMutationSeqRef = useRef(0);
   const inspectorDirtyGuardRef = useRef<((pid: string, pathPrefix: string) => boolean) | null>(null);
   const inspectorNavGuardRef = useRef<((pid: string, tab: InspectorTab, filePath?: string) => boolean) | null>(null);
-  const [projectCtx, setProjectCtx] = useState<(ContextMenuState & { projectId: string }) | null>(null);
+  const [sidebarCtx, setSidebarCtx] = useState<(ContextMenuState & { projectId?: string; taskId?: string }) | null>(null);
+  const [renamePrompt, setRenamePrompt] = useState<NamePromptConfig | null>(null);
 
   const [paneViewMode, setPaneViewMode] = useState<PaneViewMode>(loadPaneViewMode);
   const [streamStates, setStreamStates] = useState<Record<string, SessionStreamState>>({});
@@ -418,6 +429,15 @@ export function App() {
       case 'task': {
         const prev = live.current.data.tasks.find((t) => t.id === msg.task.id);
         setData((d) => ({ ...d, tasks: upsert(d.tasks, msg.task) }));
+        if (prev?.sessionId && msg.task.sessionId && prev.sessionId !== msg.task.sessionId) {
+          const oldSid = prev.sessionId;
+          const newSid = msg.task.sessionId;
+          setPanes((p) => {
+            if (p[0] !== oldSid && p[1] !== oldSid) return p;
+            return [p[0] === oldSid ? newSid : p[0], p[1] === oldSid ? newSid : p[1]];
+          });
+          dispose(oldSid);
+        }
         if (msg.task.phase === 'review' && prev?.phase !== 'review' && msg.task.projectId === currentInspectProjectId()) {
           setInspectWatchRev((n) => n + 1);
         }
@@ -465,6 +485,45 @@ export function App() {
         break;
       case 'card':
         setData((d) => ({ ...d, cards: upsert(d.cards, msg.card) }));
+        break;
+      case 'role':
+        setData((d) => ({ ...d, roles: upsert(d.roles ?? [], msg.role) }));
+        break;
+      case 'role-removed':
+        setData((d) => ({ ...d, roles: (d.roles ?? []).filter((r) => r.id !== msg.id) }));
+        break;
+      case 'room':
+        setData((d) => ({ ...d, rooms: upsert(d.rooms ?? [], msg.room) }));
+        break;
+      case 'room-removed':
+        setData((d) => ({ ...d, rooms: (d.rooms ?? []).filter((r) => r.id !== msg.id) }));
+        setLiveRoomMessages((prev) => {
+          if (!prev[msg.id]) return prev;
+          const next = { ...prev };
+          delete next[msg.id];
+          return next;
+        });
+        setLiveRoomCheckpoints((prev) => {
+          if (!prev[msg.id]) return prev;
+          const next = { ...prev };
+          delete next[msg.id];
+          return next;
+        });
+        break;
+      case 'room-message':
+        setLiveRoomMessages((prev) => {
+          const cur = prev[msg.roomId] ?? [];
+          if (cur.some((m) => m.id === msg.message.id)) return prev;
+          return { ...prev, [msg.roomId]: [...cur, msg.message] };
+        });
+        setRoomEventTick({ roomId: msg.roomId, seq: msg.message.seq });
+        break;
+      case 'room-checkpoint':
+        setLiveRoomCheckpoints((prev) => {
+          const cur = prev[msg.roomId] ?? [];
+          if (cur.some((c) => c.id === msg.checkpoint.id)) return prev;
+          return { ...prev, [msg.roomId]: [...cur, msg.checkpoint] };
+        });
         break;
       case 'session':
         setData((d) => {
@@ -590,6 +649,35 @@ export function App() {
     send({ t: 'in', id: sid, d: '/compact\r' });
     setNotice('已向终端发送 /compact 压缩指令');
   }, [isSessionInStream]);
+
+  const relayTask = useCallback(async (taskId: string) => {
+    try {
+      const s = live.current;
+      const curTask = s.data.tasks.find((t) => t.id === taskId);
+      const old = curTask?.sessionId ?? null;
+      const paneIdx = old ? s.panes.slice(0, paneCount(s.layout)).indexOf(old) : -1;
+      const size = sizeOf(old) ?? sizeOf(focusedSessionOf(s)) ?? { cols: 120, rows: 36 };
+      const r = await post<{ task: Task; session: SessionInfo; card: Card; migratedPending: number; migratedBuffered: number }>(
+        `/api/tasks/${encodeURIComponent(taskId)}/relay`,
+        { ...size },
+      );
+      setData((d) => ({
+        ...d,
+        tasks: upsert(d.tasks, r.task),
+        sessions: upsert(d.sessions.filter((x) => x.id !== old), r.session),
+        cards: upsert(d.cards, r.card),
+      }));
+      setView('work');
+      showSession(r.session.id, paneIdx === -1 ? undefined : paneIdx);
+      if (old) dispose(old);
+      const extra = r.migratedPending + r.migratedBuffered > 0
+        ? `（已无损迁移 ${r.migratedPending + r.migratedBuffered} 条待处理消息）`
+        : '';
+      setNotice(`已完成同 CLI 无损阶段接力${extra}`);
+    } catch (e) {
+      setNotice(`阶段接力失败：${(e as Error).message}`);
+    }
+  }, [showSession]);
 
   const inspectActivityFile = useCallback(async (rawPath: string, fallbackProject?: Project) => {
     // A POSIX project (path starts with /) also treats a leading / as absolute and joins with /.
@@ -887,7 +975,8 @@ export function App() {
 
   const setPhase = async (task: Task, action: 'approve' | 'archive' | 'unarchive') => {
     try {
-      const t = await post<Task>(`/api/tasks/${encodeURIComponent(task.id)}/${action}`, {});
+      const payload = action === 'approve' ? { phaseSince: task.phaseSince } : {};
+      const t = await post<Task>(`/api/tasks/${encodeURIComponent(task.id)}/${action}`, payload);
       setData((d) => ({ ...d, tasks: upsert(d.tasks, t) }));
     } catch (e) {
       setNotice(`${{ approve: '通过', archive: '归档', unarchive: '恢复' }[action]}失败：${(e as Error).message}`);
@@ -1045,6 +1134,22 @@ export function App() {
     if (old) dispose(old);
     setDialog(null);
     if (!r.generated) setNotice('交接卡片自动整理失败，已按记录摘录');
+  };
+
+  // Launches an independent read-only review delegated child for a task and opens it beside the parent when on screen.
+  const reviewTask = async (task: Task, agent: AgentKind, note: string) => {
+    const r = await post<TaskReviewResult>(`/api/tasks/${encodeURIComponent(task.id)}/review`, {
+      agent,
+      note: note || undefined,
+    });
+    setData((d) => ({
+      ...d,
+      tasks: upsert(d.tasks, r.task),
+      sessions: upsert(d.sessions, r.session),
+    }));
+    openChild(r.session.id, task.id);
+    setDialog(null);
+    setNotice(`已由 ${agentLabel(agent, data.cliTools)} 发起只读审查`);
   };
 
   // Sends a card to another task (queued if it is busy) or to a new one. Throws so the dialog can show the error.
@@ -1234,13 +1339,148 @@ export function App() {
         onSelect: () => void removeProject(project),
       },
     ];
-    setProjectCtx({ x, y, items, projectId: project.id });
+    setSidebarCtx({ x, y, items, projectId: project.id });
   };
 
   const openProjectMenu = (e: React.MouseEvent, project: Project) => {
     e.preventDefault();
     e.stopPropagation();
     openProjectMenuAt(e.clientX, e.clientY, project);
+  };
+
+  const openTaskMenuAt = (x: number, y: number, task: Task) => {
+    const session = task.sessionId ? sessionsById.get(task.sessionId) : undefined;
+    const status = session?.status ?? 'exited';
+    const allAgents = data.agents as AgentKind[];
+    const deepAgents = allAgents.filter(isDeepAgent);
+    // Prefer other agents first in the independent review submenu while keeping all delegatable agents available.
+    const reviewAgents = [
+      ...deepAgents.filter((a) => a !== task.agent),
+      ...deepAgents.filter((a) => a === task.agent),
+    ];
+    const canReview = task.phase !== 'archived' && !task.delegation && !task.roomId && reviewAgents.length > 0;
+    const canSwitch = task.phase !== 'archived' && allAgents.length > 0;
+    const iconSvg = (d: string) => (
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+        <path d={d} />
+      </svg>
+    );
+    const reviewSubmenuItems: ContextMenuEntry[] = [
+      ...reviewAgents.map((a): ContextMenuEntry => {
+        const q = compactQuotaHint(a, data.quota, now, quotaMode, data.cliTools);
+        return {
+          id: `task-review-agent-${a}`,
+          label: agentLabel(a, data.cliTools),
+          icon: <AgentIcon agent={a} fallbackAgent={quotaVendorOf(a, data.cliTools)} />,
+          hint: q?.text,
+          hintTone: q?.tone,
+          onSelect: () => {
+            void reviewTask(task, a, '').catch((err) => setNotice(`发起审查失败：${(err as Error).message}`));
+          },
+        };
+      }),
+      { kind: 'sep' },
+      {
+        id: 'task-review-custom',
+        label: '自定义审查范围与重点...',
+        icon: iconSvg('M3 4.5h10M3 8h7M3 11.5h5'),
+        onSelect: () => {
+          setDialogTarget(task.id);
+          setDialog('review');
+        },
+      },
+    ];
+    const items: ContextMenuEntry[] = [
+      {
+        id: 'task-rename',
+        label: '重命名',
+        icon: iconSvg('M11.3 2.7l2 2-7.8 7.8-2.5.5.5-2.5 7.8-7.8z'),
+        onSelect: () => {
+          setRenamePrompt({
+            title: '重命名会话',
+            label: '新名称',
+            initialValue: task.title,
+            submitLabel: '保存',
+            onSubmit: async (nextTitle) => {
+              if (nextTitle !== task.title) await renameTask(task, nextTitle);
+              return null;
+            },
+          });
+        },
+      },
+      {
+        id: 'task-copy-session',
+        label: '复制 Session ID',
+        icon: iconSvg('M5.5 5.5h7v8h-7zM3.5 10.5h-1v-8h7v1'),
+        disabled: !session?.id,
+        onSelect: () => {
+          if (!session?.id) return;
+          void copyText(session.id).then((ok) => setNotice(ok ? '已复制 Session ID' : '复制 Session ID 失败'));
+        },
+      },
+      { kind: 'sep' },
+      ...(canReview ? [{
+        id: 'task-review',
+        label: '发起审查',
+        icon: iconSvg('M8 2.2l1.2 3.1 3.1 1.2-3.1 1.2L8 10.8 6.8 7.7 3.7 6.5l3.1-1.2L8 2.2zM12.5 10.5l.6 1.4 1.4.6-1.4.6-.6 1.4-.6-1.4-1.4-.6 1.4-.6.6-1.4z'),
+        submenu: {
+          header: {
+            title: '选择独立审查 Agent',
+            badge: '只读审查',
+            subtitle: '独立只读评审，不修改代码，完成后自动回传',
+          },
+          items: reviewSubmenuItems,
+        },
+      } as ContextMenuEntry] : []),
+      ...(canSwitch ? [{
+        id: 'task-switch',
+        label: '换 agent...',
+        icon: iconSvg('M3.5 5.5h8.5m0 0L9.5 3m2.5 2.5L9.5 8M12.5 10.5H4m0 0L6.5 8M4 10.5L6.5 13'),
+        onSelect: () => {
+          setDialogTarget(task.id);
+          setDialog('switch');
+        },
+      } as ContextMenuEntry] : []),
+      { kind: 'sep' },
+      ...(task.phase === 'archived'
+        ? [
+            {
+              id: 'task-unarchive',
+              label: '恢复任务',
+              icon: iconSvg('M4 6.5H2.5V2.5M2.8 6.2A5.5 5.5 0 1 1 3 10'),
+              onSelect: () => void setPhase(task, 'unarchive'),
+            } as ContextMenuEntry,
+            {
+              id: 'task-delete',
+              label: '永久删除任务',
+              icon: iconSvg('M4 4l8 8M12 4l-8 8'),
+              danger: true,
+              onSelect: () => void removeTask(task),
+            } as ContextMenuEntry,
+          ]
+        : [
+            ...(status === 'exited' ? [{
+              id: 'task-resume',
+              label: '续接会话',
+              icon: iconSvg('M5 3.5l7 4.5-7 4.5v-9z'),
+              onSelect: () => void resumeTask(task),
+            } as ContextMenuEntry] : []),
+            {
+              id: 'task-archive',
+              label: '归档并关闭会话',
+              icon: iconSvg('M4 4l8 8M12 4l-8 8'),
+              danger: true,
+              onSelect: () => void removeTask(task),
+            } as ContextMenuEntry,
+          ]),
+    ];
+    setSidebarCtx({ x, y, items, taskId: task.id });
+  };
+
+  const openTaskMenu = (e: React.MouseEvent, task: Task) => {
+    e.preventDefault();
+    e.stopPropagation();
+    openTaskMenuAt(e.clientX, e.clientY, task);
   };
 
   const focusedTaskId = focusedSessionId ? sessionsById.get(focusedSessionId)?.taskId : undefined;
@@ -1252,10 +1492,10 @@ export function App() {
   const visibleIds = panes.slice(0, paneCount(layout));
   const sortedProjects = sortProjects(data.projects, order, pinned);
   // A closed delegated task stays listed under its main task while that task is listed, instead of in 已归档.
-  const listedTaskIds = new Set(data.tasks.filter((t) => t.phase !== 'archived').map((t) => t.id));
-  const closedKid = (t: Task) => t.phase === 'archived' && !!t.delegation && listedTaskIds.has(t.delegation.parentTaskId);
+  const listedTaskIds = new Set(data.tasks.filter((t) => !t.roomId && t.phase !== 'archived').map((t) => t.id));
+  const closedKid = (t: Task) => !t.roomId && t.phase === 'archived' && !!t.delegation && listedTaskIds.has(t.delegation.parentTaskId);
   const projectEntries = sortedProjects.flatMap((project) => {
-    const projectTasks = data.tasks.filter((t) => t.projectId === project.id && (t.phase !== 'archived' || closedKid(t)));
+    const projectTasks = data.tasks.filter((t) => !t.roomId && t.projectId === project.id && (t.phase !== 'archived' || closedKid(t)));
     if (filter === 'active' && activeFilterTasks(projectTasks, sessionsById).top.length === 0) return [];
     return [{ project, tasks: projectTasks }];
   });
@@ -1283,7 +1523,7 @@ export function App() {
   const forwardCard = dialog === 'forward' ? data.cards.find((c) => c.id === dialogTarget) : undefined;
   const forwardSource = forwardCard ? tasksById.get(forwardCard.taskId) : undefined;
   const interruptedCount = data.tasks.filter((t) => {
-    if (t.phase === 'archived' || !t.sessionId) return false;
+    if (t.roomId || t.phase === 'archived' || !t.sessionId) return false;
     const s = sessionsById.get(t.sessionId);
     return !!s && s.status === 'exited' && s.interrupted === true && canResume(s);
   }).length;
@@ -1365,6 +1605,16 @@ export function App() {
           <span className="view-tabs" role="tablist" aria-label="视图">
             <button role="tab" aria-selected={view === 'work'} className={`view-tab ${view === 'work' ? 'on' : ''}`} data-testid="tab-work" onClick={() => setView('work')}>
               工作台
+            </button>
+            <button role="tab" aria-selected={view === 'rooms'} className={`view-tab ${view === 'rooms' ? 'on' : ''}`} data-testid="tab-rooms" onClick={() => setView('rooms')}>
+              群聊大厅
+              {(() => {
+                const liveRooms = (data.rooms ?? []).reduce(
+                  (acc, r) => acc + Object.values(r.members).filter((m) => m.status === 'working' || m.status === 'needs_you').length,
+                  0,
+                );
+                return liveRooms > 0 ? <span className="tab-live-dot">{liveRooms}</span> : null;
+              })()}
             </button>
             <button role="tab" aria-selected={view === 'stats'} className={`view-tab ${view === 'stats' ? 'on' : ''}`} data-testid="tab-stats" onClick={() => setView('stats')}>
               用量与配额
@@ -1622,9 +1872,12 @@ export function App() {
               git={data.git[project.id] ?? null}
               onInspectChanges={() => openInspectorAt(project.id, 'changes')}
               onInspectFiles={() => openInspectorAt(project.id, (data.git[project.id]?.dirty ?? 0) > 0 ? 'changes' : 'files')}
-              ctxActive={projectCtx?.projectId === project.id}
+              ctxActive={sidebarCtx?.projectId === project.id}
+              activeTaskCtxId={sidebarCtx?.taskId}
               onContextMenu={(e) => openProjectMenu(e, project)}
               onOpenContextMenuAt={(x, y) => openProjectMenuAt(x, y, project)}
+              onTaskContextMenu={openTaskMenu}
+              onOpenTaskContextMenuAt={openTaskMenuAt}
               onToggle={() => toggleProject(project.id)}
               onReorder={reorderProject}
               onQuick={(agent) => void quickCreate(project.id, agent)}
@@ -1639,17 +1892,20 @@ export function App() {
           {filter === 'all' && (
             <ArchiveSection
               projects={sortedProjects}
-              tasks={data.tasks.filter((t) => t.phase === 'archived' && !closedKid(t))}
+              tasks={data.tasks.filter((t) => !t.roomId && t.phase === 'archived' && !closedKid(t))}
               sessionsById={sessionsById}
               visibleIds={visibleIds}
               focusedId={focusedSessionId}
               now={now}
               open={archiveOpen}
+              activeTaskCtxId={sidebarCtx?.taskId}
               onToggle={() => setArchiveOpen((v) => !v)}
               onOpen={(id) => showSession(id)}
               onRemove={removeTask}
               onRename={renameTask}
               onUnarchive={(task) => void setPhase(task, 'unarchive')}
+              onTaskContextMenu={openTaskMenu}
+              onOpenTaskContextMenuAt={openTaskMenuAt}
             />
           )}
         </div>
@@ -1722,6 +1978,7 @@ export function App() {
             <Pane
               key={i}
               index={i}
+              visible={view === 'work'}
               sessionId={id}
               session={session}
               task={task}
@@ -1763,14 +2020,17 @@ export function App() {
                 setDialogTarget(task.id);
                 setDialog('switch');
               }}
+              onRelay={task && task.phase !== 'archived' ? () => void relayTask(task.id) : undefined}
+              onOpenUsageDetail={task ? () => openUsageDetail(task.id) : undefined}
               onForward={() => {
                 if (!card) return;
                 setDialogTarget(card.id);
                 setDialog('forward');
               }}
-              handoff={task ? data.cards.filter((c) => c.taskId === task.id && c.kind === 'handoff').at(-1) : undefined}
+              handoff={task ? data.cards.filter((c) => c.taskId === task.id && c.kind === 'handoff' && !c.meta?.checkpoint).at(-1) : undefined}
               onDropSession={layout === 2 ? (sid) => showSession(sid, i) : undefined}
               delegates={delegates}
+              awaitingDeleg={task ? awaitingDelegation(task, data.tasks, sessionsById) : null}
               onOpenDelegate={cbs.onOpenDelegate}
               parentTask={parentTask}
               onOpenParent={parentTask?.sessionId ? () => showSession(parentTask.sessionId!) : undefined}
@@ -1836,6 +2096,7 @@ export function App() {
               refreshingQuota={refreshingQuota}
               onRefreshQuota={() => void refreshQuota()}
               onCompact={focusedSessionId ? () => sendCompactToSession(focusedSessionId) : undefined}
+              onRelay={focusedTask && focusedTask.phase !== 'archived' ? () => void relayTask(focusedTask.id) : undefined}
               onSwitchAgent={focusedTask ? () => {
                 setDialogTarget(focusedTask.id);
                 setDialog('switch');
@@ -1845,17 +2106,43 @@ export function App() {
           </>
         )}
       </main>
+      <RoomHall
+        visible={view === 'rooms'}
+        projects={sortedProjects}
+        roles={data.roles ?? []}
+        rooms={data.rooms ?? []}
+        sessions={data.sessions}
+        agents={data.agents as AgentKind[]}
+        cliTools={data.cliTools}
+        quota={data.quota}
+        contextById={data.context ?? {}}
+        activityById={data.activity ?? {}}
+        streamStates={streamStates}
+        roomEventTick={roomEventTick}
+        liveRoomMessages={liveRoomMessages}
+        liveRoomCheckpoints={liveRoomCheckpoints}
+        privacy={privacy}
+        now={now}
+        onRolesChanged={(roles: BotRole[]) => setData((d) => ({ ...d, roles }))}
+        onOpenSession={showSession}
+        onOpenUsageDetail={openUsageDetail}
+        onNotice={setNotice}
+      />
       <StatsView
         visible={view === 'stats'}
+        projects={sortedProjects}
         quota={data.quota}
         agents={data.agents as AgentKind[]}
         cliTools={data.cliTools}
         now={now}
         quotaMode={quotaMode}
         refreshingQuota={refreshingQuota}
+        focusTask={statsFocusTask}
         onQuotaModeChange={setQuotaMode}
         onRefreshQuota={() => void refreshQuota()}
         onOpenSession={showSession}
+        onRelayTask={relayTask}
+        onNotice={setNotice}
       />
       <SettingsView
         visible={view === 'settings'}
@@ -1866,11 +2153,18 @@ export function App() {
       />
       {dialog === 'project' && (
         <ProjectDialog
+          agents={data.agents as AgentKind[]}
+          cliTools={data.cliTools}
+          defaultAgent={focusedProjectId ? defaultAgentFor(data, focusedProjectId) : (data.agents[0] as AgentKind | undefined)}
           onClose={() => setDialog(null)}
-          onCreated={(p: Project) => {
+          onCreated={(p: Project, launchAgent?: AgentKind) => {
             setData((d) => ({ ...d, projects: upsert(d.projects, p) }));
             setDialog(null);
-            if (filter === 'active') setNotice(`已添加项目「${p.name}」，新建任务后将出现在「活跃」列表`);
+            if (launchAgent) {
+              void quickCreate(p.id, launchAgent);
+            } else if (filter === 'active') {
+              setNotice(`已添加项目「${p.name}」，新建任务后将出现在「活跃」列表`);
+            }
           }}
         />
       )}
@@ -1908,8 +2202,23 @@ export function App() {
           task={tasksById.get(dialogTarget)!}
           agents={data.agents as AgentKind[]}
           cliTools={data.cliTools}
+          quota={data.quota}
+          now={now}
+          quotaMode={quotaMode}
           onClose={() => setDialog(null)}
           onSwitch={(agent, note) => switchAgent(tasksById.get(dialogTarget)!, agent, note)}
+        />
+      )}
+      {dialog === 'review' && tasksById.get(dialogTarget) && (
+        <ReviewDialog
+          task={tasksById.get(dialogTarget)!}
+          agents={(data.agents as AgentKind[]).filter(isDeepAgent)}
+          cliTools={data.cliTools}
+          quota={data.quota}
+          now={now}
+          quotaMode={quotaMode}
+          onClose={() => setDialog(null)}
+          onReview={(agent, note) => reviewTask(tasksById.get(dialogTarget)!, agent, note)}
         />
       )}
       {dialog === 'forward' && forwardCard && forwardSource && (
@@ -1935,7 +2244,8 @@ export function App() {
           onFeedback={(text) => sendFeedback(tasksById.get(dialogTarget)!, text, 'new')}
         />
       )}
-      <ContextMenu state={projectCtx} onClose={() => setProjectCtx(null)} />
+      <ContextMenu state={sidebarCtx} onClose={() => setSidebarCtx(null)} />
+      <NamePromptDialog config={renamePrompt} onClose={() => setRenamePrompt(null)} />
       <AmbientBackdrop />
     </div>
   );
@@ -1980,7 +2290,7 @@ function BranchChip({ git, onInspect }: { git: GitInfo; onInspect?: () => void }
   );
 }
 
-function ProjectGroup({ project, tasks, sessionsById, activityById, contextById, visibleIds, focusedId, now, filter, historyExpanded, onToggleHistory, onArchiveStopped, collapsed, pinned, onTogglePin, agents, cliTools, defaultAgent, git, onInspectChanges, onInspectFiles, ctxActive, onContextMenu, onOpenContextMenuAt, onToggle, onReorder, onQuick, onOpen, onOpenChild, onRemove, onRemoveProject, onRename, onResume }: {
+function ProjectGroup({ project, tasks, sessionsById, activityById, contextById, visibleIds, focusedId, now, filter, historyExpanded, onToggleHistory, onArchiveStopped, collapsed, pinned, onTogglePin, agents, cliTools, defaultAgent, git, onInspectChanges, onInspectFiles, ctxActive, activeTaskCtxId, onContextMenu, onOpenContextMenuAt, onTaskContextMenu, onOpenTaskContextMenuAt, onToggle, onReorder, onQuick, onOpen, onOpenChild, onRemove, onRemoveProject, onRename, onResume }: {
   project: Project;
   tasks: Task[];
   sessionsById: Map<string, SessionInfo>;
@@ -2003,8 +2313,11 @@ function ProjectGroup({ project, tasks, sessionsById, activityById, contextById,
   onInspectChanges(): void;
   onInspectFiles(): void;
   ctxActive?: boolean;
+  activeTaskCtxId?: string;
   onContextMenu(e: React.MouseEvent): void;
   onOpenContextMenuAt(x: number, y: number): void;
+  onTaskContextMenu(e: React.MouseEvent, task: Task): void;
+  onOpenTaskContextMenuAt(x: number, y: number, task: Task): void;
   onToggle(): void;
   onReorder(dragged: string, target: string, after: boolean): void;
   onQuick(agent: AgentKind): void;
@@ -2023,7 +2336,7 @@ function ProjectGroup({ project, tasks, sessionsById, activityById, contextById,
   const [expandedKids, setExpandedKids] = useState<ReadonlySet<string>>(() => new Set()); // main tasks listing every closed delegation
   const [collapsedTrees, setCollapsedTrees] = useState<ReadonlySet<string>>(() => new Set()); // main tasks whose active delegation subtree is folded
   const waiting = tasks.filter((t) => t.phase === 'active' && t.sessionId && sessionsById.get(t.sessionId)?.status === 'needs_you').length;
-  const reviewing = tasks.filter((t) => t.phase === 'review' && !t.delegation).length;
+  const reviewing = tasks.filter((t) => isActionableReview(t, tasks, sessionsById, true)).length;
   const working = tasks.filter((t) => t.phase === 'active' && t.sessionId && sessionsById.get(t.sessionId)?.status === 'working').length;
   // Running tasks first, then approved (done, session still open), stopped last; most recently active first within each.
   // Status changes inside a live band (working / needs you / review) never move a row under the cursor.
@@ -2054,12 +2367,15 @@ function ProjectGroup({ project, tasks, sessionsById, activityById, contextById,
     if (n.has(id)) n.delete(id); else n.add(id);
     return n;
   });
-  const row = (task: Task, nested = false, tree?: { activeKidsCount: number; kidsCollapsed: boolean; onToggleKids(): void }) => (
+  const row = (task: Task, nested = false, tree?: { activeKidsCount: number; kidsCollapsed: boolean; onToggleKids(): void }) => {
+    const awaiting = !nested ? awaitingDelegation(task, tasks, sessionsById) : null;
+    return (
     <TaskRow
       key={task.id}
       task={task}
       nested={nested}
       session={task.sessionId ? sessionsById.get(task.sessionId) : undefined}
+      awaitingDeleg={awaiting}
       activity={task.sessionId ? activityById[task.sessionId] : undefined}
       context={task.sessionId ? contextById[task.sessionId] : undefined}
       cliTools={cliTools}
@@ -2071,13 +2387,18 @@ function ProjectGroup({ project, tasks, sessionsById, activityById, contextById,
       activeKidsCount={tree?.activeKidsCount}
       kidsCollapsed={tree?.kidsCollapsed}
       onToggleKids={tree?.onToggleKids}
+      onOpenNeedsYouChild={awaiting?.firstNeedsYouSessionId ? () => onOpenChild(awaiting.firstNeedsYouSessionId!, task.id) : undefined}
       onOpen={nested && task.delegation ? (sid) => onOpenChild(sid, task.delegation!.parentTaskId) : onOpen}
       onRemove={() => onRemove(task)}
       onRename={(title) => onRename(task, title)}
       onResume={() => onResume(task)}
       onUnarchive={() => {}}
+      ctxActive={activeTaskCtxId === task.id}
+      onContextMenu={(e) => onTaskContextMenu(e, task)}
+      onOpenContextMenuAt={(x, y) => onOpenTaskContextMenuAt(x, y, task)}
     />
-  );
+    );
+  };
   // A main task's delegated tasks in a continuous vertical rail: active ones stay grouped at the top, and closed ones
   // fold behind a single compact toggle by default so they never drown out live work.
   const renderTaskWithKids = (parent: Task) => {
@@ -2307,7 +2628,7 @@ function ProjectGroup({ project, tasks, sessionsById, activityById, contextById,
 }
 
 // All archived tasks in one folded section at the bottom of the sidebar, grouped by project in sidebar order.
-function ArchiveSection({ projects, tasks, sessionsById, visibleIds, focusedId, now, open, onToggle, onOpen, onRemove, onRename, onUnarchive }: {
+function ArchiveSection({ projects, tasks, sessionsById, visibleIds, focusedId, now, open, activeTaskCtxId, onToggle, onOpen, onRemove, onRename, onUnarchive, onTaskContextMenu, onOpenTaskContextMenuAt }: {
   projects: Project[];
   tasks: Task[];
   sessionsById: Map<string, SessionInfo>;
@@ -2315,11 +2636,14 @@ function ArchiveSection({ projects, tasks, sessionsById, visibleIds, focusedId, 
   focusedId: string | null;
   now: number;
   open: boolean;
+  activeTaskCtxId?: string;
   onToggle(): void;
   onOpen(sessionId: string): void;
   onRemove(task: Task): void;
   onRename(task: Task, title: string): void;
   onUnarchive(task: Task): void;
+  onTaskContextMenu(e: React.MouseEvent, task: Task): void;
+  onOpenTaskContextMenuAt(x: number, y: number, task: Task): void;
 }) {
   if (!tasks.length) return null;
   return (
@@ -2350,6 +2674,9 @@ function ArchiveSection({ projects, tasks, sessionsById, visibleIds, focusedId, 
                 onRename={(title) => onRename(task, title)}
                 onResume={() => {}}
                 onUnarchive={() => onUnarchive(task)}
+                ctxActive={activeTaskCtxId === task.id}
+                onContextMenu={(e) => onTaskContextMenu(e, task)}
+                onOpenContextMenuAt={(x, y) => onOpenTaskContextMenuAt(x, y, task)}
               />
             ))}
           </div>
@@ -2419,40 +2746,66 @@ function QuickMenu({ anchor, agents, cliTools, defaultAgent, onPick, onClose }: 
   };
   return createPortal(
     <div
-      className="menu"
+      className="menu quick-tile-menu"
       role="menu"
       ref={ref}
       data-testid="quick-menu"
       onKeyDown={(e) => {
-        if (e.key === 'ArrowDown') { e.preventDefault(); move(1); }
-        else if (e.key === 'ArrowUp') { e.preventDefault(); move(-1); }
+        if (e.key === 'ArrowDown' || e.key === 'ArrowRight') { e.preventDefault(); move(1); }
+        else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') { e.preventDefault(); move(-1); }
         else if (e.key === 'Escape') {
           anchor.current?.querySelector<HTMLButtonElement>('button')?.focus({ preventScroll: true });
           onClose();
         }
       }}
     >
-      <div className="menu-label">用哪个 agent</div>
+      <div className="quick-tile-head">
+        <span className="menu-label">新开会话</span>
+        {defaultAgent && ordered.includes(defaultAgent) && (
+          <span className="quick-tile-shortcut" title="在当前项目用上次的 agent 快速新建">
+            <kbd>Alt</kbd><kbd>N</kbd>
+          </span>
+        )}
+      </div>
       {ordered.length === 0 ? (
         <div className="group-empty" style={{ padding: '0.375rem 0.5rem' }}>未启用任何 CLI，请在「设置」开启</div>
       ) : (
-        ordered.map((a) => (
-          <button key={a} role="menuitem" data-testid="quick-agent" data-agent={a} onClick={() => onPick(a)}>
-            <AgentIcon agent={a} fallbackAgent={quotaVendorOf(a, cliTools)} />
-            <span>{agentLabel(a, cliTools)}</span>
-            {a === defaultAgent && <span className="menu-hint">上次用的<span><kbd>Alt</kbd><kbd>N</kbd></span></span>}
-          </button>
-        ))
+        <div className="quick-tile-grid">
+          {ordered.map((a) => {
+            const isLast = a === defaultAgent;
+            const full = agentLabel(a, cliTools);
+            return (
+              <button
+                key={a}
+                type="button"
+                role="menuitem"
+                className={`agent-tile quick-tile${isLast ? ' on' : ''}`}
+                data-testid="quick-agent"
+                data-agent={a}
+                title={isLast ? `${full}（上次用的）` : full}
+                onClick={() => onPick(a)}
+              >
+                {isLast && <span className="agent-tile-dot" aria-hidden="true" />}
+                <span className="agent-tile-ico">
+                  <AgentIcon agent={a} fallbackAgent={quotaVendorOf(a, cliTools)} />
+                </span>
+                <span className="agent-tile-name">{agentShortLabel(a, cliTools)}</span>
+                {isLast && <span className="sr-only">上次用的</span>}
+              </button>
+            );
+          })}
+        </div>
       )}
     </div>,
     document.body,
   );
 }
 
-function TaskRow({ task, nested, session, activity, context, cliTools, inPane, paneFocused, paneMark, draggable, now, activeKidsCount, kidsCollapsed, onToggleKids, onOpen, onRemove, onRename, onResume, onUnarchive }: {
+function TaskRow({ task, nested, session, awaitingDeleg, activity, context, cliTools, inPane, paneFocused, paneMark, draggable, now, activeKidsCount, kidsCollapsed, ctxActive, onToggleKids, onOpenNeedsYouChild, onOpen, onRemove, onRename, onResume, onUnarchive, onContextMenu, onOpenContextMenuAt }: {
   task: Task;
   nested?: boolean; // shown under its main task (delegated tasks only)
   session?: SessionInfo;
+  awaitingDeleg?: AwaitingDelegationInfo | null;
   activity?: SessionActivity;
   context?: SessionContext;
   cliTools?: CliToolInfo[];
@@ -2463,16 +2816,20 @@ function TaskRow({ task, nested, session, activity, context, cliTools, inPane, p
   now: number;
   activeKidsCount?: number; // number of open delegated children under this main task
   kidsCollapsed?: boolean;
+  ctxActive?: boolean;
   onToggleKids?(): void;
+  onOpenNeedsYouChild?(): void;
   onOpen(sessionId: string): void;
   onRemove(): void;
   onRename(title: string): void;
   onResume(): void;
   onUnarchive(): void;
+  onContextMenu?(e: React.MouseEvent): void;
+  onOpenContextMenuAt?(x: number, y: number): void;
 }) {
   const privacy = usePrivacy();
   const status = session?.status ?? 'exited';
-  const glyph = rowGlyph(task, session);
+  const glyph = rowGlyph(task, session, awaitingDeleg);
   const delegState = delegationState(task, session);
   const round = task.delegation?.round ?? 1;
   const delegFullLabel = delegState
@@ -2507,6 +2864,30 @@ function TaskRow({ task, nested, session, activity, context, cliTools, inPane, p
   const rowVendor = quotaVendorOf(rowAgent, cliTools);
   const modelSlug = activity?.model || context?.model || task.model || '';
   const ageText = !compact ? fmtRelativeAge(taskActivityAt(task, session), now) : '';
+  const awaitingNode = awaitingDeleg ? (
+    awaitingDeleg.needsYou > 0 ? (
+      <span
+        className="status st-deleg-attention"
+        data-testid="status"
+        title="有委派子任务正在等你处理，点击打开该子任务"
+        onClick={(e) => {
+          if (!onOpenNeedsYouChild) return;
+          e.stopPropagation();
+          onOpenNeedsYouChild();
+        }}
+      >
+        子任务需要你
+      </span>
+    ) : (
+      <span
+        className="status st-awaiting"
+        data-testid="status"
+        title={awaitingDeleg.open > 0 ? `正在等待 ${awaitingDeleg.open} 个委派子任务返回结果` : '委派结果正在送回主任务'}
+      >
+        {awaitingDeleg.open > 0 ? (awaitingDeleg.open > 1 ? `等委派 ${awaitingDeleg.open}` : '等委派') : '等回传'}
+      </span>
+    )
+  ) : null;
   const statusNode = task.phase === 'archived' && delegStatus ? (
     delegStatus
   ) : task.phase === 'archived' ? (
@@ -2522,7 +2903,7 @@ function TaskRow({ task, nested, session, activity, context, cliTools, inPane, p
   ) : status === 'exited' ? (
     <>
       {/* The process ending does not settle the result: 待验收 stays until it is approved. */}
-      {delegStatus || (task.phase === 'review' ? <span className="status st-review" data-testid="status">待验收</span> : <span className="status st-exited" data-testid="status">已退出</span>)}
+      {delegStatus || awaitingNode || (task.phase === 'review' ? <span className="status st-review" data-testid="status">待验收</span> : <span className="status st-exited" data-testid="status">已退出</span>)}
       <button
         className="resume-chip"
         data-testid="task-resume"
@@ -2535,8 +2916,18 @@ function TaskRow({ task, nested, session, activity, context, cliTools, inPane, p
     </>
   ) : session?.limit ? (
     <span className="status st-needs_you" data-testid="status">额度用完</span>
+  ) : session?.turnError ? (
+    <span
+      className={`status ${session.turnError.kind === 'error' ? 'st-error' : 'st-needs_you'}`}
+      data-testid="status"
+      title={session.turnError.message}
+    >
+      已中断
+    </span>
   ) : delegStatus ? (
     delegStatus
+  ) : awaitingNode ? (
+    awaitingNode
   ) : task.phase === 'review' ? (
     <span className="status st-review" data-testid="status">待验收</span>
   ) : task.phase === 'approved' ? (
@@ -2547,7 +2938,7 @@ function TaskRow({ task, nested, session, activity, context, cliTools, inPane, p
 
   return (
     <div
-      className={`task-row ${inPane ? 'in-pane' : ''} ${paneFocused ? 'pane-focused' : ''} ${hasSecondLine ? 'has-preview' : ''} ${compact ? 'nested' : ''}`}
+      className={`task-row ${inPane ? 'in-pane' : ''} ${paneFocused ? 'pane-focused' : ''} ${hasSecondLine ? 'has-preview' : ''} ${compact ? 'nested' : ''} ${ctxActive ? 'ctx-active' : ''}`}
       style={{ '--c': task.color } as CSSProperties}
       data-testid="task-row"
       data-task-id={task.id}
@@ -2565,14 +2956,38 @@ function TaskRow({ task, nested, session, activity, context, cliTools, inPane, p
         e.dataTransfer.setData(SESSION_DRAG_TYPE, session.id);
         e.dataTransfer.effectAllowed = 'move';
       }}
+      onContextMenu={(e) => onContextMenu?.(e)}
+      onKeyDown={(e) => {
+        if (isContextMenuKey(e) && onOpenContextMenuAt) {
+          e.preventDefault();
+          const pt = contextMenuPointForElement(e.currentTarget);
+          onOpenContextMenuAt(pt.x, pt.y);
+        }
+      }}
       onClick={() => session && onOpen(session.id)}
     >
       {inPane && <span className="task-swatch" data-testid="task-swatch" />}
-      {!compact && <span className="task-tree-branch" aria-hidden="true" />}
+      {!compact && (
+        <span className={`task-tree-branch ${glyph === 'working' ? 'is-working' : ''}`} aria-hidden="true">
+          {glyph === 'working' && (
+            <svg className="branch-flow-svg" viewBox="0 0 11 15" fill="none" preserveAspectRatio="none">
+              <path className="branch-flow-glow" d="M 0.5 0 L 0.5 8.5 A 6 6 0 0 0 6.5 14.5 L 11 14.5" pathLength={100} />
+              <path className="branch-flow-beam" d="M 0.5 0 L 0.5 8.5 A 6 6 0 0 0 6.5 14.5 L 11 14.5" pathLength={100} />
+            </svg>
+          )}
+        </span>
+      )}
       {compact ? (
         <>
           <span className="agent-mark" title={agentLabel(rowAgent, cliTools)}><AgentIcon agent={rowAgent} fallbackAgent={rowVendor} /></span>
           <span className={`row-glyph g-${glyph}`} data-testid="row-glyph" data-glyph={glyph}>
+            {glyph === 'working' && (
+              <>
+                <span className="glyph-wave-dot" />
+                <span className="glyph-wave-dot" />
+                <span className="glyph-wave-dot" />
+              </>
+            )}
             {glyph === 'approved' && (
               <svg className="approved-check" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.2 6.4l2.5 2.5L9.8 3.5" /></svg>
             )}
@@ -2673,6 +3088,13 @@ function TaskRow({ task, nested, session, activity, context, cliTools, inPane, p
             </div>
             <div className="task-sub">
               <span className={`row-glyph g-${glyph}`} data-testid="row-glyph" data-glyph={glyph}>
+                {glyph === 'working' && (
+                  <>
+                    <span className="glyph-wave-dot" />
+                    <span className="glyph-wave-dot" />
+                    <span className="glyph-wave-dot" />
+                  </>
+                )}
                 {glyph === 'approved' && (
                   <svg className="approved-check" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.2 6.4l2.5 2.5L9.8 3.5" /></svg>
                 )}
@@ -2699,11 +3121,12 @@ function TaskRow({ task, nested, session, activity, context, cliTools, inPane, p
 }
 
 // The state glyph at the left edge of a row, so a column of tasks can be scanned without reading the status text.
-type RowGlyph = 'archived' | 'exited' | 'needs' | 'review' | 'approved' | 'working' | 'idle';
-function rowGlyph(task: Task, session?: SessionInfo): RowGlyph {
+type RowGlyph = 'archived' | 'exited' | 'needs' | 'review' | 'awaiting' | 'approved' | 'working' | 'idle';
+function rowGlyph(task: Task, session?: SessionInfo, awaitingDeleg?: AwaitingDelegationInfo | null): RowGlyph {
   if (task.phase === 'archived') return 'archived';
-  if (!session || session.status === 'exited') return task.phase === 'review' ? 'review' : 'exited';
+  if (!session || session.status === 'exited') return awaitingDeleg ? 'awaiting' : task.phase === 'review' ? 'review' : 'exited';
   if (session.limit) return 'needs';
+  if (awaitingDeleg) return 'awaiting';
   if (task.phase === 'review') return 'review';
   if (task.phase === 'approved') return 'approved';
   if (session.status === 'needs_you') return 'needs';

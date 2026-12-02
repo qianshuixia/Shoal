@@ -67,4 +67,33 @@ describe('reconcileStreamState', () => {
     expect(merged).toBe(other);
     expect(merged.blocks[0]).toBe(other.blocks[0]);
   });
+
+  it('reuses unchanged error blocks and updates when attempts or recovered changes', () => {
+    const prev: SessionStreamState = {
+      ...sampleState(1, 'ok'),
+      blocks: [
+        { id: 'u-1', kind: 'user', text: '继续', at: 100 },
+        { id: 'e-1', kind: 'error', severity: 'error', summary: '网络连接异常，请求失败', detail: 'EOF', attempts: 2, at: 120 },
+      ],
+    };
+    const sameNext: SessionStreamState = {
+      ...prev,
+      rev: 2,
+      blocks: prev.blocks.map(b => ({ ...b })),
+    };
+    const mergedSame = reconcileStreamState(prev, sameNext);
+    expect(mergedSame.blocks[1]).toBe(prev.blocks[1]);
+
+    const retriedNext: SessionStreamState = {
+      ...prev,
+      rev: 3,
+      blocks: [
+        { id: 'u-1', kind: 'user', text: '继续', at: 100 },
+        { id: 'e-1', kind: 'error', severity: 'error', summary: '网络连接异常，请求失败', detail: 'EOF', attempts: 3, at: 130 },
+      ],
+    };
+    const mergedRetried = reconcileStreamState(prev, retriedNext);
+    expect(mergedRetried.blocks[1]).not.toBe(prev.blocks[1]);
+    expect(mergedRetried.blocks[1]).toBe(retriedNext.blocks[1]);
+  });
 });

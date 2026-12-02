@@ -291,3 +291,64 @@ test('project and file context menus: copy/cut/paste, paths, reveal exact file, 
   expect(await page.evaluate((id) => (window as any).__wbTermSize(id), session.id)).toEqual(ptyBefore);
   expect(resizeEvents).toEqual([]);
 });
+
+test('会话右键菜单：发起审查二级子菜单、自定义审查弹窗与新版换 agent 弹窗', async ({ page, request }) => {
+  const dir = initGitProject('task-ctx');
+  const projRes = await request.post('/api/projects', { data: { name: token('ctx-task'), path: dir } });
+  expect(projRes.ok()).toBe(true);
+  const proj = await projRes.json();
+  const { task, session } = await createFakeTask(request, proj.id, '会话右键测试任务', '');
+
+  await page.goto('/');
+  await expectStatus(page, session.id, 'idle');
+  await row(page, session.id).click();
+
+  const taskItem = page.locator(`[data-testid="task-row"][data-task-id="${task.id}"]`);
+  const menu = page.getByTestId('context-menu');
+
+  // 1. Open task context menu and hover 发起审查 to open submenu.
+  await taskItem.click({ button: 'right' });
+  await expect(menu).toBeVisible();
+  await expect(menu.getByTestId('ctx-task-rename')).toBeVisible();
+  await expect(menu.getByTestId('ctx-task-copy-session')).toBeVisible();
+  await expect(menu.getByTestId('ctx-task-review')).toBeVisible();
+  await expect(menu.getByTestId('ctx-task-switch')).toBeVisible();
+
+  await menu.getByTestId('ctx-task-review').hover();
+  const submenu = page.getByTestId('ctx-submenu-task-review');
+  await expect(submenu).toBeVisible();
+  await expect(submenu.getByTestId('ctx-task-review-agent-fake')).toBeVisible();
+  await expect(submenu.getByTestId('ctx-task-review-custom')).toBeVisible();
+  await page.screenshot({ path: path.join(OUT, '05-task-review-submenu.png') });
+
+  // 2. Open custom review dialog and submit a read-only review task.
+  await submenu.getByTestId('ctx-task-review-custom').click();
+  const reviewDlg = page.getByTestId('review-dialog');
+  await expect(reviewDlg).toBeVisible();
+  await reviewDlg.getByTestId('review-note').fill('重点审查右键菜单交互与只读约束');
+  await page.screenshot({ path: path.join(OUT, '06-review-dialog.png') });
+  await reviewDlg.getByTestId('review-submit').click();
+  await expect(reviewDlg).toBeHidden();
+  await expect(page.getByTestId('notice')).toContainText('发起只读审查');
+
+  // Delegated review child appears nested under the main task.
+  const nestedReviewRow = page.locator('[data-testid="task-row"][data-nested="true"][data-delegated="true"]').first();
+  await expect(nestedReviewRow).toBeVisible();
+
+  // 3. Open redesigned switch-agent dialog via task right-click menu.
+  await taskItem.click({ button: 'right' });
+  await menu.getByTestId('ctx-task-switch').click();
+  const switchDlg = page.getByTestId('switch-dialog');
+  await expect(switchDlg).toBeVisible();
+  await expect(switchDlg.locator('[data-testid="switch-agent-option"][data-agent="fake"]')).toBeVisible();
+  await page.screenshot({ path: path.join(OUT, '07-switch-dialog.png') });
+  await page.keyboard.press('Escape');
+  await expect(switchDlg).toBeHidden();
+
+  // 4. Rename via task right-click menu.
+  await taskItem.click({ button: 'right' });
+  await menu.getByTestId('ctx-task-rename').click();
+  await page.getByTestId('name-prompt-input').fill('已重命名的会话');
+  await page.getByTestId('name-prompt-submit').click();
+  await expect(taskItem).toContainText('已重命名的会话');
+});

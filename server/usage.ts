@@ -93,6 +93,7 @@ interface UsageFile {
   projects: Record<string, string>;
   buckets: Record<string, UsageCounts>; // `${hourStart}|${agent}|${model}|${taskId}`
   taskSpeed?: Record<string, TaskSpeedState>;
+  codexSubagentsBackfilled?: boolean;
 }
 
 export interface UsageHit {
@@ -156,6 +157,192 @@ const add = (a: UsageCounts, b: UsageCounts) => {
 
 // Codex 0.167 reports resumed transcripts as \\?\C:\...; one spelling per file.
 export const normPath = (p: string) => path.resolve(p.replace(/^\\\\\?\\/, ''));
+
+const CODEX_ROLLOUT_UUID_RE = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i;
+const CODEX_DATE_DIR_RE = /^(\d{4})[/\\](\d{2})[/\\](\d{2})$/;
+
+export interface CodexRolloutMeta {
+  threadId: string | null;
+  parentThreadId: string | null;
+  isSubagent: boolean;
+  roleHint: string;
+}
+
+const codexHeaderCache = new Map<string, { sig: string; meta: CodexRolloutMeta }>();
+const codexDirCache = new Map<string, { mtimeMs: number; childrenByParent: Map<string, string[]>; metaByFile: Map<string, CodexRolloutMeta> }>();
+
+const CODEX_HEAD_ID_RE = /"id"\s*:\s*"([0-9a-f-]{36})"/i;
+const CODEX_HEAD_PARENT_RE = /"parent_thread_id"\s*:\s*"([0-9a-f-]{36})"/i;
+const CODEX_HEAD_SESS_RE = /"session_id"\s*:\s*"([0-9a-f-]{36})"/i;
+const CODEX_HEAD_SUBAGENT_RE = /"source"\s*:\s*\{\s*"subagent"\s*:/i;
+const CODEX_HEAD_ROLE_RE = /"(?:agent_role|agent_nickname|other)"\s*:\s*"([^"]{1,60})"/i;
+
+export function readCodexRolloutMeta(filePath: string): CodexRolloutMeta | null {
+  let st0: fs.Stats;
+  try { st0 = fs.statSync(filePath); } catch { return null; }
+  const sig = `${st0.size}:${Math.trunc(st0.mtimeMs)}`;
+  const hit = codexHeaderCache.get(filePath);
+  if (hit && hit.sig === sig) return hit.meta;
+
+  let headText = '';
+  let completeLine = false;
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const len = Math.min(st0.size, 8192);
+    if (len > 0) {
+      const buf = Buffer.allocUnsafe(len);
+      const n = fs.readSync(fd, buf, 0, len, 0);
+      const text = buf.subarray(0, n).toString('utf8');
+      const nl = text.indexOf('\n');
+      if (nl >= 0) {
+        headText = text.slice(0, nl).trim();
+        completeLine = true;
+      } else {
+        headText = text.trim();
+      }
+    }
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) { try { fs.closeSync(fd); } catch { /* ignore */ } }
+  }
+
+  let threadId = CODEX_ROLLOUT_UUID_RE.exec(path.basename(filePath))?.[1]?.toLowerCase() ?? null;
+  let parentThreadId: string | null = null;
+  let isSubagent = false;
+  let roleHint = '';
+
+  let parsedOk = false;
+  if (completeLine && headText) {
+    try {
+      const v = JSON.parse(headText);
+      if (isObj(v) && v.type === 'session_meta' && isObj(v.payload)) {
+        parsedOk = true;
+        const p = v.payload;
+        const pid = str(p.id).toLowerCase();
+        if (pid) threadId = pid;
+        const src = isObj(p.source) ? p.source : null;
+        const sub = src && isObj(src.subagent) ? src.subagent : null;
+        const spawnObj = sub && isObj(sub.thread_spawn) ? sub.thread_spawn : null;
+        const directParent = str(p.parent_thread_id).toLowerCase();
+        const spawnParent = spawnObj ? str(spawnObj.parent_thread_id).toLowerCase() : '';
+        const sessParent = str(p.session_id).toLowerCase();
+        parentThreadId = directParent || spawnParent || (sessParent && threadId && sessParent !== threadId ? sessParent : '') || null;
+        isSubagent = Boolean(sub || parentThreadId);
+        if (spawnObj) {
+          roleHint = str(spawnObj.agent_role) || str(spawnObj.agent_nickname) || '';
+        } else if (sub) {
+          roleHint = str(sub.other) || '';
+        }
+      }
+    } catch { /* fall through to head regex extraction */ }
+  }
+
+  // Fallback for session_meta lines longer than 8KB (e.g. embedded base_instructions):
+  // metadata fields always precede base_instructions in the leading 8KB.
+  if (!parsedOk && headText.includes('"session_meta"')) {
+    const idM = CODEX_HEAD_ID_RE.exec(headText);
+    if (idM) threadId = idM[1].toLowerCase();
+    const pM = CODEX_HEAD_PARENT_RE.exec(headText);
+    const sM = CODEX_HEAD_SESS_RE.exec(headText);
+    const directParent = pM?.[1]?.toLowerCase() ?? '';
+    const sessParent = sM?.[1]?.toLowerCase() ?? '';
+    parentThreadId = directParent || (sessParent && threadId && sessParent !== threadId ? sessParent : '') || null;
+    const hasSub = CODEX_HEAD_SUBAGENT_RE.test(headText);
+    isSubagent = Boolean(hasSub || parentThreadId);
+    if (hasSub) {
+      const subSlice = headText.slice(headText.search(CODEX_HEAD_SUBAGENT_RE), headText.search(CODEX_HEAD_SUBAGENT_RE) + 400);
+      roleHint = CODEX_HEAD_ROLE_RE.exec(subSlice)?.[1] ?? '';
+    }
+  }
+
+  const meta: CodexRolloutMeta = { threadId, parentThreadId, isSubagent, roleHint };
+  if (codexHeaderCache.size > 4000) codexHeaderCache.clear();
+  codexHeaderCache.set(filePath, { sig, meta });
+  return meta;
+}
+
+function getCodexDirIndex(dir: string): { childrenByParent: Map<string, string[]>; metaByFile: Map<string, CodexRolloutMeta> } | null {
+  let stDir: fs.Stats;
+  try { stDir = fs.statSync(dir); } catch { return null; }
+  const mtimeMs = Math.trunc(stDir.mtimeMs);
+  const cached = codexDirCache.get(dir);
+  if (cached && cached.mtimeMs === mtimeMs) return cached;
+
+  let names: string[];
+  try { names = fs.readdirSync(dir); } catch { return null; }
+  const childrenByParent = new Map<string, string[]>();
+  const metaByFile = new Map<string, CodexRolloutMeta>();
+  for (const n of names) {
+    if (!n.startsWith('rollout-') || !n.endsWith('.jsonl')) continue;
+    const full = normPath(path.join(dir, n));
+    const meta = readCodexRolloutMeta(full);
+    if (!meta) continue;
+    metaByFile.set(full, meta);
+    if (meta.isSubagent && meta.parentThreadId) {
+      const arr = childrenByParent.get(meta.parentThreadId) ?? [];
+      arr.push(full);
+      childrenByParent.set(meta.parentThreadId, arr);
+    }
+  }
+  const entry = { mtimeMs, childrenByParent, metaByFile };
+  if (codexDirCache.size > 256) codexDirCache.clear();
+  codexDirCache.set(dir, entry);
+  return entry;
+}
+
+// Discovers Codex native subagent rollout files linked by parent_thread_id in the parent's date dir (and next day dir).
+export function findCodexSubagentFiles(parentFile: string): string[] {
+  const normParent = normPath(parentFile);
+  if (!normParent.toLowerCase().endsWith('.jsonl')) return [];
+  const parentMeta = readCodexRolloutMeta(normParent);
+  const rootThreadId = parentMeta?.threadId ?? CODEX_ROLLOUT_UUID_RE.exec(path.basename(normParent))?.[1]?.toLowerCase() ?? null;
+  if (!rootThreadId) return [];
+
+  const dir = path.dirname(normParent);
+  const candidateDirs: string[] = [dir];
+  const rel3 = path.relative(path.dirname(path.dirname(path.dirname(dir))), dir);
+  const dm = CODEX_DATE_DIR_RE.exec(rel3);
+  if (dm) {
+    const dt = new Date(Date.UTC(Number(dm[1]), Number(dm[2]) - 1, Number(dm[3]) + 1));
+    const nextDir = path.join(
+      path.dirname(path.dirname(path.dirname(dir))),
+      String(dt.getUTCFullYear()),
+      String(dt.getUTCMonth() + 1).padStart(2, '0'),
+      String(dt.getUTCDate()).padStart(2, '0'),
+    );
+    if (nextDir !== dir) candidateDirs.push(nextDir);
+  }
+
+  const indexes = candidateDirs.map(getCodexDirIndex).filter((x): x is NonNullable<typeof x> => x !== null);
+  if (indexes.length === 0) return [];
+
+  // BFS to capture direct and nested Codex subagents belonging to rootThreadId.
+  const ownedThreads = new Set<string>([rootThreadId]);
+  const queue = [rootThreadId];
+  const found: string[] = [];
+  const seen = new Set<string>([normParent]);
+  while (queue.length > 0) {
+    const pid = queue.shift()!;
+    for (const idx of indexes) {
+      const children = idx.childrenByParent.get(pid);
+      if (!children) continue;
+      for (const childFile of children) {
+        if (seen.has(childFile)) continue;
+        seen.add(childFile);
+        found.push(childFile);
+        const childTid = idx.metaByFile.get(childFile)?.threadId;
+        if (childTid && !ownedThreads.has(childTid)) {
+          ownedThreads.add(childTid);
+          queue.push(childTid);
+        }
+      }
+    }
+  }
+  found.sort();
+  return found;
+}
 
 // Usage carried by one transcript line, in any of the three formats. `file` keeps per-file codex state up to date.
 export function parseUsageLine(v: Obj, file: FileState, fileKey: string): UsageHit | null {
@@ -438,21 +625,29 @@ export function createUsage(o: { stateDir: string; source: UsageSource; now?: ()
     };
     const settled: [string, SessState][] = [];
     const incomplete = new Set<string>();
+    const needCodexBackfill = !st.codexSubagentsBackfilled;
     for (const [id, s] of Object.entries(st.sessions)) {
       if (live.has(id)) delete s.done;
-      if (s.done) continue;
+      if (s.done && !(needCodexBackfill && s.agent === 'codex')) continue;
       // Only a complete scan may retire this session; unreadable files and partial lines need another attempt.
       if (now() > runEnd(id, s, live) + SETTLE) settled.push([id, s]);
       for (const f of s.files) {
         link(f, id);
-        if (s.agent !== 'claude' || !f.endsWith('.jsonl')) continue;
-        const sub = path.join(f.slice(0, -'.jsonl'.length), 'subagents');
-        let names: string[] = [];
-        try { names = fs.readdirSync(sub).filter(n => n.endsWith('.jsonl')); } catch (e) {
-          if ((e as NodeJS.ErrnoException).code !== 'ENOENT') incomplete.add(id);
+        if (s.agent === 'claude' && f.endsWith('.jsonl')) {
+          const sub = path.join(f.slice(0, -'.jsonl'.length), 'subagents');
+          let names: string[] = [];
+          try { names = fs.readdirSync(sub).filter(n => n.endsWith('.jsonl')); } catch (e) {
+            if ((e as NodeJS.ErrnoException).code !== 'ENOENT') incomplete.add(id);
+          }
+          for (const n of names) link(path.join(sub, n), id);
+        } else if (s.agent === 'codex' && f.endsWith('.jsonl')) {
+          for (const sf of findCodexSubagentFiles(f)) link(sf, id);
         }
-        for (const n of names) link(path.join(sub, n), id);
       }
+    }
+    if (needCodexBackfill) {
+      st.codexSubagentsBackfilled = true;
+      changed = true;
     }
     for (const [f, ids] of byFile) {
       const r = scanFile(f, ids, live);
@@ -626,22 +821,27 @@ export function createUsage(o: { stateDir: string; source: UsageSource; now?: ()
       const seenF = new Set<string>();
       for (const f of s.files) {
         if (!seenF.has(f)) { seenF.add(f); out.push({ path: f, isSubagent: false }); }
-        if (s.agent !== 'claude' || !f.endsWith('.jsonl')) continue;
-        const subDir = normPath(path.join(f.slice(0, -'.jsonl'.length), 'subagents'));
-        let names: string[] = [];
-        try { names = fs.readdirSync(subDir).filter(n => n.endsWith('.jsonl')).sort(); } catch { /* ignore ENOENT */ }
-        for (const n of names) {
-          const sf = normPath(path.join(subDir, n));
-          if (!seenF.has(sf)) { seenF.add(sf); out.push({ path: sf, isSubagent: true }); }
-        }
-        // Also retain previously scanned subagent files recorded in st.files even after CLI cleanup.
-        const subPrefix = subDir.endsWith(path.sep) ? subDir : subDir + path.sep;
-        const subPrefixLow = process.platform === 'win32' ? subPrefix.toLowerCase() : subPrefix;
-        for (const kf of knownFiles) {
-          const kfCmp = process.platform === 'win32' ? kf.toLowerCase() : kf;
-          if (kfCmp.startsWith(subPrefixLow) && kfCmp.endsWith('.jsonl') && !seenF.has(kf)) {
-            seenF.add(kf);
-            out.push({ path: kf, isSubagent: true });
+        if (s.agent === 'claude' && f.endsWith('.jsonl')) {
+          const subDir = normPath(path.join(f.slice(0, -'.jsonl'.length), 'subagents'));
+          let names: string[] = [];
+          try { names = fs.readdirSync(subDir).filter(n => n.endsWith('.jsonl')).sort(); } catch { /* ignore ENOENT */ }
+          for (const n of names) {
+            const sf = normPath(path.join(subDir, n));
+            if (!seenF.has(sf)) { seenF.add(sf); out.push({ path: sf, isSubagent: true }); }
+          }
+          // Also retain previously scanned subagent files recorded in st.files even after CLI cleanup.
+          const subPrefix = subDir.endsWith(path.sep) ? subDir : subDir + path.sep;
+          const subPrefixLow = process.platform === 'win32' ? subPrefix.toLowerCase() : subPrefix;
+          for (const kf of knownFiles) {
+            const kfCmp = process.platform === 'win32' ? kf.toLowerCase() : kf;
+            if (kfCmp.startsWith(subPrefixLow) && kfCmp.endsWith('.jsonl') && !seenF.has(kf)) {
+              seenF.add(kf);
+              out.push({ path: kf, isSubagent: true });
+            }
+          }
+        } else if (s.agent === 'codex' && f.endsWith('.jsonl')) {
+          for (const sf of findCodexSubagentFiles(f)) {
+            if (!seenF.has(sf)) { seenF.add(sf); out.push({ path: sf, isSubagent: true }); }
           }
         }
       }
@@ -669,21 +869,26 @@ export function createUsage(o: { stateDir: string; source: UsageSource; now?: ()
     }
     taskSessions.sort((a, b) => a.start - b.start);
 
-    // Map every referenced file to ALL sessions touching it (for exact owner() disambiguation)
+    // Map every referenced file to ALL sessions touching it (for exact owner() disambiguation).
+    // Filter by referenced agents so inspecting an agy task never scans hundreds of unrelated claude/codex sessions.
+    const referencedAgents = new Set<AgentKind>(taskSessions.map(s => s.agent));
     const fileOwners: UsageTaskSnapshot['fileOwners'] = {};
     for (const f of referencedFiles) fileOwners[f] = [];
-    for (const [id, s] of Object.entries(st.sessions)) {
-      const files = expandFiles(s);
-      for (const f of files) {
-        if (!referencedFiles.has(f.path)) continue;
-        fileOwners[f.path].push({
-          id,
-          taskId: s.taskId,
-          start: s.start,
-          end: runEnd(id, s, liveIds),
-          agent: s.agent,
-          models: [...s.models],
-        });
+    if (referencedFiles.size > 0) {
+      for (const [id, s] of Object.entries(st.sessions)) {
+        if (!referencedAgents.has(s.agent)) continue;
+        const files = expandFiles(s);
+        for (const f of files) {
+          if (!referencedFiles.has(f.path)) continue;
+          fileOwners[f.path].push({
+            id,
+            taskId: s.taskId,
+            start: s.start,
+            end: runEnd(id, s, liveIds),
+            agent: s.agent,
+            models: [...s.models],
+          });
+        }
       }
     }
 

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import type { AgentKind, Card, SessionInfo, Task } from '../shared/protocol.ts';
 import { agentLabel, isDeepAgent } from '../shared/protocol.ts';
 import { availableAgents, buildGenerator } from './agents.ts';
@@ -135,6 +135,122 @@ export async function runHeadless(agent: AgentKind, prompt: string, o: { cwd: st
   } finally {
     if (launch.outFile) fs.rmSync(launch.outFile, { force: true });
   }
+}
+
+export interface RelayChildSnapshot {
+  title: string;
+  agent: AgentKind;
+  round: number;
+  state: string;
+  replyFile?: string;
+  preview?: string;
+}
+
+export interface DeterministicCheckpointInput {
+  task: Task;
+  cwd: string;
+  cards: Card[];
+  turns: Turn[];
+  transcriptPath?: string;
+  children?: RelayChildSnapshot[];
+  note?: string;
+  pendingInputs?: string[];
+}
+
+function safeGitSummary(cwd: string): { status: string; diffStat: string } {
+  const opts = { cwd, encoding: 'utf8' as const, timeout: 3_000, windowsHide: true, maxBuffer: 256 * 1024, stdio: ['ignore', 'pipe', 'ignore'] as ['ignore', 'pipe', 'ignore'] };
+  let status = '';
+  let diffStat = '';
+  try { status = execFileSync('git', ['status', '--short'], opts).trim(); } catch { /* not a git repo or timeout */ }
+  try { diffStat = execFileSync('git', ['diff', '--stat', '--no-color'], opts).trim(); } catch { /* ignore */ }
+  const clipLines = (s: string, maxLines: number) => {
+    const arr = s.split(/\r?\n/).filter(Boolean);
+    return arr.length > maxLines ? [...arr.slice(0, maxLines), `…（共 ${arr.length} 行，其余略）`].join('\n') : arr.join('\n');
+  };
+  return { status: clipLines(status, 35), diffStat: clipLines(diffStat, 25) };
+}
+
+// Deterministic, zero-quota phase checkpoint card (~2K-4K tokens) built from hard facts:
+// task goal, live git status/diff --stat, saved milestone checkpoints, delegated child archives,
+// latest result/feedback cards, and a compact tail excerpt + original transcript pointer.
+export function buildDeterministicCheckpointCard(i: DeterministicCheckpointInput): string {
+  const git = safeGitSummary(i.cwd);
+  const checkpoints = i.cards.filter(c => c.kind === 'handoff' && c.meta?.checkpoint).slice(-3);
+  const prevRelay = i.cards.filter(c => c.kind === 'handoff' && !c.meta?.checkpoint).at(-1);
+  const lastResult = i.cards.filter(c => c.kind === 'result').at(-1);
+  const recentFeedback = i.cards.filter(c => c.kind === 'feedback' || c.kind === 'forward').slice(-3);
+
+  const sections: string[] = [
+    `# 阶段接力检查点：${i.task.title}`,
+    '',
+    '## 原始任务目标',
+    cap(i.task.prompt.trim(), 1800) || '（创建任务时未填写初始需求）',
+  ];
+
+  if (checkpoints.length > 0) {
+    sections.push('', '## 已记录里程碑检查点');
+    for (const cp of checkpoints) {
+      sections.push(`- ${cap(cp.body.trim(), 1000)}`);
+    }
+  } else if (prevRelay) {
+    sections.push('', '## 上一次阶段交接摘要', cap(prevRelay.body.trim(), 1200));
+  }
+
+  if (git.status || git.diffStat) {
+    sections.push('', '## 当前工作区真实变更（Git 事实）');
+    if (git.status) sections.push('```text\n' + git.status + '\n```');
+    if (git.diffStat) sections.push('```text\n' + git.diffStat + '\n```');
+  }
+
+  if (i.children && i.children.length > 0) {
+    sections.push('', '## 关联委派子任务索引');
+    for (const ch of i.children.slice(-10)) {
+      const filePart = ch.replyFile ? ` · 完整归档：\`${ch.replyFile}\`` : '';
+      const prevPart = ch.preview ? ` — ${cap(ch.preview, 120)}` : '';
+      sections.push(`- [${ch.agent} · 第 ${ch.round} 轮 · ${ch.state}] ${ch.title}${filePart}${prevPart}`);
+    }
+  }
+
+  if (lastResult) {
+    sections.push('', '## 最近一次阶段输出', cap(lastResult.body.trim(), 2200));
+  }
+
+  if (recentFeedback.length > 0) {
+    sections.push('', '## 最近反馈与自动回传');
+    for (const fb of recentFeedback) {
+      const tag = fb.kind === 'forward' ? '回传/转发' : '用户反馈';
+      sections.push(`### ${tag}\n${cap(fb.body.trim(), 900)}`);
+    }
+  }
+
+  const tailExcerpt = excerpt(i.turns, 2400);
+  if (tailExcerpt) {
+    sections.push('', '## 最近对话摘录', tailExcerpt);
+  }
+
+  if (i.pendingInputs && i.pendingInputs.length > 0) {
+    sections.push('', '## 接力前尚未送达的排队消息（请一并处理）');
+    i.pendingInputs.forEach((txt, idx) => sections.push(`${idx + 1}. ${cap(txt.trim(), 800)}`));
+  }
+
+  if (i.note?.trim()) {
+    sections.push('', '## 本次接力补充说明', cap(i.note.trim(), 1200));
+  }
+
+  return cap(sections.join('\n'), 12_000);
+}
+
+export function relayPrompt(task: Pick<Task, 'title'>, card: string, o: { transcriptPath?: string }): string {
+  return [
+    `继续推进任务「${task.title}」。这是同 CLI 无损阶段接力开启的全新轻量会话，用以清理高水位长尾上下文。`,
+    '',
+    card.trim(),
+    ...(o.transcriptPath
+      ? ['', '## 原始完整轨迹指针', `上一阶段完整记录位于 \`${o.transcriptPath}\`。仅在缺少具体细节时按需局部检索，切勿整份读入。`]
+      : []),
+    '',
+    '请先简短确认当前进度与下一步计划，然后直接继续推进（若有排队消息或补充说明请优先处理）。',
+  ].join('\n');
 }
 
 // Runs the target agent headless to write the card (when switching to agy or a generic CLI, borrows claude/codex if enabled, else falls back to excerpt).

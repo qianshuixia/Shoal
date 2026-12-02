@@ -528,12 +528,14 @@ export function ContextMiniBar({
 
 // Full Context Window Breakdown Card inside Inspector Overview tab (T3 Code right-rail highlight).
 export function ContextCard({
-  context, metrics, canCompact, onCompact,
+  context, metrics, canCompact, canRelay, onCompact, onRelay,
 }: {
   context?: SessionContext;
   metrics?: TaskMetrics;
   canCompact: boolean;
+  canRelay?: boolean;
   onCompact?(): void;
+  onRelay?(): void;
 }) {
   const total = context ? Math.max(1, context.contextWindowSize) : 0;
   const cachedPct = context ? (context.cachedTokens / total) * 100 : 0;
@@ -599,17 +601,30 @@ export function ContextCard({
             ? `${metrics.requests} 次请求${metrics.tps !== null ? ` · ${metrics.tps >= 100 ? Math.round(metrics.tps) : metrics.tps.toFixed(1)} tok/s` : ''}`
             : context?.turns ? `${context.turns} 轮对话` : '暂无请求统计'}
         </span>
-        {canCompact && onCompact && (
-          <button
-            type="button"
-            className="ghost ctx-compact-btn"
-            data-testid="insp-compact-btn"
-            title="向当前活跃终端发送 /compact 指令压缩长上下文"
-            onClick={onCompact}
-          >
-            压缩
-          </button>
-        )}
+        <span className="ctx-foot-actions">
+          {canRelay && onRelay && (
+            <button
+              type="button"
+              className="ghost ctx-compact-btn"
+              data-testid="insp-relay-btn"
+              title="同 CLI 无损阶段接力：生成确定性检查点并新开 0 上下文会话（保留任务与用量连续性）"
+              onClick={onRelay}
+            >
+              阶段接力
+            </button>
+          )}
+          {canCompact && onCompact && (
+            <button
+              type="button"
+              className="ghost ctx-compact-btn"
+              data-testid="insp-compact-btn"
+              title="向当前活跃终端发送 /compact 指令压缩长上下文"
+              onClick={onCompact}
+            >
+              压缩
+            </button>
+          )}
+        </span>
       </div>
     </div>
   );
@@ -618,7 +633,7 @@ export function ContextCard({
 // Right-hand Inspector "概览" tab: Workspace quick actions + Context Card + 20-cell Segmented Quota Cards.
 export function InspectorOverview({
   project, git, dirtyCount, task, session, context, metrics, allQuota, agents, cliTools, now, mode, refreshing,
-  onOpenChanges, onOpenExternal, onReveal, onCompact, onRefreshQuota, onSwitchAgent, onOpenStats,
+  onOpenChanges, onOpenExternal, onReveal, onCompact, onRelay, onRefreshQuota, onSwitchAgent, onOpenStats,
 }: {
   project: Project;
   git: GitInfo | null;
@@ -637,6 +652,7 @@ export function InspectorOverview({
   onOpenExternal(): void;
   onReveal(): void;
   onCompact?(): void;
+  onRelay?(): void;
   onRefreshQuota(): void;
   onSwitchAgent?(): void;
   onOpenStats(): void;
@@ -685,7 +701,14 @@ export function InspectorOverview({
       </div>
 
       {/* Context Window Card */}
-      <ContextCard context={context} metrics={metrics} canCompact={canCompact} onCompact={onCompact} />
+      <ContextCard
+        context={context}
+        metrics={metrics}
+        canCompact={canCompact}
+        canRelay={Boolean(task && task.phase !== 'archived')}
+        onCompact={onCompact}
+        onRelay={onRelay}
+      />
 
       {/* Active Provider Quota Card (20-cell segmented bars like T3 Code right rail) */}
       <div className="insp-card insp-quota-card" data-testid="insp-quota-card">

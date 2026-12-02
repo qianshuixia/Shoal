@@ -363,6 +363,7 @@ export function sanitizeConversationItemForMobile(item: ConversationItem, stateD
   switch (item.kind) {
     case 'user':
     case 'assistant':
+    case 'error':
       return { ...item, text: scrubStatePaths(item.text, stateDir, extraDirs) };
     case 'tools':
       return { ...item, tools: item.tools.map(t => scrubStatePaths(t, stateDir, extraDirs)) };
@@ -371,10 +372,17 @@ export function sanitizeConversationItemForMobile(item: ConversationItem, stateD
   }
 }
 
-export function sanitizeSessionForMobile(s: SessionInfo): SessionInfo {
+export function sanitizeSessionForMobile(s: SessionInfo, stateDir?: string, extraDirs?: Iterable<string>): SessionInfo {
   const copy = { ...s };
   delete copy.transcriptPath;
   delete copy.terminalDraftSeq;
+  if (copy.turnError) {
+    copy.turnError = {
+      ...copy.turnError,
+      message: scrubStatePaths(copy.turnError.message, stateDir, extraDirs),
+      ...(copy.turnError.detail ? { detail: scrubStatePaths(copy.turnError.detail, stateDir, extraDirs) } : {}),
+    };
+  }
   return copy;
 }
 
@@ -417,20 +425,50 @@ export function sanitizeCliToolForMobile(t: CliToolInfo, stateDir?: string, extr
 }
 
 export function sanitizeSnapshotForMobile(s: Snapshot, stateDir?: string, extraDirs?: Iterable<string>): Snapshot {
+  const { roles: _roles, rooms: _rooms, ...rest } = s;
+  const roomTaskIds = new Set(s.tasks.filter(t => Boolean(t.roomId)).map(t => t.id));
+  const visibleTasks = s.tasks.filter(t => !t.roomId);
+  const visibleSessions = s.sessions.filter(sess => !roomTaskIds.has(sess.taskId));
+  const roomSessionIds = new Set(s.sessions.filter(sess => roomTaskIds.has(sess.taskId)).map(sess => sess.id));
   const activity: Record<string, SessionActivity> | undefined = s.activity
-    ? Object.fromEntries(Object.entries(s.activity).map(([k, v]) => [k, sanitizeActivityForMobile(v, stateDir, extraDirs)]))
+    ? Object.fromEntries(
+      Object.entries(s.activity)
+        .filter(([sid]) => !roomSessionIds.has(sid))
+        .map(([k, v]) => [k, sanitizeActivityForMobile(v, stateDir, extraDirs)]),
+    )
+    : undefined;
+  const context = s.context
+    ? Object.fromEntries(Object.entries(s.context).filter(([sid]) => !roomSessionIds.has(sid)))
+    : undefined;
+  const telemetry = s.telemetry
+    ? {
+      ...s.telemetry,
+      byTask: Object.fromEntries(Object.entries(s.telemetry.byTask).filter(([tid]) => !roomTaskIds.has(tid))),
+    }
     : undefined;
   return {
-    ...s,
+    ...rest,
     projects: s.projects.map(sanitizeProjectForMobile),
-    tasks: s.tasks.map(t => sanitizeTaskForMobile(t, stateDir, extraDirs)),
-    cards: s.cards.map(c => sanitizeCardForMobile(c, stateDir, extraDirs)),
-    sessions: s.sessions.map(sanitizeSessionForMobile),
+    tasks: visibleTasks.map(t => sanitizeTaskForMobile(t, stateDir, extraDirs)),
+    cards: s.cards.filter(c => !roomTaskIds.has(c.taskId)).map(c => sanitizeCardForMobile(c, stateDir, extraDirs)),
+    sessions: visibleSessions.map(sess => sanitizeSessionForMobile(sess, stateDir, extraDirs)),
     settings: sanitizeSettingsForMobile(s.settings),
     ...(s.cliTools ? { cliTools: s.cliTools.map(t => sanitizeCliToolForMobile(t, stateDir, extraDirs)) } : {}),
     ...(activity !== undefined ? { activity } : {}),
+    ...(context !== undefined ? { context } : {}),
+    ...(telemetry !== undefined ? { telemetry } : {}),
   };
 }
+
+const MOBILE_DROPPED_SERVER_MSG_TYPES = new Set<ServerMsg['t']>([
+  'role',
+  'role-removed',
+  'room',
+  'room-removed',
+  'room-message',
+  'room-checkpoint',
+  'replay',
+]);
 
 export function sanitizeServerMsgForMobile(m: ServerMsg, stateDir?: string, extraDirs?: Iterable<string>): ServerMsg {
   switch (m.t) {
@@ -443,16 +481,63 @@ export function sanitizeServerMsgForMobile(m: ServerMsg, stateDir?: string, extr
     case 'card':
       return { t: 'card', card: sanitizeCardForMobile(m.card, stateDir, extraDirs) };
     case 'session':
-      return { t: 'session', session: sanitizeSessionForMobile(m.session) };
+      return { t: 'session', session: sanitizeSessionForMobile(m.session, stateDir, extraDirs) };
     case 'settings':
       return { t: 'settings', settings: sanitizeSettingsForMobile(m.settings) };
     case 'clis':
       return { t: 'clis', agents: m.agents, cliTools: m.cliTools.map(t => sanitizeCliToolForMobile(t, stateDir, extraDirs)) };
     case 'activity':
       return { t: 'activity', sessionId: m.sessionId, activity: m.activity ? sanitizeActivityForMobile(m.activity, stateDir, extraDirs) : null };
+    case 'role':
+      return { t: 'role', role: { ...m.role, systemPrompt: '' } };
+    case 'room-message':
+      return {
+        t: 'room-message',
+        roomId: m.roomId,
+        message: {
+          ...m.message,
+          content: scrubErrorForMobile(m.message.content, stateDir, extraDirs),
+          attachments: undefined,
+          stepSummary: undefined,
+        },
+      };
+    case 'room-checkpoint':
+      return {
+        t: 'room-checkpoint',
+        roomId: m.roomId,
+        checkpoint: { ...m.checkpoint, summary: scrubErrorForMobile(m.checkpoint.summary, stateDir, extraDirs) },
+      };
     default:
       return m;
   }
+}
+
+export function filterAndSanitizeMobileServerMsg(
+  m: ServerMsg,
+  opts: {
+    stateDir?: string;
+    extraDirs?: Iterable<string>;
+    isRoomTask?: (taskId: string) => boolean;
+    isRoomSession?: (sessionId: string) => boolean;
+  },
+): ServerMsg | null {
+  if (MOBILE_DROPPED_SERVER_MSG_TYPES.has(m.t)) return null;
+  if (m.t === 'task' && m.task.roomId) return null;
+  if (m.t === 'task-removed' && opts.isRoomTask?.(m.id)) return null;
+  if (m.t === 'card' && opts.isRoomTask?.(m.card.taskId)) return null;
+  if (m.t === 'session' && opts.isRoomTask?.(m.session.taskId)) return null;
+  if (m.t === 'activity' && opts.isRoomSession?.(m.sessionId)) return null;
+  if (m.t === 'context' && opts.isRoomSession?.(m.sessionId)) return null;
+  if (m.t === 'telemetry' && opts.isRoomTask) {
+    return {
+      t: 'telemetry',
+      telemetry: {
+        ...m.telemetry,
+        byTask: Object.fromEntries(Object.entries(m.telemetry.byTask).filter(([tid]) => !opts.isRoomTask!(tid))),
+      },
+    };
+  }
+  return sanitizeServerMsgForMobile(m, opts.stateDir, opts.extraDirs);
 }
 
 function parseCookies(header: string | undefined): Map<string, string> {
@@ -627,11 +712,16 @@ export function createMobileController(handlers: MobileHandlers) {
       quietWhenDesktopActive: disk.config.quietWhenDesktopActive,
       deepLinkBase: effectivePublicOrigin() || (actualPort ? `http://${disk.config.lanEnabled ? (detectLanIps()[0] ?? '127.0.0.1') : '127.0.0.1'}:${actualPort}` : ''),
     }),
-    getTask: id => handlers.store.getTask(id),
+    getTask: id => {
+      const t = handlers.store.getTask(id);
+      return t && !t.roomId ? t : undefined;
+    },
+    getTasks: () => handlers.store.tasks().filter(t => !t.roomId),
+    getSessions: () => handlers.sessions.list(),
     getProjectName: id => handlers.store.getProject(id)?.name ?? 'Shoal',
     lastDesktopActiveAt: () => handlers.sessions.lastDesktopActiveAt(),
   });
-  notifier.seed(handlers.store.tasks(), handlers.sessions.list());
+  notifier.seed(handlers.store.tasks().filter(t => !t.roomId), handlers.sessions.list());
 
   const getExtraDirs = () => handlers.store.projects().map(p => p.path);
 
@@ -640,6 +730,10 @@ export function createMobileController(handlers: MobileHandlers) {
   let actualPort: number | null = null;
   let boundHost = '';
   let lastDiskSeenSave = 0;
+
+  // Track seen room task IDs so `task-removed` after store.removeTask() is still recognized and dropped on mobile.
+  const knownRoomTaskIds = new Set<string>(handlers.store.tasks().filter(t => Boolean(t.roomId)).map(t => t.id));
+  const rememberRoomTask = (t: Task | undefined) => { if (t?.roomId) knownRoomTaskIds.add(t.id); };
 
   // deviceId -> active WS sockets
   const wsByDevice = new Map<string, Set<WebSocket>>();
@@ -1153,7 +1247,7 @@ export function createMobileController(handlers: MobileHandlers) {
     if (method === 'GET' && convMatch) {
       const taskId = safeDecodeParam(convMatch[1]);
       const task = handlers.store.getTask(taskId);
-      if (!task) throw new MobileGatewayError(404, '任务不存在');
+      if (!task || task.roomId) throw new MobileGatewayError(404, '任务不存在');
       const session = task.sessionId ? handlers.sessions.list().find(s => s.id === task.sessionId) : undefined;
       const act = session ? handlers.activity.all()[session.id] ?? null : null;
       const built = buildTaskConversation({
@@ -1219,7 +1313,7 @@ export function createMobileController(handlers: MobileHandlers) {
     if (promptMatch && ((method === 'GET' && promptMatch[2] === 'prompt') || (method === 'POST' && promptMatch[2] === 'prompt-answer'))) {
       const taskId = safeDecodeParam(promptMatch[1]);
       const task = handlers.store.getTask(taskId);
-      if (!task) throw new MobileGatewayError(404, '任务不存在');
+      if (!task || task.roomId) throw new MobileGatewayError(404, '任务不存在');
       const sessionId = task.sessionId;
       const scrub = (t: string) => scrubErrorForMobile(t, handlers.stateDir, extraDirs);
       // waitSeq and outSeq are read together with the screen; rendering is async, so the answer below re-checks both
@@ -1478,7 +1572,13 @@ export function createMobileController(handlers: MobileHandlers) {
           ws.send(JSON.stringify({ t: 'pong', ts: m.ts, via: meta.via } satisfies ServerMsg));
           return;
         }
+        const isRoomSessionId = (sid: string): boolean => {
+          const s = handlers.sessions.list().find(x => x.id === sid);
+          if (!s) return false;
+          return Boolean(handlers.store.getTask(s.taskId)?.roomId);
+        };
         if (m.t === 'watch-term' && typeof m.id === 'string') {
+          if (isRoomSessionId(m.id)) return;
           meta.watchedSessionId = m.id;
           const rep = handlers.sessions.replayOf(m.id);
           if (rep) ws.send(JSON.stringify({ t: 'replay', id: m.id, d: rep } satisfies ServerMsg));
@@ -1489,6 +1589,7 @@ export function createMobileController(handlers: MobileHandlers) {
           return;
         }
         if (m.t === 'term-key' && typeof m.id === 'string' && m.id === meta.watchedSessionId && TERM_KEYS.has(m.d)) {
+          if (isRoomSessionId(m.id)) return;
           handlers.sessions.input(m.id, m.d, { fromMobile: true });
           return;
         }
@@ -1737,19 +1838,37 @@ export function createMobileController(handlers: MobileHandlers) {
       return { ok: true };
     },
     onServerMsg(m: ServerMsg) {
-      if (m.t === 'task') notifier.onTask(m.task);
-      else if (m.t === 'session') notifier.onSession(m.session);
+      if (m.t === 'task') rememberRoomTask(m.task);
+      const isRoomTask = (taskId: string) => Boolean(handlers.store.getTask(taskId)?.roomId) || knownRoomTaskIds.has(taskId);
+      const isRoomSession = (sessionId: string) => {
+        const s = handlers.sessions.list().find(x => x.id === sessionId);
+        return s ? isRoomTask(s.taskId) : false;
+      };
+      if (m.t === 'task-removed' && knownRoomTaskIds.has(m.id)) {
+        knownRoomTaskIds.delete(m.id);
+        return;
+      }
+      if (m.t === 'task' && !m.task.roomId) notifier.onTask(m.task);
+      else if (m.t === 'session' && !isRoomTask(m.session.taskId)) notifier.onSession(m.session);
       if (wsMeta.size === 0) return;
 
       if (m.t === 'replay') return; // replays only sent directly in response to watch-term
       if (m.t === 'out') {
+        if (isRoomSession(m.id)) return;
         const raw = JSON.stringify(m);
         for (const [ws, meta] of wsMeta) {
           if (meta.watchedSessionId === m.id && ws.readyState === 1) ws.send(raw);
         }
         return;
       }
-      const sanitized = JSON.stringify(sanitizeServerMsgForMobile(m, handlers.stateDir, getExtraDirs()));
+      const nextMsg = filterAndSanitizeMobileServerMsg(m, {
+        stateDir: handlers.stateDir,
+        extraDirs: getExtraDirs(),
+        isRoomTask,
+        isRoomSession,
+      });
+      if (!nextMsg) return;
+      const sanitized = JSON.stringify(nextMsg);
       for (const [ws] of wsMeta) {
         if (ws.readyState === 1) ws.send(sanitized);
       }

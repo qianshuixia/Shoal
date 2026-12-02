@@ -17,13 +17,16 @@ import type {
   TaskUsageTrack,
   TokenEstimateAccuracy,
   UsageCounts,
+  UsageImpactBreakdown,
 } from '../shared/protocol.ts';
-import { AGENT_LABEL, usageCacheHitRate, usageTotal } from '../shared/protocol.ts';
+import { AGENT_LABEL, usageCacheHitRate, usageTotal, usageWeightedCost } from '../shared/protocol.ts';
 import { summarizeToolCall } from './activity.ts';
 import { inferContextWindowSize } from './quota.ts';
 import { cleanAgyUserInput } from './transcript.ts';
-import { parseUsageLine } from './usage.ts';
+import { parseUsageLine, readCodexRolloutMeta } from './usage.ts';
 import type { Usage, UsageTaskSnapshot } from './usage.ts';
+
+export const USAGE_DETAIL_DETECTOR_VERSION = 2;
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -137,6 +140,32 @@ interface ContentStoreItem {
   chars: number;
 }
 
+const INLINE_BASE64_MEDIA_RE = /data:(image|audio|video)\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\r\n]{100,}/gi;
+const ESTIMATED_TOKENS_PER_MEDIA = 1_200;
+
+// Strips inline base64 media payloads (e.g. Codex view_image data:image/png;base64,...) before text token estimation
+// so a single PNG is not miscounted as 300K+ text tokens.
+export function estimatePayloadWithMedia(text: string): { tokens: number; mediaCount: number; mediaBytes: number } {
+  if (!text) return { tokens: 0, mediaCount: 0, mediaBytes: 0 };
+  if (!text.includes(';base64,')) {
+    return { tokens: estimateTokens(text), mediaCount: 0, mediaBytes: 0 };
+  }
+  let mediaCount = 0;
+  let mediaBytes = 0;
+  const stripped = text.replace(INLINE_BASE64_MEDIA_RE, (match) => {
+    mediaCount++;
+    const comma = match.indexOf(',');
+    const b64Len = comma >= 0 ? match.length - comma - 1 : match.length;
+    mediaBytes += Math.round((b64Len * 3) / 4);
+    return '[inline-media]';
+  });
+  if (mediaCount === 0) {
+    return { tokens: estimateTokens(text), mediaCount: 0, mediaBytes: 0 };
+  }
+  const textTokens = stripped.trim() ? estimateTokens(stripped) : 0;
+  return { tokens: textTokens + mediaCount * ESTIMATED_TOKENS_PER_MEDIA, mediaCount, mediaBytes };
+}
+
 // Content-addressed vault with a strict in-memory byte cap (MAX_VAULT_MEMORY_CHARS).
 // Overflow blocks keep only metadata + deterministic SHA-256 ref and are streamed on demand when requested.
 class ContentVault {
@@ -153,7 +182,17 @@ class ContentVault {
   commit(draft: DraftBlock): TaskUsageContentBlock {
     const raw = draft.text ?? '';
     const chars = raw.length;
-    const est = draft.estimatedTokens ?? estimateTokens(raw);
+    let est = draft.estimatedTokens;
+    let meta = draft.meta;
+    if (est === undefined) {
+      const pm = estimatePayloadWithMedia(raw);
+      est = pm.tokens;
+      if (pm.mediaCount > 0) {
+        const kb = Math.max(1, Math.round(pm.mediaBytes / 1024));
+        const mediaNote = `含 ${pm.mediaCount} 个内联媒体 (~${kb} KB，按视觉 token 估算)`;
+        meta = meta ? `${meta} · ${mediaNote}` : mediaNote;
+      }
+    }
     const id = `blk-${this.seq++}`;
     const truncated = chars > INLINE_PREVIEW_MAX;
     const preview = truncated ? raw.slice(0, INLINE_PREVIEW_MAX) : raw;
@@ -193,7 +232,7 @@ class ContentVault {
       preview,
       truncated,
       ...(contentRef ? { contentRef } : {}),
-      ...(draft.meta ? { meta: draft.meta } : {}),
+      ...(meta ? { meta } : {}),
     };
   }
 }
@@ -431,14 +470,18 @@ function parseAgyUserParts(raw: string): { userText: string; metaText: string } 
 
 function extractSubagentLabelFromPrompt(text: string, fallback: string): string {
   const clean = text
+    .replace(/The following is a\s*<SYSTEM_MESSAGE>[^\n]*\n?/gi, '')
+    .replace(/It is provided by the system as important information to pay attention to\.?\s*/gi, '')
     .replace(/<\/?SYSTEM_MESSAGE>/gi, '')
-    .replace(/^\[Message\][^\n]*?content=/i, '')
-    .replace(/^sender=[0-9a-f-]+\s*/i, '')
-    .replace(/^content=/i, '')
+    .replace(/^\[Message\][^\n]*?\bcontent=/im, '')
+    .replace(/^You have just started\.[^\n]*\n?/im, '')
+    .replace(/^sender=[0-9a-f-]+\s*/im, '')
+    .replace(/^content=/im, '')
     .trim();
-  const firstLine = clean.split(/\r?\n/).map(l => l.replace(/^#+\s*/, '').trim()).find(Boolean) ?? '';
-  if (!firstLine) return fallback;
-  return clipOneLine(firstLine, 36);
+  const lines = clean.split(/\r?\n/).map(l => l.replace(/^#+\s*/, '').trim()).filter(Boolean);
+  const meaningful = lines.find(l => !/^(\[Message\]|timestamp=|priority=|sender=)/i.test(l)) ?? '';
+  if (!meaningful) return fallback;
+  return clipOneLine(meaningful, 36);
 }
 
 function agyConvIdOfPath(filePath: string): string {
@@ -545,6 +588,13 @@ function parseFileTrack(opts: {
     if (det.isSubagent) {
       isSubagent = true;
       subagentRoleHint = det.roleHint;
+    }
+  }
+  if (format === 'codex') {
+    const cxMeta = readCodexRolloutMeta(filePath);
+    if (cxMeta?.isSubagent) {
+      isSubagent = true;
+      if (cxMeta.roleHint) subagentRoleHint = cxMeta.roleHint;
     }
   }
   if (format === 'claude' && isSubagent && headLines.length > 0) {
@@ -1650,13 +1700,62 @@ function buildToolStats(steps: TaskUsageStep[]): TaskUsageToolStat[] {
     .sort((a, b) => (b.amplifiedTokens - a.amplifiedTokens) || (b.resultTokens - a.resultTokens) || (b.calls - a.calls));
 }
 
+const BENIGN_REPEAT_TOOLS = new Set(['update_steps', 'todowrite', 'taskupdate', 'taskcreate']);
+const ORCHESTRATOR_MODEL_RE = /orchestrator|flash-worker/i;
+
+function zeroBreakdown(): UsageImpactBreakdown {
+  return { uncachedInput: 0, cacheWrite: 0, output: 0, cacheRead: 0, weightedTokens: 0 };
+}
+
+function addBreakdown(a: UsageImpactBreakdown, b: UsageImpactBreakdown): void {
+  a.uncachedInput += b.uncachedInput;
+  a.cacheWrite += b.cacheWrite;
+  a.output += b.output;
+  a.cacheRead += b.cacheRead;
+  a.weightedTokens += b.weightedTokens;
+}
+
+function breakdownFromSteps(steps: readonly TaskUsageStep[]): UsageImpactBreakdown {
+  const b = zeroBreakdown();
+  for (const s of steps) {
+    b.uncachedInput += s.counts.input;
+    b.cacheWrite += s.counts.cacheWrite;
+    b.output += s.counts.output;
+    b.cacheRead += s.counts.cacheRead;
+    b.weightedTokens += usageWeightedCost(s.counts);
+  }
+  return b;
+}
+
+function isOrchestratorAutoSwitch(a: string, b: string): boolean {
+  return Boolean(a && b && a !== b && (ORCHESTRATOR_MODEL_RE.test(a) || ORCHESTRATOR_MODEL_RE.test(b)));
+}
+
+function cliCacheTtlMinutes(agent: AgentKind): number {
+  if (agent === 'claude') return 25; // empirical & official 1h/30m cliff
+  if (agent === 'agy') return 4.5;   // empirical 5m cliff (50% hit drop)
+  return 10;
+}
+
+function normalizeFullCallSig(step: TaskUsageStep, tr: TaskUsageStepToolRef): string {
+  const outBlock = step.outputs.find(o => o.kind === 'tool_call' && ((tr.id && o.toolCallId === tr.id) || (o.toolName === tr.name && o.meta === tr.summary)));
+  if (outBlock?.contentRef) return `${tr.name}|ref:${outBlock.contentRef}`;
+  if (outBlock?.preview) {
+    const norm = outBlock.preview.replace(/\s+/g, ' ').trim();
+    const h = crypto.createHash('sha1').update(norm).digest('hex').slice(0, 12);
+    return `${tr.name}|h:${h}`;
+  }
+  return `${tr.name}|${tr.summary}`;
+}
+
 function detectAnomalies(
   tracks: TaskUsageTrack[],
   trackStepsMap: Map<string, TaskUsageStep[]>,
   systemAssets: TaskUsageSystemAsset[],
   total: UsageCounts,
-): TaskUsageAnomaly[] {
+): { anomalies: TaskUsageAnomaly[]; deduplicatedImpact: UsageImpactBreakdown } {
   const anomalies: TaskUsageAnomaly[] = [];
+  const affectedStepIds = new Set<string>();
   let seq = 1;
   const stepById = new Map<string, TaskUsageStep>();
   const trackById = new Map<string, TaskUsageTrack>(tracks.map(t => [t.id, t]));
@@ -1664,12 +1763,16 @@ function detectAnomalies(
     for (const s of list) stepById.set(s.id, s);
   }
 
-  const push = (a: Omit<TaskUsageAnomaly, 'id'>) => {
+  const push = (a: Omit<TaskUsageAnomaly, 'id'>, extraAffectedStepIds?: readonly string[]) => {
     const id = `anom-${seq++}`;
     anomalies.push({ id, ...a });
     for (const sid of a.stepIds) {
+      affectedStepIds.add(sid);
       const st = stepById.get(sid);
       if (st && !st.anomalyIds.includes(id)) st.anomalyIds.push(id);
+    }
+    if (extraAffectedStepIds) {
+      for (const sid of extraAffectedStepIds) affectedStepIds.add(sid);
     }
     if (a.trackId) {
       const tr = trackById.get(a.trackId);
@@ -1681,8 +1784,9 @@ function detectAnomalies(
     const list = trackStepsMap.get(track.id) ?? [];
     if (list.length === 0) continue;
 
-    // 1. Cache Miss Spike / Prefix Invalidation
-    const cacheSpikeSteps: Array<{ step: TaskUsageStep; prevHit: number; curHit: number; uncached: number; reason: string }> = [];
+    // 1. Cache Miss Spike / Prefix Invalidation (CLI-calibrated TTL + per-step reason breakdown)
+    const ttlMin = cliCacheTtlMinutes(track.agent);
+    const cacheSpikeSteps: Array<{ step: TaskUsageStep; prevHit: number; curHit: number; uncached: number; reasonKey: string; reason: string }> = [];
     for (let i = 1; i < list.length; i++) {
       const prev = list[i - 1];
       const cur = list[i];
@@ -1690,87 +1794,142 @@ function detectAnomalies(
       const curHit = cur.cacheHitRate;
       const uncached = cur.counts.input + cur.counts.cacheWrite;
       if (cur.contextTokens >= 15_000 && prevHit !== null && curHit !== null && prevHit >= 0.72 && curHit < 0.45 && uncached >= 12_000) {
-        const gapMin = Math.round((cur.at - prev.at) / 60_000);
-        const reason = prev.model && cur.model && prev.model !== cur.model
-          ? `切换模型（${prev.model} → ${cur.model}）`
-          : gapMin >= 5
-            ? `间隔 ${gapMin} 分钟后缓存可能已过期`
-            : '前缀上下文发生变化或触发压缩';
-        cacheSpikeSteps.push({ step: cur, prevHit, curHit, uncached, reason });
+        const gapMin = (cur.at - prev.at) / 60_000;
+        let reasonKey = 'prefix_change';
+        let reason = '前缀上下文发生变化或触发压缩';
+        if (prev.model && cur.model && prev.model !== cur.model) {
+          if (isOrchestratorAutoSwitch(prev.model, cur.model)) {
+            reasonKey = 'orchestrator_route';
+            reason = `Orchestrator 自动跨模路由（${prev.model} → ${cur.model}）`;
+          } else {
+            reasonKey = 'model_switch';
+            reason = `切换模型（${prev.model} → ${cur.model}）`;
+          }
+        } else if (gapMin >= ttlMin) {
+          reasonKey = 'ttl_gap';
+          reason = `间隔 ${Math.round(gapMin)} 分钟后缓存可能已过期`;
+        }
+        cacheSpikeSteps.push({ step: cur, prevHit, curHit, uncached, reasonKey, reason });
       }
     }
     if (cacheSpikeSteps.length > 0) {
       const impact = cacheSpikeSteps.reduce((s, x) => s + x.uncached, 0);
+      const bd = zeroBreakdown();
+      for (const x of cacheSpikeSteps) {
+        bd.uncachedInput += x.step.counts.input;
+        bd.cacheWrite += x.step.counts.cacheWrite;
+        bd.weightedTokens += Math.round(x.step.counts.input + x.step.counts.cacheWrite * 1.25);
+      }
       const worst = cacheSpikeSteps.reduce((a, b) => (b.uncached > a.uncached ? b : a));
+      const ttlLabel = track.agent === 'claude' ? '30 分钟' : track.agent === 'agy' ? '5 分钟' : '10 分钟';
       push({
         code: 'cache_miss_spike',
-        severity: impact >= 60_000 || cacheSpikeSteps.length >= 3 ? 'high' : 'warn',
+        severity: bd.weightedTokens >= 60_000 || cacheSpikeSteps.length >= 3 ? 'high' : 'warn',
         title: `缓存命中率骤降（${cacheSpikeSteps.length} 次前缀失效）`,
-        summary: `${track.label} 在步骤 #${worst.step.seq} 等处缓存命中率从 ${Math.round(worst.prevHit * 100)}% 骤降至 ${Math.round(worst.curHit * 100)}%，额外触发 ${impact.toLocaleString('en-US')} 未缓存输入/缓存写入（常见诱因：${worst.reason}）。`,
-        suggestion: '同一任务中尽量固定单模型与档位，连续推进减少超过 5 分钟的长停顿；大阶段切换时用极短交接文档开新会话比中途破坏前缀更省 Token。',
+        summary: `${track.label} 在步骤 #${worst.step.seq} 等处缓存命中率从 ${Math.round(worst.prevHit * 100)}% 骤降至 ${Math.round(worst.curHit * 100)}%，额外触发 ${impact.toLocaleString('en-US')} 未缓存输入/缓存写入（主诱因：${worst.reason}）。`,
+        suggestion: `同一任务中固定单模型与档位，高水位下间隔超过 ${ttlLabel} 续聊前优先使用阶段接力重开轻装会话，避免重付大额冷缓存输入。`,
         stepIds: cacheSpikeSteps.map(x => x.step.id),
         trackId: track.id,
         impactTokens: impact,
+        impactBreakdown: bd,
+        signature: `cache_miss_spike:${track.agent}:${worst.reasonKey}`,
       });
     }
 
-    // 2. Oversized Tool Output & Amplification
-    const hugeOutputs: Array<{ step: TaskUsageStep; toolName: string; tokens: number; amplified: number }> = [];
+    // 2. Oversized Tool Output & Amplification (calibrated raw floor >= 3K so tiny edit_file is never mislabeled)
+    const hugeOutputs: Array<{ step: TaskUsageStep; toolName: string; tokens: number; amplified: number; carriedSteps: number }> = [];
     for (const s of list) {
       for (const inp of s.inputs) {
         if (inp.kind !== 'tool_result') continue;
         const amp = inp.amplifiedTokens ?? inp.estimatedTokens;
-        if (inp.estimatedTokens >= 8_000 || amp >= 120_000) {
-          hugeOutputs.push({ step: s, toolName: inp.toolName || 'tool', tokens: inp.estimatedTokens, amplified: amp });
+        if (inp.estimatedTokens >= 8_000 || (inp.estimatedTokens >= 3_000 && amp >= 120_000)) {
+          const carried = inp.estimatedTokens > 0 ? Math.max(1, Math.round(amp / inp.estimatedTokens)) : 1;
+          hugeOutputs.push({ step: s, toolName: inp.toolName || 'tool', tokens: inp.estimatedTokens, amplified: amp, carriedSteps: carried });
         }
       }
     }
     if (hugeOutputs.length > 0) {
       hugeOutputs.sort((a, b) => b.amplified - a.amplified);
       const top = hugeOutputs[0];
+      const totalRaw = hugeOutputs.reduce((s, x) => s + x.tokens, 0);
       const totalAmp = hugeOutputs.reduce((s, x) => s + x.amplified, 0);
+      const totalCarriedCache = Math.max(0, totalAmp - totalRaw);
+      const bd: UsageImpactBreakdown = {
+        uncachedInput: totalRaw,
+        cacheWrite: 0,
+        output: 0,
+        cacheRead: totalCarriedCache,
+        weightedTokens: Math.round(totalRaw + totalCarriedCache * 0.1),
+      };
       const uniqueStepIds = [...new Set(hugeOutputs.map(x => x.step.id))];
       push({
         code: 'oversized_tool_output',
-        severity: top.amplified >= 300_000 || top.tokens >= 20_000 ? 'high' : 'warn',
-        title: `超大工具载荷灌入（${hugeOutputs.length} 次，累计放大 ~${Math.round(totalAmp / 1000)}K tok）`,
-        summary: `${track.label} 中 ${top.toolName} 单次返回约 ${top.tokens.toLocaleString('en-US')} tokens（步骤 #${top.step.seq}），在上下文压缩前随后续轮次反复携带，估计累计放大消耗约 ${totalAmp.toLocaleString('en-US')} tokens。`,
-        suggestion: '读大文件时优先先搜索行号再分段切片读取（StartLine/EndLine），跑命令/测试时限制输出行数或重定向到日志文件再按需 grep 报错片段，避免整段灌入上下文。',
+        severity: bd.weightedTokens >= 80_000 || top.tokens >= 20_000 ? 'high' : 'warn',
+        title: `超大工具载荷灌入（${hugeOutputs.length} 次，原始 ~${Math.round(totalRaw / 1000)}K / 携带放大 ~${Math.round(totalAmp / 1000)}K）`,
+        summary: `${track.label} 中 ${top.toolName} 单次原始载荷约 ${top.tokens.toLocaleString('en-US')} tokens（步骤 #${top.step.seq}），随后被携带 ${top.carriedSteps} 步累计放大约 ${top.amplified.toLocaleString('en-US')} tokens（加权等效 ~${bd.weightedTokens.toLocaleString('en-US')}）。`,
+        suggestion: '读大文件时优先定位行号后按区间切片读取，长命令/测试输出落盘到日志再按需检索报错段，避免整段灌入上下文。',
         stepIds: uniqueStepIds,
         trackId: track.id,
         impactTokens: totalAmp,
+        impactBreakdown: bd,
+        signature: `oversized_tool_output:${top.toolName}`,
       });
     }
 
-    // 3. Long Context Compounding
-    const highCtxThreshold = Math.min(120_000, Math.round(track.contextWindowSize * 0.55));
+    // 3. Long Context Compounding (calibrated for 1M vs 200K windows + cost breakdown)
+    const highCtxThreshold = track.contextWindowSize <= 260_000
+      ? Math.round(track.contextWindowSize * 0.55)
+      : Math.min(180_000, Math.round(track.contextWindowSize * 0.45));
     const highCtxSteps = list.filter(s => s.contextTokens >= highCtxThreshold);
-    if (highCtxSteps.length >= 8) {
+    if (highCtxSteps.length >= 12) {
       const highCtxSpend = highCtxSteps.reduce((s, x) => s + usageTotal(x.counts), 0);
+      const bd = breakdownFromSteps(highCtxSteps);
       const peakPct = Math.round((track.peakContextTokens / Math.max(1, track.contextWindowSize)) * 100);
       push({
         code: 'long_context_compounding',
-        severity: highCtxSteps.length >= 25 || peakPct >= 75 ? 'high' : 'warn',
+        severity: highCtxSteps.length >= 30 || peakPct >= 75 || bd.weightedTokens >= 500_000 ? 'high' : 'warn',
         title: `高上下文长尾复利（${highCtxSteps.length} 步处于高水位）`,
-        summary: `${track.label} 上下文峰值达 ${track.peakContextTokens.toLocaleString('en-US')}（窗口 ${peakPct}%），并在高水位下持续运行 ${highCtxSteps.length} 步，该阶段累计消耗 ${highCtxSpend.toLocaleString('en-US')} tokens。`,
-        suggestion: '将长任务按“调研 → 设计 → 实现 → 验收”切阶段，阶段结束时写入精简 handoff 并新开会话，或及时执行 /compact 压缩早期历史。',
+        summary: `${track.label} 上下文峰值达 ${track.peakContextTokens.toLocaleString('en-US')}（窗口 ${peakPct}%），并在高水位下持续运行 ${highCtxSteps.length} 步，累计总计 ${highCtxSpend.toLocaleString('en-US')} tokens（其中未缓存+写入 ${(bd.uncachedInput + bd.cacheWrite).toLocaleString('en-US')}，缓存读取 ${bd.cacheRead.toLocaleString('en-US')}，加权等效 ${bd.weightedTokens.toLocaleString('en-US')}）。`,
+        suggestion: '在完成阶段里程碑后使用同 CLI 无损阶段接力（或 /compact）切出轻装新轨，避免单会话跨多阶段持续高水位复利。',
         stepIds: [highCtxSteps[0].id, highCtxSteps.at(-1)!.id],
         trackId: track.id,
         impactTokens: highCtxSpend,
-      });
+        impactBreakdown: bd,
+        signature: `long_context_compounding:${track.agent}`,
+      }, highCtxSteps.map(s => s.id));
     }
 
-    // 4. Tool Retry / Error Loop
+    // 4. Tool Retry / Error Loop (call_id paired + full normalized arg signature + result-change guard)
+    const resultByCallId = new Map<string, { status: 'ok' | 'error'; resultSig: string }>();
+    for (const s of list) {
+      for (const inp of s.inputs) {
+        if (inp.kind !== 'tool_result' || !inp.toolCallId) continue;
+        const rSig = inp.contentRef
+          ? `ref:${inp.contentRef}`
+          : crypto.createHash('sha1').update((inp.preview || '').slice(0, 300)).digest('hex').slice(0, 10);
+        resultByCallId.set(inp.toolCallId, { status: inp.status === 'error' ? 'error' : 'ok', resultSig: rSig });
+      }
+    }
+
     const retryStepIds = new Set<string>();
+    const retryToolCounts = new Map<string, number>();
     let consecutiveErrors = 0;
     let errRunStart = 0;
     for (let i = 0; i < list.length; i++) {
-      const hasErr = list[i].inputs.some(b => b.kind === 'tool_result' && b.status === 'error');
-      if (hasErr) {
+      const errBlocks = list[i].inputs.filter(b => b.kind === 'tool_result' && b.status === 'error');
+      if (errBlocks.length > 0) {
         if (consecutiveErrors === 0) errRunStart = i;
         consecutiveErrors++;
         if (consecutiveErrors >= 3) {
-          for (let j = errRunStart; j <= i; j++) retryStepIds.add(list[j].id);
+          for (let j = errRunStart; j <= i; j++) {
+            retryStepIds.add(list[j].id);
+            for (const b of list[j].inputs) {
+              if (b.kind === 'tool_result' && b.status === 'error') {
+                const nm = b.toolName || 'tool';
+                retryToolCounts.set(nm, (retryToolCounts.get(nm) ?? 0) + 1);
+              }
+            }
+          }
         }
       } else {
         consecutiveErrors = 0;
@@ -1778,33 +1937,52 @@ function detectAnomalies(
     }
     for (let i = 0; i < list.length; i++) {
       const win = list.slice(i, i + 6);
-      const sigCounts = new Map<string, string[]>();
+      const sigHits = new Map<string, Array<{ stepId: string; toolName: string; errored: boolean; resultSig: string }>>();
       for (const s of win) {
         for (const tr of s.tools) {
-          const sig = `${tr.name}|${tr.summary}`;
-          const arr = sigCounts.get(sig) ?? [];
-          arr.push(s.id);
-          sigCounts.set(sig, arr);
+          if (BENIGN_REPEAT_TOOLS.has(tr.name.toLowerCase()) && tr.status !== 'error') continue;
+          const sig = normalizeFullCallSig(s, tr);
+          const paired = tr.id ? resultByCallId.get(tr.id) : undefined;
+          const arr = sigHits.get(sig) ?? [];
+          arr.push({
+            stepId: s.id,
+            toolName: tr.name,
+            errored: tr.status === 'error' || paired?.status === 'error',
+            resultSig: paired?.resultSig ?? '',
+          });
+          sigHits.set(sig, arr);
         }
       }
-      for (const [, sids] of sigCounts) {
-        if (sids.length >= 3) {
-          for (const sid of sids) retryStepIds.add(sid);
+      for (const [, hits] of sigHits) {
+        if (hits.length < 3) continue;
+        // Require either errors OR stuck identical results (filter out progressing polls whose output advances).
+        const hasErr = hits.some(h => h.errored);
+        const uniqueResults = new Set(hits.map(h => h.resultSig).filter(Boolean));
+        const stuckSameOutput = uniqueResults.size <= 1;
+        if (!hasErr && !stuckSameOutput) continue;
+        for (const h of hits) {
+          retryStepIds.add(h.stepId);
+          retryToolCounts.set(h.toolName, (retryToolCounts.get(h.toolName) ?? 0) + 1);
         }
       }
     }
     if (retryStepIds.size > 0) {
       const ids = [...retryStepIds];
-      const impact = ids.reduce((s, id) => s + usageTotal(stepById.get(id)!.counts), 0);
+      const stepsMatched = ids.map(id => stepById.get(id)!).filter(Boolean);
+      const impact = stepsMatched.reduce((s, st) => s + usageTotal(st.counts), 0);
+      const bd = breakdownFromSteps(stepsMatched);
+      const topTool = [...retryToolCounts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? 'tool';
       push({
         code: 'tool_retry_loop',
-        severity: ids.length >= 5 ? 'high' : 'warn',
-        title: `工具连续报错或重复重试（涉及 ${ids.length} 步）`,
-        summary: `${track.label} 出现连续 3 步以上工具执行失败或短时间内重复调用同一命令/文件，白白消耗约 ${impact.toLocaleString('en-US')} tokens。`,
-        suggestion: '检查失败工具的参数与环境约束，把稳定环境约定（如 Windows PowerShell 语法、项目命令路径）固化到项目规则中，避免 AI 反复试错。',
+        severity: ids.length >= 5 || bd.weightedTokens >= 80_000 ? 'high' : 'warn',
+        title: `工具连续报错或空转重试（${topTool} 等，涉及 ${ids.length} 步）`,
+        summary: `${track.label} 出现连续 3 步以上工具报错或同参数无进展重复调用（主因工具：${topTool}），累计消耗 ${impact.toLocaleString('en-US')} tokens（加权等效 ${bd.weightedTokens.toLocaleString('en-US')}）。`,
+        suggestion: '核查失败工具参数与前置环境假设，区分环境问题与代码问题，避免原样反复重试或空转轮询。',
         stepIds: ids,
         trackId: track.id,
         impactTokens: impact,
+        impactBreakdown: bd,
+        signature: `tool_retry_loop:${track.agent}:${topTool}`,
       });
     }
 
@@ -1812,59 +1990,95 @@ function detectAnomalies(
     const heavyReasSteps = list.filter(s => s.reasoningTokens >= 3_000 && s.counts.output > 0 && s.reasoningTokens / s.counts.output >= 0.78);
     if (heavyReasSteps.length >= 2) {
       const reasSum = heavyReasSteps.reduce((s, x) => s + x.reasoningTokens, 0);
+      const bd: UsageImpactBreakdown = {
+        uncachedInput: 0,
+        cacheWrite: 0,
+        output: reasSum,
+        cacheRead: 0,
+        weightedTokens: Math.round(reasSum * 4),
+      };
       push({
         code: 'reasoning_overhead',
         severity: reasSum >= 25_000 ? 'warn' : 'info',
         title: `高推理占比步骤偏多（${heavyReasSteps.length} 步推理占输出 ≥ 78%）`,
-        summary: `${track.label} 中有 ${heavyReasSteps.length} 步单步推理超过 3K tokens 且占输出 78% 以上，累计推理约 ${reasSum.toLocaleString('en-US')} tokens。`,
-        suggestion: '对于清晰、机械或已定接口的局部改动，可切换到中档推理或轻量执行模型，并在提示词里直接给出明确文件路径与验收口径，减少模型反复揣摩。',
+        summary: `${track.label} 中有 ${heavyReasSteps.length} 步单步推理超过 3K tokens 且占输出 78% 以上，累计推理约 ${reasSum.toLocaleString('en-US')} tokens（按输出 4x 加权等效 ${bd.weightedTokens.toLocaleString('en-US')}）。`,
+        suggestion: '对于清晰、机械或已定接口的局部改动，可在委派或新任务中指定中低推理档位或轻量模型。',
         stepIds: heavyReasSteps.map(s => s.id),
         trackId: track.id,
         impactTokens: reasSum,
+        impactBreakdown: bd,
+        signature: `reasoning_overhead:${track.agent}`,
       });
     }
 
-    // 8. Model Thrashing within a single main track
+    // 8. Model Thrashing within a single main track (separate Orchestrator auto-routing from manual switching)
     if (track.kind === 'main' && list.length >= 4) {
-      let switches = 0;
+      let manualSwitches = 0;
+      let autoSwitches = 0;
       const switchStepIds: string[] = [];
       let prevModel = '';
       for (const s of list) {
         if (!s.model) continue;
         if (prevModel && s.model !== prevModel) {
-          switches++;
+          if (isOrchestratorAutoSwitch(prevModel, s.model)) autoSwitches++;
+          else manualSwitches++;
           switchStepIds.push(s.id);
         }
         prevModel = s.model;
       }
-      if (switches >= 3) {
+      if (manualSwitches >= 3 || autoSwitches >= 6) {
+        const isAutoOnly = manualSwitches < 3;
+        const totalSw = manualSwitches + autoSwitches;
+        const bd = breakdownFromSteps(switchStepIds.map(id => stepById.get(id)!).filter(Boolean));
         push({
           code: 'model_thrashing',
           severity: 'warn',
-          title: `主会话内频繁切换模型（切换 ${switches} 次）`,
-          summary: `${track.label} 在同一对话轨内多次切换模型（${track.models.join(' / ')}），容易导致跨模型前缀缓存失效。`,
-          suggestion: '同一主对话建议固定单模型以维持 90%+ 前缀缓存命中率，需要异模型分工时优先通过委派或子代理隔离。',
+          title: isAutoOnly
+            ? `Orchestrator 自动跨模路由频繁（${autoSwitches} 次）`
+            : `主会话内频繁切换模型（切换 ${totalSw} 次）`,
+          summary: isAutoOnly
+            ? `${track.label} 使用 Orchestrator 自动路由触发了 ${autoSwitches} 次跨模型切换（${track.models.join(' / ')}），交互式多轮对话容易反复击穿前缀缓存。`
+            : `${track.label} 在同一对话轨内多次切换模型（${track.models.join(' / ')}），容易导致跨模型前缀缓存失效。`,
+          suggestion: isAutoOnly
+            ? '多轮交互式任务建议固定单模型以保住 90%+ 前缀缓存，将 Orchestrator 留给单次长跑自主任务。'
+            : '同一主对话建议固定单模型以维持 90%+ 前缀缓存命中率，需要异模型分工时优先通过委派隔离。',
           stepIds: switchStepIds,
           trackId: track.id,
+          impactBreakdown: bd,
+          signature: `model_thrashing:${track.agent}:${isAutoOnly ? 'orchestrator' : 'manual'}`,
         });
       }
     }
   }
 
-  // 6. Heavy System / Tool Baseline
+  // 6. Heavy System / Tool Baseline (distinguish explicit schema vs inferred first-turn baseline)
   for (const sa of systemAssets) {
     const baseTokens = sa.systemTokens + sa.toolsTokens;
     if (baseTokens >= 22_000) {
       const trSteps = trackStepsMap.get(sa.trackId) ?? [];
+      const isInferred = sa.source === 'inferred';
+      const bd: UsageImpactBreakdown = {
+        uncachedInput: baseTokens,
+        cacheWrite: 0,
+        output: 0,
+        cacheRead: 0,
+        weightedTokens: baseTokens,
+      };
       push({
         code: 'heavy_system_baseline',
         severity: baseTokens >= 40_000 ? 'warn' : 'info',
-        title: `系统提示词与工具声明基线偏重（约 ${Math.round(baseTokens / 1000)}K tok）`,
-        summary: `${sa.trackLabel} 首轮固定开销约 ${baseTokens.toLocaleString('en-US')} tokens${sa.toolsCount > 0 ? `（含 ${sa.toolsCount} 个工具定义约 ${sa.toolsTokens.toLocaleString('en-US')} tok）` : ''}，每次缓存未命中或新开会话都会重复支付。`,
-        suggestion: '定期清理不常用的 MCP 服务器与冗余全局规则，采用按需读取的 Skill/条件规则而非全量常驻注入。',
+        title: isInferred
+          ? `首轮反推固定基线偏重（约 ${Math.round(baseTokens / 1000)}K tok）`
+          : `系统提示词与工具声明基线偏重（约 ${Math.round(baseTokens / 1000)}K tok）`,
+        summary: isInferred
+          ? `${sa.trackLabel} 首轮反推固定上下文基线约 ${baseTokens.toLocaleString('en-US')} tokens（该日志未暴露独立工具 Schema，无法拆分 MCP 占比），每次冷缓存或新开会话都会重复支付。`
+          : `${sa.trackLabel} 首轮固定开销约 ${baseTokens.toLocaleString('en-US')} tokens${sa.toolsCount > 0 ? `（含 ${sa.toolsCount} 个工具定义约 ${sa.toolsTokens.toLocaleString('en-US')} tok）` : ''}，每次缓存未命中或新开会话都会重复支付。`,
+        suggestion: '定期清理不常用的常驻 MCP 服务器与冗余全局规则，采用按需读取的 Skill/条件规则而非全量常驻注入。',
         stepIds: trSteps[0] ? [trSteps[0].id] : [],
         trackId: sa.trackId,
         impactTokens: baseTokens,
+        impactBreakdown: bd,
+        signature: `heavy_system_baseline:${sa.agent}:${sa.source}`,
       });
     }
   }
@@ -1878,15 +2092,26 @@ function detectAnomalies(
     if (subSum >= 1_000_000 && share >= 0.35) {
       const topSub = [...subTracks].sort((a, b) => usageTotal(b.counts) - usageTotal(a.counts))[0];
       const topSubSteps = trackStepsMap.get(topSub.id) ?? [];
+      const subCounts = zero();
+      for (const t of subTracks) addCounts(subCounts, t.counts);
+      const bd: UsageImpactBreakdown = {
+        uncachedInput: subCounts.input,
+        cacheWrite: subCounts.cacheWrite,
+        output: subCounts.output,
+        cacheRead: subCounts.cacheRead,
+        weightedTokens: usageWeightedCost(subCounts),
+      };
       push({
         code: 'subagent_spend_spike',
         severity: share >= 0.6 ? 'high' : 'warn',
         title: `子代理开销占比过高（占任务总量 ${Math.round(share * 100)}%）`,
-        summary: `共 ${subTracks.length} 个子代理累计消耗 ${subSum.toLocaleString('en-US')} tokens，其中最高为「${topSub.label}」（${usageTotal(topSub.counts).toLocaleString('en-US')} tokens）。`,
-        suggestion: '给子代理派活时缩小文件范围、明确输出格式与停止条件，机械性搜索/测试优先指定轻量模型。',
+        summary: `共 ${subTracks.length} 个子代理累计消耗 ${subSum.toLocaleString('en-US')} tokens（加权等效 ${bd.weightedTokens.toLocaleString('en-US')}），其中最高为「${topSub.label}」（${usageTotal(topSub.counts).toLocaleString('en-US')} tokens）。`,
+        suggestion: '给子代理派活时缩小文件范围、明确验收与停止条件，机械性搜索/测试优先通过 --model/--effort 指定轻量模型。',
         stepIds: topSubSteps[0] ? [topSubSteps[0].id] : [],
         trackId: topSub.id,
         impactTokens: subSum,
+        impactBreakdown: bd,
+        signature: `subagent_spend_spike:${topSub.agent}`,
       });
     }
   }
@@ -1912,10 +2137,15 @@ function detectAnomalies(
       merged.push(...list);
       continue;
     }
-    list.sort((a, b) => (order[a.severity] - order[b.severity]) || ((b.impactTokens ?? 0) - (a.impactTokens ?? 0)));
+    list.sort((a, b) => (order[a.severity] - order[b.severity]) || ((b.impactBreakdown?.weightedTokens ?? b.impactTokens ?? 0) - (a.impactBreakdown?.weightedTokens ?? a.impactTokens ?? 0)));
     const top = list[0];
     const mergedId = top.id;
     const totalImpact = list.reduce((s, x) => s + (x.impactTokens ?? 0), 0);
+    const mergedBd = zeroBreakdown();
+    let hasBd = false;
+    for (const x of list) {
+      if (x.impactBreakdown) { addBreakdown(mergedBd, x.impactBreakdown); hasBd = true; }
+    }
     const allStepIds: string[] = [];
     const oldIds = new Set(list.map(x => x.id));
     for (const item of list) {
@@ -1932,7 +2162,7 @@ function detectAnomalies(
       cache_miss_spike: '子代理缓存命中率骤降',
       oversized_tool_output: '子代理超大工具载荷灌入',
       long_context_compounding: '子代理高上下文长尾复利',
-      tool_retry_loop: '子代理工具连续报错或重复重试',
+      tool_retry_loop: '子代理工具连续报错或空转重试',
       reasoning_overhead: '子代理高推理占比步骤偏多',
       heavy_system_baseline: '子代理系统提示词基线偏重',
       subagent_spend_spike: '子代理开销占比过高',
@@ -1943,15 +2173,25 @@ function detectAnomalies(
       code,
       severity: top.severity,
       title: `${labelMap[code]}（涉及 ${list.length} 个子代理）`,
-      summary: `共有 ${list.length} 个子代理轨道触发同类异常，累计影响约 ${totalImpact.toLocaleString('en-US')} tokens；最显著：${top.summary}`,
+      summary: `共有 ${list.length} 个子代理轨道触发同类异常，累计影响约 ${totalImpact.toLocaleString('en-US')} tokens${hasBd ? `（加权等效 ${mergedBd.weightedTokens.toLocaleString('en-US')}）` : ''}；最显著：${top.summary}`,
       suggestion: top.suggestion,
       stepIds: allStepIds.slice(0, 24),
       impactTokens: totalImpact || top.impactTokens,
+      ...(hasBd ? { impactBreakdown: mergedBd } : {}),
+      signature: top.signature ? `subagent:${top.signature}` : `subagent:${code}`,
     });
   }
 
-  merged.sort((a, b) => (order[a.severity] - order[b.severity]) || ((b.impactTokens ?? 0) - (a.impactTokens ?? 0)));
-  return merged;
+  merged.sort((a, b) =>
+    (order[a.severity] - order[b.severity])
+    || ((b.impactBreakdown?.weightedTokens ?? b.impactTokens ?? 0) - (a.impactBreakdown?.weightedTokens ?? a.impactTokens ?? 0)),
+  );
+  const dedupSteps: TaskUsageStep[] = [];
+  for (const sid of affectedStepIds) {
+    const st = stepById.get(sid);
+    if (st) dedupSteps.push(st);
+  }
+  return { anomalies: merged, deduplicatedImpact: breakdownFromSteps(dedupSteps) };
 }
 
 interface CacheEntry {
@@ -2118,7 +2358,7 @@ export function createUsageDetailAnalyzer(usage: Usage) {
       || (missingFiles > 0 && (usageTotal(snap.bucketTotal) > usageTotal(parsedTotal) || snap.bucketTotal.requests > parsedTotal.requests));
     const effectiveTotal = useBucketAsTotal ? { ...snap.bucketTotal } : parsedTotal;
 
-    const anomalies = detectAnomalies(tracks, trackStepsMap, systemAssets, effectiveTotal);
+    const { anomalies, deduplicatedImpact } = detectAnomalies(tracks, trackStepsMap, systemAssets, effectiveTotal);
     const toolStats = buildToolStats(allSteps);
 
     const breakdown: TaskUsageBreakdownItem[] = [];
@@ -2204,6 +2444,8 @@ export function createUsageDetailAnalyzer(usage: Usage) {
       anomalies,
       steps: allSteps,
       relatedTasks: snap.relatedTasks,
+      detectorVersion: USAGE_DETAIL_DETECTOR_VERSION,
+      deduplicatedImpact,
     };
 
     cache.set(cacheKey, { fingerprint: fp, detail, vault });
