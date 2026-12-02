@@ -17,7 +17,7 @@ import type {
   SessionStreamState,
   StreamBlock,
 } from '../../shared/protocol.ts';
-import { agentLabel } from '../../shared/protocol.ts';
+import { agentLabel, quotaVendorOf } from '../../shared/protocol.ts';
 import { AgentIcon } from './agentIcons.tsx';
 import { RoleAvatarGlyph, RoleRegistry } from './RoleRegistry.tsx';
 import { RoomTerminalPane, type RoomTerminalMemberOption } from './RoomTerminalPane.tsx';
@@ -1221,6 +1221,7 @@ export function RoomHall({
                         data-testid={`room-member-chip-${roleId}`}
                       >
                         <span className="room-member-dot" style={{ background: state.status === 'working' ? 'var(--work)' : state.status === 'needs_you' ? 'var(--signal)' : state.status === 'queued' ? '#c69ac2' : role.color }} />
+                        <AgentIcon agent={role.agent} fallbackAgent={quotaVendorOf(role.agent, cliTools)} />
                         <span>@{role.name}</span>
                         {state.status === 'working' && <span className="room-member-tag">执行中</span>}
                         {state.status === 'queued' && <span className="room-member-tag">排队{state.queueDepth ? `(${state.queueDepth})` : ''}</span>}
@@ -1796,6 +1797,7 @@ export function RoomHall({
                   <div key={md.roleId} className={`room-diag-card is-${md.health}`} data-testid={`room-diag-member-${md.roleId}`}>
                     <div className="room-diag-card-top">
                       <span className="room-diag-role">
+                        <AgentIcon agent={md.agent} fallbackAgent={quotaVendorOf(md.agent, cliTools)} />
                         <strong>@{md.roleName}</strong>
                         <span className="room-diag-agent">{agentLabel(md.agent, cliTools)}</span>
                       </span>
@@ -1994,6 +1996,9 @@ export function RoomHall({
                         />
                         <RoleAvatarGlyph avatar={r.avatar} color={r.color} size={22} />
                         <span>@{r.name}</span>
+                        <span className="room-member-cli-ico" title={agentLabel(r.agent, cliTools)}>
+                          <AgentIcon agent={r.agent} fallbackAgent={quotaVendorOf(r.agent, cliTools)} />
+                        </span>
                         <span className={`role-perm-tag ${r.readOnly ? 'is-ro' : 'is-rw'}`}>{r.readOnly ? '只读' : '可写'}</span>
                       </label>
                     );

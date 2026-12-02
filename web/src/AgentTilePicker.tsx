@@ -1,4 +1,4 @@
-import { useRef } from 'react';
+import { useRef, type ReactNode } from 'react';
 import type { AgentKind, CliToolInfo } from '../../shared/protocol.ts';
 import { agentLabel, quotaVendorOf } from '../../shared/protocol.ts';
 import { AgentIcon, agentShortLabel } from './agentIcons.tsx';
@@ -17,6 +17,8 @@ export interface AgentTilePickerProps {
   compact?: boolean;
   testId?: string;
   ariaLabel?: string;
+  /** Optional secondary badge below the short name (e.g. compact quota pill). */
+  renderMeta?: (agent: AgentKind) => ReactNode;
 }
 
 export function AgentTilePicker({
@@ -31,6 +33,7 @@ export function AgentTilePicker({
   compact = false,
   testId,
   ariaLabel = '选择启动工具',
+  renderMeta,
 }: AgentTilePickerProps) {
   const groupRef = useRef<HTMLDivElement>(null);
 
@@ -89,6 +92,7 @@ export function AgentTilePicker({
               <AgentIcon agent={a} fallbackAgent={quotaVendorOf(a, cliTools)} />
             </span>
             <span className="agent-tile-name">{shortLabel}</span>
+            {renderMeta && <span className="agent-tile-meta">{renderMeta(a)}</span>}
           </button>
         );
       })}

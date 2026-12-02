@@ -9,8 +9,9 @@ import type {
   ReasoningEffort,
   UpdateRoleBody,
 } from '../../shared/protocol.ts';
-import { agentLabel, isDeepAgent, REASONING_EFFORT_LABELS, TASK_COLORS } from '../../shared/protocol.ts';
+import { agentLabel, isDeepAgent, quotaVendorOf, REASONING_EFFORT_LABELS, TASK_COLORS } from '../../shared/protocol.ts';
 import { AgentIcon } from './agentIcons.tsx';
+import { AgentTilePicker } from './AgentTilePicker.tsx';
 
 export const ROLE_AVATAR_OPTIONS: Array<{ id: string; label: string }> = [
   { id: 'bulb', label: '灵感' },
@@ -394,7 +395,7 @@ export function RoleRegistry({
                 <p className="role-card-desc">{r.description || '自定义角色职位'}</p>
                 <div className="role-card-foot" style={{ borderTopColor: `${r.color}44` }}>
                   <span className="role-cli-pill">
-                    <AgentIcon agent={r.agent} />
+                    <AgentIcon agent={r.agent} fallbackAgent={quotaVendorOf(r.agent, cliTools)} />
                     <span>{formatRoleModelSummary(r, cliTools)}</span>
                   </span>
                   {!online && <span className="role-cli-off">未启用</span>}
@@ -434,23 +435,25 @@ export function RoleRegistry({
                 </label>
               </div>
 
+              <div className="role-field">
+                <span>绑定 CLI</span>
+                <AgentTilePicker
+                  agents={cliChoices}
+                  cliTools={cliTools}
+                  value={form.agent}
+                  onChange={(nextAgent) => {
+                    if (!nextAgent) return;
+                    setCustomModelMode(false);
+                    setForm((f) => ({ ...f, agent: nextAgent, model: '', reasoningEffort: '' }));
+                  }}
+                  compact
+                  testId="role-input-agent"
+                  ariaLabel="选择绑定 CLI"
+                  renderMeta={(a) => (!availableSet.has(a) ? <span className="agent-tile-off">未启用</span> : null)}
+                />
+              </div>
+
               <div className="role-form-row role-form-row-model">
-                <label>
-                  <span>绑定 CLI</span>
-                  <select
-                    value={form.agent}
-                    onChange={(e) => {
-                      const nextAgent = e.target.value;
-                      setCustomModelMode(false);
-                      setForm((f) => ({ ...f, agent: nextAgent, model: '', reasoningEffort: '' }));
-                    }}
-                    data-testid="role-input-agent"
-                  >
-                    {cliChoices.map((a) => (
-                      <option key={a} value={a}>{agentLabel(a, cliTools)}{availableSet.has(a) ? '' : '（未启用）'}</option>
-                    ))}
-                  </select>
-                </label>
                 <label>
                   <span className="role-label-head">
                     <span>指定模型（可选）</span>
@@ -526,9 +529,6 @@ export function RoleRegistry({
                     </div>
                   )}
                 </label>
-              </div>
-
-              <div className="role-form-row">
                 <label>
                   <span>推理等级（可选）</span>
                   {activeCatalog?.supportsEffort ? (
@@ -556,7 +556,9 @@ export function RoleRegistry({
                     </select>
                   )}
                 </label>
-                <div className="role-catalog-meta" data-testid="role-catalog-meta">
+              </div>
+
+              <div className="role-catalog-meta" data-testid="role-catalog-meta">
                   <span className="role-catalog-meta-title">模型目录说明</span>
                   <span className="role-catalog-meta-text">
                     {selectedModelOption?.desc
@@ -570,7 +572,6 @@ export function RoleRegistry({
                             : '留空将沿用本机 CLI 默认配置'}
                   </span>
                 </div>
-              </div>
 
               <div className="role-form-row">
                 <label>

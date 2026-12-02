@@ -425,29 +425,19 @@ export function SwitchDialog({ task, agents, cliTools, quota, now, quotaMode, in
       </div>
       <div className="handoff-field">
         <div className="handoff-field-label">目标 Agent（默认切换其他，也可同 Agent 重开接棒）</div>
-        <div className="agent-chip-grid" role="radiogroup" aria-label="选择切换的目标工具" data-testid="switch-agent" data-value={agent}>
-          {agents.map((a) => {
-            const active = agent === a;
+        <AgentTilePicker
+          agents={agents}
+          cliTools={cliTools}
+          value={agent}
+          onChange={(a) => { if (a) setAgent(a); }}
+          disabled={busy}
+          testId="switch-agent"
+          ariaLabel="选择切换的目标工具"
+          renderMeta={(a) => {
             const q = compactQuotaHint(a, quota, nowTs, qMode, cliTools);
-            return (
-              <button
-                key={a}
-                type="button"
-                role="radio"
-                aria-checked={active}
-                className={`agent-chip${active ? ' is-selected' : ''}`}
-                data-testid="switch-agent-option"
-                data-agent={a}
-                disabled={busy}
-                onClick={() => setAgent(a)}
-              >
-                <AgentIcon agent={a} fallbackAgent={quotaVendorOf(a, cliTools)} />
-                <span className="agent-chip-name">{agentLabel(a, cliTools)}</span>
-                {q && <span className={`agent-chip-quota tone-${q.tone}`}>{q.text}</span>}
-              </button>
-            );
-          })}
-        </div>
+            return q ? <span className={`agent-chip-quota tone-${q.tone}`}>{q.text}</span> : null;
+          }}
+        />
       </div>
       <label className="handoff-field">
         <span className="handoff-field-label">补充说明（选填）</span>
@@ -515,29 +505,19 @@ export function ReviewDialog({ task, agents, cliTools, quota, now, quotaMode, in
       </div>
       <div className="handoff-field">
         <div className="handoff-field-label">选择独立审查 Agent</div>
-        <div className="agent-chip-grid" role="radiogroup" aria-label="选择独立审查 Agent" data-testid="review-agent" data-value={agent}>
-          {agents.map((a) => {
-            const active = agent === a;
+        <AgentTilePicker
+          agents={agents}
+          cliTools={cliTools}
+          value={agent}
+          onChange={(a) => { if (a) setAgent(a); }}
+          disabled={busy}
+          testId="review-agent"
+          ariaLabel="选择独立审查 Agent"
+          renderMeta={(a) => {
             const q = compactQuotaHint(a, quota, nowTs, qMode, cliTools);
-            return (
-              <button
-                key={a}
-                type="button"
-                role="radio"
-                aria-checked={active}
-                className={`agent-chip${active ? ' is-selected' : ''}`}
-                data-testid="review-agent-option"
-                data-agent={a}
-                disabled={busy}
-                onClick={() => setAgent(a)}
-              >
-                <AgentIcon agent={a} fallbackAgent={quotaVendorOf(a, cliTools)} />
-                <span className="agent-chip-name">{agentLabel(a, cliTools)}</span>
-                {q && <span className={`agent-chip-quota tone-${q.tone}`}>{q.text}</span>}
-              </button>
-            );
-          })}
-        </div>
+            return q ? <span className={`agent-chip-quota tone-${q.tone}`}>{q.text}</span> : null;
+          }}
+        />
       </div>
       <label className="handoff-field">
         <span className="handoff-field-label">自定义审查范围与重点（选填）</span>

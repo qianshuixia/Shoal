@@ -8,6 +8,7 @@ import type {
   UsageAuditReport,
 } from '../../shared/protocol.ts';
 import { agentLabel } from '../../shared/protocol.ts';
+import { AgentTilePicker } from './AgentTilePicker.tsx';
 import { fmtTokens } from './util.ts';
 
 type AuditDays = '7' | '30' | 'all';
@@ -431,12 +432,19 @@ export function UsageAuditPanel({
                   {projects.map(p => <option key={p.id} value={p.id}>{p.name} ({p.path})</option>)}
                 </select>
               </label>
-              <label>
+              <div className="audit-draft-field">
                 <span>执行 CLI</span>
-                <select value={draftAgent} onChange={(e) => setDraftAgent(e.target.value as AgentKind)}>
-                  {agents.map(a => <option key={a} value={a}>{agentLabel(a, cliTools)}</option>)}
-                </select>
-              </label>
+                <AgentTilePicker
+                  agents={agents}
+                  cliTools={cliTools}
+                  value={draftAgent}
+                  onChange={(a) => { if (a) setDraftAgent(a); }}
+                  disabled={submittingDraft}
+                  compact
+                  testId="audit-draft-agent"
+                  ariaLabel="选择执行 CLI"
+                />
+              </div>
               <label>
                 <span>任务标题</span>
                 <input type="text" value={draftTitle} onChange={(e) => setDraftTitle(e.target.value)} />

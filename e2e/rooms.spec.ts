@@ -77,17 +77,17 @@ test.describe('multi-agent shared group chat hall e2e', () => {
     const roleModal = page.getByTestId('role-editor-modal');
     await expect(roleModal).toBeVisible();
     // Test switching to codex -> loads Codex models + efforts, then claude -> loads Claude models + efforts, then back to fake
-    await roleModal.getByTestId('role-input-agent').selectOption('codex');
+    await roleModal.locator('[data-testid="role-input-agent-option"][data-agent="codex"]').click();
     await expect(roleModal.getByTestId('role-input-model').locator('option')).not.toHaveCount(1, { timeout: 10_000 });
     await expect(roleModal.getByTestId('role-input-effort')).toBeEnabled();
     await page.screenshot({ path: path.join(ARTIFACT_DIR, '04-role-editor-codex-models.png') });
 
-    await roleModal.getByTestId('role-input-agent').selectOption('claude');
+    await roleModal.locator('[data-testid="role-input-agent-option"][data-agent="claude"]').click();
     await expect(roleModal.getByTestId('role-input-model').locator('option[value="opus"]')).toHaveCount(1, { timeout: 10_000 });
     await expect(roleModal.getByTestId('role-input-effort').locator('option[value="xhigh"]')).toHaveCount(1);
 
     // Switch back to fake, pick fake-pro + high effort, save, and verify displayed on lanyard card
-    await roleModal.getByTestId('role-input-agent').selectOption('fake');
+    await roleModal.locator('[data-testid="role-input-agent-option"][data-agent="fake"]').click();
     await expect(roleModal.getByTestId('role-input-model').locator('option[value="fake-pro"]')).toHaveCount(1, { timeout: 10_000 });
     await roleModal.getByTestId('role-input-model').selectOption('fake-pro');
     await roleModal.getByTestId('role-input-effort').selectOption('high');

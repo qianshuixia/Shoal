@@ -1198,6 +1198,26 @@ kbd {
   max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   font-size: 0.75rem; font-weight: 500; line-height: 1.2;
 }
+.agent-tile-meta {
+  display: inline-flex; align-items: center; justify-content: center;
+  max-width: 100%; min-height: 0; font-size: 0.65rem; line-height: 1.1;
+}
+.agent-tile-meta:empty { display: none; }
+.agent-tile-off { color: var(--text-3); font-size: 0.625rem; }
+.role-field, .audit-draft-field {
+  display: flex; flex-direction: column; gap: 0.375rem;
+}
+.role-field > span, .audit-draft-field > span {
+  font-size: 0.75rem; color: var(--text-2);
+}
+.room-member-chip .agent-icon,
+.room-diag-role .agent-icon,
+.room-member-cli-ico .agent-icon {
+  width: 0.875rem; height: 0.875rem; flex: none;
+}
+.room-member-cli-ico {
+  display: inline-flex; align-items: center; opacity: 0.9;
+}
 .agent-tile-dot {
   position: absolute; top: 0.375rem; right: 0.375rem;
   width: 0.375rem; height: 0.375rem; border-radius: 50%;
