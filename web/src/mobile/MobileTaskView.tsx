@@ -581,6 +581,18 @@ export function MobileTaskView({
               </details>
             );
           }
+          if (item.kind === 'compact') {
+            return (
+              <details key={item.id} className="mob-tools-group" data-testid="mobile-compact-item">
+                <summary>上下文已压缩</summary>
+                {item.summary && (
+                  <pre className="mob-tools-list" style={{ whiteSpace: 'pre-wrap', wordBreak: 'break-word' }} data-private="">
+                    {item.summary}
+                  </pre>
+                )}
+              </details>
+            );
+          }
           if (item.kind === 'error') {
             return (
               <div

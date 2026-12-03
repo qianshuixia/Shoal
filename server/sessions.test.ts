@@ -928,6 +928,35 @@ describe('shutdown & Windows ConPTY process-tree cleanup', () => {
       expect(writeInDone).toEqual([{ ok: true }]);
       expect(mgr.list().find(x => x.id === s.id)?.hasTerminalDraft).toBeUndefined();
 
+      // PermissionRequest for AskUserQuestion / request_user_input must NOT set blocked='permission' or reject interactiveInput,
+      // while still pausing automatic queue delivery until the turn resumes/stops.
+      writes.length = 0;
+      mgr.hook({
+        sessionId: s.id,
+        agent: 'claude',
+        event: 'PermissionRequest',
+        at: Date.now(),
+        payload: { tool_name: 'AskUserQuestion', tool_input: { questions: [{ question: '可以提交吗？' }] } },
+      });
+      expect(mgr.list().find(x => x.id === s.id)?.blocked).toBeUndefined();
+      expect(mgr.list().find(x => x.id === s.id)?.status).toBe('needs_you');
+      const askDone: Array<{ ok: boolean; reason?: string }> = [];
+      expect(mgr.interactiveInput(s.id, { keys: ['down', 'enter'] }, r => askDone.push(r))).toBe(true);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(writes).toEqual(['\x1b[B', '\r']);
+      expect(askDone).toEqual([{ ok: true }]);
+
+      // Queued message must NOT auto-paste into the open AskUserQuestion picker (even after a permission Notification reminder),
+      // and must deliver once Stop clears questionWaiting.
+      writes.length = 0;
+      expect(mgr.enqueue(s.id, 'queued-after-question')).toBe(true);
+      mgr.hook({ sessionId: s.id, agent: 'claude', event: 'Notification', at: Date.now(), payload: { notification_type: 'permission_prompt' } });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(writes).toEqual([]);
+      mgr.hook({ sessionId: s.id, agent: 'claude', event: 'Stop', at: Date.now(), payload: {} });
+      await vi.advanceTimersByTimeAsync(6_000);
+      expect(writes.join('')).toContain('queued-after-question');
+
       // PermissionRequest arriving during the Write-in enterReady() settle wait aborts before Enter is ever written!
       writes.length = 0;
       const writeInAborted: Array<{ ok: boolean; reason?: string }> = [];

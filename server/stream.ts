@@ -37,6 +37,11 @@ const PROMPT_POLL_MS = 350;
 
 const SKIP_USER_PREFIX = ['<command-', '<local-command', '<system-reminder>'];
 const CLAUDE_USER_INTERRUPTED_RE = /^\[Request interrupted by user(?:\s+for\s+tool\s+use)?\]$/i;
+const CLAUDE_COMPACT_SUMMARY_RE = /^This session is being continued from a previous conversation that ran out of context\./i;
+
+function isClaudeCompactSummary(v: Obj, text: string): boolean {
+  return v.isCompactSummary === true || CLAUDE_COMPACT_SUMMARY_RE.test(text);
+}
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SUBAGENT_RECEIPT_START_RE = /(?:^|\r?\n)Created the following subagent:\s*\{/i;
 const SUBAGENT_RECEIPT_CONV_RE = /"conversationId"\s*:\s*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"/i;
@@ -1060,6 +1065,18 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
 
     if (v.type === 'user') {
       if (v.isMeta === true) return;
+      if (v.isCompactSummary === true) {
+        const rawParts = typeof content === 'string'
+          ? [content]
+          : Array.isArray(content)
+            ? content.filter((b): b is Obj => isObj(b) && b.type === 'text').map(b => str(b.text))
+            : [];
+        const summary = rawParts.map(p => p.trim()).filter(Boolean).join('\n\n').trim();
+        markLatestStepAllDone();
+        blocks.push({ id: nextId('cmp'), kind: 'compact', summary: cap(summary, MAX_BLOCK_TEXT), at });
+        if (at) lastEventAt = at;
+        return;
+      }
       if (Array.isArray(content)) {
         let sawResult = false;
         const userParts: string[] = [];
@@ -1099,7 +1116,10 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
         }
         const text = userParts.join('\n').trim();
         if (text) {
-          if (CLAUDE_USER_INTERRUPTED_RE.test(text)) {
+          if (isClaudeCompactSummary(v, text)) {
+            markLatestStepAllDone();
+            blocks.push({ id: nextId('cmp'), kind: 'compact', summary: cap(text, MAX_BLOCK_TEXT), at });
+          } else if (CLAUDE_USER_INTERRUPTED_RE.test(text)) {
             markLatestStepAllDone();
             pushErrorBlock({ id: nextId('err'), raw: text, reason: 'interrupted', at });
           } else {
@@ -1111,7 +1131,10 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
       } else if (typeof content === 'string') {
         const text = content.trim();
         if (text && !SKIP_USER_PREFIX.some(p => text.startsWith(p))) {
-          if (CLAUDE_USER_INTERRUPTED_RE.test(text)) {
+          if (isClaudeCompactSummary(v, text)) {
+            markLatestStepAllDone();
+            blocks.push({ id: nextId('cmp'), kind: 'compact', summary: cap(text, MAX_BLOCK_TEXT), at });
+          } else if (CLAUDE_USER_INTERRUPTED_RE.test(text)) {
             markLatestStepAllDone();
             pushErrorBlock({ id: nextId('err'), raw: text, reason: 'interrupted', at });
           } else {

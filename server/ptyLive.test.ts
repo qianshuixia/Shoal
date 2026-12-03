@@ -576,3 +576,102 @@ it('keeps revisited single-select `✓` in select mode, supports spaced options 
   expect(framedDraftWithBare2.found).toBe(true);
   expect(framedDraftWithBare2.draft?.text).toContain('升级到第');
 });
+
+it('extracts real Claude Code AskUserQuestion layouts (spaced tabs, internal divider before Chat about this, extra hints)', () => {
+  const realClaude = mkLines([
+    '────────────────────────────────────────────────────────────────────────────────',
+    '←  □ 提交 G5  □ UC 收口  ✓ Submit  →',
+    '',
+    '│ G5 数值线收尾已验收：我独立复算后，四档超 40 分钟的玩家 82% → 48.3%，每人最长间隔 P90 72 → 48 分钟；现在要提交 7',
+    '│ 个文件：tools/balance 下的 balance.py、design.py。可以提交吗？',
+    '',
+    '❯ 1. 提交 (Recommended)',
+    { text: '     只 add 这 7 个文件，提交说明是 feat(balance): G5 数值线收尾；不推送', muted: true },
+    '  2. 先不提交',
+    { text: '     留在工作区，等 G1 验收后再一起问', muted: true },
+    '  3. Type something.',
+    '────────────────────────────────────────────────────────────────────────────────',
+    '  4. Chat about this',
+    '',
+    'Enter to select · Tab/Arrow keys to navigate · Esc to cancel',
+  ]);
+  const parsed = extractPtyInteractivePrompt('claude', realClaude, false);
+  expect(parsed).not.toBeNull();
+  expect(parsed?.mode).toBe('select');
+  expect(parsed?.title).toBe('G5 数值线收尾已验收：我独立复算后，四档超 40 分钟的玩家 82% → 48.3%，每人最长间隔 P90 72 → 48 分钟；现在要提交 7个文件：tools/balance 下的 balance.py、design.py。可以提交吗？');
+  expect(parsed?.subtitle).toBe('←  □ 提交 G5  □ UC 收口  ✓ Submit  →');
+  expect(parsed?.selectedIndex).toBe(0);
+  expect(parsed?.options).toHaveLength(4);
+  expect(parsed?.options[0]).toMatchObject({
+    number: '1',
+    label: '提交',
+    recommended: true,
+    selected: true,
+    description: '只 add 这 7 个文件，提交说明是 feat(balance): G5 数值线收尾；不推送',
+  });
+  expect(parsed?.options[2]).toMatchObject({ number: '3', label: 'Type something.', isWriteIn: true });
+  expect(parsed?.options[3]).toMatchObject({ number: '4', label: 'Chat about this', selected: false });
+  expect(parsed?.actions.map(a => a.id)).toEqual(['prev', 'next', 'cancel']);
+  expect(extractPtyLiveFromLines('claude', realClaude, undefined, false).answerText).toBeUndefined();
+
+  // Claude preview / side-by-side layout with unnumbered `Chat about this` and extended hint tokens (`n to add notes`, `Tab to switch questions`, `ctrl+g to edit in VS Code`, vim `-- INSERT --`).
+  const claudePreview = mkLines([
+    '────────────────────────────────────────────────────────────────────────────────',
+    '←  □ Design A  □ Design B  ✓ Submit  →',
+    'Which layout should we pick?',
+    '❯ 1. Compact',
+    '  2. Spacious',
+    '────────────────────────────────────────────────────────────────────────────────',
+    '  Chat about this',
+    '',
+    '-- INSERT -- · Enter to select · ↑/↓ to navigate · n to add notes · Tab to switch questions · ctrl+g to edit in VS Code · Esc to cancel',
+  ]);
+  const parsedPreview = extractPtyInteractivePrompt('claude', claudePreview, false);
+  expect(parsedPreview?.mode).toBe('select');
+  expect(parsedPreview?.title).toBe('Which layout should we pick?');
+  expect(parsedPreview?.options.map(o => o.label)).toEqual(['Compact', 'Spacious', 'Chat about this']);
+  expect(parsedPreview?.actions.map(a => a.id)).toEqual(['prev', 'next', 'cancel']);
+});
+
+it('extracts real Codex request_user_input layouts (unanswered progress, notes prompt, multi-question hints)', () => {
+  const realCodex = mkLines([
+    'Question 1/2 (1 unanswered)',
+    'Target runtime environment?',
+    '› 1. Node 22 (Recommended)',
+    { text: '     Standard LTS runtime', muted: true },
+    '  2. Bun',
+    '  3. None of the above',
+    '  Optionally, add details in notes (tab)',
+    '←/→ to navigate questions | tab to add notes or esc to clear notes | enter to submit all | esc to interrupt',
+  ]);
+  const parsed = extractPtyInteractivePrompt('codex', realCodex, false);
+  expect(parsed).not.toBeNull();
+  expect(parsed?.mode).toBe('select');
+  expect(parsed?.progress).toEqual({ current: 1, total: 2 });
+  expect(parsed?.title).toBe('Target runtime environment?');
+  expect(parsed?.selectedIndex).toBe(0);
+  expect(parsed?.options).toHaveLength(3);
+  expect(parsed?.options[0]).toMatchObject({
+    number: '1',
+    label: 'Node 22',
+    recommended: true,
+    selected: true,
+    description: 'Standard LTS runtime',
+  });
+  expect(parsed?.options[2]).toMatchObject({ number: '3', label: 'None of the above' });
+  expect(parsed?.actions.map(a => a.id)).toEqual(['prev', 'next', 'cancel']);
+  expect(extractPtyLiveFromLines('codex', realCodex, undefined, false).answerText).toBeUndefined();
+
+  // Codex with trailing `Type your answer (optional)` hint under options MUST stay in `select` mode (not misclassified as `write-in`).
+  const codexOptionalNote = mkLines([
+    'Question 2/2 (1 unanswered)',
+    'Choose cache backend?',
+    '› 1. Redis',
+    '  2. Memory',
+    '  Type your answer (optional)',
+    'tab to add notes | enter to submit answer | esc to interrupt',
+  ]);
+  const parsedOpt = extractPtyInteractivePrompt('codex', codexOptionalNote, false);
+  expect(parsedOpt?.mode).toBe('select');
+  expect(parsedOpt?.options.map(o => o.label)).toEqual(['Redis', 'Memory']);
+});

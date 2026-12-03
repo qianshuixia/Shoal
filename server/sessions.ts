@@ -180,6 +180,7 @@ interface Live {
   recentDeliveries: PendingUserInput[]; // recently delivered human messages waiting for CLI transcript flush
   pendingSeq: number;
   permBlocked: boolean; // a permission prompt is open, so typed text would answer it
+  questionWaiting: boolean; // an interactive question picker (AskUserQuestion/request_user_input) is open
   startupBlocked: boolean; // a trust / hooks-review startup prompt was detected before first turn
   firstTurnSeen: boolean;
   startupTail: string;
@@ -540,6 +541,7 @@ export interface DeliveryState {
   status: SessionInfo['status'];
   statusSince: number;
   permBlocked: boolean;
+  questionWaiting?: boolean;
   lastInputAt: number;
   lastDeliveryAt: number;
   initialPromptPending?: boolean;
@@ -580,6 +582,7 @@ export function deliverable(s: DeliveryState, now: number): boolean {
   return (s.status === 'needs_you' || s.status === 'idle')
     && now - s.statusSince >= SETTLE_MS
     && !s.permBlocked
+    && !s.questionWaiting
     && !s.initialPromptPending
     && !s.startupBlocked
     && !s.enterPending
@@ -861,7 +864,7 @@ export class SessionManager {
         status: 'starting', statusSince: now, startedAt: now, exitCode: null, cols, rows,
       },
       cwd: o.cwd, collabDir, extraDirs: extraDirs.length ? extraDirs : undefined, peerToken, proc, buf: '', quiet: null, removed: false, exitWaiters: [],
-      queue: [], recentDeliveries: [], pendingSeq: 0, permBlocked: false, startupBlocked: false, firstTurnSeen: false, startupTail: '', codexTail: '', inputDisabledUntil: 0,
+      queue: [], recentDeliveries: [], pendingSeq: 0, permBlocked: false, questionWaiting: false, startupBlocked: false, firstTurnSeen: false, startupTail: '', codexTail: '', inputDisabledUntil: 0,
       hasDraft: false, draftLen: 0, draftComplex: false, draftTimer: null,
       interruptedByUser: false, lastInputAt: 0, lastDeliveryAt: 0, deliveringUntil: 0,
       inputSeq: 0, pendingClearSeq: null, waitSeq: 0, outSeq: 0, enterTimer: null, enterSystemArmed: false, enteringInput: null, pasteWriter: null,
@@ -1092,22 +1095,37 @@ export class SessionManager {
       changed = true;
     }
     if (body.event === 'PermissionRequest') {
-      s.permBlocked = true;
+      const payload = body.payload as Record<string, unknown> | undefined;
+      const rawTool = typeof payload?.tool_name === 'string' ? payload.tool_name : '';
+      const shortTool = (rawTool.includes(':') ? rawTool.slice(rawTool.lastIndexOf(':') + 1) : rawTool).toLowerCase();
+      const isInteractiveQuestion = shortTool === 'askuserquestion' || shortTool === 'ask_question' || shortTool === 'request_user_input';
+      if (isInteractiveQuestion) {
+        s.permBlocked = false;
+        s.questionWaiting = true;
+      } else {
+        s.permBlocked = true;
+        s.questionWaiting = false;
+      }
       s.waitSeq++;
-      this.abortInteractiveSteps(s, 'blocked');
+      if (!isInteractiveQuestion) this.abortInteractiveSteps(s, 'blocked');
       if (s.pasteWriter?.source === 'deliver') {
         this.cancelPasteWriter(s, true);
         this.stopEnter(s, 'uncertain', 'interrupted');
         s.hasDraft = s.draftComplex = true;
         this.syncDraft(s);
         changed = true;
-      } else if (s.pasteWriter) {
+      } else if (s.pasteWriter && !isInteractiveQuestion) {
         this.cancelPasteWriter(s, true);
         s.hasDraft = s.draftComplex = true;
         if (this.syncDraft(s)) changed = true;
       }
     }
-    else if (isStatusHook(body.event)) s.permBlocked = false;
+    else if (isStatusHook(body.event)) {
+      s.permBlocked = false;
+      if (body.event !== 'Notification') s.questionWaiting = false;
+    } else if (body.event === 'SessionStart') {
+      s.questionWaiting = false;
+    }
     if (this.syncBlocked(s)) changed = true;
     const before = s.info.status;
     this.apply(s, { type: 'hook', event: body.event });
@@ -1760,6 +1778,7 @@ export class SessionManager {
     s.lastDeliveryAt = now;
     s.deliveringUntil = now + estChunkMs + initialEst.nextDelayMs + DELIVERY_INFLIGHT_MS;
     s.permBlocked = false;
+    s.questionWaiting = false;
     s.waitSeq++;
     this.syncBlocked(s);
     if (!system && !silent) {

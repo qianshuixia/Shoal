@@ -58,6 +58,9 @@ function sameBlock(a: StreamBlock, b: StreamBlock): boolean {
       a.at === b.at
     );
   }
+  if (a.kind === 'compact' && b.kind === 'compact') {
+    return a.summary === b.summary && a.at === b.at;
+  }
   if (a.kind === 'step' && b.kind === 'step') {
     if (
       a.thinking !== b.thinking ||

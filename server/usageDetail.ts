@@ -53,6 +53,7 @@ const END_SLACK = 60_000;
 const MAX_STEP_DURATION_MS = 600_000;
 const CODEX_DUP_WINDOW_MS = 10_000;
 const SKIP_CLAUDE_USER_PREFIX = ['<command-', '<local-command', '<system-reminder>', '<task-notification>'];
+const CLAUDE_COMPACT_SUMMARY_RE = /^This session is being continued from a previous conversation that ran out of context\./i;
 const AGY_SENDER_RE = /\bsender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i;
 
 function adaptContextWindow(baseCw: number, observedContext: number, agent: AgentKind): number {
@@ -603,7 +604,7 @@ function parseFileTrack(opts: {
         const v = JSON.parse(headLines[i]);
         if (isObj(v) && v.type === 'user' && isObj(v.message)) {
           const txt = extractTextFromContent(v.message.content).trim();
-          if (txt && !SKIP_CLAUDE_USER_PREFIX.some(p => txt.startsWith(p))) {
+          if (txt && v.isCompactSummary !== true && !CLAUDE_COMPACT_SUMMARY_RE.test(txt) && !SKIP_CLAUDE_USER_PREFIX.some(p => txt.startsWith(p))) {
             subagentRoleHint = extractSubagentLabelFromPrompt(txt, '');
             break;
           }
@@ -893,10 +894,11 @@ function parseFileTrack(opts: {
         if (typeof content === 'string') {
           const trimmed = content.trim();
           if (trimmed) {
-            const isSys = v.isMeta === true || SKIP_CLAUDE_USER_PREFIX.some(p => trimmed.startsWith(p));
+            const isCompact = v.isCompactSummary === true || CLAUDE_COMPACT_SUMMARY_RE.test(trimmed);
+            const isSys = isCompact || v.isMeta === true || SKIP_CLAUDE_USER_PREFIX.some(p => trimmed.startsWith(p));
             pendingInputs.push({
               kind: isSys ? 'system_notice' : 'user',
-              label: isSys ? '系统/命令上下文注入' : '用户输入',
+              label: isCompact ? '上下文压缩摘要' : isSys ? '系统/命令上下文注入' : '用户输入',
               text: trimmed,
             });
           }
@@ -917,8 +919,9 @@ function parseFileTrack(opts: {
             } else if (b.type === 'text') {
               const t = str(b.text).trim();
               if (!t) continue;
-              if (v.isMeta === true || SKIP_CLAUDE_USER_PREFIX.some(p => t.startsWith(p))) {
-                pendingInputs.push({ kind: 'system_notice', label: '系统/Hook 上下文注入', text: t });
+              const isCompact = v.isCompactSummary === true || CLAUDE_COMPACT_SUMMARY_RE.test(t);
+              if (isCompact || v.isMeta === true || SKIP_CLAUDE_USER_PREFIX.some(p => t.startsWith(p))) {
+                pendingInputs.push({ kind: 'system_notice', label: isCompact ? '上下文压缩摘要' : '系统/Hook 上下文注入', text: t });
               } else {
                 userTexts.push(t);
               }

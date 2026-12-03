@@ -53,6 +53,14 @@ export function collapseTurns(turns: Turn[], keyPrefix = 'turn'): ConversationIt
       continue;
     }
     flushTools();
+    if (t.role === 'compact') {
+      items.push({
+        id: `${keyPrefix}-${i}`,
+        kind: 'compact',
+        summary: capText(t.text),
+      });
+      continue;
+    }
     items.push({
       id: `${keyPrefix}-${i}`,
       kind: t.role,

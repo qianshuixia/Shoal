@@ -23,6 +23,7 @@ import { readTermLiveSnapshot, subscribeTermOutput } from './terms.ts';
 import { send } from './ws.ts';
 import { AssistantMessage } from './stream/AssistantMessage.tsx';
 import { CardBlock } from './stream/CardBlock.tsx';
+import { CompactDivider } from './stream/CompactDivider.tsx';
 import { DockTray } from './stream/DockTray.tsx';
 import { ErrorBlock } from './stream/ErrorBlock.tsx';
 import { LiveTail } from './stream/LiveTail.tsx';
@@ -474,7 +475,9 @@ function StreamViewImpl({
         ? tailBlock.card.body.length
         : tailBlock.kind === 'error'
           ? tailBlock.summary.length + (tailBlock.detail?.length ?? 0) + (tailBlock.attempts ?? 0) + (tailBlock.recovered ? 1 : 0)
-          : tailBlock.text.length;
+          : tailBlock.kind === 'compact'
+            ? tailBlock.summary.length
+            : tailBlock.text.length;
   const contentKey = `${blocks.length}:${tailBlock?.id ?? ''}:${tailContentLen}:${live?.phase ?? ''}:${live?.answerText?.length ?? 0}:${live?.thinkingText?.length ?? 0}:${prompt?.fingerprint ?? ''}:${activeQuestion?.fingerprint ?? ''}`;
   const replySignal = useMemo(
     () => ({
@@ -1725,6 +1728,9 @@ function StreamViewImpl({
                   onOpenTerminal={onSwitchToTerminal}
                 />
               );
+            }
+            if (block.kind === 'compact') {
+              return <CompactDivider key={block.id} block={block} privacy={privacy} />;
             }
             return (
               <CardBlock

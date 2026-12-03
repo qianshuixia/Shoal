@@ -2310,6 +2310,12 @@ export type StreamBlock =
       attempts?: number;
       recovered?: boolean;
       at?: number;
+    }
+  | {
+      id: string;
+      kind: 'compact';
+      summary: string;
+      at?: number;
     };
 
 export interface LiveStreamTail {
@@ -2340,7 +2346,8 @@ export type ConversationItem =
   | { id: string; kind: 'assistant'; text: string }
   | { id: string; kind: 'tools'; count: number; tools: string[] }
   | { id: string; kind: 'card'; card: Card }
-  | { id: string; kind: 'error'; text: string; severity?: 'error' | 'interrupted' };
+  | { id: string; kind: 'error'; text: string; severity?: 'error' | 'interrupted' }
+  | { id: string; kind: 'compact'; summary: string };
 
 export interface TaskConversationResponse {
   taskId: string;

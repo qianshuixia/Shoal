@@ -1509,5 +1509,28 @@ describe('turn errors & interruption visibility across CLIs', () => {
       source: 'activity',
     });
   });
+
+  it('claude: parses compact continuation summaries into compact divider blocks instead of user bubbles', () => {
+    const compactText = 'This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\n<system-reminder>\n<tools-used-before-summary>Bash, Edit, Read</tools-used-before-summary>\n</system-reminder>';
+    const raw = jl(
+      { type: 'user', timestamp: '2026-12-03T07:10:00Z', message: { content: '先看下日志' } },
+      { type: 'assistant', timestamp: '2026-12-03T07:10:05Z', message: { content: [{ type: 'text', text: '已看完' }] } },
+      { type: 'user', isCompactSummary: true, timestamp: '2026-12-03T07:19:00Z', message: { content: compactText } },
+      { type: 'user', timestamp: '2026-12-03T07:20:00Z', message: { content: [{ type: 'text', text: compactText }] } },
+      { type: 'user', timestamp: '2026-12-03T07:21:00Z', message: { content: '继续处理' } },
+    );
+    const { blocks } = parseStreamData('claude', raw);
+    expect(blocks.map(b => b.kind)).toEqual(['user', 'assistant', 'compact', 'compact', 'user']);
+    if (blocks[2].kind === 'compact') {
+      expect(blocks[2].summary).toContain('This session is being continued');
+      expect(blocks[2].at).toBe(Date.parse('2026-12-03T07:19:00Z'));
+    }
+    if (blocks[3].kind === 'compact') {
+      expect(blocks[3].summary).toContain('tools-used-before-summary');
+    }
+    if (blocks[4].kind === 'user') {
+      expect(blocks[4].text).toBe('继续处理');
+    }
+  });
 });
 

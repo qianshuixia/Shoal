@@ -369,6 +369,8 @@ export function sanitizeConversationItemForMobile(item: ConversationItem, stateD
       return { ...item, tools: item.tools.map(t => scrubStatePaths(t, stateDir, extraDirs)) };
     case 'card':
       return { ...item, card: sanitizeCardForMobile(item.card, stateDir, extraDirs) };
+    case 'compact':
+      return { ...item, summary: scrubStatePaths(item.summary, stateDir, extraDirs) };
   }
 }
 

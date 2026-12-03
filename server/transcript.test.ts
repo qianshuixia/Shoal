@@ -12,12 +12,14 @@ describe('parseTranscript', () => {
       { type: 'user', message: { content: '<command-name>/clear</command-name>' } },
       { type: 'user', isMeta: true, message: { content: 'meta' } },
       { type: 'user', isSidechain: true, message: { content: 'side' } },
+      { type: 'user', isCompactSummary: true, message: { content: 'This session is being continued from a previous conversation that ran out of context.' } },
       { type: 'assistant', message: { content: [{ type: 'text', text: '好的' }, { type: 'tool_use', name: 'Read', input: { file_path: 'a.ts' } }] } },
       { type: 'assistant', isApiErrorMessage: true, message: { content: [{ type: 'text', text: "You've hit your limit" }] } },
       { type: 'system', content: 'x' },
     ) + '\nnot json');
     expect(turns).toEqual([
       { role: 'user', text: '修一下登录' },
+      { role: 'compact', text: 'This session is being continued from a previous conversation that ran out of context.' },
       { role: 'assistant', text: '好的' },
       { role: 'tool', text: 'Read {"file_path":"a.ts"}' },
     ]);

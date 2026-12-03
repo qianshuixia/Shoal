@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import type { AgentKind } from '../shared/protocol.ts';
 
-export interface Turn { role: 'user' | 'assistant' | 'tool'; text: string }
+export interface Turn { role: 'user' | 'assistant' | 'tool' | 'compact'; text: string }
 
 const FULL_READ = 4 * 1024 * 1024;
 const HEAD_BYTES = 512 * 1024;
@@ -46,6 +46,7 @@ export function readTranscript(agent: AgentKind, file: string): Turn[] {
 }
 
 const SKIP_USER_PREFIX = ['<command-', '<local-command', '<system-reminder>'];
+const CLAUDE_COMPACT_SUMMARY_RE = /^This session is being continued from a previous conversation that ran out of context\./i;
 
 function claudeTurns(v: Obj, out: Turn[]) {
   if (v.isSidechain === true) return;
@@ -56,7 +57,11 @@ function claudeTurns(v: Obj, out: Turn[]) {
     const parts = typeof content === 'string' ? [content] : Array.isArray(content)
       ? content.filter((b): b is Obj => isObj(b) && b.type === 'text').map(b => str(b.text)) : [];
     const text = parts.join('\n').trim();
-    if (text && !SKIP_USER_PREFIX.some(p => text.startsWith(p))) out.push({ role: 'user', text });
+    if (v.isCompactSummary === true || (text && CLAUDE_COMPACT_SUMMARY_RE.test(text))) {
+      out.push({ role: 'compact', text });
+    } else if (text && !SKIP_USER_PREFIX.some(p => text.startsWith(p))) {
+      out.push({ role: 'user', text });
+    }
   } else if (v.type === 'assistant') {
     if (v.isApiErrorMessage === true || !Array.isArray(content)) return;
     for (const b of content) {
@@ -127,11 +132,12 @@ export function parseTranscript(agent: AgentKind, raw: string): Turn[] {
   return out;
 }
 
-const LABEL = { user: '【用户】', assistant: '【agent】', tool: '【工具】' } as const;
+const LABEL = { user: '【用户】', assistant: '【agent】', tool: '【工具】', compact: '【上下文已压缩】' } as const;
 const cut = (s: string, n: number) => (s.length > n ? s.slice(0, n) + '…' : s);
 
 function render(t: Turn, keepUser: boolean): string {
   if (t.role === 'tool') return LABEL.tool + cut(t.text.split('\n')[0], TOOL_MAX);
+  if (t.role === 'compact') return LABEL.compact;
   return LABEL[t.role] + cut(t.text, t.role === 'user' && keepUser ? USER_KEEP : TEXT_MAX);
 }
 

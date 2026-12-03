@@ -638,7 +638,7 @@ export function extractPtyPromptDraft(
 const CJK_CHAR_RE = /[\u3000-\u303f\u3400-\u9fff\uf900-\ufaff\uff00-\uffef]/;
 const PANEL_FRAME_TOP_RE = /^\s*[╭┌][─━═]+[╮┐]\s*$/;
 const PANEL_FRAME_BOTTOM_RE = /^\s*[╰└][─━═]+[╯┘]\s*$/;
-const QUESTION_HEADER_RE = /^Question\s+(\d+)\s*\/\s*(\d+)\s*(?:[:：]\s*(.*))?$/i;
+const QUESTION_HEADER_RE = /^Question\s+(\d+)\s*\/\s*(\d+)(?:\s*\([^)]*\))?\s*(?:[:：]\s*(.*))?$/i;
 const PICKER_CURSOR_RE = /^(\s*)([>❯›▸▶])(?:\s+(.*)|)$/;
 const NUMBERED_OPT_RE = /^(\d+)[.)](?:\s+(?:(?:\[([ xX✓✔])\]|([☐☑])|([✓✔]))(?:\s+(.*?))?|(.*?)))?\s*$/;
 const CHECKBOX_OPT_RE = /^(?:\[([ xX✓✔])\]|([☐☑])|([✓✔]))(?:\s+(?:(\d+)[.)](?:\s+(.*?))?|(.*?)))?\s*$/;
@@ -648,11 +648,13 @@ const WRITE_IN_LABEL_RE = /^(?:write-in\b|other\b|type\s+something\b|type\s+your
 const STRUCTURAL_WRITE_IN_LABEL_RE = /^(?:write-in(?:\.{3}|…)?|type\s+your\s+(?:own\s+)?answer|custom\s+answer|自定义回答)\s*[:：]?$/i;
 const SUBMIT_LABEL_RE = /^(?:submit(?:\s+all|\s+answers)?|confirm\s*&?\s*submit|提交|全部提交)$/i;
 const BACK_LABEL_RE = /^(?:back|go\s+back|return|返回)$/i;
-const UNNUMBERED_ACTION_RE = /^(?:submit(?:\s+all|\s+answers)?|confirm(?:\s+all)?|back|go\s+back|cancel|edit|review|skip|yes\b.*|no\b.*)$/i;
+const UNNUMBERED_ACTION_RE = /^(?:submit(?:\s+all|\s+answers)?|confirm(?:\s+all)?|proceed|back|go\s+back|return\s+to\s+the\s+first\s+unanswered\s+question|cancel|edit|review|skip|yes\b.*|no\b.*)$/i;
 const CONTINUATION_BOUNDARY_ACTION_RE = /^(?:submit(?:\s+all|\s+answers)?|confirm(?:\s+all)?|back|go\s+back|cancel)$/i;
-const REVIEW_TITLE_RE = /^(?:(?:review(?:\s+(?:your\s+)?answers|\s*&\s*submit)?|summary)\b|核对|确认提交)/i;
-const TAB_BAR_RE = /^(?:←\s+)?(?:[☐☑✓✔□■]\s+\S+(?:\s{2,}[☐☑✓✔□■]\s+\S+)+)(?:\s+→)?$/;
+const REVIEW_TITLE_RE = /^(?:(?:review(?:\s+(?:your\s+)?answers|\s*&\s*submit)?|summary|submit\s+with\s+\d+\s+unanswered)\b|核对|确认提交)/i;
+const TAB_BAR_RE = /^(?:←\s+)?(?:[☐☑✓✔□■]\s+\S+(?: \S+)*(?:\s{2,}[☐☑✓✔□■]\s+\S+(?: \S+)*)+)(?:\s+→)?$/;
 const WRITE_IN_INPUT_LINE_RE = /^(?:>\s*|›\s*|❯\s*|│\s*)(.*)$/;
+const CLAUDE_CHAT_OPTION_RE = /^(?:[>❯›▸▶]\s+)?(?:\d+[.)]\s+)?chat\s+about\s+this$/i;
+const CODEX_NOTES_PROMPT_RE = /^(?:optionally,\s*add\s+details\s+in\s+notes(?:\s*\(tab\))?|type\s+your\s+answer(?:\s*\(optional\))?|add\s+notes|select\s+an\s+option\s+to\s+add\s+notes)$/i;
 
 interface ParsedHintBar {
   raw: string;
@@ -722,10 +724,18 @@ function parseHintLineTokens(raw: string): ParsedHintBar | null {
 
   // Every segment must be a compact anchored `<key> [to] <action>` hint token — never ordinary prose sentences.
   for (const seg of segments) {
-    if (seg.length > 42) return null;
+    if (seg.length > 56) return null;
+    if (/^--\s*(?:INSERT|NORMAL|VISUAL|REPLACE)\s*--$/i.test(seg)) {
+      // Valid Claude Code vim-mode badge prefix in hint bar.
+      continue;
+    }
     if (/^(?:(?:tab\/)?(?:↑\/↓|↓\/↑|j\/k|arrow\s*keys?)\s+(?:to\s+)?(?:navigate|move|select)|navigate\s+(?:↑\/↓|↓\/↑))$/i.test(seg)) {
       hasNavigate = true;
-    } else if (/^(?:←\/→|left\/right)\s+(?:to\s+)?(?:prev(?:ious)?\/next|next\/prev|back\/next|next\/back|questions?|switch|navigate|move|change)$/i.test(seg)) {
+      if (/^tab\//i.test(seg)) {
+        prevKey ??= 'left';
+        nextKey ??= 'right';
+      }
+    } else if (/^(?:←\/→|left\/right)\s+(?:to\s+)?(?:prev(?:ious)?\/next|next\/prev|back\/next|next\/back|questions?|switch(?:\s+questions?)?|navigate(?:\s+questions?)?|move|change(?:\s+questions?)?)$/i.test(seg)) {
       prevKey = 'left';
       nextKey = 'right';
     } else if (/^(?:←|left)\s+(?:to\s+)?(?:prev(?:ious)?|back|switch)$/i.test(seg)) {
@@ -734,9 +744,10 @@ function parseHintLineTokens(raw: string): ParsedHintBar | null {
       prevKey ??= 'shift+tab';
     } else if (/^(?:→|right)\s+(?:to\s+)?(?:next|switch)$/i.test(seg)) {
       nextKey = 'right';
-    } else if (/^tab\s+(?:to\s+)?(?:next|switch)$/i.test(seg)) {
+    } else if (/^tab\s+(?:to\s+)?(?:next|switch(?:\s+questions?)?)$/i.test(seg)) {
+      if (/switch\s+questions?/i.test(seg)) prevKey ??= 'shift+tab';
       nextKey ??= 'tab';
-    } else if (/^tab\s+(?:to\s+)?add\s+notes$/i.test(seg)) {
+    } else if (/^(?:tab|n)\s+(?:to\s+)?add\s+notes(?:\s+or\s+esc\s+(?:to\s+)?clear\s+notes)?$/i.test(seg)) {
       hasTabNotes = true;
     } else if (/^space\s+(?:to\s+)?(?:toggle|select|check)$/i.test(seg)) {
       hasToggle = true;
@@ -757,6 +768,8 @@ function parseHintLineTokens(raw: string): ParsedHintBar | null {
       hasCancel = true;
     } else if (/^ctrl\+r\s+(?:to\s+)?review(?:\s*(?:&|and)\s*submit)?$/i.test(seg)) {
       hasReview = true;
+    } else if (/^ctrl\+g\s+(?:to\s+)?edit(?:\s+in\s+\S+(?:\s+\S+){0,4})?$/i.test(seg)) {
+      // Valid external-editor shortcut segment (e.g. Claude `ctrl+g to edit in VS Code`).
     } else if (/^(?:shift\+enter|alt\+enter|ctrl\+j)\s+(?:to\s+)?(?:new\s*line|newline|insert\s+newline)$/i.test(seg)) {
       // Valid write-in multiline shortcut segment.
     } else if (/^[0-9][-–][0-9]\s+(?:to\s+)?(?:quick\s+)?(?:select|choose)$/i.test(seg)) {
@@ -1085,6 +1098,18 @@ export function extractPtyInteractivePrompt(
     const t = unboxed.trim();
     if (!t) continue;
     if (RULE_RE.test(t) || EMBEDDED_RULE_RE.test(t) || PANEL_FRAME_TOP_RE.test(raw)) {
+      // Claude Code draws an internal horizontal divider right above its trailing `N. Chat about this` / `Chat about this`
+      // option; do NOT treat that internal divider as the top border of the interactive panel.
+      if (RULE_RE.test(t)) {
+        const belowNonEmpty: string[] = [];
+        for (let j = i + 1; j < end && belowNonEmpty.length <= 3; j++) {
+          const bt = unboxPanelLine(lines[j].text).trim();
+          if (bt) belowNonEmpty.push(bt);
+        }
+        if (belowNonEmpty.length >= 1 && belowNonEmpty.length <= 2 && belowNonEmpty.some((bt) => CLAUDE_CHAT_OPTION_RE.test(bt))) {
+          continue;
+        }
+      }
       start = i + 1;
       break;
     }
@@ -1127,7 +1152,7 @@ export function extractPtyInteractivePrompt(
   let firstOptIdx = -1;
   let lastOptEndIdx = -1;
 
-  const isWriteInHint = !!hint && !hint.hasNavigate && (hint.hasSubmit || hint.hasConfirm) && (hint.hasBack || hint.hasCancel);
+  const isWriteInHint = !!hint && !hint.hasNavigate && !hint.hasTabNotes && (hint.hasSubmit || hint.hasConfirm) && (hint.hasBack || hint.hasCancel);
 
   let curOpts: RawOpt[] = [];
   let curFirst = -1;
@@ -1147,14 +1172,19 @@ export function extractPtyInteractivePrompt(
     const sample = slice[i];
     const unboxed = unboxPanelLine(sample.text);
     const t = unboxed.trim();
-    if (!t) {
-      // Keep the active option group open across a blank separator line when the next non-empty line
-      // directly continues this numbered or checkbox option sequence (e.g. spaced options with descriptions).
+    if (!t || RULE_RE.test(t)) {
+      // Keep the active option group open across a blank separator line or Claude's internal horizontal divider
+      // above `N. Chat about this` when the next non-empty line directly continues this option sequence.
       let keepsGroup = false;
       if (curOpts.length > 0) {
         let nextIdx = i + 1;
-        while (nextIdx < slice.length && !unboxPanelLine(slice[nextIdx].text).trim()) nextIdx++;
+        while (nextIdx < slice.length) {
+          const nt = unboxPanelLine(slice[nextIdx].text).trim();
+          if (nt && !RULE_RE.test(nt)) break;
+          nextIdx++;
+        }
         if (nextIdx < slice.length) {
+          const nextTrim = unboxPanelLine(slice[nextIdx].text).trim();
           const nextOpt = parseOptionStart(slice[nextIdx].text);
           if (nextOpt) {
             const lastOpt = curOpts[curOpts.length - 1];
@@ -1168,6 +1198,8 @@ export function extractPtyInteractivePrompt(
             ) {
               keepsGroup = true;
             }
+          } else if (RULE_RE.test(t) && CLAUDE_CHAT_OPTION_RE.test(nextTrim)) {
+            keepsGroup = true;
           }
         }
       }
@@ -1175,6 +1207,15 @@ export function extractPtyInteractivePrompt(
       continue;
     }
     let parsed = parseOptionStart(sample.text);
+    // Claude Code's preview layout renders an unnumbered `Chat about this` option below a horizontal divider.
+    if (!parsed && curOpts.length > 0 && CLAUDE_CHAT_OPTION_RE.test(t)) {
+      const cm = PICKER_CURSOR_RE.exec(unboxed);
+      parsed = {
+        cursor: !!cm,
+        label: (cm ? (cm[3] ?? '') : t).trim(),
+        numbered: false,
+      };
+    }
     // A bare option header (`  2.` / `> 2.` / `  2. [ ]` / `  2. ✓` produced when a TUI word-wraps a long
     // CJK/unbroken label onto the next row) is only valid when non-empty continuation text follows on `i + 1`.
     if (parsed && !parsed.label) {
@@ -1217,6 +1258,7 @@ export function extractPtyInteractivePrompt(
       const isIndented = /^\s+/.test(unboxed);
       const isBoundaryLine =
         isCursorOrPrompt ||
+        CODEX_NOTES_PROMPT_RE.test(t) ||
         (isWriteInHint && prevIsWriteIn) ||
         (!isIndented &&
           (prevIsWriteIn ||
@@ -1300,7 +1342,7 @@ export function extractPtyInteractivePrompt(
 
   for (const sample of headerSlice) {
     const t = unboxPanelLine(sample.text).trim();
-    if (!t) {
+    if (!t || RULE_RE.test(t)) {
       if (titleLines.length > 0) inTitle = false;
       continue;
     }
@@ -1376,7 +1418,9 @@ export function extractPtyInteractivePrompt(
   let writeInText: string | undefined;
 
   const selectedIsWriteIn = selectedIndex >= 0 && options[selectedIndex]?.isWriteIn === true;
-  const hasTrailingInput = trailingText.some((t) => WRITE_IN_LABEL_RE.test(t) || WRITE_IN_INPUT_LINE_RE.test(t));
+  const hasTrailingInput = trailingText.some(
+    (t) => !CODEX_NOTES_PROMPT_RE.test(t) && (WRITE_IN_LABEL_RE.test(t) || WRITE_IN_INPUT_LINE_RE.test(t)),
+  );
   const hasSubtitleInput = subtitleLines.some((t) => WRITE_IN_INPUT_LINE_RE.test(t));
   // Match ONLY standalone structural prompt headers, never arbitrary substrings inside a user's Review summary answers.
   const hasStructuralWriteInHeader =
@@ -1385,6 +1429,7 @@ export function extractPtyInteractivePrompt(
   const isReviewScreen =
     !selectedIsWriteIn &&
     !hasTrailingInput &&
+    !options.some((o) => o.isWriteIn) &&
     (options.some((o) => o.isSubmit) ||
       (!progress && REVIEW_TITLE_RE.test(title) && (options.length > 0 || hint.hasSubmit || hint.hasConfirm)) ||
       (!progress && !hasSubtitleInput && !hasStructuralWriteInHeader && hint.hasSubmit && !hint.hasNavigate && options.length === 0 && (subtitleLines.length > 0 || title.length > 0)));
