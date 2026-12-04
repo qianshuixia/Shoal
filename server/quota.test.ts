@@ -1,13 +1,22 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import pty from 'node-pty';
 import {
-  createQuotaStore, detectLimit, inferWindowMinutes, parseAgyQuota, parseClaudeRateLimits,
-  parseCodexQuotaInfo, parseCodexRateLimits, parseStatusLineContext, readCodexQuota, readLatestCodexQuotaFromDisk, readResetsAt, windowLabel,
+  AGY_IMAGE_COOLDOWN_LABEL, AGY_IMAGE_POOL, AGY_IMAGE_POOL_LABEL,
+  createQuotaStore, detectLimit, inferWindowMinutes, mergeAgyImageQuotaWindow,
+  parseAgyImageQuotaCooldown, parseAgyQuota, parseClaudeRateLimits,
+  parseCodexQuotaInfo, parseCodexRateLimits, parseGlogLineTimestamp, parseGoDurationMs,
+  parseStatusLineContext, readCodexQuota, readLatestAgyImageQuotaCooldown, readLatestCodexQuotaFromDisk, readResetsAt, windowLabel,
 } from './quota.ts';
-import type { CliToolInfo, QuotaInfo } from '../shared/protocol.ts';
-import { bestSwitchCandidate, quotaDisplayAgents, quotaTitle, resolveQuotaForAgent, vendorPlanBadge } from '../web/src/quota.ts';
+import type { CliToolInfo, PeerQuotaResult, QuotaInfo, Snapshot } from '../shared/protocol.ts';
+import { bestSwitchCandidate, quotaDisplayAgents, quotaTitle, resolveQuotaForAgent, vendorPlanBadge, windowName } from '../web/src/quota.ts';
+import { createApp } from './http.ts';
+import { SessionManager } from './sessions.ts';
+import { createMemoryStore } from './store.ts';
+import { createUsage } from './usage.ts';
 
 const MSG = "You've hit your session limit · resets 1:20am (Asia/Shanghai)";
 
@@ -430,5 +439,253 @@ describe('readLatestCodexQuotaFromDisk & custom Codex quota helpers', () => {
     // Badge & tooltip reflect custom CLI label and Codex subscription fallback.
     expect(vendorPlanBadge('my-codex', undefined, tools)).toBe('Codex 订阅');
     expect(quotaTitle('codex-work', quota['codex-work'], quota['codex-work'].windows, now, 'remaining', tools)).toContain('Codex 工作号 订阅额度');
+  });
+});
+
+describe('Antigravity image generation 429 cooldown', () => {
+  it('parses Go duration strings and rejects malformed or zero values', () => {
+    expect(parseGoDurationMs('1h31m6s')).toBe((1 * 3600 + 31 * 60 + 6) * 1000);
+    expect(parseGoDurationMs('4h56m2.314832387s')).toBeCloseTo((4 * 3600 + 56 * 60 + 2.314832387) * 1000, 1);
+    expect(parseGoDurationMs('45m')).toBe(45 * 60_000);
+    expect(parseGoDurationMs('30s')).toBe(30_000);
+    expect(parseGoDurationMs('1d2h')).toBe(26 * 3_600_000);
+    expect(parseGoDurationMs('0s')).toBeNull();
+    expect(parseGoDurationMs('bad')).toBeNull();
+    expect(parseGoDurationMs('99d')).toBeNull();
+  });
+
+  it('resolves glog timestamps across year rollover accurately', () => {
+    const refJan = new Date(2027, 0, 1, 0, 15, 0).getTime();
+    const dec31 = parseGlogLineTimestamp('E1231 23:55:10.500000   123 generate_image.go:173] err', refJan);
+    expect(dec31).toBe(new Date(2026, 11, 31, 23, 55, 10, 500).getTime());
+
+    const refDec = new Date(2026, 11, 31, 23, 55, 0).getTime();
+    const jan01 = parseGlogLineTimestamp('E0101 00:05:10.000000   123 generate_image.go:173] err', refDec);
+    expect(jan01).toBe(new Date(2027, 0, 1, 0, 5, 10, 0).getTime());
+
+    expect(parseGlogLineTimestamp('E0230 12:00:00.000000   123 generate_image.go:173] err', refJan)).toBeNull();
+  });
+
+  it('extracts latest generate_image.go HTTP 429 cooldown and ignores 503 or non-image 429 errors', () => {
+    const refMs = new Date(2026, 11, 3, 21, 0, 0).getTime();
+    const log = [
+      'E1203 20:55:45.498996   16788 generate_image.go:173] error generating image: transport error (Unavailable, HTTP 503): No capacity available for model gemini-3.1-flash-image on the server',
+      'E1203 20:56:18.298594   18585 generate_image.go:173] error generating image: transport error (ResourceExhausted, HTTP 429): You have exhausted your capacity on this model. Your quota will reset after 1h31m6s.: RESOURCE_EXHAUSTED (code 429): You have exhausted your capacity on this model. Your quota will reset after 1h31m6s.',
+      'E1203 20:56:32.496953   19489 generate_image.go:173] error generating image: transport error (ResourceExhausted, HTTP 429): You have exhausted your capacity on this model. Your quota will reset after 1h30m52s.: RESOURCE_EXHAUSTED (code 429): You have exhausted your capacity on this model. Your quota will reset after 1h30m52s.',
+      'I1203 20:58:00.000000   17802 http_helpers.go:1080] Failed to make code assist backend request: {"code": 429, "status": "RESOURCE_EXHAUSTED"}',
+      'E1203 20:58:10.000000   19500 generate_image.go:173] error generating image: no image generated in response',
+    ].join('\n');
+
+    const parsed = parseAgyImageQuotaCooldown(log, refMs);
+    expect(parsed).not.toBeNull();
+    expect(parsed!.observedAt).toBe(new Date(2026, 11, 3, 20, 56, 32, 496).getTime());
+    expect(parsed!.resetsAt).toBe(new Date(2026, 11, 3, 22, 27, 24, 0).getTime());
+
+    // 503 and non-image 429 alone must return null.
+    const onlyNonQuota = [
+      'E1203 20:55:45.498996   16788 generate_image.go:173] error generating image: transport error (Unavailable, HTTP 503): No capacity available',
+      'I1203 20:58:00.000000   17802 http_helpers.go:1080] Failed request: HTTP 429 Your quota will reset after 2h0m0s.',
+    ].join('\n');
+    expect(parseAgyImageQuotaCooldown(onlyNonQuota, refMs)).toBeNull();
+  });
+
+  it('merges image cooldown without jitter churn, preserves native image pool, and formats Chinese labels cleanly', () => {
+    const now = 1_796_300_000_000;
+    const base = [
+      { label: '5h', usedPercent: 5, resetsAt: now + 3_600_000, windowMinutes: 300, pool: 'gemini', poolLabel: 'Gemini', primary: true },
+    ];
+    const first = mergeAgyImageQuotaWindow(base, { observedAt: now - 10_000, resetsAt: now + 1_800_000 }, undefined, now);
+    expect(first).toHaveLength(2);
+    expect(first[1]).toEqual({
+      label: AGY_IMAGE_COOLDOWN_LABEL,
+      usedPercent: 100,
+      resetsAt: now + 1_800_000,
+      pool: AGY_IMAGE_POOL,
+      poolLabel: AGY_IMAGE_POOL_LABEL,
+      primary: false,
+    });
+
+    // Small <= 5s jitter on repeated 429 keeps previous resetsAt stable.
+    const second = mergeAgyImageQuotaWindow(base, { observedAt: now - 5_000, resetsAt: now + 1_801_000 }, first, now);
+    expect(second[1].resetsAt).toBe(now + 1_800_000);
+
+    // Expired cooldown is stripped.
+    expect(mergeAgyImageQuotaWindow(first, null, first, now)).toEqual(base);
+
+    // Native image bucket from statusLine takes precedence.
+    const native = [
+      ...base,
+      { label: '5h', usedPercent: 40, resetsAt: now + 7_200_000, windowMinutes: 300, pool: 'image', poolLabel: '生图模型', primary: false },
+    ];
+    expect(mergeAgyImageQuotaWindow(native, { observedAt: now - 1_000, resetsAt: now + 1_800_000 }, undefined, now)).toEqual(native);
+
+    expect(windowName(AGY_IMAGE_COOLDOWN_LABEL)).toBe(AGY_IMAGE_COOLDOWN_LABEL);
+    const tip = quotaTitle('agy', { windows: first, at: now, plan: 'Google', source: 'statusline' }, first, now, 'remaining');
+    expect(tip).toContain(`[${AGY_IMAGE_POOL_LABEL}] ${AGY_IMAGE_COOLDOWN_LABEL}：剩余 0%`);
+  });
+
+  it('scans <AGY_CONFIG_DIR>/log/cli-*.log, refreshes via HTTP & peer quota, survives RateLimits hooks, and clears once expired', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-agy-img-quota-'));
+    const agyDir = path.join(tmpRoot, 'antigravity-cli');
+    const logDir = path.join(agyDir, 'log');
+    const stateDir = path.join(tmpRoot, 'state');
+    fs.mkdirSync(logDir, { recursive: true });
+    fs.mkdirSync(stateDir, { recursive: true });
+
+    const fmtGlogTime = (d: Date) => {
+      const p2 = (n: number) => String(n).padStart(2, '0');
+      return `${p2(d.getMonth() + 1)}${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}.000000`;
+    };
+    const fmtFileName = (d: Date) => {
+      const p2 = (n: number) => String(n).padStart(2, '0');
+      return `cli-${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}_${p2(d.getHours())}${p2(d.getMinutes())}${p2(d.getSeconds())}.log`;
+    };
+
+    const now = Date.now();
+    const recent = new Date(now - 60_000);
+    const activeLogFile = path.join(logDir, fmtFileName(recent));
+    fs.writeFileSync(
+      activeLogFile,
+      `E${fmtGlogTime(recent)}   18585 generate_image.go:173] error generating image: transport error (ResourceExhausted, HTTP 429): You have exhausted your capacity on this model. Your quota will reset after 1h30m0s.\n`,
+    );
+
+    const directCooldown = readLatestAgyImageQuotaCooldown(agyDir, now);
+    expect(directCooldown).not.toBeNull();
+    expect(directCooldown!.resetsAt).toBeGreaterThan(now + 80 * 60_000);
+
+    const projDir = path.join(tmpRoot, 'proj');
+    const fakeLocalAppData = path.join(tmpRoot, 'localappdata');
+    const fakeAgyBin = path.join(fakeLocalAppData, 'agy', 'bin');
+    fs.mkdirSync(projDir, { recursive: true });
+    fs.mkdirSync(fakeAgyBin, { recursive: true });
+    fs.writeFileSync(path.join(fakeAgyBin, 'agy.exe'), 'stub');
+    vi.stubEnv('LOCALAPPDATA', fakeLocalAppData);
+    if (process.platform !== 'win32') {
+      fs.writeFileSync(path.join(fakeAgyBin, 'agy'), '#!/bin/sh\n', { mode: 0o755 });
+      vi.stubEnv('PATH', `${fakeAgyBin}${path.delimiter}${process.env.PATH ?? ''}`);
+    }
+
+    const prevAgy = process.env.AGY_CONFIG_DIR;
+    process.env.AGY_CONFIG_DIR = agyDir;
+    let peerToken = '';
+    const spawnSpy = vi.spyOn(pty, 'spawn').mockImplementation(((_file: string, _args: string[] | string, opts?: pty.IPtyForkOptions) => {
+      peerToken = (opts?.env as Record<string, string> | undefined)?.WORKBENCH_PEER_TOKEN ?? '';
+      return {
+        pid: 6100, cols: 120, rows: 36, process: 'agy', handleFlowControl: false,
+        onData: () => ({ dispose() {} }),
+        onExit: () => ({ dispose() {} }),
+        write() {}, resize() {}, kill() {}, pause() {}, resume() {}, clear() {},
+      } as unknown as pty.IPty;
+    }) as typeof pty.spawn);
+
+    const port = await new Promise<number>((resolve, reject) => {
+      const probe = net.createServer();
+      probe.once('error', reject);
+      probe.listen(0, '127.0.0.1', () => {
+        const p = (probe.address() as net.AddressInfo).port;
+        probe.close(() => resolve(p));
+      });
+    });
+
+    const store = createMemoryStore();
+    const sessions = new SessionManager({ port, token: 'test-token', stateDir });
+    const usage = createUsage({ stateDir, source: store });
+    const { server, mobile } = createApp({
+      port, token: 'test-token', store, sessions, stateDir, usage, agyLogQuota: true,
+    });
+    await new Promise<void>((r) => server.listen(port, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      const proj = await (await fetch(`${base}/api/projects`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name: 'p', path: projDir }),
+      })).json() as { id: string };
+      const created = await (await fetch(`${base}/api/tasks`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ projectId: proj.id, agent: 'agy', prompt: 'draw' }),
+      })).json() as { session: { id: string } };
+      const sessId = created.session.id;
+      expect(peerToken).toBeTruthy();
+
+      // 1. Refresh picks up standalone image cooldown from log before any statusLine arrives.
+      const r1Res = await fetch(`${base}/api/quota/refresh`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      });
+      expect(r1Res.status).toBe(200);
+      const r1 = (await r1Res.json()) as { quota: Snapshot['quota'] };
+      expect(r1.quota.agy?.source).toBe('log');
+      expect(r1.quota.agy?.windows).toHaveLength(1);
+      expect(r1.quota.agy?.windows[0]).toMatchObject({
+        pool: AGY_IMAGE_POOL,
+        poolLabel: AGY_IMAGE_POOL_LABEL,
+        label: AGY_IMAGE_COOLDOWN_LABEL,
+        usedPercent: 100,
+        primary: false,
+      });
+
+      // 2. Subsequent agy RateLimits (only standard buckets) preserves the active image cooldown window.
+      const hookRes = await fetch(`${base}/hook`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer test-token' },
+        body: JSON.stringify({
+          sessionId: sessId,
+          agent: 'agy',
+          event: 'RateLimits',
+          at: now,
+          payload: {
+            quota: {
+              'gemini-5h': { remaining_fraction: 0.9, reset_in_seconds: 3600 },
+              '3p-5h': { remaining_fraction: 0.85, reset_in_seconds: 3600 },
+            },
+          },
+        }),
+      });
+      expect(hookRes.status).toBe(204);
+
+      // 3. GET /api/peer/quota includes image cooldown AND keeps agyClaude recommendation unaffected.
+      const peerRes = await fetch(`${base}/api/peer/quota`, {
+        headers: { authorization: `Bearer ${peerToken}` },
+      });
+      expect(peerRes.status).toBe(200);
+      const peerQuota = (await peerRes.json()) as PeerQuotaResult;
+      expect(peerQuota.agents.agy?.windows.map(w => `${w.pool}:${w.label}`)).toEqual([
+        'gemini:5h',
+        '3p:5h',
+        `${AGY_IMAGE_POOL}:${AGY_IMAGE_COOLDOWN_LABEL}`,
+      ]);
+      expect(peerQuota.agyClaude.recommended).toBe('use_agy_claude');
+
+      // 4. Once cooldown in log is expired, refresh clears the image window while keeping gemini/3p windows.
+      const old = new Date(now - 3 * 3_600_000);
+      fs.writeFileSync(
+        activeLogFile,
+        `E${fmtGlogTime(old)}   18585 generate_image.go:173] error generating image: transport error (ResourceExhausted, HTTP 429): You have exhausted your capacity on this model. Your quota will reset after 30m0s.\n`,
+      );
+      const futureMtime = new Date(now + 2_000);
+      fs.utimesSync(activeLogFile, futureMtime, futureMtime);
+
+      const r2Res = await fetch(`${base}/api/quota/refresh`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{}',
+      });
+      expect(r2Res.status).toBe(200);
+      const r2 = (await r2Res.json()) as { quota: Snapshot['quota'] };
+      expect(r2.quota.agy?.windows.map(w => `${w.pool}:${w.label}`)).toEqual(['gemini:5h', '3p:5h']);
+    } finally {
+      sessions.killAll();
+      spawnSpy.mockRestore();
+      vi.unstubAllEnvs();
+      await mobile?.close();
+      await new Promise<void>((r) => server.close(() => r()));
+      if (prevAgy === undefined) delete process.env.AGY_CONFIG_DIR;
+      else process.env.AGY_CONFIG_DIR = prevAgy;
+      try { fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }); } catch { /* windows file handle release */ }
+    }
   });
 });

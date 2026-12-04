@@ -1532,5 +1532,62 @@ describe('turn errors & interruption visibility across CLIs', () => {
       expect(blocks[4].text).toBe('继续处理');
     }
   });
+
+  it('onSubagentHook marks USER_CANCELED Stop with fullyIdle=false as error instead of leaving subagent running', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shoal-sub-cancel-'));
+    dirs.push(dir);
+    const parentTp = path.join(dir, 'transcript.jsonl');
+    const subId = '11111111-2222-3333-4444-555555555555';
+    fs.writeFileSync(parentTp, jl(
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-04T08:00:00Z', content: '<USER_REQUEST>\n跑子代理\n</USER_REQUEST>' },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-04T08:00:01Z',
+        tool_calls: [{ id: 'c-sub', name: 'invoke_subagent', args: { TypeName: '"research"', Role: '"Code Researcher"', Prompt: '"inspect"' } }],
+      },
+      {
+        step_index: 2,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        tool_call_id: 'c-sub',
+        created_at: '2026-12-04T08:00:02Z',
+        content: `Created the following subagent: {"conversationId":"${subId}"}`,
+      },
+    ) + '\n');
+
+    const task: Task = {
+      id: 't-sub-cancel', projectId: 'p1', title: '子代理取消', prompt: '跑子代理', titleAuto: false,
+      color: '#fff', agent: 'agy', sessionId: 's-sub-cancel', createdAt: 1000, phase: 'active', phaseSince: 1000,
+    };
+    const session: SessionInfo = {
+      id: 's-sub-cancel', taskId: 't-sub-cancel', agent: 'agy', nativeSessionId: 'main-conv',
+      status: 'working', statusSince: 1000, startedAt: 1000, exitCode: null, cols: 120, rows: 36, transcriptPath: parentTp,
+    };
+    const watcher = createStreamWatcher({
+      getSession: id => (id === 's-sub-cancel' ? session : undefined),
+      getTask: id => (id === 't-sub-cancel' ? task : undefined),
+      getCards: () => [],
+      getActivity: () => null,
+      getPromptWait: () => null,
+    });
+    const sent: string[] = [];
+    watcher.watch({ readyState: 1, send: d => sent.push(d) }, 's-sub-cancel');
+    const tBase = Date.parse('2026-12-04T08:00:05Z');
+    watcher.onSubagentHook('s-sub-cancel', 'PreInvocation', { conversationId: subId, modelName: 'gemini-4-neon-high' }, tBase);
+    expect(JSON.parse(sent.at(-1)!).state.subagents?.[0]?.status).toBe('running');
+
+    watcher.onSubagentHook('s-sub-cancel', 'Stop', {
+      conversationId: subId,
+      fullyIdle: false,
+      continuationActive: false,
+      error: '',
+      terminationReason: 'USER_CANCELED',
+    }, tBase + 1000);
+    expect(JSON.parse(sent.at(-1)!).state.subagents?.[0]?.status).toBe('error');
+  });
 });
 

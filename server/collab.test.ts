@@ -10,7 +10,7 @@ import {
   composeDelegationInstructions, composeSessionInstructions, delegationPrompt, delegationResultText, delegationReworkText, delegationState,
 } from '../shared/protocol.ts';
 import { writeHookFiles } from './agents.ts';
-import { MAX_DELEGATION_ROUNDS, MAX_OPEN_DELEGATIONS } from './collab.ts';
+import { createCollabManager, MAX_DELEGATION_ROUNDS, MAX_OPEN_DELEGATIONS } from './collab.ts';
 import { createApp } from './http.ts';
 import { SessionManager } from './sessions.ts';
 import { createFileStore } from './store.ts';
@@ -1221,6 +1221,128 @@ describe('cross-CLI delegation', () => {
       expect(archived.status).toBe(404);
     } finally {
       await h.close();
+    }
+  });
+
+  it('onDeliveryFailed rolls back replyBack obligations (both post-Enter and pre-Enter) so subsequent manual turns never auto-reply', () => {
+    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-collab-rb-'));
+    const stateDir = path.join(rootDir, 'state');
+    const projDir = path.join(rootDir, 'proj');
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.mkdirSync(projDir, { recursive: true });
+    try {
+      const store = createFileStore(path.join(stateDir, 'state.json'));
+      const now = Date.now();
+      const proj = { id: 'proj-rb', name: 'RB', path: projDir, createdAt: now };
+      store.addProject(proj);
+      const taskA = {
+        id: 'task-a', projectId: proj.id, agent: 'claude' as const, title: 'Task A', titleAuto: false,
+        prompt: '', color: '#000', phase: 'active' as const, phaseSince: now, createdAt: now, lastActiveAt: now, sessionId: 'sess-a',
+      };
+      const taskB = {
+        id: 'task-b', projectId: proj.id, agent: 'claude' as const, title: 'Task B', titleAuto: false,
+        prompt: '', color: '#000', phase: 'active' as const, phaseSince: now, createdAt: now, lastActiveAt: now, sessionId: 'sess-b',
+      };
+      store.addTask(taskA);
+      store.addTask(taskB);
+      const sessA = {
+        id: 'sess-a', taskId: taskA.id, projectId: proj.id, agent: 'claude' as const, status: 'needs_you' as const,
+        statusSince: now, startedAt: now, exitCode: null, cols: 120, rows: 36, nativeSessionId: null, resumable: false, queued: 0,
+      };
+      const sessB = {
+        id: 'sess-b', taskId: taskB.id, projectId: proj.id, agent: 'claude' as const, status: 'needs_you' as const,
+        statusSince: now, startedAt: now, exitCode: null, cols: 120, rows: 36, nativeSessionId: null, resumable: false, queued: 0,
+      };
+      const taskC = {
+        id: 'task-c', projectId: proj.id, agent: 'claude' as const, title: 'Task C', titleAuto: false,
+        prompt: '', color: '#000', phase: 'active' as const, phaseSince: now, createdAt: now, lastActiveAt: now, sessionId: 'sess-c',
+      };
+      const sessC = {
+        id: 'sess-c', taskId: taskC.id, projectId: proj.id, agent: 'claude' as const, status: 'needs_you' as const,
+        statusSince: now, startedAt: now, exitCode: null, cols: 120, rows: 36, nativeSessionId: null, resumable: false, queued: 0,
+      };
+      const sessB2 = {
+        id: 'sess-b2', taskId: taskB.id, projectId: proj.id, agent: 'claude' as const, status: 'needs_you' as const,
+        statusSince: now, startedAt: now, exitCode: null, cols: 120, rows: 36, nativeSessionId: null, resumable: false, queued: 0,
+      };
+      let activeSessions = [sessA, sessB];
+      const fakeSessions = { list: () => activeSessions } as unknown as SessionManager;
+
+      const deliveries: { targetTaskId: string; text: string; onDelivered?: () => void; onDeliveryFailed?: () => void; isAutoReply?: boolean }[] = [];
+      let cardSeq = 0;
+      const collab = createCollabManager({
+        stateDir,
+        store,
+        sessions: fakeSessions,
+        availableAgents: () => ['claude'],
+        createPeerTask: () => { throw new Error('unused'); },
+        closeDelegation: () => { throw new Error('unused'); },
+        deliverToTask: opts => {
+          deliveries.push({
+            targetTaskId: opts.targetTask.id,
+            text: opts.text,
+            onDelivered: opts.onDelivered,
+            onDeliveryFailed: opts.onDeliveryFailed,
+            isAutoReply: opts.cardMeta.isAutoReply === true,
+          });
+          const card = { id: `card-${++cardSeq}`, taskId: opts.targetTask.id, sessionId: opts.targetTask.sessionId ?? '', kind: 'forward' as const, body: opts.text, createdAt: Date.now(), meta: opts.cardMeta };
+          store.addCard(card);
+          const session = activeSessions.find(s => s.taskId === opts.targetTask.id) ?? sessA;
+          return { task: opts.targetTask, session, card };
+        },
+      });
+
+      // 1. Post-Enter failure: onDelivered ran, then post-Enter verify abandoned and called onDeliveryFailed.
+      collab.sendPeer(sessA.id, { target: taskB.id, note: 'please review', replyBack: true });
+      expect(deliveries).toHaveLength(1);
+      deliveries[0].onDelivered?.();
+      deliveries[0].onDeliveryFailed?.();
+
+      // Next manual turn on B completes -> must NOT auto-reply to A.
+      collab.onPromptStart(sessB.id, false);
+      collab.onPrimaryStop({ task: taskB, session: sessB, replyText: 'manual answer on B' });
+      expect(deliveries.filter(d => d.isAutoReply)).toHaveLength(0);
+
+      // 2. Pre-Enter failure: onDelivered NEVER ran (e.g. 30s pasting-timeout), onDeliveryFailed still clears queued obligation.
+      collab.onPromptStart(sessA.id, false);
+      collab.sendPeer(sessA.id, { target: taskB.id, note: 'second attempt', replyBack: true });
+      expect(deliveries).toHaveLength(2);
+      deliveries[1].onDeliveryFailed?.();
+
+      // Even if a later unrelated system prompt arrives on B, the rolled-back obligation must NOT resurrect.
+      collab.onPromptStart(sessB.id, true);
+      collab.onPrimaryStop({ task: taskB, session: sessB, replyText: 'unrelated system turn' });
+      expect(deliveries.filter(d => d.isAutoReply)).toHaveLength(0);
+
+      // 3. Phase relay (`migrateSessionState` before old session's `onDeliveryFailed` fires with old sessionId):
+      // A sends replyBack request to B (sess-b); B phase-relays to sess-b2, then old sess-b removal rolls back A's failed delivery;
+      // C later sends replyBack request to B (sess-b2) -> B's completion MUST auto-reply ONLY to C, NEVER to A!
+      store.addTask(taskC);
+      activeSessions = [sessA, sessB, sessC];
+
+      collab.onPromptStart(sessA.id, false);
+      collab.sendPeer(sessA.id, { target: taskB.id, note: 'request before relay', replyBack: true });
+      const reqFromA = deliveries.at(-1)!;
+      reqFromA.onDelivered?.(); // delivered on sess-b (not yet started)
+
+      // Exact replaceSession order: migrateSessionState runs BEFORE store.updateTask and BEFORE old session remove fires onDeliveryFailed!
+      collab.migrateSessionState(sessB.id, sessB2.id);
+      reqFromA.onDeliveryFailed?.(); // still sees store.getTask(taskB.id).sessionId === 'sess-b'!
+      store.updateTask({ ...taskB, sessionId: sessB2.id });
+      activeSessions = [sessA, sessB2, sessC];
+
+      // Now C sends a fresh replyBack request to B's new session sess-b2.
+      collab.sendPeer(sessC.id, { target: taskB.id, note: 'request from C', replyBack: true });
+      const reqFromC = deliveries.at(-1)!;
+      reqFromC.onDelivered?.();
+      collab.onPromptStart(sessB2.id, true);
+      collab.onPrimaryStop({ task: { ...taskB, sessionId: sessB2.id }, session: sessB2, replyText: 'answer for C only' });
+
+      const autoReplies = deliveries.filter(d => d.isAutoReply);
+      expect(autoReplies).toHaveLength(1);
+      expect(autoReplies[0].targetTaskId).toBe(taskC.id);
+    } finally {
+      fs.rmSync(rootDir, { recursive: true, force: true });
     }
   });
 });

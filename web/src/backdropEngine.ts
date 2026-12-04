@@ -10,6 +10,38 @@ export interface BackdropLedge {
   y: number;
 }
 
+// Samples stable, non-scrolling horizontal UI ledges (topbar sill and visible workspace pane/inspector roofs)
+// strictly outside rAF loops. Scrolling sidebar project cards (.side-list .group) are deliberately excluded:
+// a fixed viewport canvas cannot stay lock-stepped to compositor-thread scrolling and would leave ghost snow bands
+// across cards or leak above the search header; project cards already carry their own CSS frost/rain rim materials.
+export function collectUiLedges(): BackdropLedge[] {
+  if (typeof document === 'undefined' || typeof window === 'undefined') return [];
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const out: BackdropLedge[] = [];
+
+  const topbar = document.querySelector<HTMLElement>('.topbar');
+  if (topbar) {
+    const r = topbar.getBoundingClientRect();
+    const left = Math.max(0, r.left);
+    const right = Math.min(vw, r.right);
+    if (right - left > 40 && r.height > 0 && r.bottom > 8 && r.bottom < vh) {
+      out.push({ left, right, y: r.bottom });
+    }
+  }
+
+  for (const el of document.querySelectorAll<HTMLElement>('.pane, .inspector')) {
+    const r = el.getBoundingClientRect();
+    const left = Math.max(0, r.left);
+    const right = Math.min(vw, r.right);
+    if (right - left > 40 && r.height > 40 && r.top > 8 && r.top < vh - 20) {
+      out.push({ left, right, y: r.top });
+    }
+  }
+
+  return out;
+}
+
 export interface SnowSoundEvent {
   type: 'gust' | 'clump';
   intensity: number; // 0..1
@@ -1423,11 +1455,22 @@ export class BackdropEngine {
     return this.config;
   }
 
-  public setLedges(ledges: readonly BackdropLedge[]): void {
-    this.ledges = ledges.slice(0, 10);
+  public setLedges(ledges: readonly BackdropLedge[]): boolean {
+    const next = ledges.filter((lg) => lg.right - lg.left >= 28).slice(0, 10);
+    const changed =
+      next.length !== this.ledges.length ||
+      next.some(
+        (lg, i) =>
+          Math.abs(lg.left - this.ledges[i].left) >= 1 ||
+          Math.abs(lg.right - this.ledges[i].right) >= 1 ||
+          Math.abs(lg.y - this.ledges[i].y) >= 1,
+      );
+    this.ledges = next;
     if (this.config.effect === 'snow') {
       this.syncSnowLedgeCaps(intensityTier(this.config.intensity), this.config.variant === 'preview');
+      this.pruneSettledSnowForLedges();
     }
+    return changed;
   }
 
   public setPointer(x: number, y: number, vx: number, vy: number, active: boolean): void {
@@ -1695,6 +1738,9 @@ export class BackdropEngine {
         (c) => Math.abs(c.left - lg.left) < 6 && Math.abs(c.right - lg.right) < 6 && Math.abs(c.y - lg.y) < 4 && c.heights.length === cols,
       );
       if (existing) {
+        existing.left = lg.left;
+        existing.right = lg.right;
+        existing.y = lg.y;
         existing.maxH = maxH;
         nextCaps.push(existing);
         continue;
@@ -1710,6 +1756,25 @@ export class BackdropEngine {
       nextCaps.push({ left: lg.left, right: lg.right, y: lg.y, heights, maxH });
     }
     this.snowLedgeCaps = nextCaps;
+  }
+
+  private pruneSettledSnowForLedges(): void {
+    if (this.ledges.length === 0) {
+      for (const s of this.settledSnow) s.active = false;
+      return;
+    }
+    for (const s of this.settledSnow) {
+      if (!s.active) continue;
+      let supported = false;
+      for (let i = 0; i < this.ledges.length; i++) {
+        const lg = this.ledges[i];
+        if (Math.abs(s.y - lg.y) <= 4 && s.x >= lg.left - 4 && s.x <= lg.right + 4) {
+          supported = true;
+          break;
+        }
+      }
+      if (!supported) s.active = false;
+    }
   }
 
   private spawnSnowClump(x: number, y: number, r: number, windWx: number): void {

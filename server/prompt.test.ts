@@ -191,4 +191,12 @@ describe('prompt reading', () => {
   it('returns null when the session is not blocked', async () => {
     expect(await readPrompt({ id: 's1', blocked: undefined, cols: 80, rows: 10 }, 0, 'Allow? (y/n)', t => t)).toBeNull();
   });
+
+  it('does not leak pre-switch normal-screen lines into alternate screen when modePrefix is passed and ?1049h is still inside the tail window', async () => {
+    const padding = 'x'.repeat(130 * 1024);
+    const raw = `${padding}\n❯ [Pasted text #1 +10 lines]\r\n\x1b[?1049h\x1b[2J\x1b[1;1HAlt screen content`;
+    const lines = await renderScreen(raw, 80, 10, '\x1b[?1049h');
+    expect(lines.join('\n')).toContain('Alt screen content');
+    expect(lines.join('\n')).not.toContain('[Pasted text #1 +10 lines]');
+  });
 });

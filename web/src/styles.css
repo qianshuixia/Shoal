@@ -2827,6 +2827,8 @@ kbd {
 .insp-mini-pool-agent { display: inline-flex; align-items: center; gap: 0.3125rem; min-width: 0; color: var(--text-2); }
 .insp-mini-pool-agent span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .insp-mini-pool-pct { text-align: right; color: var(--text); font-variant-numeric: tabular-nums; }
+.insp-mini-pool-pct.tone-warn { color: var(--signal); }
+.insp-mini-pool-pct.tone-full { color: var(--danger); font-weight: 600; }
 .insp-quota-foot { padding-top: 0.25rem; text-align: right; font-size: 0.7188rem; }
 .insp-overview-meta { font-size: 0.6875rem; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 0.25rem; }
 

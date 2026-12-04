@@ -1152,3 +1152,55 @@ test('StreamView 125% DPI stability: zero flicker on reload, line wrap/shrink ty
     await ctx.close();
   }
 });
+
+test('StreamView Esc stop settles without Stop hook, avoids leaking Interrupted into thinking, and unblocks follow-up queue', async ({ page, request }) => {
+  const projName = token('esc-nostop');
+  const project = await createProject(request, projName);
+  const { session } = await createFakeTask(request, project.id, 'Esc 无 Stop 钩子中断回归', 'sleep-nostop 60');
+  const sid = session.id;
+
+  await page.goto('/');
+  await expectStatus(page, sid, 'working');
+
+  const p0 = pane(page, 0);
+  await row(page, sid).click();
+  await expect(p0).toHaveAttribute('data-session-id', sid);
+
+  await p0.getByTestId('pane-mode-stream').click();
+  const sv = p0.getByTestId('stream-view');
+  await expect(sv).toBeVisible();
+  await expect(sv).toContainText('马上查看截图并定位按钮未显示的原因。', { timeout: 5_000 });
+
+  // Queue a follow-up BEFORE clicking 「■ 停止」, then stop via Esc: CLI prints Interrupted WITHOUT a Stop hook.
+  const input = sv.getByTestId('sv-input');
+  await input.fill('Esc 前排队的消息');
+  await input.press('Enter');
+  await expect(sv.getByTestId('sv-queued')).toContainText('有 1 条消息排队中');
+
+  const stopBtn = sv.getByTestId('sv-stop');
+  await expect(stopBtn).toBeVisible();
+  await stopBtn.click();
+
+  // Status settles to needs_you, LiveTail disappears cleanly, and an interrupted card renders instead of stuck "正在思考…".
+  await expectStatus(page, sid, 'needs_you', 8_000);
+  await expect(sv.getByTestId('sv-live')).toHaveCount(0);
+  await expect(stopBtn).toHaveCount(0);
+  const errCard = sv.getByTestId('sv-error');
+  await expect(errCard).toBeVisible();
+  await expect(errCard).toHaveAttribute('data-severity', 'interrupted');
+  await expect(errCard).toContainText('已手动中断当前任务');
+  await expect(sv).not.toContainText('What should Antigravity CLI do instead?');
+
+  // Pre-Esc queued message automatically flushes ONCE after the typing-quiet grace window (never wedged, never duplicated).
+  await expect(sv).toContainText('reply: Esc 前排队的消息', { timeout: 12_000 });
+  await expectStatus(page, sid, 'needs_you', 10_000);
+  await expect(sv.getByTestId('sv-queued')).toHaveCount(0);
+  expect(await sv.locator('[data-testid="sv-assistant"]', { hasText: 'reply: Esc 前排队的消息' }).count()).toBe(1);
+
+  // Sending a post-Esc follow-up message also delivers cleanly.
+  await input.fill('继续排查按钮入口');
+  await input.press('Enter');
+  await expect(sv).toContainText('reply: 继续排查按钮入口', { timeout: 10_000 });
+  await expectStatus(page, sid, 'needs_you', 10_000);
+  await expect(sv.getByTestId('sv-queued')).toHaveCount(0);
+});

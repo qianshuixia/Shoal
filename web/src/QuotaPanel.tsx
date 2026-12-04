@@ -5,7 +5,7 @@ import { AgentIcon } from './agentIcons.tsx';
 import { RingGauge } from './bits.tsx';
 import {
   QUOTA_WARN, bestSwitchCandidate, displayPercent, fmtRelativeAge,
-  liveWindows, primaryWindows, quotaDisplayAgents, quotaTitle, quotaTone, resolveQuotaForAgent, secondaryWindows, shortWindowTitle, vendorPlanBadge,
+  liveWindows, primaryWindows, quotaDisplayAgents, quotaTitle, quotaTone, remainingLong, resetClock, resolveQuotaForAgent, secondaryWindows, shortWindowTitle, vendorPlanBadge,
   windowMetrics, type QuotaDisplayMode, type QuotaPace,
 } from './quota.ts';
 import { fmtPct, fmtTokens, hitRate } from './util.ts';
@@ -130,7 +130,8 @@ export function TopQuotaBar({
   return (
     <div className={`quota-dock ${open ? 'open' : ''}`} data-testid="quota-dock">
       {items.map(({ agent, quota: q, all, prim }) => {
-        const extraCount = all.length - prim.length;
+        const imageCooldown = all.find((w) => w.pool === 'image' && w.usedPercent >= 100 && !prim.includes(w));
+        const extraCount = all.length - prim.length - (imageCooldown ? 1 : 0);
         const isFocused = !!focusedKey && agent === focusedKey;
         return (
           <button
@@ -149,18 +150,29 @@ export function TopQuotaBar({
             {prim.map((w) => {
               const pctVal = displayPercent(w, mode);
               const ringPct = mode === 'remaining' ? 100 - w.usedPercent : w.usedPercent;
+              const isImgCool = w.pool === 'image' && w.usedPercent >= 100;
               return (
                 <span
-                  key={w.label}
+                  key={`${w.pool ?? 'p'}-${w.label}`}
                   className={`quota-win ${w.usedPercent >= QUOTA_WARN ? 'warn' : ''} ${w.usedPercent >= 100 ? 'full' : ''}`}
-                  data-testid="quota-window"
+                  data-testid={isImgCool ? 'quota-image-cooldown' : 'quota-window'}
                   data-label={w.label}
                 >
                   <RingGauge percent={ringPct} tone={quotaTone(w.usedPercent)} size={13} />
-                  {w.label} {pctVal}%
+                  {isImgCool ? `生图 ${resetClock(w.resetsAt, now)}` : `${w.label} ${pctVal}%`}
                 </span>
               );
             })}
+            {imageCooldown && (
+              <span
+                className="quota-win full"
+                data-testid="quota-image-cooldown"
+                title={`生图模型已达上限，将于 ${resetClock(imageCooldown.resetsAt, now)} 重置（${remainingLong(imageCooldown.resetsAt - now)}）`}
+              >
+                <RingGauge percent={mode === 'remaining' ? 0 : 100} tone="full" size={13} />
+                生图 {resetClock(imageCooldown.resetsAt, now)}
+              </span>
+            )}
             {extraCount > 0 && <span className="quota-more-badge" title={`另有 ${extraCount} 个共享/次级配额窗口`}>+{extraCount}</span>}
           </button>
         );
@@ -764,12 +776,17 @@ export function InspectorOverview({
           <div className="insp-other-pools">
             <div className="insp-sub-title">其他模型配额池</div>
             {secActive.map((w, idx) => {
+              const m = windowMetrics(w, now);
               const val = displayPercent(w, mode);
               return (
-                <div key={`${w.pool ?? 's'}-${w.label}-${idx}`} className="insp-mini-pool-row">
-                  <span className="insp-mini-pool-name" title={shortWindowTitle(w)}>{shortWindowTitle(w)}</span>
+                <div
+                  key={`${w.pool ?? 's'}-${w.label}-${idx}`}
+                  className="insp-mini-pool-row"
+                  title={`${shortWindowTitle(w)} · ${m.resetClock} 重置（${m.resetRelative}）`}
+                >
+                  <span className="insp-mini-pool-name">{shortWindowTitle(w)}</span>
                   <PaceBar window={w} now={now} mode={mode} size="sm" accent={agentAccent(activeAgent ?? '', cliTools)} />
-                  <span className="insp-mini-pool-pct">{val}%</span>
+                  <span className={`insp-mini-pool-pct tone-${m.tone}`}>{val}%</span>
                 </div>
               );
             })}

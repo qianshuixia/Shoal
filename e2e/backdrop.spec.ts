@@ -265,3 +265,116 @@ test('Settings 外观与氛围 tab previews all effects across Midnight & Obsidi
   expect(rmStats.running).toBe('false');
   expect(rmStats.nonZero).toBeGreaterThan(10);
 });
+
+test('snow backdrop draws no ghost ledge bands across scrolling sidebar cards or search header and clears pane ledges on view switch', async ({ page, request }) => {
+  await page.setViewportSize({ width: 1440, height: 860 });
+  const createdProjectIds: string[] = [];
+  for (let i = 0; i < 12; i++) {
+    const p = await createProject(request, token(`sg-${i}`));
+    createdProjectIds.push(p.id);
+  }
+  const { session } = await createFakeTask(request, createdProjectIds[0], '侧栏滚动无残影测试', '');
+
+  try {
+    await page.goto('/');
+    await expectStatus(page, session.id, 'idle');
+    // Switch filter to "全部" so at least 12 project cards render and overflow .side-list.
+    await page.getByTestId('filter-all').click();
+    await expect.poll(() => page.locator('.side-list .group').count()).toBeGreaterThanOrEqual(12);
+
+    // Enable vivid snow backdrop.
+    await page.getByTestId('backdrop-toggle').click();
+    await page.getByTestId('backdrop-quick-snow').click();
+    await page.getByTestId('backdrop-quick-intensity-vivid').click();
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(500);
+
+    const maxHorizontalRunRatio = async (rect: { x: number; y: number; width: number; height: number }, alphaMin = 24) =>
+      page.getByTestId('ambient-backdrop').evaluate(
+        (el, arg) => {
+          const c = el as HTMLCanvasElement;
+          const ctx = c.getContext('2d');
+          if (!ctx || c.width === 0 || c.height === 0) return 0;
+          const sx = c.width / window.innerWidth;
+          const sy = c.height / window.innerHeight;
+          const x0 = Math.max(0, Math.floor(arg.rect.x * sx));
+          const x1 = Math.min(c.width, Math.ceil((arg.rect.x + arg.rect.width) * sx));
+          const y0 = Math.max(0, Math.floor(arg.rect.y * sy));
+          const y1 = Math.min(c.height, Math.ceil((arg.rect.y + arg.rect.height) * sy));
+          const w = x1 - x0;
+          const h = y1 - y0;
+          if (w <= 0 || h <= 0) return 0;
+          const data = ctx.getImageData(x0, y0, w, h).data;
+          let bestRun = 0;
+          for (let y = 0; y < h; y++) {
+            let run = 0;
+            for (let x = 0; x < w; x++) {
+              const a = data[(y * w + x) * 4 + 3];
+              if (a >= arg.alphaMin) {
+                run++;
+                if (run > bestRun) bestRun = run;
+              } else {
+                run = 0;
+              }
+            }
+          }
+          return bestRun / w;
+        },
+        { rect, alphaMin },
+      );
+
+    const topbarBox = (await page.locator('.topbar').boundingBox())!;
+    const sideBox = (await page.locator('.sidebar').boundingBox())!;
+    const sideListBox = (await page.locator('.side-list').boundingBox())!;
+    const paneBox = (await page.locator('.pane').first().boundingBox())!;
+    // Inspect from top of .side-head (+6px below topbar sill) to well above bottom snowdrift.
+    const sideInterior = {
+      x: sideBox.x + 6,
+      y: sideBox.y + 6,
+      width: sideBox.width - 20,
+      height: Math.max(100, sideListBox.y + sideListBox.height - sideBox.y - 64),
+    };
+    const paneRoofTop = Math.max(topbarBox.y + topbarBox.height + 2, paneBox.y - 6);
+    const paneRoofStrip = {
+      x: paneBox.x + 12,
+      y: paneRoofTop,
+      width: paneBox.width - 24,
+      height: Math.max(4, paneBox.y + 2 - paneRoofTop),
+    };
+
+    // 1. Before scroll: stable pane roof retains its snow veil, while sidebar interior has no horizontal snow bands.
+    expect(await maxHorizontalRunRatio(paneRoofStrip, 20)).toBeGreaterThan(0.65);
+    expect(await maxHorizontalRunRatio(sideInterior, 24)).toBeLessThan(0.45);
+
+    // 2. Scroll .side-list mid-way (so top project card sits clipped behind .side-head search bar) and inspect immediately + after settle.
+    const maxScroll = await page.locator('.side-list').evaluate((el) => {
+      const target = Math.max(40, Math.floor((el.scrollHeight - el.clientHeight) * 0.45));
+      el.scrollTop = target;
+      el.dispatchEvent(new Event('scroll'));
+      return el.scrollTop;
+    });
+    expect(maxScroll).toBeGreaterThan(20);
+    expect(await maxHorizontalRunRatio(sideInterior, 24)).toBeLessThan(0.45);
+    await page.screenshot({ path: path.join(OUT, '07-sidebar-scroll-mid-snow-vivid.png') });
+
+    // Trigger wheel scroll down & up like the user interaction and verify zero ghost bands during and after motion.
+    await page.mouse.move(sideListBox.x + sideListBox.width * 0.5, sideListBox.y + sideListBox.height * 0.5);
+    await page.mouse.wheel(0, 180);
+    await page.waitForTimeout(80);
+    expect(await maxHorizontalRunRatio(sideInterior, 24)).toBeLessThan(0.45);
+    await page.mouse.wheel(0, -140);
+    await page.waitForTimeout(350);
+    expect(await maxHorizontalRunRatio(sideInterior, 24)).toBeLessThan(0.45);
+    await page.screenshot({ path: path.join(OUT, '07-sidebar-scroll-settle-snow-vivid.png') });
+
+    // 3. Switching away from work view (to Settings) immediately clears the stale pane roof snow cap.
+    await page.getByTestId('tab-settings').click();
+    await expect(page.getByTestId('settings-view')).toBeVisible();
+    await page.waitForTimeout(150);
+    expect(await maxHorizontalRunRatio(paneRoofStrip, 24)).toBeLessThan(0.45);
+  } finally {
+    for (const id of createdProjectIds) {
+      await request.delete(`/api/projects/${id}`).catch(() => {});
+    }
+  }
+});

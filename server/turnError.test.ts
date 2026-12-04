@@ -38,6 +38,15 @@ describe('turnError classification & hook extraction', () => {
 
   it('extracts error from agy Stop hook with error + terminationReason ERROR and ignores normal Stop', () => {
     expect(extractHookTurnError('Stop', { fullyIdle: true, terminationReason: 'COMPLETED' })).toBeNull();
+    expect(extractHookTurnError('Stop', { fullyIdle: true, terminationReason: 'NO_TOOL_CALL' })).toBeNull();
+    const canceled = extractHookTurnError('Stop', { fullyIdle: false, error: '', terminationReason: 'USER_CANCELED' }, 5678);
+    expect(canceled).toEqual({
+      kind: 'interrupted',
+      message: '本轮任务已中断',
+      at: 5678,
+    });
+    expect(extractHookTurnError('Stop', { error: '', terminationReason: 'USER_CANCELLED' }, 5679)?.kind).toBe('interrupted');
+    expect(extractHookTurnError('Stop', { error: '', terminationReason: 'USER_ABORTED' }, 5680)?.kind).toBe('interrupted');
     const err = extractHookTurnError('Stop', {
       error: 'generating and executing: request failed: Post "https://oauth2.googleapis.com/token": EOF',
       terminationReason: 'ERROR',

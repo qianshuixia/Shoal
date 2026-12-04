@@ -18,7 +18,7 @@ import {
   setBackdropIntensity,
   setBackdropPreview,
 } from './backdrop.ts';
-import { BackdropEngine, focalAttenuation, quantizeFpsToRefresh, remainingFrameDelayMs, type SnowSoundEvent } from './backdropEngine.ts';
+import { BackdropEngine, collectUiLedges, focalAttenuation, quantizeFpsToRefresh, remainingFrameDelayMs, type SnowSoundEvent } from './backdropEngine.ts';
 import {
   DEFAULT_BACKDROP_AUDIO_ENABLED,
   DEFAULT_BACKDROP_AUDIO_VOLUME,
@@ -462,5 +462,78 @@ describe('backdropEngine', () => {
     scape.sync('rain', 'vivid', true, true);
     expect(scape.isRunning()).toBe(false);
     scape.dispose();
+  });
+
+  it('prunes settled snow and ledge caps when ledges move or disappear and reports ledge changes accurately', () => {
+    const snow = new BackdropEngine({ effect: 'snow', intensity: 'vivid', theme: 'midnight', variant: 'fullscreen' });
+    snow.resize(1440, 900);
+    // Narrow ledges (< 28px) are filtered out so ledge and snowLedgeCap indices stay 1:1 aligned.
+    expect(snow.setLedges([
+      { left: 0, right: 1440, y: 40 },
+      { left: 320, right: 1420, y: 56 },
+      { left: 10, right: 20, y: 100 },
+    ])).toBe(true);
+    // Identical ledges within <1px tolerance report unchanged.
+    expect(snow.setLedges([
+      { left: 0, right: 1440, y: 40.4 },
+      { left: 320.2, right: 1420, y: 56 },
+    ])).toBe(false);
+
+    // Step so flakes land and settle along the second ledge (y=56).
+    for (let i = 0; i < 180; i++) snow.step(1 / 25);
+    const beforeCtx = mockCtx();
+    snow.render(beforeCtx);
+    const hadSettledAt56 = (beforeCtx.ellipse as ReturnType<typeof vi.fn>).mock.calls.some(
+      (args) => Math.abs((args[1] as number) - 55) <= 4,
+    );
+    expect(hadSettledAt56).toBe(true);
+
+    // Removing the pane ledge (e.g. switching to Settings view) must immediately prune old settled snow & caps.
+    expect(snow.setLedges([{ left: 0, right: 1440, y: 40 }])).toBe(true);
+    const afterCtx = mockCtx();
+    snow.render(afterCtx);
+    const staleSettledAt56 = (afterCtx.ellipse as ReturnType<typeof vi.fn>).mock.calls.some(
+      (args) => Math.abs((args[1] as number) - 55) <= 4,
+    );
+    const staleCapAt56 = (afterCtx.moveTo as ReturnType<typeof vi.fn>).mock.calls.some(
+      (args) => Math.abs((args[1] as number) - 56.5) <= 2,
+    );
+    expect(staleSettledAt56).toBe(false);
+    expect(staleCapAt56).toBe(false);
+  });
+
+  it('collectUiLedges excludes scrolling sidebar project cards and hidden panes while keeping stable topbar and pane roofs', () => {
+    const prevDoc = globalThis.document;
+    const prevWin = globalThis.window;
+    const makeEl = (rect: { left: number; right: number; top: number; bottom: number; width: number; height: number }) => ({
+      getBoundingClientRect: () => rect,
+    });
+    const topbar = makeEl({ left: 0, right: 1440, top: 0, bottom: 40, width: 1440, height: 40 });
+    const visiblePane = makeEl({ left: 280, right: 1432, top: 48, bottom: 852, width: 1152, height: 804 });
+    const hiddenPane = makeEl({ left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0 });
+    const sidebarCardInSearch = makeEl({ left: 8, right: 264, top: 64, bottom: 180, width: 256, height: 116 });
+    const sidebarCardVisible = makeEl({ left: 8, right: 264, top: 220, bottom: 340, width: 256, height: 120 });
+
+    (globalThis as { window?: unknown }).window = { innerWidth: 1440, innerHeight: 860 };
+    (globalThis as { document?: unknown }).document = {
+      querySelector: (sel: string) => (sel === '.topbar' ? topbar : null),
+      querySelectorAll: (sel: string) => {
+        if (sel === '.pane, .inspector') return [visiblePane, hiddenPane];
+        if (sel === '.side-list .group') return [sidebarCardInSearch, sidebarCardVisible];
+        return [];
+      },
+    };
+    try {
+      const ledges = collectUiLedges();
+      expect(ledges).toEqual([
+        { left: 0, right: 1440, y: 40 },
+        { left: 280, right: 1432, y: 48 },
+      ]);
+    } finally {
+      if (prevDoc === undefined) delete (globalThis as { document?: unknown }).document;
+      else (globalThis as { document?: unknown }).document = prevDoc;
+      if (prevWin === undefined) delete (globalThis as { window?: unknown }).window;
+      else (globalThis as { window?: unknown }).window = prevWin;
+    }
   });
 });

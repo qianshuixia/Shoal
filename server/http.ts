@@ -27,7 +27,10 @@ import {
 import { CollabError, createCollabManager } from './collab.ts';
 import { buildDeterministicCheckpointCard, fallbackCard, generateCard, generatorPrompt, handoffPrompt, relayPrompt, runHeadless } from './handoff.ts';
 import type { HandoffInput } from './handoff.ts';
-import { createQuotaStore, detectLimit, parseAgyQuota, parseClaudeRateLimits, parseStatusLineContext, readCodexQuotaInfo, readLatestCodexQuotaFromDiskWithMeta } from './quota.ts';
+import {
+  createQuotaStore, detectLimit, mergeAgyImageQuotaWindow, parseAgyQuota, parseClaudeRateLimits,
+  parseStatusLineContext, readCodexQuotaInfo, readLatestAgyImageQuotaCooldown, readLatestCodexQuotaFromDiskWithMeta,
+} from './quota.ts';
 import { openLocalMedia } from './localMedia.ts';
 import { findEditor, OpenError, openAction, resolveOpenTarget, runOpen } from './open.ts';
 import { sendRawPreview } from './raw-stream.ts';
@@ -97,6 +100,7 @@ export interface AppConfig {
   usage: Usage;
   onShutdown?: () => void; // POST /api/shutdown: the desktop shell quitting, same as Ctrl+C on the server
   codexDiskQuota?: boolean; // override disk rollout scan gate in tests (default: enabled outside VITEST / WORKBENCH_FAKE_AGENT)
+  agyLogQuota?: boolean; // override Antigravity CLI log cooldown scan gate in tests (default: enabled outside VITEST / WORKBENCH_FAKE_AGENT)
 }
 
 function readBody(req: http.IncomingMessage, max = MAX_BODY): Promise<string> {
@@ -311,6 +315,7 @@ export function createApp(cfg: AppConfig) {
   }
 
   const allowCodexDiskQuota = () => cfg.codexDiskQuota ?? (!process.env.VITEST && process.env.WORKBENCH_FAKE_AGENT !== '1');
+  const allowAgyLogQuota = () => cfg.agyLogQuota ?? (!process.env.VITEST && process.env.WORKBENCH_FAKE_AGENT !== '1');
 
   function hasLiveCustomCodexSession(): boolean {
     const nonDeepLive = sessions.list().filter(s => s.status !== 'exited' && !isDeepAgent(s.agent));
@@ -399,6 +404,28 @@ export function createApp(cfg: AppConfig) {
     return quota.all().codex ?? null;
   }
 
+  function refreshAgyImageQuota(now = Date.now()): QuotaInfo | null {
+    if (!allowAgyLogQuota()) return quota.all().agy ?? null;
+    const cooldown = readLatestAgyImageQuotaCooldown(undefined, now);
+    const cur = quota.all().agy;
+    if (!cur) {
+      if (!cooldown) return null;
+      const windows = mergeAgyImageQuotaWindow([], cooldown, undefined, now);
+      const info = quota.set('agy', windows, cooldown.observedAt, { plan: 'Google', source: 'log' });
+      if (info) broadcast({ t: 'quota', agent: 'agy', quota: info });
+      return quota.all().agy ?? null;
+    }
+    const nextWindows = mergeAgyImageQuotaWindow(cur.windows, cooldown, cur.windows, now);
+    if (!nextWindows.length) {
+      if (quota.delete('agy')) broadcast({ t: 'quota', agent: 'agy', quota: null });
+      return null;
+    }
+    const nextAt = cooldown ? Math.max(cur.at, cooldown.observedAt) : cur.at;
+    const info = quota.set('agy', nextWindows, nextAt, { plan: cur.plan ?? 'Google', source: cur.source ?? 'log' });
+    if (info) broadcast({ t: 'quota', agent: 'agy', quota: info });
+    return quota.all().agy ?? null;
+  }
+
   function observeQuota(body: HookBody): void {
     const session = sessions.list().find(s => s.id === body.sessionId);
     if (!session) return;
@@ -408,6 +435,10 @@ export function createApp(cfg: AppConfig) {
       const p = body.payload as Record<string, unknown> | null;
       if (session.agent === 'agy') {
         windows = parseAgyQuota(p?.quota, body.at);
+        if (allowAgyLogQuota()) {
+          const cooldown = readLatestAgyImageQuotaCooldown(undefined, body.at);
+          windows = mergeAgyImageQuotaWindow(windows, cooldown, quota.all().agy?.windows, body.at);
+        }
         meta = { plan: 'Google', source: 'statusline' };
       } else if (session.agent === 'claude' || session.agent === 'fake') {
         windows = p?.quota ? parseAgyQuota(p.quota, body.at) : parseClaudeRateLimits(p?.rate_limits);
@@ -424,6 +455,9 @@ export function createApp(cfg: AppConfig) {
         windows = parsed.windows;
         meta = { plan: parsed.plan, source: 'rollout' };
       }
+    } else if (session.agent === 'agy' && (body.event === 'PostInvocation' || body.event === 'Stop')) {
+      refreshAgyImageQuota(body.at);
+      return;
     }
     const info = windows && quota.set(session.agent, windows, undefined, meta);
     if (info) broadcast({ t: 'quota', agent: session.agent, quota: info });
@@ -487,6 +521,7 @@ export function createApp(cfg: AppConfig) {
     text: string;
     system: boolean;
     onDelivered?: () => void;
+    onDeliveryFailed?: () => void;
   }
   const relayBuffers = new Map<string, RelayBufferedDelivery[]>();
 
@@ -533,12 +568,12 @@ export function createApp(cfg: AppConfig) {
       }
     },
     closeDelegation,
-    deliverToTask: ({ targetTask, project, text, system, onDelivered, cardMeta }) => {
+    deliverToTask: ({ targetTask, project, text, system, onDelivered, onDeliveryFailed, cardMeta }) => {
       const prev = targetTask.sessionId ? sessions.list().find(s => s.id === targetTask.sessionId) : undefined;
       const buf = relayBuffers.get(targetTask.id);
       if (buf && prev) {
         // Task is mid-relay: buffer by message ID so delegation callbacks are NEVER dropped into a dying queue.
-        buf.push({ id: crypto.randomUUID(), text, system, onDelivered });
+        buf.push({ id: crypto.randomUUID(), text, system, onDelivered, onDeliveryFailed });
         const card = addCard(targetTask, prev.id, 'forward', text, cardMeta);
         return { task: targetTask, session: prev, card };
       }
@@ -547,7 +582,7 @@ export function createApp(cfg: AppConfig) {
         targetTask, project, prev, text, {},
         { phase: 'active', phaseSince: Date.now() },
         { noSession: msg, noConversation: msg },
-        { system, onDelivered },
+        { system, onDelivered, onDeliveryFailed },
       );
       const card = addCard(next, session.id, 'forward', text, cardMeta);
       return { task: next, session, card };
@@ -1270,7 +1305,7 @@ export function createApp(cfg: AppConfig) {
       const bufferedCount = buffer.length;
       if (bufferedCount > 0) {
         for (const item of buffer.splice(0)) {
-          sessions.enqueue(session.id, item.text, { system: item.system, onDelivered: item.onDelivered });
+          sessions.enqueue(session.id, item.text, { system: item.system, onDelivered: item.onDelivered, onDeliveryFailed: item.onDeliveryFailed });
         }
       }
       return { task: next, session, card: saved, migratedPending: pendingTexts.length, migratedBuffered: bufferedCount };
@@ -1279,7 +1314,7 @@ export function createApp(cfg: AppConfig) {
       if (frozenSessionId) {
         sessions.setQueuePaused(frozenSessionId, false);
         for (const item of buffer.splice(0)) {
-          sessions.enqueue(frozenSessionId, item.text, { system: item.system, onDelivered: item.onDelivered });
+          sessions.enqueue(frozenSessionId, item.text, { system: item.system, onDelivered: item.onDelivered, onDeliveryFailed: item.onDeliveryFailed });
         }
       }
       throw e;
@@ -1333,6 +1368,7 @@ export function createApp(cfg: AppConfig) {
       const msg = '目标任务没有可续接的对话，请转发到新任务';
       let obligationId: string | undefined;
       let boundSessionId = prev?.id ?? '';
+      let deliveryToken = 0;
       ({ task, session } = pasteIntoTask(
         target, project, prev, text, size,
         { phase: 'active', phaseSince: Date.now() },
@@ -1342,7 +1378,11 @@ export function createApp(cfg: AppConfig) {
               system: true,
               onDelivered: () => {
                 const sid = store.getTask(target.id)?.sessionId ?? boundSessionId;
-                if (sid) collab.onSystemDelivered(sid, 1, obligationId);
+                if (sid) deliveryToken = collab.onSystemDelivered(sid, 1, obligationId);
+              },
+              onDeliveryFailed: () => {
+                const sid = store.getTask(target.id)?.sessionId ?? boundSessionId;
+                if (sid) collab.onSystemDeliveryFailed(sid, deliveryToken, obligationId);
               },
             }
           : undefined,
@@ -1773,6 +1813,7 @@ export function createApp(cfg: AppConfig) {
     }
     if (method === 'POST' && pathname === '/api/quota/refresh') {
       refreshCodexQuota(true);
+      refreshAgyImageQuota();
       refreshTelemetry(true);
       return send(res, 200, { quota: quota.all(), context: currentContexts() });
     }
@@ -2247,6 +2288,7 @@ export function createApp(cfg: AppConfig) {
       return send(res, 200, collab.listPeers(caller.session.id));
     }
     if (method === 'GET' && pathname === '/api/peer/quota') {
+      refreshAgyImageQuota();
       return send(res, 200, buildPeerQuota());
     }
     if (method === 'GET' && pathname === '/api/peer/audit') {
@@ -2407,7 +2449,7 @@ export function createApp(cfg: AppConfig) {
     sessions,
     activity,
     availableAgents: currentAgents,
-    onClientConnect: () => refreshCodexQuota(true),
+    onClientConnect: () => { refreshCodexQuota(true); refreshAgyImageQuota(); },
     snapshot,
     createTask,
     renameTask,
@@ -2486,14 +2528,20 @@ export function createApp(cfg: AppConfig) {
   const gitTimer = setInterval(() => { if (clients.size) void refreshAllGit(); }, 10_000);
   gitTimer.unref();
   let lastCodexQuotaPollAt = 0;
+  let lastAgyQuotaPollAt = 0;
   const usageTimer = setInterval(() => {
     if (!hasConnectedClients()) return;
+    const now = Date.now();
     const live = sessions.list();
     if (live.some(s => s.status === 'working')) refreshTelemetry();
     const hasActiveCodex = live.some(s => s.agent === 'codex' && s.status === 'working') || hasLiveCustomCodexSession();
-    if (Date.now() - lastCodexQuotaPollAt >= 8_000 && hasActiveCodex) {
-      lastCodexQuotaPollAt = Date.now();
+    if (now - lastCodexQuotaPollAt >= 8_000 && hasActiveCodex) {
+      lastCodexQuotaPollAt = now;
       refreshCodexQuota(true);
+    }
+    if (now - lastAgyQuotaPollAt >= 8_000) {
+      lastAgyQuotaPollAt = now;
+      refreshAgyImageQuota(now);
     }
   }, 4_000);
   usageTimer.unref();
@@ -2546,6 +2594,7 @@ export function createApp(cfg: AppConfig) {
 
   wss.on('connection', ws => {
     refreshCodexQuota(true);
+    refreshAgyImageQuota();
     clients.add(ws);
     if (activity.hasActive()) activity.tick();
     void refreshAllGit(); // fill in (or freshen) git state for a client that just opened

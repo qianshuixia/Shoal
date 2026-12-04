@@ -116,6 +116,7 @@ function submit() {
     fs.appendFileSync(process.env.FAKE_AGENT_LOG, JSON.stringify({ sessionId: sid, line: text, at: Date.now() }) + '\n');
   }
   mode = 'working';
+  escNoStop = false;
   record('user', text);
   hook('UserPromptSubmit', { prompt: text });
   const [cmd, arg, ...rest] = text.trim().split(/\s+/);
@@ -818,6 +819,32 @@ function submit() {
     p.stderr.on('data', d => { captured += d.toString('utf8'); });
     p.on('error', e => finishTurn(`shoal(err): ${e.message}`));
     p.on('exit', code => finishTurn(`shoal(${code ?? 1}): ${captured.trim()}`));
+  } else if (cmd === 'sleep-nostop') {
+    // Simulates real agy Esc cancellation: completes an initial tool step, waits for Esc, then prints
+    // `  ⎿  Interrupted · What should Antigravity CLI do instead?` + idle prompt WITHOUT emitting a Stop hook.
+    escNoStop = true;
+    const t0 = Date.now();
+    fs.appendFileSync(transcript, JSON.stringify({
+      step_index: 1,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: new Date(t0).toISOString(),
+      model: 'gemini-4-neon-xhigh',
+      content: '马上查看截图并定位按钮未显示的原因。',
+      tool_calls: [{ name: 'read_file', args: { Path: '"screenshot.png"' } }],
+    }) + '\n');
+    fs.appendFileSync(transcript, JSON.stringify({
+      step_index: 2,
+      source: 'MODEL',
+      type: 'GENERIC',
+      status: 'DONE',
+      created_at: new Date(t0 + 60).toISOString(),
+      content: 'Showing binary file of type image/png',
+    }) + '\n');
+    out('  马上查看截图并定位按钮未显示的原因。\r\n● Read(~/screenshot.png) (ctrl+o to expand)\r\n');
+    const ms = (Number(arg) || 60) * 1000;
+    workTimer = setTimeout(() => finishTurn(echo), ms);
   } else {
     const ms = cmd === 'sleep' ? (Number(arg) || 0) * 1000 : marker?.[1] === 'sleep' ? (Number(marker[2]) || 0) * 1000 : 300;
     workTimer = setTimeout(() => finishTurn(echo), ms);
@@ -825,6 +852,7 @@ function submit() {
 }
 let askText = '';
 let qState = null;
+let escNoStop = false;
 
 function renderQuestion() {
   if (!qState) return;
@@ -1137,9 +1165,15 @@ function feed(data) {
               clearTimeout(workTimer);
               queued = false;
               mode = 'idle';
-              out('\r\nEscaped');
-              hook('Stop', { error: 'canceled' });
-              showPrompt();
+              if (escNoStop) {
+                escNoStop = false;
+                out('\r\n\x1b[38;2;126;134;173m  ⎿  Interrupted · What should Antigravity CLI do instead?\x1b[m\r\n────────────────────────────────────────');
+                showPrompt();
+              } else {
+                out('\r\nEscaped');
+                hook('Stop', { error: 'canceled' });
+                showPrompt();
+              }
             }
           }
         }, 25);

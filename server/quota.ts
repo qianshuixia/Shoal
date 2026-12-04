@@ -127,6 +127,7 @@ function agyPoolInfo(prefix: string): { pool: string; poolLabel: string; primary
   }
   if (p === 'claude') return { pool: 'claude', poolLabel: 'Claude', primary: false, baseRank: 20 };
   if (p === 'gpt' || p === 'openai') return { pool: 'gpt', poolLabel: 'GPT', primary: false, baseRank: 30 };
+  if (p === 'image' || p === 'imagen') return { pool: 'image', poolLabel: '生图模型', primary: false, baseRank: 35 };
   return { pool: p, poolLabel: p.toUpperCase(), primary: false, baseRank: 40 };
 }
 
@@ -250,6 +251,197 @@ export function parseAgyQuota(quota: unknown, now = Date.now()): QuotaWindow[] {
     });
   }
   return ranked.sort((a, b) => a.rank - b.rank).map(r => r.window);
+}
+
+export const AGY_IMAGE_POOL = 'image';
+export const AGY_IMAGE_POOL_LABEL = '生图模型';
+export const AGY_IMAGE_COOLDOWN_LABEL = '冷却中';
+
+export interface AgyImageQuotaCooldown {
+  resetsAt: number; // ms epoch
+  observedAt: number; // ms epoch of the 429 log line
+}
+
+const AGY_IMAGE_LOG_TAIL_BYTES = 2 * 1024 * 1024;
+const AGY_IMAGE_MAX_LOG_AGE_MS = 24 * 3_600_000;
+const AGY_IMAGE_MAX_COOLDOWN_MS = 7 * 86_400_000;
+const AGY_IMAGE_RESETS_JITTER_MS = 5_000;
+
+// Parses Go-style duration strings such as "1h31m6s", "4h56m2.314832387s", "45m", "1d2h".
+export function parseGoDurationMs(raw: string): number | null {
+  const s = raw.trim();
+  if (!s) return null;
+  let totalMs = 0;
+  let consumed = 0;
+  const re = /(\d+(?:\.\d+)?)(ms|d|h|m|s)/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(s)) !== null) {
+    if (m.index !== consumed) return null;
+    consumed = re.lastIndex;
+    const n = Number(m[1]);
+    if (!Number.isFinite(n) || n < 0) return null;
+    const unit = m[2].toLowerCase();
+    if (unit === 'd') totalMs += n * 86_400_000;
+    else if (unit === 'h') totalMs += n * 3_600_000;
+    else if (unit === 'm') totalMs += n * 60_000;
+    else if (unit === 's') totalMs += n * 1_000;
+    else if (unit === 'ms') totalMs += n;
+  }
+  if (consumed !== s.length || totalMs <= 0 || totalMs > AGY_IMAGE_MAX_COOLDOWN_MS) return null;
+  return totalMs;
+}
+
+// Resolves a glog line prefix ("E1203 20:56:18.298594 ...") in local time relative to a reference date (year-rollover safe).
+export function parseGlogLineTimestamp(line: string, refDateMs: number): number | null {
+  const m = /^[IWEF](\d{2})(\d{2})\s+(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?\s+/.exec(line);
+  if (!m) return null;
+  const month = Number(m[1]);
+  const day = Number(m[2]);
+  const hour = Number(m[3]);
+  const minute = Number(m[4]);
+  const second = Number(m[5]);
+  const frac = m[6] ? Number(m[6].slice(0, 3).padEnd(3, '0')) : 0;
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) return null;
+  const refYear = new Date(refDateMs).getFullYear();
+  let bestTs: number | null = null;
+  let bestDiff = Infinity;
+  for (const year of [refYear - 1, refYear, refYear + 1]) {
+    const d = new Date(year, month - 1, day, hour, minute, second, frac);
+    if (d.getFullYear() !== year || d.getMonth() !== month - 1 || d.getDate() !== day) continue;
+    const ts = d.getTime();
+    const diff = Math.abs(ts - refDateMs);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      bestTs = ts;
+    }
+  }
+  return bestTs;
+}
+
+function parseAgyLogFileRefMs(fileName: string, fallbackMs: number): number {
+  const m = /^cli-(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})\.log$/i.exec(fileName);
+  if (!m) return fallbackMs;
+  const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]));
+  const ts = d.getTime();
+  return Number.isFinite(ts) ? Math.max(ts, fallbackMs) : fallbackMs;
+}
+
+// Extracts the latest generate_image.go HTTP 429 / RESOURCE_EXHAUSTED cooldown from an Antigravity CLI log text.
+export function parseAgyImageQuotaCooldown(text: string, refDateMs = Date.now()): AgyImageQuotaCooldown | null {
+  const lines = text.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i];
+    if (!line.includes('generate_image.go')) continue;
+    if (!/(?:HTTP\s*429|code\s*429|RESOURCE_EXHAUSTED|ResourceExhausted)/i.test(line)) continue;
+    const observedAt = parseGlogLineTimestamp(line, refDateMs);
+    if (observedAt === null) continue;
+
+    let resetsAt: number | null = null;
+    const tsMatch = /quotaResetTimeStamp["']?\s*[:=]\s*["']?(\d{4}-\d{2}-\d{2}T[^"'\s,}]+)/i.exec(line);
+    if (tsMatch) {
+      const parsedTs = Date.parse(tsMatch[1]);
+      if (Number.isFinite(parsedTs) && parsedTs > observedAt && parsedTs - observedAt <= AGY_IMAGE_MAX_COOLDOWN_MS) {
+        resetsAt = parsedTs;
+      }
+    }
+    if (resetsAt === null) {
+      const delayMatch =
+        /reset after\s+([0-9.]+(?:ms|[dhms])(?:[0-9.]+(?:ms|[dhms]))*)/i.exec(line)
+        ?? /quotaResetDelay["']?\s*[:=]\s*["']?([0-9.]+(?:ms|[dhms])(?:[0-9.]+(?:ms|[dhms]))*)/i.exec(line);
+      if (delayMatch) {
+        const delayMs = parseGoDurationMs(delayMatch[1]);
+        if (delayMs !== null) resetsAt = Math.round((observedAt + delayMs) / 1000) * 1000;
+      }
+    }
+    if (resetsAt === null) continue;
+    return { resetsAt, observedAt };
+  }
+  return null;
+}
+
+const agyImageLogCache = new Map<string, { mtimeMs: number; size: number; cooldown: AgyImageQuotaCooldown | null }>();
+
+function readAgyImageLogCached(file: string, st: fs.Stats): AgyImageQuotaCooldown | null {
+  const hit = agyImageLogCache.get(file);
+  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.cooldown;
+  let cooldown: AgyImageQuotaCooldown | null = null;
+  try {
+    const fd = fs.openSync(file, 'r');
+    try {
+      const len = Math.min(st.size, AGY_IMAGE_LOG_TAIL_BYTES);
+      const buf = Buffer.alloc(len);
+      fs.readSync(fd, buf, 0, len, st.size - len);
+      const refMs = parseAgyLogFileRefMs(path.basename(file), st.mtimeMs);
+      cooldown = parseAgyImageQuotaCooldown(buf.toString('utf8'), refMs);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch { /* vanished or unreadable */ }
+  if (agyImageLogCache.size > 128) agyImageLogCache.clear();
+  agyImageLogCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, cooldown });
+  return cooldown;
+}
+
+// Scans recent Antigravity CLI logs (<AGY_CONFIG_DIR>/log/cli-*.log) for an active image-generation 429 cooldown.
+export function readLatestAgyImageQuotaCooldown(
+  agyConfigDir = process.env.AGY_CONFIG_DIR ?? path.join(os.homedir(), '.gemini', 'antigravity-cli'),
+  now = Date.now(),
+): AgyImageQuotaCooldown | null {
+  try {
+    const logDir = path.join(agyConfigDir, 'log');
+    if (!fs.existsSync(logDir)) return null;
+    const candidates: { file: string; st: fs.Stats }[] = [];
+    for (const ent of fs.readdirSync(logDir, { withFileTypes: true })) {
+      if (!ent.isFile() || !/^cli-.*\.log$/i.test(ent.name)) continue;
+      const full = path.join(logDir, ent.name);
+      try {
+        const st = fs.statSync(full);
+        if (now - st.mtimeMs <= AGY_IMAGE_MAX_LOG_AGE_MS) {
+          candidates.push({ file: full, st });
+        }
+      } catch { /* vanished */ }
+    }
+    candidates.sort((a, b) => b.st.mtimeMs - a.st.mtimeMs);
+    const MAX_FILES_CHECKED = 24;
+    let best: AgyImageQuotaCooldown | null = null;
+    for (const c of candidates.slice(0, MAX_FILES_CHECKED)) {
+      const parsed = readAgyImageLogCached(c.file, c.st);
+      if (!parsed || parsed.resetsAt <= now) continue;
+      if (!best || parsed.observedAt > best.observedAt || (parsed.observedAt === best.observedAt && parsed.resetsAt > best.resetsAt)) {
+        best = parsed;
+      }
+    }
+    return best;
+  } catch { /* ignore */ }
+  return null;
+}
+
+// Merges an active log-derived image cooldown into Antigravity's quota windows without clobbering official image buckets.
+export function mergeAgyImageQuotaWindow(
+  baseWindows: readonly QuotaWindow[],
+  cooldown: AgyImageQuotaCooldown | null,
+  prevWindows?: readonly QuotaWindow[],
+  now = Date.now(),
+): QuotaWindow[] {
+  const hasNativeImage = baseWindows.some(w => w.pool === AGY_IMAGE_POOL && w.label !== AGY_IMAGE_COOLDOWN_LABEL);
+  if (hasNativeImage) return [...baseWindows];
+  const filtered = baseWindows.filter(w => !(w.pool === AGY_IMAGE_POOL && w.label === AGY_IMAGE_COOLDOWN_LABEL));
+  if (!cooldown || cooldown.resetsAt <= now) return filtered;
+  const prevImage = prevWindows?.find(w => w.pool === AGY_IMAGE_POOL && w.label === AGY_IMAGE_COOLDOWN_LABEL);
+  const resetsAt = prevImage && Math.abs(prevImage.resetsAt - cooldown.resetsAt) <= AGY_IMAGE_RESETS_JITTER_MS
+    ? prevImage.resetsAt
+    : cooldown.resetsAt;
+  return [
+    ...filtered,
+    {
+      label: AGY_IMAGE_COOLDOWN_LABEL,
+      usedPercent: 100,
+      resetsAt,
+      pool: AGY_IMAGE_POOL,
+      poolLabel: AGY_IMAGE_POOL_LABEL,
+      primary: false,
+    },
+  ];
 }
 
 // Window length in minutes as a short label: codex's 300 / 10080 are the 5-hour and weekly windows.

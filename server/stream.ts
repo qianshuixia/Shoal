@@ -10,7 +10,7 @@ import {
   extractPtyPromptState, parsePtySubagentLine,
 } from '../shared/ptyLive.ts';
 import { FALLBACK_CARD_SKEW_MS, PENDING_TRANSCRIPT_ADVANCE_MS, PENDING_USER_CLOCK_SKEW_MS, feedbackMatchesUserText } from '../shared/textMatch.ts';
-import { classifyTurnError } from '../shared/turnError.ts';
+import { classifyTurnError, extractHookTurnError } from '../shared/turnError.ts';
 import { resolveLiveTranscript, summarizeToolCall, unquoteArg } from './activity.ts';
 import { readPrompt } from './prompt.ts';
 import type { PendingUserInput } from './sessions.ts';
@@ -2219,7 +2219,8 @@ export function createStreamWatcher(deps: StreamWatcherDeps) {
         status = 'running';
         eventRank = 2;
       } else if (event === 'Stop' || event === 'StopFailure') {
-        const hasErr = typeof payload.error === 'string' && payload.error.trim() !== '';
+        const turnErr = extractHookTurnError(event, payload);
+        const hasErr = Boolean(turnErr) || (typeof payload.error === 'string' && payload.error.trim() !== '');
         const stillWaiting = !hasErr && (payload.fullyIdle === false || payload.continuationActive === true);
         status = hasErr ? 'error' : stillWaiting ? 'running' : 'done';
         eventRank = 3;

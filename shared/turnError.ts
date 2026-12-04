@@ -11,7 +11,7 @@ export interface ParsedTurnError {
 
 const ATTEMPT_RE = /\battempt\s+(\d+)\b/i;
 const INTERRUPTED_RE = /^(?:canceled|cancelled|interrupted|aborted|user_?cancel(?:ed|led)?|user_?abort(?:ed)?|request interrupted by user.*)$/i;
-const INTERRUPTED_REASON_RE = /^(?:cancel(?:ed|led)?|abort(?:ed)?|interrupt(?:ed)?|user_?cancel(?:ed|led)?)$/i;
+const INTERRUPTED_REASON_RE = /^(?:cancel(?:ed|led)?|abort(?:ed)?|interrupt(?:ed)?|user_?cancel(?:ed|led)?|user_?abort(?:ed)?)$/i;
 const NETWORK_RE = /(?:oauth2\.googleapis\.com|streamGenerateContent|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EPIPE|wsasend|wsarecv|forcibly closed|socket hang up|network\s+issue|fetch failed|dial tcp|tls handshake|connection\s+(?:reset|closed|refused|lost|aborted)|unexpected eof|:\s*eof\b)/i;
 const TIMEOUT_RE = /(?:stream_idle_timeout|stopped arriving|timed?\s*out|deadline exceeded|gateway timeout|504\b)/i;
 const LIMIT_RE = /(?:rate_?limit|usage_?limit|billing_?error|quota_?exceeded|resource_exhausted|\b429\b|hit your limit|out of extra usage)/i;
@@ -128,6 +128,9 @@ export function extractHookTurnError(
     reasonUpper === 'FAILED' ||
     reasonUpper === 'CANCELLED' ||
     reasonUpper === 'CANCELED' ||
+    reasonUpper === 'USER_CANCELED' ||
+    reasonUpper === 'USER_CANCELLED' ||
+    reasonUpper === 'USER_ABORTED' ||
     reasonUpper === 'ABORTED' ||
     reasonUpper === 'INTERRUPTED';
 

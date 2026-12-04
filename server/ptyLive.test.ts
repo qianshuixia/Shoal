@@ -675,3 +675,114 @@ it('extracts real Codex request_user_input layouts (unanswered progress, notes p
   expect(parsedOpt?.mode).toBe('select');
   expect(parsedOpt?.options.map(o => o.label)).toEqual(['Redis', 'Memory']);
 });
+
+it('filters CLI interrupted banners out of live thinkingText and answerText across agy, claude and codex', () => {
+  const agyLines = mkLines([
+    '> 没看到你说的 首页舞台右上角 Torch / 火把光按钮 啊 怎么进入',
+    '  马上查看虾哥发的截图并定位按钮未显示的原因。',
+    '● Read(~/AppData/Local/Temp/QQ_2026-12-04_16-50-44.png) (ctrl+o to expand)',
+    '',
+    { text: '  ⎿  Interrupted · What should Antigravity CLI do instead?', muted: true },
+    '────────────────────────────────────────────────────────────────────────────',
+    '>',
+    '────────────────────────────────────────────────────────────────────────────',
+    '  ● [15:35:44] pnpm exec wrangler dev running',
+    '────────────────────────────────────────────────────────────────────────────',
+    '? for shortcuts                                      auto · Gemini 4 Neon · xhigh',
+  ]);
+  const agyLive = extractPtyLiveFromLines('agy', agyLines, '没看到你说的 首页舞台右上角 Torch / 火把光按钮 啊 怎么进入', false);
+  expect(agyLive.thinkingText).toBeUndefined();
+  expect(agyLive.answerText).toBeUndefined();
+
+  const claudeLines = mkLines([
+    '● Reading 1 file…',
+    { text: '  ⎿ \u00a0Interrupted · What should Claude do instead?', muted: true },
+    '❯ ',
+  ]);
+  const claudeLive = extractPtyLiveFromLines('claude', claudeLines, undefined, false);
+  expect(claudeLive.thinkingText).toBeUndefined();
+  expect(claudeLive.answerText).toBeUndefined();
+
+  const codexLines = mkLines([
+    '• Ran rg -n foo',
+    '■ Conversation interrupted - use /feedback if something went wrong',
+    '› ',
+  ]);
+  const codexLive = extractPtyLiveFromLines('codex', codexLines, undefined, false);
+  expect(codexLive.thinkingText).toBeUndefined();
+  expect(codexLive.answerText).toBeUndefined();
+
+  // Narrow-pane wrapped banners (both word-wrap and mid-word hard-wrap, plus Claude wrap where line 2 starts with `Claude `)
+  // must NEVER leak into thinkingText or answerText.
+  const agyWordWrap = extractPtyLiveFromLines('agy', mkLines([
+    '● Read(~/screenshot.png) (ctrl+o to expand)',
+    { text: '  ⎿  Interrupted · What should Antigravity CLI', muted: true },
+    { text: '  do instead?', muted: true },
+    '────────────────────────',
+    '>',
+  ]), undefined, false);
+  expect(agyWordWrap.thinkingText).toBeUndefined();
+  expect(agyWordWrap.answerText).toBeUndefined();
+
+  const agyHardWrap = extractPtyLiveFromLines('agy', mkLines([
+    '● Read(~/screenshot.png) (ctrl+o to expand)',
+    { text: '  ⎿  Interrupted · What should Antigrav', muted: true },
+    { text: 'ity CLI do instead?', muted: true },
+    '────────────────────────',
+    '>',
+  ]), undefined, false);
+  expect(agyHardWrap.thinkingText).toBeUndefined();
+  expect(agyHardWrap.answerText).toBeUndefined();
+
+  const claudeWrapped = extractPtyLiveFromLines('claude', mkLines([
+    '● Reading 1 file…',
+    { text: '  ⎿ \u00a0Interrupted · What should', muted: true },
+    { text: '  Claude do instead?', muted: true },
+    '❯ ',
+  ]), undefined, false);
+  expect(claudeWrapped.thinkingText).toBeUndefined();
+  expect(claudeWrapped.answerText).toBeUndefined();
+
+  // Assistant prose quoting a banner example MUST preserve preceding live answer text (never drop the whole answer!).
+  const agyProseExample = extractPtyLiveFromLines('agy', mkLines([
+    '> 解释一下 agy 中断提示',
+    '  当用户按 Esc 时终端会输出如下状态行：',
+    '  ⎿  Interrupted · What should Antigravity CLI do instead?',
+    '────────────────────────',
+    '>',
+  ]), '解释一下 agy 中断提示', false);
+  expect(agyProseExample.answerText).toBe('当用户按 Esc 时终端会输出如下状态行：');
+  expect(agyProseExample.thinkingText).toBeUndefined();
+
+  const claudeProseExample = extractPtyLiveFromLines('claude', mkLines([
+    '● Reading this file shows the interrupt banner format:',
+    '  ⎿  Interrupted · What should Claude do instead?',
+    '❯ ',
+  ]), undefined, false);
+  expect(claudeProseExample.answerText).toBe('Reading this file shows the interrupt banner format:');
+
+  // Verb + number starting genuine English prose must NOT be swallowed as a Claude tool header.
+  const claudeProseWithNum = extractPtyLiveFromLines('claude', mkLines([
+    '● Reading 2 files at a time can help limit memory use.',
+    '❯ ',
+  ]), undefined, false);
+  expect(claudeProseWithNum.answerText).toBe('Reading 2 files at a time can help limit memory use.');
+
+  // Banners immediately following a non-empty user prompt (slice index 0!) and wrapped Codex suffixes must NEVER leak!
+  const claudeDirectAfterPrompt = extractPtyLiveFromLines('claude', mkLines([
+    '❯ 检查一下首页按钮',
+    { text: '  ⎿ \u00a0Interrupted · What should Claude do instead?', muted: true },
+    '❯ ',
+  ]), undefined, false);
+  expect(claudeDirectAfterPrompt.answerText).toBeUndefined();
+  expect(claudeDirectAfterPrompt.thinkingText).toBeUndefined();
+
+  const codexDirectWrapped = extractPtyLiveFromLines('codex', mkLines([
+    '› 检查一下首页按钮',
+    '■ Conversation interrupted - use /feedback if something went',
+    'wrong',
+    '› ',
+  ]), undefined, false);
+  expect(codexDirectWrapped.answerText).toBeUndefined();
+  expect(codexDirectWrapped.thinkingText).toBeUndefined();
+});

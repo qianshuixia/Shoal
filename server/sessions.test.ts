@@ -6,10 +6,12 @@ import pty from 'node-pty';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from './http.ts';
 import {
-  agyHookDisposition, agyPrimaryWorkspaces, CODEX_NEWLINE, CONPTY_PASTE_END_GAP_MS, CONPTY_SINGLE_WRITE_MAX_BYTES,
-  CONPTY_WRITE_CHUNK_BYTES, CONPTY_WRITE_GAP_MS, deliverable, enterReady, isAgyIntermediateStop,
-  isTerminalReportSequence, modePrefix, nativeIdUpdate, pasteFrame, prependEnvPath, sanitizePaste,
-  SessionManager, splitConptyChunks, STARTUP_BLOCK_RE, stripAnsiForMatch, trackModes,
+  agyHookDisposition, agyPrimaryWorkspaces, claudePromptMatchesDelivery, claudeTextTriggersImageProbe,
+  CODEX_NEWLINE, CONPTY_PASTE_END_GAP_MS, CONPTY_SINGLE_WRITE_MAX_BYTES,
+  CONPTY_WRITE_CHUNK_BYTES, CONPTY_WRITE_GAP_MS, deliverable, detectPtyTurnInterrupted, enterReady,
+  hasActiveTurnOutput, inspectClaudePasteScreen, isAgyIntermediateStop, isBareEscInput, isTerminalReportSequence, modePrefix,
+  nativeIdUpdate, pasteFrame, prependEnvPath, sanitizePaste, SessionManager, splitConptyChunks,
+  STARTUP_BLOCK_RE, stripAnsiForLineMatch, stripAnsiForMatch, trackModes,
 } from './sessions.ts';
 import type { DeliveryState } from './sessions.ts';
 import { createFileStore } from './store.ts';
@@ -516,6 +518,7 @@ describe('agy hook filtering, intermediate Stop, and self-healing resume', () =>
     expect(isAgyIntermediateStop({ fullyIdle: false, continuationActive: false, error: '' })).toBe(true);
     expect(isAgyIntermediateStop({ fullyIdle: true, continuationActive: true, error: '' })).toBe(true);
     expect(isAgyIntermediateStop({ fullyIdle: false, error: 'RESOURCE_EXHAUSTED (code 429)' })).toBe(false);
+    expect(isAgyIntermediateStop({ fullyIdle: false, continuationActive: false, error: '', terminationReason: 'USER_CANCELED' })).toBe(false);
     expect(isAgyIntermediateStop({ fullyIdle: true, continuationActive: false, error: '' })).toBe(false);
   });
 
@@ -1516,4 +1519,817 @@ process.stdin.on('data', chunk => {
       fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
     }
   }, 45_000);
+});
+
+describe('Esc-armed PTY turn interruption fallback (when CLI omits Stop hook)', () => {
+  it('classifies bare Esc inputs and detects CLI interruption banners without false positives', () => {
+    expect(isBareEscInput('\x1b')).toBe(true);
+    expect(isBareEscInput('\x1b\x1b')).toBe(true);
+    for (const seq of ['', '\x1b[A', '\x1b[I', '\x1b[200~hi\x1b[201~', '\x1bv', 'a']) {
+      expect(isBareEscInput(seq)).toBe(false);
+    }
+
+    // Real agy inline banner (normal width, narrow word-wrap, mid-word hard-wrap, and └ variant).
+    expect(detectPtyTurnInterrupted(
+      'agy',
+      '\x1b[K\x1b[38;2;126;134;173m\r\n  ⎿  Interrupted · What should Antigravity CLI do instead?\x1b[K\r\n──────────\r\n>\r\n',
+    )).toBe('confirmed');
+    expect(detectPtyTurnInterrupted(
+      'agy',
+      '  ⎿  Interrupted · What should Antigravity CLI\r\n  do instead?\r\n>',
+    )).toBe('confirmed');
+    expect(detectPtyTurnInterrupted(
+      'agy',
+      '  ⎿  Interrupted · What should Antigrav\r\nity CLI do instead?\r\n>',
+    )).toBe('confirmed');
+    expect(detectPtyTurnInterrupted(
+      'agy',
+      '  └ Interrupted · What should Antigravity CLI do instead?\r\n>',
+    )).toBe('confirmed');
+    // Standalone quoted banner without an idle prompt line (`>` / `❯` / `›`) after it MUST NOT confirm!
+    expect(detectPtyTurnInterrupted(
+      'agy',
+      'Example follows:\r\n  ⎿  Interrupted · What should Antigravity CLI do instead?\r\n',
+    )).toBe('none');
+    expect(detectPtyTurnInterrupted(
+      'agy',
+      'Example follows:\r\n  ⎿  Interrupted · What should Antigravity CLI do instead?\r\n  > indented markdown blockquote\r\n',
+    )).toBe('none');
+    // Unterminated trailing line MUST NOT confirm prematurely (protects split-chunk prose!).
+    expect(detectPtyTurnInterrupted(
+      'agy',
+      '\r\n  ⎿  Interrupted · What should Antigravity CLI do instead?',
+    )).toBe('none');
+    expect(detectPtyTurnInterrupted(
+      'agy',
+      '\r\n  ⎿  Interrupted · What should Antigravity CLI do instead? is a status example.\r\n',
+    )).toBe('none');
+    // Spinner appearing BEFORE the interruption banner must not block confirmation.
+    expect(detectPtyTurnInterrupted(
+      'agy',
+      '⠋ Thinking (esc to cancel)\r\n  ⎿  Interrupted · What should Antigravity CLI do instead?\r\n>',
+    )).toBe('confirmed');
+
+    // Prose or Markdown tables quoting the exact phrase must NEVER match!
+    expect(detectPtyTurnInterrupted(
+      'agy',
+      '  明确的中断提示（如 agy 的 Interrupted · What should Antigravity CLI do instead?）\r\n',
+    )).toBe('none');
+    expect(detectPtyTurnInterrupted(
+      'agy',
+      '  4. 中断提示 │ ⎿ Interrupted · What should Antigravity CLI do instead? │ LiveTail\r\n',
+    )).toBe('none');
+
+    // Real Claude and Codex banners (including NBSP, CSI cursor-positioning, and wrapped Codex suffix).
+    expect(detectPtyTurnInterrupted(
+      'claude',
+      '\x1b[37;3HRan 1 shell command\x1b[K\r\n  ⎿ \u00a0Interrupted · What should Claude do instead?\x1b[48;2;55;55;55m\x1b[5;1H❯ ',
+    )).toBe('confirmed');
+    expect(detectPtyTurnInterrupted(
+      'codex',
+      '\x1b[27;1H■\x1b[1CConversation interrupted - use /feedback\x1b[1Cif\x1b[1Csomething\x1b[1Cwent\x1b[1Cwrong\x1b[36;1H› ',
+    )).toBe('confirmed');
+    expect(detectPtyTurnInterrupted(
+      'codex',
+      '■ Conversation interrupted - use /feedback if something went\r\nwrong\r\n› ',
+    )).toBe('confirmed');
+
+    // Fullscreen historical redraws followed by active spinner (`· Thinking...`, `* Thinking...`, `✻`, OSC title containing "interrupted", `esc to interrupt`) must be rejected!
+    expect(detectPtyTurnInterrupted(
+      'claude',
+      '  ⎿ \u00a0Interrupted · What should Claude do instead?\x1b[42;1H✻\r✶\x1b]0;◑ Claude Code\x07',
+    )).toBe('active-after');
+    expect(detectPtyTurnInterrupted(
+      'claude',
+      '\x1b[38;1H  ⎿ \u00a0Interrupted · What should Claude do instead?\r\n\x1b]0;◑ Investigating interrupted tasks\x07\x1b[5;1H❯ ',
+    )).toBe('active-after');
+    expect(detectPtyTurnInterrupted(
+      'claude',
+      '\x1b[38;1H  ⎿ \u00a0Interrupted · What should Claude do instead?\x1b[42;1H· Thinking...',
+    )).toBe('active-after');
+    expect(detectPtyTurnInterrupted(
+      'claude',
+      '\x1b[38;1H  ⎿ \u00a0Interrupted · What should Claude do instead?\x1b[42;1H* Thinking...',
+    )).toBe('active-after');
+    expect(detectPtyTurnInterrupted(
+      'codex',
+      '\x1b[27;1H■ Conversation interrupted - use /feedback if something went wrong\x1b[40;1H• Working (12s • esc to interrupt)',
+    )).toBe('active-after');
+    expect(hasActiveTurnOutput('claude', '\x1b[42;1H✻\x1b[m')).toBe(true);
+    expect(hasActiveTurnOutput('claude', '\x1b[42;1H· Thinking…')).toBe(true);
+    expect(hasActiveTurnOutput('claude', '\x1b[42;1H* Thinking...')).toBe(true);
+    expect(hasActiveTurnOutput('claude', '* normal markdown bullet')).toBe(false);
+    expect(hasActiveTurnOutput('claude', '\x1b]0;◑ Claude Code\x07')).toBe(true);
+    expect(hasActiveTurnOutput('codex', '⠋ Thinking…')).toBe(true);
+    expect(hasActiveTurnOutput('agy', '● [15:35:44] wrangler dev running')).toBe(false);
+    expect(stripAnsiForLineMatch('a\x1b[10;1Hb\x1b[1Cc')).toBe('a\nb c');
+  });
+
+  it('settles working agy session to needs_you on Esc + PTY Interrupted banner, ignores late mid-turn PreInvocation, guards split prose & drafts, and unblocks queue', async () => {
+    vi.useFakeTimers();
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-esc-agy-'));
+    const writes = vi.fn<(data: string) => void>();
+    let dataCb!: (d: string) => void;
+    vi.spyOn(pty, 'spawn').mockImplementation((() => ({
+      pid: 9101,
+      write: writes,
+      onData(cb: (d: string) => void) { dataCb = cb; return { dispose() {} }; },
+      onExit() { return { dispose() {} }; },
+      kill() {},
+    })) as unknown as typeof pty.spawn);
+    const mgr = new SessionManager({ port: 47899, token: 't', stateDir: tmp });
+    try {
+      const ws = [tmp, path.join(tmp, 'agy-hooks')];
+      const s = mgr.spawn({ taskId: 't1', projectId: 'p1', agent: 'agy', cwd: tmp, prompt: '' });
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'PreInvocation', at: Date.now(), payload: { conversationId: 'conv-esc-1', invocationNum: 0, workspacePaths: ws } });
+      expect(mgr.list().find(x => x.id === s.id)?.status).toBe('working');
+
+      // 1. Prose mentioning the exact phrase WITHOUT prior Esc never falsely stops the turn.
+      dataCb('\r\n  说明：agy 中断会显示 Interrupted · What should Antigravity CLI do instead?\r\n');
+      expect(mgr.list().find(x => x.id === s.id)?.status).toBe('working');
+
+      // 2. Split-chunk prose AND standalone quoted banner without idle prompt AFTER Esc MUST NOT trigger!
+      mgr.input(s.id, '\x1b');
+      dataCb('\r\n  ⎿  Interrupted · What should Antigravity CLI do instead?');
+      expect(mgr.list().find(x => x.id === s.id)?.status).toBe('working');
+      dataCb(' is a status example.\r\n');
+      expect(mgr.list().find(x => x.id === s.id)?.status).toBe('working');
+      dataCb('Example follows:\r\n  ⎿  Interrupted · What should Antigravity CLI do instead?\r\n');
+      expect(mgr.list().find(x => x.id === s.id)?.status).toBe('working');
+
+      // 3. Real Esc interrupt with pre-queued message + empty-prompt Enter + racing late mid-turn PreInvocation(invocationNum: 1) AFTER PTY banner:
+      //    empty-prompt Enter MUST NOT disarm stale-hook protection; status stays needs_you and pre-queued message delivers cleanly!
+      mgr.enqueue(s.id, 'Esc 前排队的后续消息');
+      mgr.input(s.id, '\x1b');
+      dataCb('\r\n\x1b[38;2;126;134;173m  ⎿  Interrupted · What should ');
+      mgr.input(s.id, '\x1b');
+      dataCb('Antigravity CLI do instead?\x1b[K\r\n────────────────────\r\n>\r\n');
+
+      // User presses Enter on empty prompt, then late in-flight PreInvocation(invocationNum: 1) arrives 100ms later -> MUST NOT revert to working!
+      mgr.input(s.id, '\r');
+      await vi.advanceTimersByTimeAsync(100);
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'PreInvocation', at: Date.now(), payload: { conversationId: 'conv-esc-1', invocationNum: 1, workspacePaths: ws } });
+      const after = mgr.list().find(x => x.id === s.id)!;
+      expect(after.status).toBe('needs_you');
+      expect(after.turnError).toMatchObject({ kind: 'interrupted', message: '已手动中断当前任务' });
+
+      // Pre-Esc queued message flushes after TYPING_QUIET_MS (5s) + settle.
+      writes.mockClear();
+      await vi.advanceTimersByTimeAsync(6_000);
+      expect(writes.mock.calls.map(c => c[0]).join('')).toContain('Esc 前排队的后续消息');
+      expect(mgr.list().find(x => x.id === s.id)?.queued ?? 0).toBe(0);
+
+      // 4. Genuine new turn (invocationNum: 0) resumes working, and Esc with an unsent terminal draft MUST preserve hasTerminalDraft so queued text never collides!
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'PreInvocation', at: Date.now(), payload: { conversationId: 'conv-esc-1', invocationNum: 0, workspacePaths: ws } });
+      expect(mgr.list().find(x => x.id === s.id)?.status).toBe('working');
+      expect(mgr.list().find(x => x.id === s.id)?.turnError).toBeUndefined();
+
+      mgr.input(s.id, 'unsent draft');
+      mgr.enqueue(s.id, 'queued follow-up');
+      writes.mockClear();
+      mgr.input(s.id, '\x1b');
+      dataCb('\r\n  ⎿  Interrupted · What should Antigravity CLI do instead?\r\n> unsent draft\r\n');
+      const withDraft = mgr.list().find(x => x.id === s.id)!;
+      expect(withDraft.status).toBe('needs_you');
+      expect(withDraft.hasTerminalDraft).toBe(true);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(writes.mock.calls.map(c => c[0]).join('')).not.toContain('queued follow-up');
+      expect(mgr.list().find(x => x.id === s.id)?.queued).toBe(1);
+    } finally {
+      const closing = mgr.killAll();
+      await vi.advanceTimersByTimeAsync(10_000);
+      await closing;
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('debounces alternate-screen Claude/Codex redraws (including 300ms delayed esc-to-interrupt) and settles genuine Esc interrupts', async () => {
+    vi.useFakeTimers();
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-esc-alt-'));
+    const writes = vi.fn<(data: string) => void>();
+    const dataCbs = new Map<string, (d: string) => void>();
+    let seq = 0;
+    vi.spyOn(pty, 'spawn').mockImplementation((() => {
+      const key = `p${++seq}`;
+      return {
+        pid: 9100 + seq,
+        write: writes,
+        onData(cb: (d: string) => void) { dataCbs.set(key, cb); return { dispose() {} }; },
+        onExit() { return { dispose() {} }; },
+        kill() {},
+      };
+    }) as unknown as typeof pty.spawn);
+    const mgr = new SessionManager({ port: 47899, token: 't', stateDir: tmp });
+    try {
+      const s = mgr.spawn({ taskId: 't2', projectId: 'p1', agent: 'claude', cwd: tmp, prompt: '' });
+      const claudeData = dataCbs.get('p1')!;
+      mgr.hook({ sessionId: s.id, agent: 'claude', event: 'UserPromptSubmit', at: Date.now(), payload: { session_id: 'cl-1' } });
+      claudeData('\x1b[?1049h'); // fullscreen alternate screen
+
+      // Overlay-close Esc repaints Turn 1's old Interrupted line + idle prompt, followed 300ms later by Turn 2's live spinner -> MUST stay working!
+      mgr.input(s.id, '\x1b');
+      claudeData('\x1b[38;1H  ⎿ \u00a0Interrupted · What should Claude do instead?\x1b[K\x1b[40;1H❯ ');
+      await vi.advanceTimersByTimeAsync(300);
+      claudeData('\x1b[42;1H· Thinking…\x1b[m');
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(mgr.list().find(x => x.id === s.id)?.status).toBe('working');
+      expect(mgr.list().find(x => x.id === s.id)?.turnError).toBeUndefined();
+
+      // Same-chunk redraw containing an OSC spinner title whose own text includes "interrupted" -> MUST stay working!
+      mgr.input(s.id, '\x1b');
+      claudeData('\x1b[38;1H  ⎿ \u00a0Interrupted · What should Claude do instead?\r\n\x1b]0;◑ Investigating interrupted tasks\x07\x1b[40;1H❯ ');
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(mgr.list().find(x => x.id === s.id)?.status).toBe('working');
+
+      // Genuine Claude Esc interrupt: prints Interrupted + idle prompt, zero spinner ticks -> settles after 750ms!
+      mgr.input(s.id, '\x1b');
+      claudeData('\x1b[38;1H  ⎿ \u00a0Interrupted · What should Claude do instead?\x1b[K\x1b[40;1H❯ ');
+      await vi.advanceTimersByTimeAsync(800);
+      const settled = mgr.list().find(x => x.id === s.id)!;
+      expect(settled.status).toBe('needs_you');
+      expect(settled.turnError).toMatchObject({ kind: 'interrupted', message: '已手动中断当前任务' });
+
+      // Codex fullscreen: overlay redraw followed 300ms later by `esc to interrupt` MUST stay working; genuine interrupt settles!
+      const cx = mgr.spawn({ taskId: 't3', projectId: 'p1', agent: 'codex', cwd: tmp, prompt: '' });
+      const codexData = dataCbs.get('p2')!;
+      mgr.hook({ sessionId: cx.id, agent: 'codex', event: 'UserPromptSubmit', at: Date.now(), payload: { session_id: 'cx-1' } });
+      codexData('\x1b[?1049h');
+      mgr.input(cx.id, '\x1b');
+      codexData('\x1b[27;1H■\x1b[1CConversation interrupted - use /feedback if something went wrong\x1b[36;1H› ');
+      await vi.advanceTimersByTimeAsync(300);
+      codexData('\x1b[40;1H• Working (12s • esc to interrupt)');
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(mgr.list().find(x => x.id === cx.id)?.status).toBe('working');
+
+      mgr.input(cx.id, '\x1b');
+      codexData('\x1b[27;1H■\x1b[1CConversation interrupted - use /feedback if something went wrong\x1b[36;1H› ');
+      await vi.advanceTimersByTimeAsync(800);
+      expect(mgr.list().find(x => x.id === cx.id)?.status).toBe('needs_you');
+      expect(mgr.list().find(x => x.id === cx.id)?.turnError).toMatchObject({ kind: 'interrupted', message: '已手动中断当前任务' });
+    } finally {
+      const closing = mgr.killAll();
+      await vi.advanceTimersByTimeAsync(15_000);
+      await closing;
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Claude async image-probe paste gate & post-Enter stuck recovery', () => {
+  it('detects image-extension lines that trigger Claude Code async paste probes and classifies Claude screens', () => {
+    expect(claudeTextTriggersImageProbe('### `git status --short`\n M art/hd2d/hero_ji/layered/gear_body.png\n M scripts/foo.gd')).toBe(true);
+    expect(claudeTextTriggersImageProbe('看下这两张图\nC:\\Users\\Administrator\\AppData\\Local\\Temp\\a.png C:\\Users\\Administrator\\AppData\\Local\\Temp\\b.jpg')).toBe(true);
+    expect(claudeTextTriggersImageProbe('"/tmp/preview.webp"')).toBe(true);
+    expect(claudeTextTriggersImageProbe('[对照图](file:///G:/H5-game/Godot/xia-kan/a.png)\n普通正文结束')).toBe(false);
+    expect(claudeTextTriggersImageProbe('普通文本不包含图片扩展名结尾')).toBe(false);
+
+    const screenPasting = [
+      '  Pasting… in historical answer must be ignored',
+      '✻ Cooked for 53s · done 20:25',
+      '',
+      '❯\u00a0 ',
+      '',
+      '   G:\\H5-game\\Godot\\xia-kan   main',
+      '   5h ━━━━ 35% ↻2h14m',
+      '   Opus 5.5 (high) · 12h50m',
+      '  Pasting…',
+    ];
+    expect(inspectClaudePasteScreen(screenPasting)).toEqual({
+      promptRow: 3,
+      menu: false,
+      pasting: true,
+      busy: false,
+      promptText: '',
+    });
+
+    const screenLanded = [
+      '✻ Cooked for 53s · done 20:25',
+      '',
+      '❯\u00a0[Pasted text #17 +65 lines] ',
+      '',
+      '   G:\\H5-game\\Godot\\xia-kan   main',
+      '  paste again to expand',
+    ];
+    expect(inspectClaudePasteScreen(screenLanded)).toEqual({
+      promptRow: 2,
+      menu: false,
+      pasting: false,
+      busy: false,
+      promptText: '[Pasted text #17 +65 lines]',
+    });
+
+    const screenBusy = [
+      '* Symbioting… (running UserPromptSubmit hook · 0s)',
+      '❯\u00a0 ',
+      '  ⏵⏵ bypass permissions on · esc to interrupt',
+    ];
+    expect(inspectClaudePasteScreen(screenBusy)).toEqual({
+      promptRow: 1,
+      menu: false,
+      pasting: false,
+      busy: true,
+      promptText: '',
+    });
+
+    // Menu MUST stop upward scan and never match stale `❯ [Image #4]` above it.
+    const screenMenuBelowOldPrompt = [
+      '❯ [Image #4]',
+      'Choose an option:',
+      '❯ 1. Allow once',
+      '  2. Deny',
+    ];
+    expect(inspectClaudePasteScreen(screenMenuBelowOldPrompt)).toEqual({
+      promptRow: -1,
+      menu: true,
+      pasting: false,
+      busy: false,
+      promptText: null,
+    });
+
+    // Menu with cursor on the LAST numbered item (no footer hint) MUST still be detected as a menu.
+    const screenMenuLastOption = [
+      '❯ [Image #4]',
+      'Do you want to proceed?',
+      '  1. Yes',
+      '  2. Yes, allow reading from foo/',
+      '❯ 3. No',
+    ];
+    expect(inspectClaudePasteScreen(screenMenuLastOption)).toEqual({
+      promptRow: -1,
+      menu: true,
+      pasting: false,
+      busy: false,
+      promptText: null,
+    });
+
+    // Genuine numbered draft inside composer must NOT be misclassified as an interactive menu.
+    const screenNumberedDraft = [
+      '────────────────────────',
+      '❯ 1. art/hero.png',
+      '────────────────────────',
+      '  ⏵⏵ bypass permissions on',
+    ];
+    expect(inspectClaudePasteScreen(screenNumberedDraft)).toEqual({
+      promptRow: 1,
+      menu: false,
+      pasting: false,
+      busy: false,
+      promptText: '1. art/hero.png',
+    });
+
+    // Genuine multi-line numbered draft inside composer rules must NOT be misclassified as an interactive menu.
+    const screenMultiLineNumberedDraft = [
+      '────────────────────────',
+      '❯ 1. art/hero.png',
+      '  2. file.txt',
+      '────────────────────────',
+      '  ⏵⏵ bypass permissions on',
+    ];
+    expect(inspectClaudePasteScreen(screenMultiLineNumberedDraft)).toEqual({
+      promptRow: 1,
+      menu: false,
+      pasting: false,
+      busy: false,
+      promptText: '1. art/hero.png',
+    });
+
+    const sixtySixLines = Array.from({ length: 66 }, (_, i) => `line ${i + 1}`).join('\n');
+    expect(claudePromptMatchesDelivery('[Pasted text #17 +65 lines]', sixtySixLines)).toBe(true);
+    expect(claudePromptMatchesDelivery('[Pasted text #17 +65 lines]', '单行短消息')).toBe(false);
+    expect(claudePromptMatchesDelivery('[Image #4]', '普通文本没有图片')).toBe(false);
+    expect(claudePromptMatchesDelivery('[Image #1] 看看问题', '看看问题\nC:\\a.png')).toBe(true);
+    expect(claudePromptMatchesDelivery('1. art/hero.png', '1. art/hero.png')).toBe(true);
+    expect(claudePromptMatchesDelivery('unrelated user text', '委派任务交付了结果')).toBe(false);
+    expect(claudePromptMatchesDelivery('', 'anything')).toBe(false);
+  });
+
+  it('holds Claude Enter across async Pasting… and >150 KiB of statusline updates, then submits once Ink replaces Pasting…', async () => {
+    vi.useFakeTimers();
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-claude-pasting-'));
+    const writes: string[] = [];
+    let dataCb: (d: string) => void = () => {};
+    let exitCb: (e: { exitCode: number }) => void = () => {};
+    vi.spyOn(pty, 'spawn').mockImplementation((() => ({
+      pid: 9201, cols: 111, rows: 44, process: 'claude', handleFlowControl: false,
+      onData: (cb: (d: string) => void) => { dataCb = cb; return { dispose() {} }; },
+      onExit: (cb: (e: { exitCode: number }) => void) => { exitCb = cb; return { dispose() {} }; },
+      write: (d: string) => { writes.push(d); },
+      resize() {}, kill() { exitCb({ exitCode: 0 }); },
+      pause() {}, resume() {}, clear() {},
+    })) as typeof pty.spawn);
+
+    const mgr = new SessionManager({ port: 47899, token: 't', stateDir: tmp, conptyChunking: false });
+    try {
+      const s = mgr.spawn({ taskId: 'tc1', projectId: 'p1', agent: 'claude', cwd: tmp, prompt: 'init', cols: 111, rows: 44 });
+      dataCb('\x1b[?1049h\x1b[?2004h\x1b[36;1H✻ Cooked for 53s · done 20:25\x1b[39;1H❯\u00a0 \x1b[41;4HG:\\repo main\x1b[42;4H5h 35% ↻2h14m\x1b[43;4HOpus 5.5\x1b[44;3H⏵⏵ bypass permissions on');
+      mgr.hook({ sessionId: s.id, agent: 'claude', event: 'SessionStart', at: Date.now(), payload: { session_id: 'cl-p1', source: 'startup' } });
+      mgr.hook({ sessionId: s.id, agent: 'claude', event: 'UserPromptSubmit', at: Date.now(), payload: { session_id: 'cl-p1' } });
+      mgr.hook({ sessionId: s.id, agent: 'claude', event: 'Stop', at: Date.now(), payload: { session_id: 'cl-p1' } });
+      await vi.advanceTimersByTimeAsync(2000);
+
+      const reportWithPng = '委派任务交付了结果。\n### `git status --short`\n M art/hd2d/hero_ji/layered/gear_body.png\n M art/hd2d/hero_ji/layered/gear_hand.png';
+      let delivered = false;
+      expect(mgr.enqueue(s.id, reportWithPng, { system: true, onDelivered: () => { delivered = true; } })).toBe(true);
+      expect(mgr.enqueue(s.id, 'second-queued-must-wait', { system: true })).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(260);
+      expect(writes).toHaveLength(1);
+      expect(writes[0]).toContain('\x1b[200~');
+      expect(writes[0]).toContain('\x1b[201~');
+
+      // 20ms after paste end, Claude enters async image/clipboard probe and paints `Pasting…` on row 44.
+      await vi.advanceTimersByTimeAsync(20);
+      dataCb('\x1b[44;3HPasting…\x1b[K');
+
+      // Flood >150 KiB of statusline-only diffs (row 42) to push `Pasting…` out of any 128 KiB tail window:
+      // the incremental headless screen MUST still see `Pasting…` on row 44 and hold Enter!
+      await vi.advanceTimersByTimeAsync(500);
+      const statusFlood = '\x1b[42;4H5h 35% ↻2h13m '.repeat(8000);
+      expect(statusFlood.length).toBeGreaterThan(150 * 1024);
+      dataCb(statusFlood);
+      await vi.advanceTimersByTimeAsync(900);
+      expect(writes).toHaveLength(1);
+      expect(delivered).toBe(false);
+
+      // Async probes finish: Ink paints `[Pasted text #17 +3 lines]` on row 39 and diffs row 44 `Pasting…` -> `paste again to expand`.
+      dataCb('\x1b[39;3H[Pasted text #17 +3 lines]\x1b[44;3Hp\x1b[3Ce again to expand');
+
+      await vi.advanceTimersByTimeAsync(400);
+      expect(writes).toHaveLength(2);
+      expect(writes[1]).toBe('\r');
+      expect(delivered).toBe(true);
+
+      const hk = mgr.hook({ sessionId: s.id, agent: 'claude', event: 'UserPromptSubmit', at: Date.now(), payload: { session_id: 'cl-p1' } });
+      expect(hk).toEqual({ userTurn: false, systemInjected: true });
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(writes).toHaveLength(2);
+    } finally {
+      const closing = mgr.killAll();
+      await vi.advanceTimersByTimeAsync(15_000);
+      await closing;
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('aborts pending first Enter on UserPromptSubmit, AskUserQuestion, Ctrl+C, and 30s Pasting… timeout (deliver & interactiveInput)', async () => {
+    vi.useFakeTimers();
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-claude-guards-'));
+    const writes: string[] = [];
+    let dataCb: (d: string) => void = () => {};
+    let exitCb: (e: { exitCode: number }) => void = () => {};
+    vi.spyOn(pty, 'spawn').mockImplementation((() => ({
+      pid: 9202, cols: 111, rows: 44, process: 'claude', handleFlowControl: false,
+      onData: (cb: (d: string) => void) => { dataCb = cb; return { dispose() {} }; },
+      onExit: (cb: (e: { exitCode: number }) => void) => { exitCb = cb; return { dispose() {} }; },
+      write: (d: string) => { writes.push(d); },
+      resize() {}, kill() { exitCb({ exitCode: 0 }); },
+      pause() {}, resume() {}, clear() {},
+    })) as typeof pty.spawn);
+
+    const mgr = new SessionManager({ port: 47899, token: 't', stateDir: tmp, conptyChunking: false });
+    try {
+      const s = mgr.spawn({ taskId: 'tc2', projectId: 'p1', agent: 'claude', cwd: tmp, prompt: '', cols: 111, rows: 44 });
+      dataCb('\x1b[?1049h\x1b[?2004h\x1b[39;1H❯\u00a0 \x1b[44;3H⏵⏵ bypass permissions on');
+      mgr.hook({ sessionId: s.id, agent: 'claude', event: 'Stop', at: Date.now(), payload: { session_id: 'cl-p2' } });
+      await vi.advanceTimersByTimeAsync(2000);
+
+      // 1. UserPromptSubmit + AskUserQuestion during pending first Enter MUST cancel Enter and never select menu!
+      mgr.enqueue(s.id, 'M art/hero.png', { system: true });
+      await vi.advanceTimersByTimeAsync(260);
+      dataCb('\x1b[44;3HPasting…\x1b[K');
+      await vi.advanceTimersByTimeAsync(350);
+      expect(writes).toHaveLength(1);
+      mgr.hook({ sessionId: s.id, agent: 'claude', event: 'UserPromptSubmit', at: Date.now(), payload: { session_id: 'cl-p2' } });
+      mgr.hook({ sessionId: s.id, agent: 'claude', event: 'PermissionRequest', at: Date.now(), payload: { session_id: 'cl-p2', tool_name: 'AskUserQuestion' } });
+      dataCb('\x1b[39;1H❯ 1. Option A\x1b[40;1H  2. Option B\x1b[44;3HEnter to select\x1b[K');
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(writes).toHaveLength(1); // NO stray Enter!
+
+      // Reset to idle
+      mgr.hook({ sessionId: s.id, agent: 'claude', event: 'Stop', at: Date.now(), payload: { session_id: 'cl-p2' } });
+      dataCb('\x1b[2J\x1b[39;1H❯\u00a0 \x1b[44;3H⏵⏵ bypass permissions on');
+      await vi.advanceTimersByTimeAsync(2000);
+
+      // 2. Ctrl+C cancels async paste wait without leaving stale hasTerminalDraft.
+      writes.length = 0;
+      mgr.enqueue(s.id, 'M art/hero.png', { system: true });
+      await vi.advanceTimersByTimeAsync(260);
+      dataCb('\x1b[44;3HPasting…\x1b[K');
+      await vi.advanceTimersByTimeAsync(400);
+      mgr.input(s.id, '\x03');
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(writes).toEqual([writes[0], '\x03']);
+      expect(mgr.list().find(x => x.id === s.id)?.hasTerminalDraft).toBeUndefined();
+
+      // 3. 30s Pasting… timeout in deliver() MUST abort without writing `\r` or calling onDelivered!
+      await vi.advanceTimersByTimeAsync(6000);
+      writes.length = 0;
+      let delivered = false;
+      mgr.enqueue(s.id, 'M art/stuck.png', { system: true, onDelivered: () => { delivered = true; } });
+      await vi.advanceTimersByTimeAsync(260);
+      dataCb('\x1b[44;3HPasting…\x1b[K');
+      await vi.advanceTimersByTimeAsync(32_000);
+      expect(writes).toHaveLength(1); // paste only, NO Enter!
+      expect(delivered).toBe(false);
+      expect(mgr.list().find(x => x.id === s.id)?.hasTerminalDraft).toBe(true);
+
+      // 4. 30s Pasting… timeout in interactiveInput() MUST abort with `aborted` without writing `\r` or `{ ok: true }`!
+      mgr.input(s.id, '\x03');
+      dataCb('\x1b[2J\x1b[39;1H❯\u00a0 \x1b[44;3H⏵⏵ bypass permissions on');
+      writes.length = 0;
+      let interactiveRes: unknown = null;
+      expect(mgr.interactiveInput(s.id, { text: 'C:\\tmp\\stuck.png', submit: true }, r => { interactiveRes = r; })).toBe(true);
+      dataCb('\x1b[44;3HPasting…\x1b[K');
+      await vi.advanceTimersByTimeAsync(32_000);
+      expect(writes).toHaveLength(1); // paste only, NO Enter!
+      expect(interactiveRes).toEqual({ ok: false, reason: 'aborted' });
+    } finally {
+      const closing = mgr.killAll();
+      await vi.advanceTimersByTimeAsync(15_000);
+      await closing;
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('retries Enter once safely, cancels on clearInput, guards numbered drafts, rolls back systemInjected on failure, and omits draft text from logs', async () => {
+    vi.useFakeTimers();
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-claude-retry-'));
+    const writes: string[] = [];
+    let dataCb: (d: string) => void = () => {};
+    let exitCb: (e: { exitCode: number }) => void = () => {};
+    vi.spyOn(pty, 'spawn').mockImplementation((() => ({
+      pid: 9203, cols: 111, rows: 44, process: 'claude', handleFlowControl: false,
+      onData: (cb: (d: string) => void) => { dataCb = cb; return { dispose() {} }; },
+      onExit: (cb: (e: { exitCode: number }) => void) => { exitCb = cb; return { dispose() {} }; },
+      write: (d: string) => { writes.push(d); },
+      resize() {}, kill() { exitCb({ exitCode: 0 }); },
+      pause() {}, resume() {}, clear() {},
+    })) as typeof pty.spawn);
+
+    const mgr = new SessionManager({ port: 47899, token: 't', stateDir: tmp, conptyChunking: false });
+    try {
+      const s = mgr.spawn({ taskId: 'tc3', projectId: 'p1', agent: 'claude', cwd: tmp, prompt: '', cols: 111, rows: 44 });
+      dataCb('\x1b[?1049h\x1b[?2004h\x1b[39;1H❯\u00a0 \x1b[44;3H⏵⏵ bypass permissions on');
+      mgr.hook({ sessionId: s.id, agent: 'claude', event: 'Stop', at: Date.now(), payload: { session_id: 'cl-p3' } });
+      await vi.advanceTimersByTimeAsync(2000);
+
+      // Case 1: First Enter swallowed on a 21-line delivery -> single retry Enter fires & succeeds.
+      const msg21 = Array.from({ length: 21 }, (_, i) => `委派结果第 ${i + 1} 行`).join('\n');
+      mgr.enqueue(s.id, msg21, { system: true });
+      await vi.advanceTimersByTimeAsync(260);
+      dataCb('\x1b[39;3H[Pasted text #18 +20 lines]\x1b[44;3Hpaste again to expand');
+      await vi.advanceTimersByTimeAsync(400);
+      expect(writes).toHaveLength(2); // paste + first \r
+
+      await vi.advanceTimersByTimeAsync(2100);
+      expect(writes).toHaveLength(3);
+      expect(writes[2]).toBe('\r');
+
+      const hk1 = mgr.hook({ sessionId: s.id, agent: 'claude', event: 'UserPromptSubmit', at: Date.now(), payload: { session_id: 'cl-p3' } });
+      expect(hk1).toEqual({ userTurn: false, systemInjected: true });
+      mgr.hook({ sessionId: s.id, agent: 'claude', event: 'Stop', at: Date.now(), payload: { session_id: 'cl-p3' } });
+      const manual = mgr.hook({ sessionId: s.id, agent: 'claude', event: 'UserPromptSubmit', at: Date.now(), payload: { session_id: 'cl-p3' } });
+      expect(manual).toEqual({ userTurn: true });
+      mgr.hook({ sessionId: s.id, agent: 'claude', event: 'Stop', at: Date.now(), payload: { session_id: 'cl-p3' } });
+      await vi.advanceTimersByTimeAsync(2200);
+
+      // Case 2: clearInput('\x15') during post-Enter wait MUST cancel retry (no `paste -> \r -> Ctrl+U -> \r`) AND rollback systemInjected!
+      writes.length = 0;
+      let clearedRollback = false;
+      const msg11 = Array.from({ length: 11 }, (_, i) => `待清空结果第 ${i + 1} 行`).join('\n');
+      mgr.enqueue(s.id, msg11, { system: true, onDeliveryFailed: () => { clearedRollback = true; } });
+      await vi.advanceTimersByTimeAsync(260);
+      dataCb('\x1b[39;3H[Pasted text #19 +10 lines]\x1b[K\x1b[44;3H⏵⏵ bypass permissions on\x1b[K');
+      await vi.advanceTimersByTimeAsync(400);
+      expect(writes).toHaveLength(2);
+      expect(mgr.clearInput(s.id, '\x15')).toBe(true);
+      expect(clearedRollback).toBe(true);
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(writes).toEqual([writes[0], '\r', '\x15']); // NO second Enter after Ctrl+U!
+      // Next manual UserPromptSubmit MUST be a userTurn (not misattributed as systemInjected).
+      expect(mgr.hook({ sessionId: s.id, agent: 'claude', event: 'UserPromptSubmit', at: Date.now(), payload: { session_id: 'cl-p3' } })).toEqual({ userTurn: true });
+      mgr.hook({ sessionId: s.id, agent: 'claude', event: 'Stop', at: Date.now(), payload: { session_id: 'cl-p3' } });
+      await vi.advanceTimersByTimeAsync(2200);
+
+      // Case 2b: Backspace (\x7f) clearing a stuck `[Pasted text]` chip cancels retry AND rolls back systemInjected!
+      writes.length = 0;
+      let bsRollback = false;
+      const msg12 = Array.from({ length: 12 }, (_, i) => `退格清空第 ${i + 1} 行`).join('\n');
+      mgr.enqueue(s.id, msg12, { system: true, onDeliveryFailed: () => { bsRollback = true; } });
+      await vi.advanceTimersByTimeAsync(260);
+      dataCb('\x1b[39;3H[Pasted text #20 +11 lines]\x1b[K\x1b[44;3H⏵⏵ bypass permissions on\x1b[K');
+      await vi.advanceTimersByTimeAsync(400);
+      expect(writes).toHaveLength(2);
+      mgr.input(s.id, '\x7f');
+      expect(bsRollback).toBe(true);
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(writes).toEqual([writes[0], '\r', '\x7f']);
+      expect(mgr.hook({ sessionId: s.id, agent: 'claude', event: 'UserPromptSubmit', at: Date.now(), payload: { session_id: 'cl-p3' } })).toEqual({ userTurn: true });
+      mgr.hook({ sessionId: s.id, agent: 'claude', event: 'Stop', at: Date.now(), payload: { session_id: 'cl-p3' } });
+      await vi.advanceTimersByTimeAsync(2200);
+
+      // Case 2c: Cursor motion (Ctrl+A) followed by clear (Ctrl+K) MUST still roll back systemInjected & onDeliveryFailed!
+      writes.length = 0;
+      let ctrlAKRollback = 0;
+      const msg13 = Array.from({ length: 13 }, (_, i) => `光标移动清空第 ${i + 1} 行`).join('\n');
+      mgr.enqueue(s.id, msg13, { system: true, onDeliveryFailed: () => { ctrlAKRollback++; } });
+      await vi.advanceTimersByTimeAsync(260);
+      dataCb('\x1b[39;3H[Pasted text #21 +12 lines]\x1b[K\x1b[44;3H⏵⏵ bypass permissions on\x1b[K');
+      await vi.advanceTimersByTimeAsync(400);
+      expect(writes).toHaveLength(2);
+      mgr.input(s.id, '\x01'); // Ctrl+A pauses retry timer without discarding rollback
+      expect(ctrlAKRollback).toBe(0);
+      mgr.input(s.id, '\x0b'); // Ctrl+K rolls back!
+      expect(ctrlAKRollback).toBe(1);
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(writes).toEqual([writes[0], '\r', '\x01', '\x0b']);
+      expect(mgr.hook({ sessionId: s.id, agent: 'claude', event: 'UserPromptSubmit', at: Date.now(), payload: { session_id: 'cl-p3' } })).toEqual({ userTurn: true });
+      mgr.hook({ sessionId: s.id, agent: 'claude', event: 'Stop', at: Date.now(), payload: { session_id: 'cl-p3' } });
+      await vi.advanceTimersByTimeAsync(2200);
+
+      // Case 3: Genuine multi-line numbered draft `1. art/hero.png\n2. file.txt` where BOTH initial and retry Enter fail:
+      // must NOT be misclassified as a menu, marks hasTerminalDraft=true blocking queued item, rolls back systemInjected & onDeliveryFailed!
+      writes.length = 0;
+      let failedRollback = false;
+      mgr.enqueue(s.id, '1. art/hero.png\n2. file.txt', { system: true, onDeliveryFailed: () => { failedRollback = true; } });
+      mgr.enqueue(s.id, '后继排队消息不得合并', { system: true });
+      await vi.advanceTimersByTimeAsync(260);
+      dataCb('\x1b[2J\x1b[38;1H────────────────────────\x1b[39;1H❯ 1. art/hero.png\x1b[40;1H  2. file.txt\x1b[41;1H────────────────────────\x1b[44;3H⏵⏵ bypass permissions on');
+      await vi.advanceTimersByTimeAsync(500);
+      expect(writes).toHaveLength(2); // paste + initial \r
+
+      await vi.advanceTimersByTimeAsync(2100);
+      expect(writes).toHaveLength(3); // single retry \r
+      expect(writes[2]).toBe('\r');
+
+      await vi.advanceTimersByTimeAsync(10_500);
+      expect(writes).toHaveLength(3); // NO 3rd Enter!
+      expect(failedRollback).toBe(true);
+      const info = mgr.list().find(x => x.id === s.id)!;
+      expect(info.hasTerminalDraft).toBe(true);
+      expect(info.queued).toBe(1);
+
+      // User clears stuck draft and submits a fresh manual prompt -> MUST be userTurn: true (no leaked systemInjected!).
+      mgr.dropQueued(s.id);
+      expect(mgr.clearInput(s.id, '\x15')).toBe(true);
+      mgr.input(s.id, 'manual follow-up\r');
+      expect(mgr.hook({ sessionId: s.id, agent: 'claude', event: 'UserPromptSubmit', at: Date.now(), payload: { session_id: 'cl-p3' } })).toEqual({ userTurn: true });
+      mgr.hook({ sessionId: s.id, agent: 'claude', event: 'Stop', at: Date.now(), payload: { session_id: 'cl-p3' } });
+      await vi.advanceTimersByTimeAsync(5200); // wait past TYPING_QUIET_MS (5000ms) after manual input
+
+      // Case 4: Continuous 50ms statusline ticks while stuck draft stays on screen MUST keep queue lock alive,
+      // cap echo-quiet wait, fire single retry Enter, and lock hasTerminalDraft without pasting the queued message!
+      writes.length = 0;
+      const msg14 = Array.from({ length: 14 }, (_, i) => `状态栏刷屏第 ${i + 1} 行`).join('\n');
+      mgr.enqueue(s.id, msg14, { system: true });
+      mgr.enqueue(s.id, '不得在8秒锁到期时混入', { system: true });
+      await vi.advanceTimersByTimeAsync(260);
+      dataCb('\x1b[2J\x1b[38;1H────────────────────────\x1b[39;1H❯ [Pasted text #22 +13 lines]\x1b[40;1H────────────────────────\x1b[44;3H⏵⏵ bypass permissions on');
+      await vi.advanceTimersByTimeAsync(500);
+      expect(writes).toHaveLength(2); // paste + initial \r
+      // Pump 50ms statusline redraws for 14 seconds (well past 8s DELIVERY_INFLIGHT_MS).
+      for (let tick = 0; tick < 280; tick++) {
+        dataCb(`\x1b[44;3H⏵⏵ bypass permissions on · ${tick}\x1b[K`);
+        await vi.advanceTimersByTimeAsync(50);
+      }
+      expect(writes).toHaveLength(3); // ONLY single retry \r, second queued message was NEVER pasted!
+      expect(writes[2]).toBe('\r');
+      expect(mgr.list().find(x => x.id === s.id)?.hasTerminalDraft).toBe(true);
+      expect(mgr.list().find(x => x.id === s.id)?.queued).toBe(1);
+
+      // Verify diagnostic events omit raw draft prompt text.
+      const evLines = fs.readFileSync(path.join(tmp, 'events.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l) as Record<string, unknown>);
+      const retryOrStuck = evLines.filter(e => e.kind === 'inject-enter-retry' || e.kind === 'inject-stuck');
+      expect(retryOrStuck.length).toBeGreaterThanOrEqual(2);
+      for (const e of retryOrStuck) expect(e.prompt).toBeUndefined();
+    } finally {
+      const closing = mgr.killAll();
+      await vi.advanceTimersByTimeAsync(15_000);
+      await closing;
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('holds Claude interactiveInput write-in Enter while Pasting… is active and submits once image lands', async () => {
+    vi.useFakeTimers();
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-claude-interactive-paste-'));
+    const writes: string[] = [];
+    let dataCb: (d: string) => void = () => {};
+    let exitCb: (e: { exitCode: number }) => void = () => {};
+    vi.spyOn(pty, 'spawn').mockImplementation((() => ({
+      pid: 9204, cols: 111, rows: 44, process: 'claude', handleFlowControl: false,
+      onData: (cb: (d: string) => void) => { dataCb = cb; return { dispose() {} }; },
+      onExit: (cb: (e: { exitCode: number }) => void) => { exitCb = cb; return { dispose() {} }; },
+      write: (d: string) => { writes.push(d); },
+      resize() {}, kill() { exitCb({ exitCode: 0 }); },
+      pause() {}, resume() {}, clear() {},
+    })) as typeof pty.spawn);
+
+    const mgr = new SessionManager({ port: 47899, token: 't', stateDir: tmp, conptyChunking: false });
+    try {
+      const s = mgr.spawn({ taskId: 'tc4', projectId: 'p1', agent: 'claude', cwd: tmp, prompt: '', cols: 111, rows: 44 });
+      dataCb('\x1b[?1049h\x1b[?2004h\x1b[39;1H❯\u00a0 \x1b[44;3H⏵⏵ bypass permissions on');
+      mgr.hook({ sessionId: s.id, agent: 'claude', event: 'Stop', at: Date.now(), payload: { session_id: 'cl-p4' } });
+
+      let result: unknown = null;
+      expect(mgr.interactiveInput(s.id, { text: 'C:\\tmp\\shot.png', submit: true }, r => { result = r; })).toBe(true);
+      expect(writes).toHaveLength(1);
+      dataCb('\x1b[44;3HPasting…\x1b[K');
+
+      await vi.advanceTimersByTimeAsync(900);
+      expect(writes).toHaveLength(1);
+      expect(result).toBeNull();
+
+      dataCb('\x1b[39;3H[Image #1]\x1b[44;3H⏵⏵ bypass permissions on\x1b[K');
+      await vi.advanceTimersByTimeAsync(400);
+      expect(writes).toHaveLength(2);
+      expect(writes[1]).toBe('\r');
+      expect(result).toEqual({ ok: true });
+
+      // Timeout case: if Pasting… never clears past 30s, interactiveInput MUST NOT write Enter and must report aborted.
+      writes.length = 0;
+      let timedOutResult: unknown = null;
+      expect(mgr.interactiveInput(s.id, { text: 'C:\\tmp\\stuck.png', submit: true }, r => { timedOutResult = r; })).toBe(true);
+      expect(writes).toHaveLength(1);
+      dataCb('\x1b[39;1H❯\u00a0 \x1b[K\x1b[44;3HPasting…\x1b[K');
+
+      await vi.advanceTimersByTimeAsync(31_000);
+      expect(writes).toHaveLength(1); // NO \r written on timeout!
+      expect(timedOutResult).toEqual({ ok: false, reason: 'aborted' });
+
+      // Pre-Enter timeout on deliver() must ALSO fire onDeliveryFailed and never write \r.
+      writes.length = 0;
+      let preEnterTimeoutRollback = false;
+      mgr.enqueue(s.id, 'C:\\tmp\\hung-paste.png', { system: true, onDeliveryFailed: () => { preEnterTimeoutRollback = true; } });
+      await vi.advanceTimersByTimeAsync(260);
+      expect(writes).toHaveLength(1);
+      dataCb('\x1b[39;1H❯\u00a0 \x1b[K\x1b[44;3HPasting…\x1b[K');
+      await vi.advanceTimersByTimeAsync(31_000);
+      expect(writes).toHaveLength(1); // NO \r written on timeout!
+      expect(preEnterTimeoutRollback).toBe(true);
+      expect(mgr.list().find(x => x.id === s.id)?.hasTerminalDraft).toBe(true);
+    } finally {
+      const closing = mgr.killAll();
+      await vi.advanceTimersByTimeAsync(15_000);
+      await closing;
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('Claude incremental screenTerm survives >50 MB synchronous output flood without throwing and orders resize after queued writes', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-claude-screen-flood-'));
+    let dataCb: (d: string) => void = () => {};
+    let exitCb: (e: { exitCode: number }) => void = () => {};
+    vi.spyOn(pty, 'spawn').mockImplementation((() => ({
+      pid: 9205, cols: 111, rows: 44, process: 'claude', handleFlowControl: false,
+      onData: (cb: (d: string) => void) => { dataCb = cb; return { dispose() {} }; },
+      onExit: (cb: (e: { exitCode: number }) => void) => { exitCb = cb; return { dispose() {} }; },
+      write() {},
+      resize() {}, kill() { exitCb({ exitCode: 0 }); },
+      pause() {}, resume() {}, clear() {},
+    })) as typeof pty.spawn);
+
+    const mgr = new SessionManager({ port: 47899, token: 't', stateDir: tmp, conptyChunking: false });
+    try {
+      const s = mgr.spawn({ taskId: 'tc5', projectId: 'p1', agent: 'claude', cwd: tmp, prompt: '', cols: 111, rows: 44 });
+      const live = (mgr as unknown as { live: Map<string, unknown>; renderLiveScreen: (l: unknown) => Promise<string[]> });
+      const rec = live.live.get(s.id)!;
+
+      // 1. Queued 44-row output (prompt at row 36, footer at row 44) followed immediately by resize to 36 rows:
+      // resize MUST execute AFTER the queued 44-row write completes, scrolling the top 8 rows off so prompt lands at row index 27 (not 35)!
+      dataCb('\x1b[2J\x1b[36;1H❯ prompt-at-row-36\x1b[44;1Hfooter-at-row-44');
+      mgr.resize(s.id, 111, 36);
+      const afterResize = await live.renderLiveScreen(rec);
+      expect(afterResize.findIndex(l => l.includes('❯ prompt-at-row-36'))).toBe(27);
+
+      // 2. Flood 60 x 1 MiB chunks synchronously before xterm drains (would throw `write data discarded` without flow control).
+      const bigChunk = 'x'.repeat(1024 * 1024);
+      expect(() => {
+        for (let i = 0; i < 60; i++) dataCb(bigChunk);
+        dataCb('\x1b[?1049h\x1b[2J\x1b[30;1H❯ [Image #9]\x1b[35;3H⏵⏵ bypass permissions on');
+      }).not.toThrow();
+
+      const postFlood = await live.renderLiveScreen(rec);
+      const parsed = inspectClaudePasteScreen(postFlood);
+      expect(parsed.promptText).toBe('[Image #9]');
+      expect(parsed.pasting).toBe(false);
+    } finally {
+      exitCb({ exitCode: 0 });
+      await mgr.killAll();
+      vi.restoreAllMocks();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

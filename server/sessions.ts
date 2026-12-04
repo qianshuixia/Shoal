@@ -3,11 +3,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import pty from 'node-pty';
+import xtermHeadless from '@xterm/headless';
 import type { AgentKind, HookBody, InteractiveInputReason, InteractiveKey, PendingInputReason, PendingInputState, PermissionMode, ReasoningEffort, ServerMsg, SessionInfo } from '../shared/protocol.ts';
+
+const { Terminal: HeadlessTerminal } = xtermHeadless;
 import { isDeepAgent, isSingleLineSlashCommand, MAX_INTERACTIVE_TEXT } from '../shared/protocol.ts';
 import { agyConversationState, agyUserStatusLine, buildLaunch, userStatusLine } from './agents.ts';
 import type { LaunchCliMeta } from './agents.ts';
 import { detectLimit, readResetsAt } from './quota.ts';
+import { prepareScreenReplay, renderScreen, SCREEN_TAIL_BYTES } from './prompt.ts';
 import { isStatusHook, isWorkingHook, reduceStatus } from './status.ts';
 import type { StatusEvent } from './status.ts';
 import { extractHookTurnError } from '../shared/turnError.ts';
@@ -49,6 +53,14 @@ const CODEX_ENTER_FLOOR_CAP_MS = 6000;
 const CODEX_ECHO_QUIET_MS = 250;
 const ECHO_QUIET_MS = 150;
 const ENTER_MAX_WAIT_MS = 12_000;
+const CLAUDE_PASTE_POLL_MS = 150;
+const CLAUDE_ASYNC_FIRST_ECHO_WAIT_MS = 1500;
+const CLAUDE_PASTE_MAX_WAIT_MS = 30_000;
+const CLAUDE_POST_ENTER_VERIFY_MS = 2000;
+const CLAUDE_POST_ENTER_PASTING_MAX_MS = 10_000;
+const CLAUDE_POST_ENTER_QUIET_MAX_MS = 4000;
+const SCREEN_TERM_MAX_PENDING_BYTES = 2 * 1024 * 1024; // well below @xterm/headless's 50 MB WriteBuffer discard threshold
+const SCREEN_TERM_CHUNK_BYTES = 256 * 1024;
 const CODEX_SANDBOX_WAIT_MS = 15_000;
 const CODEX_SANDBOX_SETTLE_MS = 400;
 const DELIVERY_INFLIGHT_MS = 8000; // lock queue until UserPromptSubmit/PreInvocation arrives (or lock expires)
@@ -74,12 +86,20 @@ export const CONPTY_PASTE_END_GAP_MS = 50;
 const CLAUDE_HEALTHY_MS = 11_000;
 export const ENV_STRIP = /^(CLAUDECODE|CLAUDE_CODE_|CLAUDE_AGENT|CODEX_SANDBOX|CODEX_THREAD|AGY_SESSION)/;
 export const STARTUP_BLOCK_RE = /Hooks need review|Trust all and continue|Do you trust the files in this folder|trust this folder|No,\s*exit/i;
+const ESC_INTERRUPT_WINDOW_MS = 15_000;
+const ESC_ALT_SETTLE_MS = 750;
+const PTY_INTERRUPT_PREINVOCATION_GRACE_MS = 8_000;
 
 const TERM_REPORT_RE = /^(?:\x1b\[(?:[IO]|<\d+(?:;\d+)*[Mm]|\d+(?:;\d+)*R|[?>=]?[\d;]*c|\?[\d;]+\$y)|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\))+$/;
 
 // Auto-generated terminal reports (focus events, SGR mouse, CPR, DA, OSC replies) are NOT user typing.
 export function isTerminalReportSequence(d: string): boolean {
   return d === '' || TERM_REPORT_RE.test(d);
+}
+
+// Standalone Esc keystroke(s) (`\x1b` or coalesced double-Esc `\x1b\x1b`), never CSI/OSC/SS3/Alt sequences.
+export function isBareEscInput(d: string): boolean {
+  return /^\x1b+$/.test(d);
 }
 
 // Removes ANSI control sequences (expanding CSI cursor-forward into spaces) so TUI trust prompts remain matchable.
@@ -89,6 +109,154 @@ export function stripAnsiForMatch(text: string): string {
     .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
     .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
     .replace(/\x1b[@-Z\\-_]/g, '');
+}
+
+// Preserves visual line breaks across cursor-row positioning sequences (CUP/HVP/CNL/CPL/VPA) for whole-line matching.
+export function stripAnsiForLineMatch(text: string): string {
+  return text
+    .replace(/\x1b\[(?:\d+(?:;\d+)?[Hf]|\d*[EFd])/g, '\n')
+    .replace(/\x1b\[(\d*)C/g, (_, n) => ' '.repeat(Math.max(1, Number(n) || 1)))
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+    .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    .replace(/\x1b[@-Z\\-_]/g, '');
+}
+
+const AGY_INTERRUPTED_PREFIX_RE = /^[⎿└]\s+Interrupted(?:\s|·|$)/i;
+const AGY_INTERRUPTED_FULL_RE = /^[⎿└]\s+Interrupted\s*·\s*What should Antigravity CLI do instead\?$/i;
+const CLAUDE_INTERRUPTED_FULL_RE = /^[⎿└]\s+Interrupted\s*·\s*What should Claude do instead\?$/i;
+const CODEX_INTERRUPTED_PREFIX_RE = /^■\s+Conversation\b/i;
+const CODEX_INTERRUPTED_KNOWN_FULL_RE =
+  /^■\s+Conversation interrupted\s*[-–—·]\s*(?:use \/feedback if something went wrong|tell the model what to do differently)\.?$/i;
+const CODEX_INTERRUPTED_FULL_RE = /^■\s+Conversation interrupted(?:\s*[-–—·].+)?$/i;
+const FAKE_INTERRUPTED_FULL_RE = /^(?:Escaped|Interrupted)$/;
+const ACTIVE_TURN_AFTER_LINE_RE = /(?:\besc to (?:interrupt|cancel)\b|^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷](?:\s|$))/i;
+const CLAUDE_SPINNER_AFTER_LINE_RE =
+  /^(?:[✢✳✶✻✽·](?:\s|$)|\*(?:$|\s+(?:[^\r\n]*(?:…|\.\.\.|tokens?\)|esc to |running )|Thinking|Working|Generating|Loading|Reading|Searching|Compacting|Planning|Processing|Analyzing|Executing|Finishing)\b))/i;
+const OSC_SPINNER_TITLE_RE = /\x1b\]0;[^\x07\x1b]*[◐◑◒◓⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]/;
+
+function matchWrappedBanner(lines: string[], idx: number, prefixRe: RegExp, fullRe: RegExp): number {
+  const first = lines[idx];
+  if (fullRe.test(first)) return idx;
+  if (!prefixRe.test(first)) return -1;
+  for (let span = 2; span <= 3 && idx + span <= lines.length; span++) {
+    const slice = lines.slice(idx, idx + span);
+    const candidates = span === 2
+      ? [slice[0] + slice[1], `${slice[0]} ${slice[1]}`]
+      : [
+          slice[0] + slice[1] + slice[2],
+          `${slice[0]} ${slice[1]}${slice[2]}`,
+          `${slice[0]}${slice[1]} ${slice[2]}`,
+          `${slice[0]} ${slice[1]} ${slice[2]}`,
+        ];
+    if (candidates.some(c => fullRe.test(c))) return idx + span - 1;
+  }
+  return -1;
+}
+
+function matchCodexBanner(lines: string[], idx: number): number {
+  const first = lines[idx];
+  if (!CODEX_INTERRUPTED_PREFIX_RE.test(first)) return -1;
+  for (let span = Math.min(3, lines.length - idx); span >= 2; span--) {
+    const slice = lines.slice(idx, idx + span);
+    const candidates = span === 2
+      ? [slice[0] + slice[1], `${slice[0]} ${slice[1]}`]
+      : [
+          slice[0] + slice[1] + slice[2],
+          `${slice[0]} ${slice[1]}${slice[2]}`,
+          `${slice[0]}${slice[1]} ${slice[2]}`,
+          `${slice[0]} ${slice[1]} ${slice[2]}`,
+        ];
+    if (candidates.some(c => CODEX_INTERRUPTED_KNOWN_FULL_RE.test(c))) return idx + span - 1;
+  }
+  return matchWrappedBanner(lines, idx, CODEX_INTERRUPTED_PREFIX_RE, CODEX_INTERRUPTED_FULL_RE);
+}
+
+function matchesInterruptedLine(agent: AgentKind, lines: string[], idx: number): number {
+  const matchAgy = () => matchWrappedBanner(lines, idx, AGY_INTERRUPTED_PREFIX_RE, AGY_INTERRUPTED_FULL_RE);
+  const matchClaude = () => matchWrappedBanner(lines, idx, AGY_INTERRUPTED_PREFIX_RE, CLAUDE_INTERRUPTED_FULL_RE);
+  const matchCodex = () => matchCodexBanner(lines, idx);
+
+  if (agent === 'agy') return matchAgy();
+  if (agent === 'claude') return matchClaude();
+  if (agent === 'codex') return matchCodex();
+  if (agent === 'fake') {
+    if (FAKE_INTERRUPTED_FULL_RE.test(lines[idx])) return idx;
+    const mA = matchAgy();
+    if (mA >= 0) return mA;
+    const mC = matchClaude();
+    if (mC >= 0) return mC;
+    return matchCodex();
+  }
+  return -1;
+}
+
+function isIdlePromptLineAfterInterrupt(agent: AgentKind, rawLine: string): boolean {
+  const norm = rawLine.replace(/\u00a0/g, ' ');
+  const trimmed = norm.trim();
+  if (!trimmed) return false;
+  if (agent === 'agy') return /^>(?:\s|$)/.test(trimmed) && !/^\s{2,}>/.test(norm);
+  if (agent === 'claude') return /^❯(?:\s|$)/.test(trimmed);
+  if (agent === 'codex') return /^›(?:\s|$)/.test(trimmed);
+  if (agent === 'fake') return (/^>(?:\s|$)/.test(trimmed) && !/^\s{2,}>/.test(norm)) || /^[❯›](?:\s|$)/.test(trimmed);
+  return false;
+}
+
+export function hasActiveTurnOutput(agent: AgentKind, rawChunk: string): boolean {
+  if (!rawChunk) return false;
+  if (OSC_SPINNER_TITLE_RE.test(rawChunk)) return true;
+  const lines = stripAnsiForLineMatch(rawChunk)
+    .split(/[\r\n]+/)
+    .map(l => l.replace(/\u00a0/g, ' ').trim())
+    .filter(Boolean);
+  return lines.some(l => ACTIVE_TURN_AFTER_LINE_RE.test(l) || (agent === 'claude' && CLAUDE_SPINNER_AFTER_LINE_RE.test(l)));
+}
+
+// Detects an explicit CLI turn-interrupted PTY status line while:
+// 1. Only matching completed (line-terminated) lines so split-chunk prose can never false-trigger mid-line.
+// 2. Rejecting historical fullscreen redraws followed by active-turn spinners, OSC titles, or `esc to interrupt`.
+// 3. Requiring the CLI's idle prompt line (`>` / `❯` / `›`) after the banner so standalone quoted prose examples never trigger.
+export function detectPtyTurnInterrupted(agent: AgentKind, rawTail: string): 'confirmed' | 'active-after' | 'none' {
+  if (!rawTail) return 'none';
+  const stripped = stripAnsiForLineMatch(rawTail);
+  const lastBreak = Math.max(stripped.lastIndexOf('\n'), stripped.lastIndexOf('\r'));
+  if (lastBreak < 0) return 'none';
+  const rawCompleted = stripped
+    .slice(0, lastBreak)
+    .split(/[\r\n]+/)
+    .filter(l => l.replace(/\u00a0/g, ' ').trim().length > 0);
+  const completedLines = rawCompleted.map(l => l.replace(/\u00a0/g, ' ').trim());
+  const rawTrailing = stripped.slice(lastBreak + 1);
+  const trailingLine = rawTrailing.replace(/\u00a0/g, ' ').trim();
+  let matchEndIdx = -1;
+  for (let i = 0; i < completedLines.length; i++) {
+    const endIdx = matchesInterruptedLine(agent, completedLines, i);
+    if (endIdx >= 0) {
+      matchEndIdx = endIdx;
+      i = endIdx;
+    }
+  }
+  if (matchEndIdx < 0) return 'none';
+  const afterLines = completedLines.slice(matchEndIdx + 1);
+  const rawAfterLines = rawCompleted.slice(matchEndIdx + 1);
+  if (trailingLine) {
+    afterLines.push(trailingLine);
+    rawAfterLines.push(rawTrailing);
+  }
+  if (afterLines.some(l => ACTIVE_TURN_AFTER_LINE_RE.test(l) || (agent === 'claude' && CLAUDE_SPINNER_AFTER_LINE_RE.test(l)))) {
+    return 'active-after';
+  }
+  // Mask OSC payloads with equal-length spaces so words like "interrupted" inside window titles
+  // (`\x1b]0;◑ Investigating interrupted tasks\x07`) never hijack banner offset lookup.
+  const maskedForMarker = rawTail.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, m => ' '.repeat(m.length));
+  const lowerMasked = maskedForMarker.toLowerCase();
+  const lastMarker = Math.max(lowerMasked.lastIndexOf('interrupted'), maskedForMarker.lastIndexOf('Escaped'));
+  if (lastMarker >= 0 && OSC_SPINNER_TITLE_RE.test(rawTail.slice(lastMarker))) {
+    return 'active-after';
+  }
+  if (!rawAfterLines.some(l => isIdlePromptLineAfterInterrupt(agent, l))) {
+    return 'none';
+  }
+  return 'confirmed';
 }
 
 // Prepends `dir` to Path/PATH while deduplicating case-variant keys (`Path` vs `PATH` on Windows).
@@ -114,6 +282,7 @@ export interface EnqueueOptions {
   draftAction?: 'guard' | 'ignore'; // 'guard' keeps server hasDraft collision lock active instead of clearing it
   draftSeq?: number; // inputSeq observed when client verified empty / confirmed ignore; mismatch keeps lock intact
   onDelivered?: () => void;
+  onDeliveryFailed?: () => void;
 }
 
 export interface PendingUserInput {
@@ -156,7 +325,12 @@ interface QueuedMessage {
   silent?: boolean;
   queuedAt: number;
   onDelivered?: () => void;
+  onDeliveryFailed?: () => void;
 }
+
+type ScreenTermOp =
+  | { kind: 'write'; data: string }
+  | { kind: 'resize'; cols: number; rows: number };
 
 const RECENT_DELIVERY_TTL_MS = 15_000;
 const INCOMPLETE_DELIVERY_TTL_MS = 30 * 60_000;
@@ -191,6 +365,11 @@ interface Live {
   draftComplex: boolean;
   draftTimer: NodeJS.Timeout | null;
   interruptedByUser: boolean; // user pressed Ctrl+C while messages were queued
+  escInterruptUntil: number; // armed after bare Esc while working so CLI PTY interruption settles even without Stop hook
+  interruptTail: string; // raw PTY tail accumulated while escInterruptUntil is active
+  interruptSettleTimer: NodeJS.Timeout | null; // alternate-screen settle timer rejecting historical redraws
+  lastPtyInterruptAt: number; // timestamp of last PTY-confirmed interrupt, guarding against late mid-turn PreInvocation hooks
+  lastPtyInterruptConvId: string | null;
   queuePaused?: boolean; // frozen while switching agents so snapshotted queued messages cannot drain twice
   lastInputAt: number; // last keystroke from the user (injected writes & terminal reports do not count)
   lastDeliveryAt: number;
@@ -203,8 +382,22 @@ interface Live {
   // Bumped by every PTY output chunk: a prompt answer also needs the screen it was read from to still be the screen.
   outSeq: number;
   enterTimer: NodeJS.Timeout | null;
+  enterPending: boolean; // true while waiting to submit Enter (including async Claude paste screen check)
+  enterGen: number; // bumped on each delivery / cancel so in-flight async checks self-invalidate
   enterSystemArmed: boolean;
+  enterOnRollback: (() => void) | null; // collab rollback callback if an unsubmitted system delivery fails/aborts before Enter
   enteringInput: PendingUserInput | null;
+  postEnterTimer: NodeJS.Timeout | null; // post-Enter verification timer for Claude stuck-paste recovery
+  postEnterSystemArmed: boolean; // true while a Claude system delivery's post-Enter marker has not yet been consumed
+  postEnterOnRollback: (() => void) | null; // collab rollback callback if an armed Claude system delivery is abandoned/cleared
+  deliveryGen: number; // bumped on delivery / input / turn hooks / exit so stale post-Enter checks bail out
+  lastClaudePastingAt: number; // timestamp when Claude PTY output last showed `Pasting…`
+  screenTerm: InstanceType<typeof HeadlessTerminal> | null; // live incremental 0-scrollback screen for Claude paste checks
+  screenOps: ScreenTermOp[]; // bounded FIFO queue so resizes apply strictly after prior writes and never overflow xterm WriteBuffer
+  screenPendingBytes: number;
+  screenWriting: boolean;
+  screenNeedsResync: boolean; // set if a massive burst exceeded SCREEN_TERM_MAX_PENDING_BYTES; rebuilds from s.buf on drain
+  screenFlushWaiters: (() => void)[];
   pasteWriter: PasteWriter | null;
   systemInjectedPending: number;
   systemInjectedUntil: number;
@@ -314,6 +507,7 @@ export function agyPrimaryWorkspaces(
 // wait on async subagents or background commands and will auto-resume without user input.
 export function isAgyIntermediateStop(p: Record<string, unknown>): boolean {
   if (typeof p.error === 'string' && p.error.trim() !== '') return false;
+  if (extractHookTurnError('Stop', p)) return false;
   if (detectLimit('agy', 'Stop', p)) return false;
   return p.fullyIdle === false || p.continuationActive === true;
 }
@@ -575,6 +769,209 @@ export function enterReady(opts: {
   const wait = Math.max(floorRem, quietRem);
   if (wait <= 0) return { ready: true, nextDelayMs: 0 };
   return { ready: false, nextDelayMs: Math.min(ENTER_MAX_WAIT_MS - elapsed, Math.max(ENTER_POLL_MS, wait)) };
+}
+
+// Claude Code's paste handler scans each pasted line for paths ending in an image extension and runs async
+// image/clipboard probes (`Promise.all`) while `isPasting` is true (rendering `Pasting…` in the footer).
+// Any `\r` arriving while those probes are in flight is buffered and then discarded when the async branch
+// finishes, leaving the pasted block stuck in the composer (`❯ [Pasted text #N +M lines]`).
+const CLAUDE_IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp)$/i;
+const CLAUDE_PATH_SPLIT_RE = / (?=["']?(?:\/|[A-Za-z]:\\))/;
+const CLAUDE_PASTING_INDICATOR_RE = /\bPasting(?:…|\.\.\.)/;
+const CLAUDE_PASTING_LINE_RE = /(?:^|·\s*)Pasting(?:…|\.\.\.)(?:\s*·|$)/;
+const CLAUDE_PROMPT_LINE_RE = /^\s*❯(?:[\s\u00a0]|$)/;
+const CLAUDE_MENU_PROMPT_RE = /^\s*❯[\s\u00a0]+(\d+)[.)](?:\s|$)/;
+const CLAUDE_NUMBERED_ITEM_RE = /^\s*(?:❯[\s\u00a0]+)?(\d+)[.)](?:\s|$)/;
+const CLAUDE_MENU_FOOTER_RE = /\bEnter to select\b|\bto navigate\b|↑\/↓|\bTab to amend\b|\bEsc to cancel\b/i;
+const CLAUDE_PLACEHOLDER_PROMPT_RE = /^Try\s+"/i;
+const CLAUDE_RULE_LINE_RE = /^[\s─━═\-]{10,}$/;
+const CLAUDE_BUSY_SCREEN_RE = /\besc to (?:interrupt|cancel)\b|\brunning\s+\w+\s+hook\b/i;
+const CLAUDE_IMAGE_TOKEN_RE = /\[Image\s*#\d+[^\]]*\]/i;
+const CLAUDE_PASTED_TOKEN_RE = /\[Pasted text\s*#\d+(?:\s+\+(\d+)\s+lines?)?[^\]]*\]/i;
+
+function stripMatchingQuotes(s: string): string {
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) return s.slice(1, -1);
+  return s;
+}
+
+export function claudeTextTriggersImageProbe(text: string): boolean {
+  const clean = sanitizePaste(text);
+  for (const line of clean.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (CLAUDE_IMAGE_EXT_RE.test(stripMatchingQuotes(trimmed))) return true;
+    for (const tok of line.split(CLAUDE_PATH_SPLIT_RE)) {
+      const t = tok.trim();
+      if (t && CLAUDE_IMAGE_EXT_RE.test(stripMatchingQuotes(t))) return true;
+    }
+  }
+  return false;
+}
+
+export interface ClaudePasteScreenState {
+  promptRow: number;
+  menu: boolean;
+  pasting: boolean;
+  busy: boolean;
+  promptText: string | null;
+}
+
+function isClaudeInteractiveMenuAt(lines: string[], row: number): boolean {
+  const m = CLAUDE_MENU_PROMPT_RE.exec(lines[row]);
+  if (!m) return false;
+  const num = Number(m[1]);
+  let hasAdjacentNumbered = false;
+  let blockTop = row;
+  let blockBottom = row;
+  for (let i = row + 1; i < Math.min(lines.length, row + 8); i++) {
+    const t = lines[i].replace(/\u00a0/g, ' ').trim();
+    if (!t) continue;
+    if (CLAUDE_RULE_LINE_RE.test(t)) break;
+    if (CLAUDE_MENU_FOOTER_RE.test(t)) return true;
+    const next = CLAUDE_NUMBERED_ITEM_RE.exec(lines[i]);
+    if (next && Number(next[1]) !== num) {
+      hasAdjacentNumbered = true;
+      blockBottom = i;
+    }
+  }
+  if (num >= 2) {
+    for (let i = row - 1; i >= Math.max(0, row - 6); i--) {
+      const t = lines[i].replace(/\u00a0/g, ' ').trim();
+      if (!t) continue;
+      if (CLAUDE_RULE_LINE_RE.test(t)) break;
+      const prev = CLAUDE_NUMBERED_ITEM_RE.exec(lines[i]);
+      if (prev && Number(prev[1]) < num) {
+        hasAdjacentNumbered = true;
+        blockTop = i;
+      } else {
+        break;
+      }
+    }
+  }
+  for (let i = Math.max(row + 1, lines.length - 6); i < lines.length; i++) {
+    if (CLAUDE_MENU_FOOTER_RE.test(lines[i])) return true;
+  }
+  if (!hasAdjacentNumbered) return false;
+
+  // Distinguish a multi-line numbered draft inside Claude's `─── ... ───` composer box from an interactive menu:
+  // a composer box has a horizontal rule directly above the first prompt line and a horizontal rule below the block,
+  // whereas an interactive menu has a question/title line above option 1 and/or footer navigation hints below.
+  let hasTopRule = false;
+  for (let i = blockTop - 1; i >= Math.max(0, blockTop - 3); i--) {
+    const t = lines[i].replace(/\u00a0/g, ' ').trim();
+    if (!t) continue;
+    hasTopRule = CLAUDE_RULE_LINE_RE.test(t);
+    break;
+  }
+  let hasBottomRule = false;
+  for (let i = blockBottom + 1; i < Math.min(lines.length, blockBottom + 8); i++) {
+    const t = lines[i].replace(/\u00a0/g, ' ').trim();
+    if (!t) continue;
+    if (CLAUDE_RULE_LINE_RE.test(t)) {
+      hasBottomRule = true;
+      break;
+    }
+    if (CLAUDE_PROMPT_LINE_RE.test(lines[i])) break;
+  }
+  if (hasTopRule && hasBottomRule) return false;
+  return true;
+}
+
+export function inspectClaudePasteScreen(lines: string[]): ClaudePasteScreenState {
+  let promptRow = -1;
+  let menu = false;
+  const minScan = Math.max(0, lines.length - 18);
+  for (let i = lines.length - 1; i >= minScan; i--) {
+    const l = lines[i];
+    if (!CLAUDE_PROMPT_LINE_RE.test(l)) continue;
+    if (isClaudeInteractiveMenuAt(lines, i)) {
+      menu = true;
+      break;
+    }
+    promptRow = i;
+    break;
+  }
+  const footerStart = promptRow >= 0 ? promptRow + 1 : Math.max(0, lines.length - 8);
+  let pasting = false;
+  let busy = false;
+  for (let i = footerStart; i < lines.length; i++) {
+    const t = lines[i].replace(/\u00a0/g, ' ').trim();
+    if (CLAUDE_PASTING_LINE_RE.test(t)) pasting = true;
+    if (CLAUDE_BUSY_SCREEN_RE.test(t)) busy = true;
+    if (CLAUDE_MENU_FOOTER_RE.test(t)) menu = true;
+  }
+  if (menu) {
+    promptRow = -1;
+  }
+  if (promptRow >= 0) {
+    for (let i = Math.max(0, promptRow - 5); i < promptRow; i++) {
+      const t = lines[i].replace(/\u00a0/g, ' ').trim();
+      if (CLAUDE_BUSY_SCREEN_RE.test(t)) busy = true;
+    }
+  }
+  let promptText: string | null = null;
+  if (promptRow >= 0) {
+    const norm = lines[promptRow].replace(/\u00a0/g, ' ').trimStart();
+    let body = norm.slice(1).trim();
+    if (CLAUDE_PLACEHOLDER_PROMPT_RE.test(body)) body = '';
+    if (!body) {
+      let bottomRule = -1;
+      for (let i = promptRow + 1; i < Math.min(lines.length, promptRow + 8); i++) {
+        if (CLAUDE_RULE_LINE_RE.test(lines[i].trim())) {
+          bottomRule = i;
+          break;
+        }
+      }
+      if (bottomRule > promptRow + 1) {
+        for (let i = promptRow + 1; i < bottomRule; i++) {
+          const cont = lines[i].replace(/\u00a0/g, ' ').trim();
+          if (cont) {
+            body = cont;
+            break;
+          }
+        }
+      }
+    }
+    promptText = body;
+  }
+  return { promptRow, menu, pasting, busy, promptText };
+}
+
+export function claudePromptMatchesDelivery(promptText: string | null, cleanText: string): boolean {
+  if (!promptText) return false;
+  const got = promptText.replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!got) return false;
+  const want = cleanText.replace(/\s+/g, ' ').trim();
+  if (!want) return false;
+  if (CLAUDE_IMAGE_TOKEN_RE.test(got) && claudeTextTriggersImageProbe(cleanText)) return true;
+  const pasted = CLAUDE_PASTED_TOKEN_RE.exec(got);
+  if (pasted) {
+    const lineCount = cleanText.split('\n').length;
+    if (pasted[1] !== undefined) {
+      const extraLines = Number(pasted[1]);
+      const expectedExtra = lineCount - 1;
+      if (lineCount >= 2 && extraLines >= 1 && extraLines <= expectedExtra + 2) {
+        if (claudeTextTriggersImageProbe(cleanText) || Math.abs(extraLines - expectedExtra) <= 2) return true;
+      }
+    } else if (lineCount >= 2 || cleanText.length >= 80) {
+      return true;
+    }
+  }
+  const probeLen = Math.min(want.length, got.length, 16);
+  if (probeLen < Math.min(want.length, 4)) return false;
+  const prefix = want.slice(0, probeLen);
+  return got.startsWith(prefix) || want.startsWith(got.slice(0, probeLen));
+}
+
+type ClaudePasteGateResult =
+  | { status: 'ready' }
+  | { status: 'pending'; nextDelayMs: number }
+  | { status: 'timed_out' };
+
+interface ClaudePasteProbeCache {
+  outSeq: number;
+  pending: boolean;
+  wasPending: boolean;
 }
 
 // Whether the head of a session's queue may be pasted now.
@@ -866,8 +1263,15 @@ export class SessionManager {
       cwd: o.cwd, collabDir, extraDirs: extraDirs.length ? extraDirs : undefined, peerToken, proc, buf: '', quiet: null, removed: false, exitWaiters: [],
       queue: [], recentDeliveries: [], pendingSeq: 0, permBlocked: false, questionWaiting: false, startupBlocked: false, firstTurnSeen: false, startupTail: '', codexTail: '', inputDisabledUntil: 0,
       hasDraft: false, draftLen: 0, draftComplex: false, draftTimer: null,
-      interruptedByUser: false, lastInputAt: 0, lastDeliveryAt: 0, deliveringUntil: 0,
-      inputSeq: 0, pendingClearSeq: null, waitSeq: 0, outSeq: 0, enterTimer: null, enterSystemArmed: false, enteringInput: null, pasteWriter: null,
+      interruptedByUser: false, escInterruptUntil: 0, interruptTail: '', interruptSettleTimer: null, lastPtyInterruptAt: 0, lastPtyInterruptConvId: null, lastInputAt: 0, lastDeliveryAt: 0, deliveringUntil: 0,
+      inputSeq: 0, pendingClearSeq: null, waitSeq: 0, outSeq: 0, enterTimer: null, enterPending: false, enterGen: 0, enterSystemArmed: false, enterOnRollback: null, enteringInput: null, postEnterTimer: null, postEnterSystemArmed: false, postEnterOnRollback: null, deliveryGen: 0, lastClaudePastingAt: 0,
+      screenTerm: o.agent === 'claude' ? new HeadlessTerminal({ cols, rows, scrollback: 0, allowProposedApi: true }) : null,
+      screenOps: [],
+      screenPendingBytes: 0,
+      screenWriting: false,
+      screenNeedsResync: false,
+      screenFlushWaiters: [],
+      pasteWriter: null,
       systemInjectedPending: 0, systemInjectedUntil: 0, subagentWait: false,
       modes: new Map(), appCursorKeys: false, interactiveSteps: [], interactiveTimer: null, interactiveActive: null, tail: '', trimmed: false, scrollDirty: false, firstOutAt: 0, lastOutAt: 0,
       initialPromptPending: deep && Boolean(o.prompt && !o.resume),
@@ -890,6 +1294,9 @@ export class SessionManager {
         if (m[1].split(';').includes('1')) s.appCursorKeys = m[2] === 'h';
       }
       s.tail = joined.slice(-MODE_TAIL);
+      if (s.info.agent === 'claude' && joined.includes('Pasting') && CLAUDE_PASTING_INDICATOR_RE.test(stripAnsiForMatch(joined))) {
+        s.lastClaudePastingAt = outNow;
+      }
       if (deep && !s.firstTurnSeen) {
         s.startupTail = (s.startupTail + stripAnsiForMatch(prevTail + d)).slice(-1024);
         if (!s.startupBlocked && STARTUP_BLOCK_RE.test(s.startupTail)) {
@@ -897,7 +1304,7 @@ export class SessionManager {
           s.waitSeq++;
           this.abortInteractiveSteps(s, 'blocked');
           let stateChanged = false;
-          if (s.pasteWriter?.source === 'deliver') {
+          if (s.pasteWriter?.source === 'deliver' || s.enterPending || s.enterTimer !== null) {
             this.cancelPasteWriter(s, true);
             this.stopEnter(s, 'uncertain', 'interrupted');
             s.hasDraft = s.draftComplex = true;
@@ -921,6 +1328,32 @@ export class SessionManager {
           s.inputDisabledUntil = outNow + CODEX_SANDBOX_SETTLE_MS;
         }
       }
+      if (s.info.status === 'working' && s.escInterruptUntil > outNow) {
+        if (s.interruptSettleTimer) {
+          if (hasActiveTurnOutput(s.info.agent, prevTail + d)) {
+            clearTimeout(s.interruptSettleTimer);
+            s.interruptSettleTimer = null;
+            s.interruptTail = '';
+          }
+        } else {
+          s.interruptTail = (s.interruptTail + d).slice(-4096);
+          const det = detectPtyTurnInterrupted(s.info.agent, s.interruptTail);
+          if (det === 'active-after') {
+            s.interruptTail = '';
+          } else if (det === 'confirmed') {
+            const isAltScreen = s.modes.get(1049) === true || s.modes.get(47) === true || s.modes.get(1047) === true;
+            if (!isAltScreen) {
+              this.confirmPtyInterrupt(s, outNow);
+            } else {
+              s.interruptSettleTimer = setTimeout(() => {
+                s.interruptSettleTimer = null;
+                this.confirmPtyInterrupt(s, Date.now());
+              }, ESC_ALT_SETTLE_MS);
+              s.interruptSettleTimer.unref?.();
+            }
+          }
+        }
+      }
       s.buf += d;
       s.scrollDirty = true;
       if (s.buf.length > BUF_MAX) {
@@ -930,6 +1363,7 @@ export class SessionManager {
         s.buf = tail;
         s.trimmed = true;
       }
+      if (d && s.screenTerm) this.feedScreenTerm(s, d);
       if (s.info.status === 'starting') {
         if (!deep && d) this.apply(s, { type: 'ready' });
         else this.armQuiet(s);
@@ -939,8 +1373,17 @@ export class SessionManager {
     proc.onExit(e => {
       if (s.peerToken) this.peerTokens.delete(s.peerToken);
       if (s.quiet) clearTimeout(s.quiet);
+      this.clearEscInterrupt(s);
+      this.clearLastPtyInterrupt(s);
       this.abortInteractiveSteps(s, 'exited');
       this.cancelPasteWriter(s, false);
+      const enterRb = s.enterOnRollback;
+      s.enterOnRollback = null;
+      enterRb?.();
+      this.clearPostEnter(s, 'rollback');
+      this.disposeScreenTerm(s);
+      s.enterPending = false;
+      s.enterGen++;
       if (s.enterTimer) {
         clearTimeout(s.enterTimer);
         s.enterTimer = null;
@@ -968,6 +1411,45 @@ export class SessionManager {
       if (s.info.status === 'starting') s.initialPromptPending = false;
       this.apply(s, isDeepAgent(s.info.agent) ? { type: 'quiet' } : { type: 'ready' });
     }, QUIET_MS);
+  }
+
+  private clearLastPtyInterrupt(s: Live) {
+    s.lastPtyInterruptAt = 0;
+    s.lastPtyInterruptConvId = null;
+  }
+
+  private clearEscInterrupt(s: Live) {
+    s.escInterruptUntil = 0;
+    s.interruptTail = '';
+    if (s.interruptSettleTimer) {
+      clearTimeout(s.interruptSettleTimer);
+      s.interruptSettleTimer = null;
+    }
+  }
+
+  private armEscInterrupt(s: Live, now = Date.now()) {
+    if (s.info.status !== 'working' || s.permBlocked || s.startupBlocked || s.questionWaiting) return;
+    if (s.escInterruptUntil <= now) s.interruptTail = '';
+    s.escInterruptUntil = now + ESC_INTERRUPT_WINDOW_MS;
+  }
+
+  private confirmPtyInterrupt(s: Live, at: number) {
+    this.clearEscInterrupt(s);
+    if (s.removed || s.info.status !== 'working') return;
+    this.abortInteractiveSteps(s, 'aborted');
+    s.firstTurnSeen = true;
+    s.startupBlocked = false;
+    s.permBlocked = false;
+    s.questionWaiting = false;
+    s.subagentWait = false;
+    s.deliveringUntil = 0;
+    s.initialPromptPending = false;
+    s.lastPtyInterruptAt = at;
+    s.lastPtyInterruptConvId = s.info.nativeSessionId;
+    this.syncBlocked(s);
+    s.info.turnError = { kind: 'interrupted', message: '已手动中断当前任务', at };
+    this.log({ kind: 'pty-interrupt', sessionId: s.info.id, agent: s.info.agent, at });
+    this.apply(s, { type: 'interrupted' });
   }
 
   private apply(s: Live, ev: StatusEvent) {
@@ -1025,6 +1507,18 @@ export class SessionManager {
         return { userTurn: false, intermediateStop: true };
       }
       if (body.event !== 'RateLimits') s.subagentWait = false;
+      const isStalePostInterruptPreInvocation =
+        body.event === 'PreInvocation' &&
+        beforeStatus === 'needs_you' &&
+        s.lastPtyInterruptAt > 0 &&
+        Date.now() - s.lastPtyInterruptAt < PTY_INTERRUPT_PREINVOCATION_GRACE_MS &&
+        typeof p.invocationNum === 'number' &&
+        p.invocationNum > 0 &&
+        (!s.lastPtyInterruptConvId || s.info.nativeSessionId === s.lastPtyInterruptConvId);
+      if (isStalePostInterruptPreInvocation) {
+        if (changed) this.emit({ t: 'session', session: s.info });
+        return { userTurn: false };
+      }
     } else {
       const nativeUpdate = nativeIdUpdate(s.info.nativeSessionId, body.event, p.session_id, p.source);
       if (nativeUpdate) {
@@ -1045,6 +1539,22 @@ export class SessionManager {
     let userTurn = false;
     let systemInjected = false;
     if (PROMPT_EVENTS.has(body.event)) {
+      const isMidTurnAgyInvocation =
+        body.event === 'PreInvocation' &&
+        s.info.agent === 'agy' &&
+        beforeStatus === 'working' &&
+        s.info.nativeSessionId === beforeNative &&
+        typeof p.invocationNum === 'number' &&
+        p.invocationNum > 0;
+      if (!isMidTurnAgyInvocation) {
+        this.clearEscInterrupt(s);
+        this.clearLastPtyInterrupt(s);
+      }
+      this.clearPostEnter(s, 'disarm');
+      if (body.event === 'UserPromptSubmit' && (s.pasteWriter?.source === 'deliver' || s.enterPending || s.enterTimer !== null)) {
+        this.cancelPasteWriter(s, true);
+        this.stopEnter(s, 'uncertain', 'interrupted');
+      }
       this.abortInteractiveSteps(s, 'aborted');
       s.firstTurnSeen = true;
       s.startupBlocked = false;
@@ -1067,8 +1577,12 @@ export class SessionManager {
         userTurn = true;
       }
     } else if (body.event === 'SessionStart' && beforeNative !== null && s.info.nativeSessionId !== beforeNative) {
+      this.clearPostEnter(s, 'rollback');
+      this.clearLastPtyInterrupt(s);
       userTurn = true;
     } else if (body.event === 'Stop' || body.event === 'StopFailure') {
+      this.clearPostEnter(s, 'disarm');
+      this.clearEscInterrupt(s);
       this.abortInteractiveSteps(s, 'aborted');
       s.firstTurnSeen = true;
       s.startupBlocked = false;
@@ -1095,6 +1609,8 @@ export class SessionManager {
       changed = true;
     }
     if (body.event === 'PermissionRequest') {
+      this.clearPostEnter(s, 'rollback');
+      this.clearEscInterrupt(s);
       const payload = body.payload as Record<string, unknown> | undefined;
       const rawTool = typeof payload?.tool_name === 'string' ? payload.tool_name : '';
       const shortTool = (rawTool.includes(':') ? rawTool.slice(rawTool.lastIndexOf(':') + 1) : rawTool).toLowerCase();
@@ -1108,7 +1624,7 @@ export class SessionManager {
       }
       s.waitSeq++;
       if (!isInteractiveQuestion) this.abortInteractiveSteps(s, 'blocked');
-      if (s.pasteWriter?.source === 'deliver') {
+      if (s.pasteWriter?.source === 'deliver' || s.enterPending || s.enterTimer !== null) {
         this.cancelPasteWriter(s, true);
         this.stopEnter(s, 'uncertain', 'interrupted');
         s.hasDraft = s.draftComplex = true;
@@ -1121,6 +1637,7 @@ export class SessionManager {
       }
     }
     else if (isStatusHook(body.event)) {
+      if (isWorkingHook(body.event)) this.clearPostEnter(s, 'disarm');
       s.permBlocked = false;
       if (body.event !== 'Notification') s.questionWaiting = false;
     } else if (body.event === 'SessionStart') {
@@ -1265,6 +1782,12 @@ export class SessionManager {
       if (!s.pasteWriter) s.proc.write(d);
       return;
     }
+    const isClearOrEditKey = /[\x03\x08\x0b\x15\x17\x7f]/.test(d);
+    const hasPasteFrame = d.includes(PASTE_START) || d.includes(PASTE_END);
+    const hasSubmitChar = !hasPasteFrame && /[\r\n]/.test(d);
+    // Editing/clearing keys immediately roll back an unconsumed post-Enter system marker; bare/batched Enter submits it;
+    // cursor motion (e.g. Ctrl+A before Ctrl+K) pauses the retry timer WITHOUT discarding the rollback callback.
+    this.clearPostEnter(s, isClearOrEditKey ? 'rollback' : hasSubmitChar ? 'disarm' : 'pause-timer');
     this.abortInteractiveSteps(s, 'aborted');
     if (!opts?.fromMobile) this.lastDesktopActive = Date.now();
     const wasPermBlocked = s.permBlocked;
@@ -1274,7 +1797,7 @@ export class SessionManager {
     s.waitSeq++;
     s.permBlocked = false;
     const interruptedMidPaste = s.pasteWriter?.source === 'deliver';
-    const interrupted = s.enterTimer !== null || interruptedMidPaste;
+    const interrupted = s.enterTimer !== null || s.enterPending || interruptedMidPaste;
     if (interrupted) {
       this.cancelPasteWriter(s, true);
       this.stopEnter(s, 'uncertain', 'interrupted');
@@ -1293,10 +1816,12 @@ export class SessionManager {
     }
     const paste = d.includes(PASTE_START) || d.includes(PASTE_END);
     const isSubmitEnter = !paste && (d === '\r' || d === '\n' || d === '\r\n');
+    const isBareEsc = !paste && isBareEscInput(d);
     const queuingBehindInputPaste = s.pasteWriter?.source === 'input' && !d.includes('\x03');
     const chunks = this.conptyChunks(d);
     let turnErrChanged = false;
     if (d.includes('\x03')) {
+      this.clearEscInterrupt(s);
       this.cancelPasteWriter(s, true);
       this.resetDraft(s);
       s.deliveringUntil = 0;
@@ -1312,15 +1837,22 @@ export class SessionManager {
       if (queued.length > 0) {
         if (isSubmitEnter) {
           queued[queued.length - 1].afterWrite = () => {
+            this.clearEscInterrupt(s);
             this.resetDraft(s);
             s.interruptedByUser = false;
             s.startupBlocked = false;
             s.initialPromptPending = false;
             if (this.syncDraft(s)) this.emit({ t: 'session', session: s.info });
           };
-        } else if (d === '\x15' || d === '\x1b') {
+        } else if (d === '\x15') {
           queued[queued.length - 1].afterWrite = () => {
             this.resetDraft(s);
+            if (this.syncDraft(s)) this.emit({ t: 'session', session: s.info });
+          };
+        } else if (isBareEsc) {
+          queued[queued.length - 1].afterWrite = () => {
+            if (s.hasDraft) s.draftComplex = true;
+            if (!wasPermBlocked) this.armEscInterrupt(s);
             if (this.syncDraft(s)) this.emit({ t: 'session', session: s.info });
           };
         } else {
@@ -1341,12 +1873,16 @@ export class SessionManager {
         s.pasteWriter!.chunks.push(...queued);
       }
     } else if (isSubmitEnter) {
+      this.clearEscInterrupt(s);
       this.resetDraft(s);
       s.interruptedByUser = false;
       s.startupBlocked = false;
       s.initialPromptPending = false;
-    } else if (d === '\x15' || d === '\x1b') {
+    } else if (d === '\x15') {
       this.resetDraft(s);
+    } else if (isBareEsc) {
+      if (s.hasDraft) s.draftComplex = true;
+      if (!wasPermBlocked) this.armEscInterrupt(s);
     } else {
       this.applyDraftInput(s, d, paste, wasPermBlocked);
     }
@@ -1395,6 +1931,7 @@ export class SessionManager {
       !active ||
       s.interactiveActive !== active ||
       s.enterTimer !== null ||
+      s.enterPending ||
       (s.pasteWriter !== null && s.pasteWriter.source !== 'interactive') ||
       s.pendingClearSeq !== null ||
       s.inputSeq !== active.inputSeq ||
@@ -1421,6 +1958,10 @@ export class SessionManager {
         : pasteFrame(step.text, s.modes.get(2004) === true, s.info.agent === 'codex' && process.platform === 'win32' ? CODEX_NEWLINE : '\n');
 
     if (step.kind === 'text') {
+      const pasteStartAt = Date.now();
+      const pasteStartOutSeq = s.outSeq;
+      const mayBeAsyncClaudePaste = s.info.agent === 'claude' && claudeTextTriggersImageProbe(step.text);
+      const pasteCache: ClaudePasteProbeCache = { outSeq: -1, pending: false, wasPending: false };
       const chunks = this.conptyChunks(data);
       this.writePaced(s, chunks, 'interactive', {
         guard: () => {
@@ -1445,8 +1986,8 @@ export class SessionManager {
             this.finishInteractiveBatch(s, { ok: true });
             return;
           }
-          // Reuse regular delivery's enterReady() floor + PTY echo-quiet gate so Windows Codex (~120ms Enter suppression
-          // after paste bursts) and large write-in pastes never drop the trailing Enter while still replying ok: true.
+          // Reuse regular delivery's enterReady() floor + PTY echo-quiet gate (plus Claude async paste wait)
+          // so Windows Codex paste bursts and Claude async image probes never swallow the trailing Enter.
           const schedulePasteSettle = (delayMs: number) => {
             s.interactiveTimer = setTimeout(() => {
               s.interactiveTimer = null;
@@ -1464,6 +2005,45 @@ export class SessionManager {
               });
               if (!r.ready) {
                 schedulePasteSettle(r.nextDelayMs);
+                return;
+              }
+              const sawPasting = s.info.agent === 'claude' && s.lastClaudePastingAt >= pasteStartAt;
+              if (s.info.agent === 'claude' && (sawPasting || mayBeAsyncClaudePaste)) {
+                void this.isClaudePastePending(s, {
+                  sawPasting,
+                  mayBeAsync: mayBeAsyncClaudePaste,
+                  pasteStartAt,
+                  finalWriteAt: injectAt,
+                  pasteStartOutSeq,
+                  cache: pasteCache,
+                }).then(
+                  res => {
+                    if (s.interactiveActive !== active) return;
+                    const postErr = this.interactiveGuardFailure(s, active);
+                    if (postErr) {
+                      this.abortInteractiveSteps(s, postErr);
+                      return;
+                    }
+                    if (res.status === 'pending') {
+                      schedulePasteSettle(res.nextDelayMs);
+                      return;
+                    }
+                    if (res.status === 'timed_out') {
+                      this.abortInteractiveSteps(s, 'aborted');
+                      return;
+                    }
+                    this.pumpInteractiveSteps(s);
+                  },
+                  () => {
+                    if (s.interactiveActive !== active) return;
+                    const postErr = this.interactiveGuardFailure(s, active);
+                    if (postErr) {
+                      this.abortInteractiveSteps(s, postErr);
+                      return;
+                    }
+                    this.pumpInteractiveSteps(s);
+                  },
+                );
                 return;
               }
               this.pumpInteractiveSteps(s);
@@ -1515,7 +2095,7 @@ export class SessionManager {
     const s = this.live.get(id);
     if (!s || s.removed || s.info.status === 'exited') return reject('exited');
     if (s.permBlocked || s.startupBlocked) return reject('blocked');
-    if (s.enterTimer !== null || s.pasteWriter !== null || s.pendingClearSeq !== null || s.interactiveActive !== null || s.interactiveSteps.length > 0) {
+    if (s.enterTimer !== null || s.enterPending || s.pasteWriter !== null || s.pendingClearSeq !== null || s.interactiveActive !== null || s.interactiveSteps.length > 0) {
       return reject('busy');
     }
     const steps: InteractiveStep[] = [];
@@ -1536,6 +2116,7 @@ export class SessionManager {
       steps.push({ kind: 'key', key: 'enter', delayMs: INTERACTIVE_KEY_STEP_MS });
     }
     if (steps.length === 0) return reject('invalid');
+    this.clearPostEnter(s, 'rollback');
     this.lastDesktopActive = Date.now();
     s.lastInputAt = this.lastDesktopActive;
     s.inputSeq++;
@@ -1566,7 +2147,7 @@ export class SessionManager {
       return { ok: false, reason: 'stale', draftSeq };
     }
     if (s.permBlocked || s.startupBlocked) return { ok: false, reason: 'blocked', draftSeq };
-    if (s.enterTimer || s.pasteWriter || s.interactiveActive) return { ok: false, reason: 'busy', draftSeq };
+    if (s.enterTimer || s.enterPending || s.pasteWriter || s.interactiveActive) return { ok: false, reason: 'busy', draftSeq };
     if (!/^(?:[\x01\x05\x08\x0b\x15\x7f]|\x1b\[[ABCD])+$/.test(d)) return { ok: false, reason: 'error', draftSeq };
     s.pendingClearSeq = null;
     try {
@@ -1575,6 +2156,7 @@ export class SessionManager {
       console.warn('[clear-input]', (e as Error).message);
       return { ok: false, reason: 'error', draftSeq };
     }
+    this.clearPostEnter(s, 'rollback');
     s.pendingClearSeq = draftSeq;
     if (s.hasDraft) s.draftComplex = true;
     return { ok: true, draftSeq };
@@ -1593,6 +2175,7 @@ export class SessionManager {
   confirmEmptyDraft(id: string, draftSeq: number): boolean {
     const s = this.live.get(id);
     if (!s || !s.hasDraft || s.info.status === 'exited' || s.inputSeq !== draftSeq || s.permBlocked || s.startupBlocked) return false;
+    this.clearPostEnter(s, 'rollback');
     this.resetDraft(s);
     s.lastInputAt = 0;
     this.syncDraft(s);
@@ -1609,13 +2192,14 @@ export class SessionManager {
       return { ok: false, reason: 'stale', draftSeq };
     }
     if (s.permBlocked || s.startupBlocked) return { ok: false, reason: 'blocked', draftSeq };
-    if ((s.info.status !== 'idle' && s.info.status !== 'needs_you') || s.enterTimer || s.pasteWriter || s.pendingClearSeq !== null || s.interactiveActive) return { ok: false, reason: 'busy', draftSeq };
+    if ((s.info.status !== 'idle' && s.info.status !== 'needs_you') || s.enterTimer || s.enterPending || s.pasteWriter || s.pendingClearSeq !== null || s.interactiveActive) return { ok: false, reason: 'busy', draftSeq };
     try {
       s.proc.write('\r');
     } catch (e) {
       console.warn('[send-draft]', (e as Error).message);
       return { ok: false, reason: 'error', draftSeq };
     }
+    this.clearPostEnter(s, 'disarm');
     s.inputSeq++;
     s.waitSeq++;
     s.lastInputAt = this.lastDesktopActive = Date.now();
@@ -1640,7 +2224,8 @@ export class SessionManager {
   dropQueued(id: string): void {
     const s = this.live.get(id);
     if (!s || s.queue.length === 0) return;
-    s.queue = [];
+    const dropped = s.queue.splice(0);
+    for (const item of dropped) item.onDeliveryFailed?.();
     this.emitQueue(s);
   }
 
@@ -1665,7 +2250,7 @@ export class SessionManager {
       }
     }
     const idSeq = `p-${++s.pendingSeq}`;
-    s.queue.push({ id: idSeq, text, system, silent: opts?.silent === true, queuedAt: Date.now(), onDelivered: opts?.onDelivered });
+    s.queue.push({ id: idSeq, text, system, silent: opts?.silent === true, queuedAt: Date.now(), onDelivered: opts?.onDelivered, onDeliveryFailed: opts?.onDeliveryFailed });
     s.info.queued = s.queue.length;
     this.emit({ t: 'session', session: s.info });
     this.queueTimer ??= setInterval(() => this.drain(), QUEUE_TICK_MS);
@@ -1735,7 +2320,7 @@ export class SessionManager {
     for (const s of this.live.values()) {
       if (s.recentDeliveries.length) this.pruneDeliveries(s, now);
       if (!s.queue.length) continue;
-      if (deliverable({ ...s, status: s.info.status, statusSince: s.info.statusSince, enterPending: s.enterTimer !== null || s.pasteWriter !== null, interactivePending: s.interactiveActive !== null || s.interactiveSteps.length > 0 }, now)) {
+      if (deliverable({ ...s, status: s.info.status, statusSince: s.info.statusSince, enterPending: s.enterTimer !== null || s.enterPending || s.pasteWriter !== null, interactivePending: s.interactiveActive !== null || s.interactiveSteps.length > 0 }, now)) {
         this.deliver(s, now);
       }
       if (s.queue.length) pending = true;
@@ -1746,13 +2331,392 @@ export class SessionManager {
     }
   }
 
+  private rollbackPostEnterSystem(s: Live) {
+    if (s.postEnterSystemArmed) {
+      s.postEnterSystemArmed = false;
+      if (s.systemInjectedPending > 0) s.systemInjectedPending--;
+      if (s.systemInjectedPending === 0) s.systemInjectedUntil = 0;
+    }
+    const rb = s.postEnterOnRollback;
+    s.postEnterOnRollback = null;
+    rb?.();
+  }
+
+  private clearPostEnter(s: Live, mode: 'disarm' | 'rollback' | 'pause-timer' = 'disarm') {
+    if (s.postEnterTimer) {
+      clearTimeout(s.postEnterTimer);
+      s.postEnterTimer = null;
+    }
+    s.deliveryGen++;
+    if (mode === 'rollback') {
+      this.rollbackPostEnterSystem(s);
+    } else if (mode === 'disarm') {
+      s.postEnterSystemArmed = false;
+      s.postEnterOnRollback = null;
+    }
+  }
+
+  private resolveScreenFlushWaiters(s: Live) {
+    const waiters = s.screenFlushWaiters.splice(0);
+    for (const w of waiters) w();
+  }
+
+  private feedScreenTerm(s: Live, data: string) {
+    if (s.removed || !s.screenTerm || !data) return;
+    if (s.screenNeedsResync) return;
+    if (data.length > SCREEN_TERM_MAX_PENDING_BYTES || s.screenPendingBytes + data.length > SCREEN_TERM_MAX_PENDING_BYTES) {
+      s.screenOps = [];
+      s.screenPendingBytes = 0;
+      s.screenNeedsResync = true;
+      if (!s.screenWriting) this.drainScreenTerm(s);
+      return;
+    }
+    for (let off = 0; off < data.length; off += SCREEN_TERM_CHUNK_BYTES) {
+      const piece = off === 0 && data.length <= SCREEN_TERM_CHUNK_BYTES ? data : data.slice(off, off + SCREEN_TERM_CHUNK_BYTES);
+      const tail = s.screenOps.at(-1);
+      if (tail?.kind === 'write' && tail.data.length + piece.length <= SCREEN_TERM_CHUNK_BYTES) {
+        tail.data += piece;
+      } else {
+        s.screenOps.push({ kind: 'write', data: piece });
+      }
+      s.screenPendingBytes += piece.length;
+    }
+    if (!s.screenWriting) this.drainScreenTerm(s);
+  }
+
+  private resizeScreenTerm(s: Live, cols: number, rows: number) {
+    if (s.removed || !s.screenTerm) return;
+    if (s.screenNeedsResync) return;
+    if (!s.screenWriting && s.screenOps.length === 0) {
+      try {
+        s.screenTerm.resize(cols, rows);
+      } catch {
+        s.screenNeedsResync = true;
+      }
+      return;
+    }
+    const tail = s.screenOps.at(-1);
+    if (tail?.kind === 'resize') {
+      tail.cols = cols;
+      tail.rows = rows;
+    } else {
+      s.screenOps.push({ kind: 'resize', cols, rows });
+    }
+  }
+
+  private drainScreenTerm(s: Live) {
+    if (s.removed || !s.screenTerm || s.screenWriting) return;
+    while (true) {
+      if (s.removed || !s.screenTerm) return;
+      if (s.screenNeedsResync) {
+        s.screenNeedsResync = false;
+        s.screenOps = [];
+        s.screenPendingBytes = 0;
+        const oldTerm = s.screenTerm;
+        const nextTerm = new HeadlessTerminal({
+          cols: s.info.cols || 120,
+          rows: s.info.rows || 36,
+          scrollback: 0,
+          allowProposedApi: true,
+        });
+        s.screenTerm = nextTerm;
+        try { oldTerm.dispose(); } catch { /* ignore */ }
+        const prefix = s.trimmed || s.buf.length > SCREEN_TAIL_BYTES ? modePrefix(s.modes) : '';
+        const replay = prepareScreenReplay(s.buf, prefix);
+        if (!replay) {
+          this.resolveScreenFlushWaiters(s);
+          return;
+        }
+        s.screenWriting = true;
+        try {
+          nextTerm.write(replay, () => {
+            if (s.removed || s.screenTerm !== nextTerm) return;
+            s.screenWriting = false;
+            this.drainScreenTerm(s);
+          });
+        } catch {
+          s.screenWriting = false;
+          this.resolveScreenFlushWaiters(s);
+        }
+        return;
+      }
+      const op = s.screenOps.shift();
+      if (!op) {
+        this.resolveScreenFlushWaiters(s);
+        return;
+      }
+      if (op.kind === 'resize') {
+        try {
+          s.screenTerm.resize(op.cols, op.rows);
+        } catch {
+          s.screenNeedsResync = true;
+        }
+        continue;
+      }
+      s.screenPendingBytes = Math.max(0, s.screenPendingBytes - op.data.length);
+      const term = s.screenTerm;
+      s.screenWriting = true;
+      try {
+        term.write(op.data, () => {
+          if (s.removed || s.screenTerm !== term) return;
+          s.screenWriting = false;
+          this.drainScreenTerm(s);
+        });
+      } catch {
+        s.screenWriting = false;
+        s.screenNeedsResync = true;
+        this.drainScreenTerm(s);
+      }
+      return;
+    }
+  }
+
+  private disposeScreenTerm(s: Live) {
+    const term = s.screenTerm;
+    s.screenTerm = null;
+    s.screenOps = [];
+    s.screenPendingBytes = 0;
+    s.screenWriting = false;
+    s.screenNeedsResync = false;
+    if (term) {
+      try {
+        term.dispose();
+      } catch { /* ignore */ }
+    }
+    this.resolveScreenFlushWaiters(s);
+  }
+
+  private async renderLiveScreen(s: Live): Promise<string[]> {
+    if (!s.screenTerm) {
+      const prefix = s.trimmed || s.buf.length > SCREEN_TAIL_BYTES ? modePrefix(s.modes) : '';
+      return renderScreen(s.buf, s.info.cols || 120, s.info.rows || 36, prefix);
+    }
+    if (s.screenWriting || s.screenOps.length > 0 || s.screenNeedsResync) {
+      await new Promise<void>(resolve => {
+        s.screenFlushWaiters.push(resolve);
+        if (!s.screenWriting) this.drainScreenTerm(s);
+      });
+    }
+    const term = s.screenTerm;
+    if (s.removed || !term) return [];
+    const buf = term.buffer.active;
+    const rows = s.info.rows || 36;
+    const lines: string[] = [];
+    for (let r = 0; r < rows; r++) {
+      lines.push(buf.getLine(buf.viewportY + r)?.translateToString(true) ?? '');
+    }
+    return lines;
+  }
+
+  private async isClaudePastePending(
+    s: Live,
+    opts: {
+      sawPasting: boolean;
+      mayBeAsync: boolean;
+      pasteStartAt: number;
+      finalWriteAt: number;
+      pasteStartOutSeq: number;
+      cache: ClaudePasteProbeCache;
+    },
+  ): Promise<ClaudePasteGateResult> {
+    const now = Date.now();
+    const elapsed = Math.max(0, now - opts.finalWriteAt);
+    const timedOut = elapsed >= CLAUDE_PASTE_MAX_WAIT_MS;
+    if (opts.mayBeAsync && !opts.sawPasting && s.outSeq === opts.pasteStartOutSeq) {
+      if (elapsed < CLAUDE_ASYNC_FIRST_ECHO_WAIT_MS) {
+        return { status: 'pending', nextDelayMs: Math.min(CLAUDE_PASTE_POLL_MS, CLAUDE_ASYNC_FIRST_ECHO_WAIT_MS - elapsed) };
+      }
+      return { status: 'ready' };
+    }
+    if (opts.cache.outSeq === s.outSeq) {
+      if (opts.cache.pending) {
+        return timedOut
+          ? { status: 'timed_out' }
+          : { status: 'pending', nextDelayMs: Math.min(CLAUDE_PASTE_POLL_MS, CLAUDE_PASTE_MAX_WAIT_MS - elapsed) };
+      }
+      if (opts.sawPasting || opts.cache.wasPending) {
+        const quietRem = Math.max(0, ECHO_QUIET_MS - Math.max(0, now - s.lastOutAt));
+        if (quietRem > 0 && !timedOut) return { status: 'pending', nextDelayMs: Math.max(ENTER_POLL_MS, quietRem) };
+      }
+      return { status: 'ready' };
+    }
+    if (s.outSeq === 0) {
+      return { status: 'ready' };
+    }
+    const snapOutSeq = s.outSeq;
+    const lines = await this.renderLiveScreen(s);
+    if (s.removed || s.info.status === 'exited') return { status: 'timed_out' };
+    const screen = inspectClaudePasteScreen(lines);
+    const pending =
+      screen.pasting ||
+      (opts.mayBeAsync && !screen.busy && !screen.menu && screen.promptRow >= 0 && screen.promptText === '');
+    // Only cache against the snapshot we actually rendered; if newer PTY output arrived mid-await,
+    // never trust a stale `pending === false` decision (e.g. `Pasting…` may have arrived during await).
+    opts.cache.outSeq = snapOutSeq;
+    opts.cache.pending = pending;
+    if (pending) {
+      opts.cache.wasPending = true;
+      const rem = CLAUDE_PASTE_MAX_WAIT_MS - Math.max(0, Date.now() - opts.finalWriteAt);
+      return rem > 0 ? { status: 'pending', nextDelayMs: Math.min(CLAUDE_PASTE_POLL_MS, rem) } : { status: 'timed_out' };
+    }
+    if (s.outSeq !== snapOutSeq) {
+      const rem = CLAUDE_PASTE_MAX_WAIT_MS - Math.max(0, Date.now() - opts.finalWriteAt);
+      if (rem > 0) return { status: 'pending', nextDelayMs: Math.min(ENTER_POLL_MS, rem) };
+      if (s.lastClaudePastingAt >= opts.pasteStartAt || opts.cache.wasPending) return { status: 'timed_out' };
+      return { status: 'ready' };
+    }
+    if (opts.sawPasting || opts.cache.wasPending) {
+      const quietRem = Math.max(0, ECHO_QUIET_MS - Math.max(0, Date.now() - s.lastOutAt));
+      if (quietRem > 0 && Date.now() - opts.finalWriteAt < CLAUDE_PASTE_MAX_WAIT_MS) {
+        return { status: 'pending', nextDelayMs: Math.max(ENTER_POLL_MS, quietRem) };
+      }
+    }
+    return { status: 'ready' };
+  }
+
+  private schedulePostEnterVerify(
+    s: Live,
+    opts: {
+      deliveryGen: number;
+      inputSeq: number;
+      cleanText: string;
+      system: boolean;
+      enterSentAt: number;
+      retriesLeft: number;
+      delayMs?: number;
+      quietSince?: number;
+    },
+  ) {
+    const guardValid = () =>
+      !s.removed &&
+      s.deliveryGen === opts.deliveryGen &&
+      s.inputSeq === opts.inputSeq &&
+      (s.info.status === 'needs_you' || s.info.status === 'idle') &&
+      !s.permBlocked &&
+      !s.startupBlocked &&
+      !s.questionWaiting &&
+      s.pendingClearSeq === null &&
+      !s.enterPending &&
+      s.enterTimer === null &&
+      s.pasteWriter === null &&
+      s.interactiveActive === null;
+
+    const abandonStuck = (reason: string, at: number) => {
+      this.rollbackPostEnterSystem(s);
+      s.hasDraft = s.draftComplex = true;
+      if (this.syncDraft(s)) this.emit({ t: 'session', session: s.info });
+      this.log({
+        kind: 'inject-stuck',
+        sessionId: s.info.id,
+        agent: s.info.agent,
+        reason,
+        at,
+      });
+    };
+
+    const delay = opts.delayMs ?? CLAUDE_POST_ENTER_VERIFY_MS;
+    s.postEnterTimer = setTimeout(() => {
+      s.postEnterTimer = null;
+      if (!guardValid()) return;
+      if (s.outSeq === 0) return;
+      const snapOutSeq = s.outSeq;
+      void this.renderLiveScreen(s).then(
+        lines => {
+          if (!guardValid()) return;
+          const now = Date.now();
+          if (s.outSeq !== snapOutSeq) {
+            if (now - opts.enterSentAt < CLAUDE_POST_ENTER_PASTING_MAX_MS) {
+              s.deliveringUntil = Math.max(s.deliveringUntil, now + CLAUDE_PASTE_POLL_MS + DELIVERY_INFLIGHT_MS);
+              this.schedulePostEnterVerify(s, { ...opts, delayMs: CLAUDE_PASTE_POLL_MS });
+            } else {
+              abandonStuck('screen-unstable', now);
+            }
+            return;
+          }
+          const screen = inspectClaudePasteScreen(lines);
+          if (screen.busy) {
+            s.postEnterSystemArmed = false;
+            s.postEnterOnRollback = null;
+            return;
+          }
+          if (screen.menu) {
+            this.rollbackPostEnterSystem(s);
+            return;
+          }
+          if (screen.pasting) {
+            if (now - opts.enterSentAt < CLAUDE_POST_ENTER_PASTING_MAX_MS) {
+              s.deliveringUntil = Math.max(s.deliveringUntil, now + CLAUDE_PASTE_POLL_MS + DELIVERY_INFLIGHT_MS);
+              this.schedulePostEnterVerify(s, { ...opts, delayMs: CLAUDE_PASTE_POLL_MS });
+            } else {
+              abandonStuck('pasting-timeout', now);
+            }
+            return;
+          }
+          if (!claudePromptMatchesDelivery(screen.promptText, opts.cleanText)) {
+            s.postEnterSystemArmed = false;
+            s.postEnterOnRollback = null;
+            return;
+          }
+          const quietRem = Math.max(0, ECHO_QUIET_MS - Math.max(0, now - s.lastOutAt));
+          const quietSince = opts.quietSince ?? now;
+          if (quietRem > 0 && now - quietSince < CLAUDE_POST_ENTER_QUIET_MAX_MS && now - opts.enterSentAt < CLAUDE_POST_ENTER_PASTING_MAX_MS) {
+            const nextDelay = Math.max(ENTER_POLL_MS, quietRem);
+            s.deliveringUntil = Math.max(s.deliveringUntil, now + nextDelay + DELIVERY_INFLIGHT_MS);
+            this.schedulePostEnterVerify(s, { ...opts, delayMs: nextDelay, quietSince });
+            return;
+          }
+          if (opts.retriesLeft > 0) {
+            s.lastDeliveryAt = now;
+            s.deliveringUntil = now + DELIVERY_INFLIGHT_MS;
+            if (opts.system) {
+              if (s.systemInjectedPending === 0) s.systemInjectedPending = 1;
+              s.systemInjectedUntil = now + SYSTEM_INJECT_TTL_MS;
+              s.postEnterSystemArmed = true;
+            }
+            try {
+              s.proc.write('\r');
+            } catch (e) {
+              console.warn('[inject-retry]', (e as Error).message);
+              abandonStuck('retry-write-error', now);
+              return;
+            }
+            this.log({
+              kind: 'inject-enter-retry',
+              sessionId: s.info.id,
+              agent: s.info.agent,
+              retriesLeft: opts.retriesLeft - 1,
+              at: now,
+            });
+            this.schedulePostEnterVerify(s, {
+              ...opts,
+              enterSentAt: now,
+              retriesLeft: opts.retriesLeft - 1,
+              delayMs: CLAUDE_POST_ENTER_VERIFY_MS,
+              quietSince: undefined,
+            });
+            return;
+          }
+          abandonStuck('unsubmitted-after-retry', now);
+        },
+        () => { /* ignore headless render error */ },
+      );
+    }, delay);
+    s.postEnterTimer.unref?.();
+  }
+
   private stopEnter(s: Live, state: 'failed' | 'uncertain', reason: 'write-error' | 'interrupted') {
     if (s.pasteWriter?.source === 'deliver') this.cancelPasteWriter(s, false);
     if (s.enterTimer) clearTimeout(s.enterTimer);
     s.enterTimer = null;
+    s.enterPending = false;
+    s.enterGen++;
+    this.clearPostEnter(s, 'disarm');
     s.deliveringUntil = 0;
     if (s.enterSystemArmed && s.systemInjectedPending > 0) s.systemInjectedPending--;
     s.enterSystemArmed = false;
+    const enterRb = s.enterOnRollback;
+    s.enterOnRollback = null;
+    enterRb?.();
     if (s.enteringInput) {
       s.enteringInput.state = state;
       s.enteringInput.reason = reason;
@@ -1761,12 +2725,17 @@ export class SessionManager {
   }
 
   private deliver(s: Live, now: number) {
+    this.clearPostEnter(s, 'rollback');
     this.abortInteractiveSteps(s, 'aborted');
     const item = s.queue.shift()!;
-    const { text, system, silent, onDelivered } = item;
+    const { text, system, silent, onDelivered, onDeliveryFailed } = item;
     const rawSlash = isSingleLineSlashCommand(text);
     const cleanText = rawSlash ? sanitizePaste(text.trim()) : sanitizePaste(text);
     const cleanChars = cleanText.length;
+    const pasteStartAt = now;
+    const pasteStartOutSeq = s.outSeq;
+    const mayBeAsyncClaudePaste = s.info.agent === 'claude' && !rawSlash && claudeTextTriggersImageProbe(cleanText);
+    const pasteCache: ClaudePasteProbeCache = { outSeq: -1, pending: false, wasPending: false };
     // Single-line CLI slash commands must be typed directly rather than wrapped in bracketed paste,
     // otherwise TUI input handlers (Claude Code / Codex / agy) treat them as pasted text instead of commands.
     const frame = rawSlash
@@ -1786,32 +2755,96 @@ export class SessionManager {
       s.recentDeliveries.push(s.enteringInput);
     }
     s.enterSystemArmed = false;
+    s.enterOnRollback = system ? (onDeliveryFailed ?? null) : null;
     const seq = s.inputSeq;
+    const myEnterGen = ++s.enterGen;
+    s.enterPending = true;
+
+    const deliveryBlocked = () =>
+      s.removed || s.info.status === 'exited' || s.inputSeq !== seq || s.permBlocked || s.startupBlocked || s.questionWaiting;
+
+    const abortPendingEnter = (reason?: string) => {
+      this.stopEnter(s, 'uncertain', 'interrupted');
+      if (!s.removed && s.info.status !== 'exited') {
+        s.hasDraft = s.draftComplex = true;
+        this.syncDraft(s);
+        this.emitQueue(s);
+        if (reason) {
+          this.log({ kind: 'inject-stuck', sessionId: s.info.id, agent: s.info.agent, reason, at: Date.now() });
+        }
+      }
+    };
 
     const startEnterWait = (injectAt: number) => {
-      if (s.removed || s.info.status === 'exited' || s.inputSeq !== seq || s.permBlocked || s.startupBlocked) {
-        this.stopEnter(s, 'uncertain', 'interrupted');
-        if (!s.removed && s.info.status !== 'exited') {
-          s.hasDraft = s.draftComplex = true;
-          this.syncDraft(s);
-          this.emitQueue(s);
-        }
+      if (s.enterGen !== myEnterGen) return;
+      if (deliveryBlocked()) {
+        abortPendingEnter();
         return;
       }
       const waitNow = Date.now();
       const initial = enterReady({ agent: s.info.agent, chars: cleanChars, injectAt, lastOutAt: s.lastOutAt, now: waitNow });
       s.lastDeliveryAt = waitNow;
       s.deliveringUntil = waitNow + initial.nextDelayMs + DELIVERY_INFLIGHT_MS;
+
+      const submitEnter = () => {
+        if (s.enterGen !== myEnterGen) return;
+        if (deliveryBlocked()) {
+          abortPendingEnter();
+          return;
+        }
+        const submitNow = Date.now();
+        s.lastDeliveryAt = submitNow;
+        s.deliveringUntil = submitNow + DELIVERY_INFLIGHT_MS;
+        // Arm systemInjectedPending only right before writing `\r` so a late hook from a prior turn
+        // arriving during chunking or enterReady() can never consume this delivery's system marker.
+        if (system) {
+          s.systemInjectedPending++;
+          s.systemInjectedUntil = submitNow + SYSTEM_INJECT_TTL_MS;
+          s.enterSystemArmed = true;
+        }
+        try {
+          s.proc.write('\r');
+        } catch (e) {
+          console.warn('[inject]', (e as Error).message);
+          this.stopEnter(s, 'failed', 'write-error');
+          s.hasDraft = s.draftComplex = true;
+          this.syncDraft(s);
+          this.emitQueue(s);
+          return;
+        }
+        s.enterPending = false;
+        s.enterSystemArmed = false;
+        s.enterOnRollback = null;
+        s.enteringInput = null;
+        const postGen = s.deliveryGen;
+        onDelivered?.();
+        if (
+          !s.removed &&
+          s.deliveryGen === postGen &&
+          s.info.agent === 'claude' &&
+          !rawSlash &&
+          !cleanText.trimStart().startsWith('!') &&
+          (s.info.status === 'needs_you' || s.info.status === 'idle')
+        ) {
+          s.postEnterSystemArmed = system;
+          s.postEnterOnRollback = system ? (onDeliveryFailed ?? null) : null;
+          this.schedulePostEnterVerify(s, {
+            deliveryGen: postGen,
+            inputSeq: seq,
+            cleanText,
+            system,
+            enterSentAt: submitNow,
+            retriesLeft: 1,
+          });
+        }
+      };
+
       const scheduleEnter = (delayMs: number) => {
         s.enterTimer = setTimeout(() => {
           s.enterTimer = null;
-          if (s.removed || s.info.status === 'exited' || s.inputSeq !== seq || s.permBlocked || s.startupBlocked) {
-            this.stopEnter(s, 'uncertain', 'interrupted');
-            if (!s.removed && s.info.status !== 'exited') {
-              s.hasDraft = s.draftComplex = true;
-              this.syncDraft(s);
-              this.emitQueue(s);
-            }
+          if (s.enterGen !== myEnterGen) return;
+          if (deliveryBlocked()) {
+            abortPendingEnter();
             return;
           }
           const pollNow = Date.now();
@@ -1827,28 +2860,41 @@ export class SessionManager {
             scheduleEnter(r.nextDelayMs);
             return;
           }
-          s.lastDeliveryAt = pollNow;
-          s.deliveringUntil = pollNow + DELIVERY_INFLIGHT_MS;
-          // Arm systemInjectedPending only right before writing `\r` so a late hook from a prior turn
-          // arriving during chunking or enterReady() can never consume this delivery's system marker.
-          if (system) {
-            s.systemInjectedPending++;
-            s.systemInjectedUntil = pollNow + SYSTEM_INJECT_TTL_MS;
-            s.enterSystemArmed = true;
-          }
-          try {
-            s.proc.write('\r');
-          } catch (e) {
-            console.warn('[inject]', (e as Error).message);
-            this.stopEnter(s, 'failed', 'write-error');
-            s.hasDraft = s.draftComplex = true;
-            this.syncDraft(s);
-            this.emitQueue(s);
+          const sawPasting = s.info.agent === 'claude' && s.lastClaudePastingAt >= pasteStartAt;
+          if (s.info.agent === 'claude' && (sawPasting || mayBeAsyncClaudePaste)) {
+            void this.isClaudePastePending(s, {
+              sawPasting,
+              mayBeAsync: mayBeAsyncClaudePaste,
+              pasteStartAt,
+              finalWriteAt: injectAt,
+              pasteStartOutSeq,
+              cache: pasteCache,
+            }).then(
+              res => {
+                if (s.enterGen !== myEnterGen) return;
+                if (deliveryBlocked()) {
+                  abortPendingEnter();
+                  return;
+                }
+                if (res.status === 'pending') {
+                  const nextNow = Date.now();
+                  s.deliveringUntil = nextNow + res.nextDelayMs + DELIVERY_INFLIGHT_MS;
+                  scheduleEnter(res.nextDelayMs);
+                  return;
+                }
+                if (res.status === 'timed_out') {
+                  abortPendingEnter('pasting-timeout');
+                  return;
+                }
+                submitEnter();
+              },
+              () => {
+                submitEnter();
+              },
+            );
             return;
           }
-          s.enterSystemArmed = false;
-          s.enteringInput = null;
-          onDelivered?.();
+          submitEnter();
         }, delayMs);
       };
       scheduleEnter(initial.nextDelayMs);
@@ -1856,14 +2902,10 @@ export class SessionManager {
 
     const ok = this.writePaced(s, chunks, 'deliver', {
       guard: () => {
-        if (s.removed || s.info.status === 'exited' || s.inputSeq !== seq || s.permBlocked || s.startupBlocked) {
+        if (s.enterGen !== myEnterGen) return false;
+        if (deliveryBlocked()) {
           this.cancelPasteWriter(s, true);
-          this.stopEnter(s, 'uncertain', 'interrupted');
-          if (!s.removed && s.info.status !== 'exited') {
-            s.hasDraft = s.draftComplex = true;
-            this.syncDraft(s);
-            this.emitQueue(s);
-          }
+          abortPendingEnter();
           return false;
         }
         return true;
@@ -1894,7 +2936,8 @@ export class SessionManager {
 
   private dropQueue(s: Live) {
     if (s.queue.length) this.log({ kind: 'inject-dropped', sessionId: s.info.id, count: s.queue.length, at: Date.now() });
-    s.queue = [];
+    const dropped = s.queue.splice(0);
+    for (const item of dropped) item.onDeliveryFailed?.();
     s.recentDeliveries = [];
     s.enteringInput = null;
     if (s.info.queued) s.info.queued = 0;
@@ -1913,6 +2956,7 @@ export class SessionManager {
     }
     s.info.cols = cols;
     s.info.rows = rows;
+    this.resizeScreenTerm(s, cols, rows);
     this.emit({ t: 'session', session: s.info });
   }
 
@@ -1995,9 +3039,18 @@ export class SessionManager {
     this.peerTokens.delete(s.peerToken);
     s.removed = true;
     this.dropQueue(s);
+    this.clearEscInterrupt(s);
+    this.clearLastPtyInterrupt(s);
     this.clearDraftTimer(s);
     this.abortInteractiveSteps(s, 'exited');
     this.cancelPasteWriter(s, false);
+    const enterRb = s.enterOnRollback;
+    s.enterOnRollback = null;
+    enterRb?.();
+    this.clearPostEnter(s, 'rollback');
+    this.disposeScreenTerm(s);
+    s.enterPending = false;
+    s.enterGen++;
     if (s.quiet) clearTimeout(s.quiet);
     if (s.enterTimer) {
       clearTimeout(s.enterTimer);

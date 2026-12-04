@@ -128,7 +128,7 @@ export interface WindowMetrics {
 
 export function windowName(label: string): string {
   const m = /^(?:(.+)\s+)?(\d+)([hdm])$/.exec(label);
-  if (!m) return `${label} 窗口`;
+  if (!m) return /[\u4e00-\u9fff]/.test(label) ? label : `${label} 窗口`;
   return `${m[1] ? `${m[1]} ` : ''}${m[2]} ${{ h: '小时', d: '天', m: '分钟' }[m[3] as 'h' | 'd' | 'm']}窗口`;
 }
 

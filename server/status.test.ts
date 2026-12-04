@@ -38,6 +38,15 @@ describe('reduceStatus', () => {
     expect(reduceStatus('working', { type: 'input', data: 'hello' })).toBe('working');
   });
 
+  it('interrupted only moves working to needs_you', () => {
+    const ev = { type: 'interrupted' as const };
+    expect(reduceStatus('working', ev)).toBe('needs_you');
+    expect(reduceStatus('starting', ev)).toBe('starting');
+    expect(reduceStatus('idle', ev)).toBe('idle');
+    expect(reduceStatus('needs_you', ev)).toBe('needs_you');
+    expect(reduceStatus('exited', ev)).toBe('exited');
+  });
+
   it('quiet only moves starting', () => {
     expect(reduceStatus('starting', { type: 'quiet' })).toBe('needs_you');
     expect(reduceStatus('working', { type: 'quiet' })).toBe('working');

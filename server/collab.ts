@@ -62,6 +62,7 @@ export interface CollabDeps {
     text: string;
     system: boolean;
     onDelivered?: () => void;
+    onDeliveryFailed?: () => void;
     cardMeta: NonNullable<Card['meta']>;
   }) => { task: Task; session: SessionInfo; card: Card };
 }
@@ -106,7 +107,8 @@ function firstLinePreview(text: string | undefined, max = 100): string {
 export function createCollabManager(deps: CollabDeps) {
   const { stateDir, store, sessions } = deps;
   const obligations = new Map<string, ReplyObligation>(); // id -> obligation
-  const deliveredHops = new Map<string, number>(); // targetSessionId -> hop of just-delivered injected prompt
+  const deliveredHops = new Map<string, { hop: number; token: number }>(); // targetSessionId -> hop of just-delivered injected prompt
+  let deliveryTokenSeq = 0;
   const sessionHops = new Map<string, number>(); // sessionId -> active turn's hop depth (0 = human turn)
   const seededInitialHop = new Set<string>(); // sessions whose first CLI-arg prompt should keep its seeded hop
   const turnSentCounts = new Map<string, Map<string, number>>(); // sessionId -> (targetKey -> send count in current turn)
@@ -320,12 +322,39 @@ export function createCollabManager(deps: CollabDeps) {
     seededInitialHop.add(sessionId);
   }
 
-  function onSystemDelivered(targetSessionId: string, hop: number, obligationId?: string): void {
-    deliveredHops.set(targetSessionId, hop);
+  function onSystemDelivered(targetSessionId: string, hop: number, obligationId?: string): number {
+    const token = ++deliveryTokenSeq;
+    deliveredHops.set(targetSessionId, { hop, token });
     if (obligationId) {
       const o = obligations.get(obligationId);
       if (o && o.targetSessionId === targetSessionId && o.stage === 'queued') {
         o.stage = 'delivered';
+      }
+    }
+    return token;
+  }
+
+  function onSystemDeliveryFailed(targetSessionId: string, token: number, obligationId?: string): void {
+    if (token) {
+      const cur = deliveredHops.get(targetSessionId);
+      if (cur && cur.token === token) {
+        deliveredHops.delete(targetSessionId);
+      } else {
+        // Phase relay (`migrateSessionState`) may have moved the hop entry to the replacement session ID
+        // before `sessions.remove(prev.id)` fires rollback; match by the unique delivery token.
+        for (const [sid, entry] of deliveredHops) {
+          if (entry.token === token) {
+            deliveredHops.delete(sid);
+            break;
+          }
+        }
+      }
+    }
+    if (obligationId) {
+      const o = obligations.get(obligationId);
+      // Obligation IDs are globally unique UUIDs: delete even if `migrateSessionState` rewrote `targetSessionId`.
+      if (o && o.stage !== 'armed') {
+        obligations.delete(obligationId);
       }
     }
   }
@@ -334,7 +363,7 @@ export function createCollabManager(deps: CollabDeps) {
     turnSentCounts.delete(sessionId);
     if (systemInjected) {
       seededInitialHop.delete(sessionId);
-      const hop = deliveredHops.get(sessionId) ?? 1;
+      const hop = deliveredHops.get(sessionId)?.hop ?? 1;
       deliveredHops.delete(sessionId);
       sessionHops.set(sessionId, hop);
       // Promote delivered reply-back obligations for this session so ONLY the injected turn arms them.
@@ -383,13 +412,17 @@ export function createCollabManager(deps: CollabDeps) {
     const hopLimitReached = nextHop >= MAX_DELEGATION_HOPS;
     try {
       let deliveredSessionId = '';
+      let deliveryToken = 0;
       const delivered = deps.deliverToTask({
         targetTask: parent,
         project: parentProject,
         text: makeText(hopLimitReached),
         system: true,
         onDelivered: () => {
-          if (deliveredSessionId) onSystemDelivered(deliveredSessionId, nextHop);
+          if (deliveredSessionId) deliveryToken = onSystemDelivered(deliveredSessionId, nextHop);
+        },
+        onDeliveryFailed: () => {
+          if (deliveredSessionId && deliveryToken) onSystemDeliveryFailed(deliveredSessionId, deliveryToken);
         },
         cardMeta: {
           sourceTaskId: child.id,
@@ -487,13 +520,17 @@ export function createCollabManager(deps: CollabDeps) {
       const text = forwardText({ title: task.title, agent: session.agent }, replyText, note, { replyBack: false });
       try {
       let deliveredSessionId = '';
+      let deliveryToken = 0;
       const delivered = deps.deliverToTask({
         targetTask: source,
         project: sourceProject,
         text,
         system: true,
         onDelivered: () => {
-          if (deliveredSessionId) onSystemDelivered(deliveredSessionId, nextHop);
+          if (deliveredSessionId) deliveryToken = onSystemDelivered(deliveredSessionId, nextHop);
+        },
+        onDeliveryFailed: () => {
+          if (deliveredSessionId && deliveryToken) onSystemDeliveryFailed(deliveredSessionId, deliveryToken);
         },
         cardMeta: {
           sourceTaskId: task.id,
@@ -752,6 +789,7 @@ export function createCollabManager(deps: CollabDeps) {
 
     let obligationId: string | undefined;
     let boundSessionId = target.sessionId ?? '';
+    let deliveryToken = 0;
     const { task: deliveredTask, session: deliveredSession } = deps.deliverToTask({
       targetTask: target,
       project,
@@ -759,7 +797,11 @@ export function createCollabManager(deps: CollabDeps) {
       system: true,
       onDelivered: () => {
         const sid = store.getTask(target.id)?.sessionId ?? boundSessionId;
-        if (sid) onSystemDelivered(sid, hop, obligationId);
+        if (sid) deliveryToken = onSystemDelivered(sid, hop, obligationId);
+      },
+      onDeliveryFailed: () => {
+        const sid = store.getTask(target.id)?.sessionId ?? boundSessionId;
+        if (sid) onSystemDeliveryFailed(sid, deliveryToken, obligationId);
       },
       cardMeta: {
         sourceTaskId: caller.id,
@@ -1065,6 +1107,7 @@ export function createCollabManager(deps: CollabDeps) {
     // pasteIntoTask writes this task object (round included) back to the store.
     const updated: Task = { ...child, delegation: { ...d, round: nextRound } };
     let boundSessionId = child.sessionId ?? '';
+    let deliveryToken = 0;
     // Queueing the note re-emits the child's session synchronously. A dialog still open from the previous round was
     // already reported, so that emit must not count as the new round's notice: hold the slot while delivering.
     blockNotified.set(child.id, nextRound);
@@ -1077,7 +1120,11 @@ export function createCollabManager(deps: CollabDeps) {
         system: true,
         onDelivered: () => {
           const sid = store.getTask(child.id)?.sessionId ?? boundSessionId;
-          if (sid) onSystemDelivered(sid, hop);
+          if (sid) deliveryToken = onSystemDelivered(sid, hop);
+        },
+        onDeliveryFailed: () => {
+          const sid = store.getTask(child.id)?.sessionId ?? boundSessionId;
+          if (sid && deliveryToken) onSystemDeliveryFailed(sid, deliveryToken);
         },
         cardMeta: { sourceTaskId: caller.id, peerHop: hop, delegation: 'rework' },
       });
@@ -1136,6 +1183,7 @@ export function createCollabManager(deps: CollabDeps) {
     registerReplyBack,
     seedSessionHop,
     onSystemDelivered,
+    onSystemDeliveryFailed,
     onPromptStart,
     onPrimaryStop,
     listPeers,

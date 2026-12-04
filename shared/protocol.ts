@@ -618,7 +618,7 @@ export interface QuotaInfo {
   windows: QuotaWindow[];
   at: number; // ms epoch when observed
   plan?: string; // optional subscription tier/account source (e.g. 'plus', 'pro', 'Google')
-  source?: 'statusline' | 'rollout' | 'transcript';
+  source?: 'statusline' | 'rollout' | 'transcript' | 'log';
 }
 
 // Live prompt context window occupancy of one session (cached vs uncached vs remaining), derived from statusLine or transcripts.

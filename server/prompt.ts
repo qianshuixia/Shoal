@@ -9,20 +9,39 @@ const { Terminal } = xtermHeadless;
 // wait it was read in) lets a refused answer tell "the screen changed under the same wait" from "already answered".
 export type { PromptKind, PromptKey, PromptView };
 
-const TAIL_BYTES = 128 * 1024;
+export const SCREEN_TAIL_BYTES = 128 * 1024;
 const MAX_LABEL_CHARS = 160; // a key label only; the full option line is in `lines`
 
 // Replays the end of a session's raw output into a headless terminal of the session's size and returns its screen.
-export async function renderScreen(raw: string, cols: number, rows: number): Promise<string[]> {
-  return (await replayScreen(raw, cols, rows)).lines;
+// When the caller's raw buffer is sliced or already trimmed, pass `modePrefix` so DEC private modes (e.g. `?1049h`)
+// stay active before incremental cursor-addressed redraws are applied.
+export async function renderScreen(raw: string, cols: number, rows: number, modePrefix = ''): Promise<string[]> {
+  return (await replayScreen(raw, cols, rows, modePrefix)).lines;
 }
 
-async function replayScreen(raw: string, cols: number, rows: number) {
-  let data = raw.length > TAIL_BYTES ? raw.slice(-TAIL_BYTES) : raw;
-  if (data !== raw) {
+const ALT_SCREEN_SEQ_RE = /\x1b\[\?(?:[\d;]*;)?(?:47|1047|1049)(?:;[\d;]*)?[hl]/;
+const ALT_SCREEN_PREFIX_RE = /\x1b\[\?(?:47|1047|1049)h/g;
+
+export function prepareScreenReplay(raw: string, modePrefix = ''): string {
+  let data = raw.length > SCREEN_TAIL_BYTES ? raw.slice(-SCREEN_TAIL_BYTES) : raw;
+  const sliced = data !== raw;
+  if (sliced) {
     const nl = data.indexOf('\n');
     if (nl >= 0 && nl < 4096) data = data.slice(nl + 1);
   }
+  if (modePrefix) {
+    // If the retained window still includes the real alt-screen transition (e.g. `?1049h`), never pre-enable
+    // alt-screen ahead of it — otherwise pre-switch normal-screen output is painted into the alternate buffer.
+    const effectivePrefix = ALT_SCREEN_SEQ_RE.test(data) ? modePrefix.replace(ALT_SCREEN_PREFIX_RE, '') : modePrefix;
+    if (effectivePrefix && (sliced || !data.startsWith(effectivePrefix))) {
+      data = effectivePrefix + data;
+    }
+  }
+  return data;
+}
+
+async function replayScreen(raw: string, cols: number, rows: number, modePrefix = '') {
+  const data = prepareScreenReplay(raw, modePrefix);
   const term = new Terminal({ cols, rows, scrollback: 0, allowProposedApi: true });
   try {
     await new Promise<void>(resolve => term.write(data, resolve));

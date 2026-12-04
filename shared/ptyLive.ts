@@ -112,6 +112,70 @@ const CLAUDE_PLACEHOLDER_RE = /^❯[\s\u00a0]+Try\s+"/i;
 const CODEX_PLACEHOLDER_RE = /^›[\s\u00a0]+(?:Improve documentation|Summarize recent commits|Explain this codebase|Write tests|Find and fix|Ask Codex|Type a message)/i;
 const PROMPT_FOOTER_EXTRA_RE = /^(?:\?\s+for\s+shortcuts|shift\+tab\b|\d+%\s+context\s+left\b|press\s+esc\b)/i;
 const OUTPUT_STOP_RE = /^(?:[●⏺•▸▾✓✗]\s|reply:|FAKE AGENT\b|Allow\?|Do you (?:want|trust)\b|Press Enter\b|Hooks need review\b|Interrupted$|Escaped$|RESUMED\b)/i;
+const CLI_INTERRUPTED_PREFIX_RE = /^(?:[⎿└][\s\u00a0]+Interrupted(?:[\s\u00a0]|·|$)|■[\s\u00a0]+Conversation\b)/i;
+const CODEX_INTERRUPTED_KNOWN_FULL_RE =
+  /^■[\s\u00a0]+Conversation interrupted[\s\u00a0]*[-–—·][\s\u00a0]*(?:use \/feedback if something went wrong|tell the model what to do differently)\.?$/i;
+const CLI_INTERRUPTED_LINE_RE =
+  /^(?:[⎿└][\s\u00a0]+Interrupted[\s\u00a0]*·[\s\u00a0]*What should (?:Antigravity CLI|Claude) do instead\?|■[\s\u00a0]+Conversation interrupted(?:\s*[-–—·].*)?)$/i;
+const CLAUDE_TOOL_HEADER_RE =
+  /^[⏺●]\s+(?:[A-Z][A-Za-z0-9_]*\(|(?:Reading|Searching(?:\s+for)?|Running|Editing|Writing|Updating|Fetching|Exploring|Listing|Deleting|Moving|Copying|Checking|Waiting|Ran|Read|Edited|Wrote|Searched)\s+\d+\s+(?:files?|shell\s+commands?|commands?|patterns?|matches?|tools?|agents?|tasks?|directories|lines?)(?:\s*·\s*\d+\s+(?:failed|errors?|warnings?))?…?$)/;
+
+// Matches a 1..3-line CLI interrupted banner (supporting both word-boundary wraps and mid-word hard wraps).
+function matchWrappedCliInterrupted(lines: TermLineSample[], startIdx: number): number {
+  const norm = (i: number) => lines[i].text.replace(/\u00a0/g, ' ').trim();
+  const first = norm(startIdx);
+  if (!first) return -1;
+  // For Codex banners, prefer consuming the full wrapped suffix (`... went` + `wrong`) before falling back to line 0.
+  if (/^■[\s\u00a0]+Conversation\b/i.test(first)) {
+    for (let span = Math.min(3, lines.length - startIdx); span >= 2; span--) {
+      const parts: string[] = [];
+      let valid = true;
+      for (let k = 0; k < span; k++) {
+        const t = norm(startIdx + k);
+        if (!t) {
+          valid = false;
+          break;
+        }
+        parts.push(t);
+      }
+      if (!valid) continue;
+      const cands = span === 2
+        ? [parts[0] + parts[1], `${parts[0]} ${parts[1]}`]
+        : [
+            parts[0] + parts[1] + parts[2],
+            `${parts[0]} ${parts[1]}${parts[2]}`,
+            `${parts[0]}${parts[1]} ${parts[2]}`,
+            `${parts[0]} ${parts[1]} ${parts[2]}`,
+          ];
+      if (cands.some((c) => CODEX_INTERRUPTED_KNOWN_FULL_RE.test(c))) return startIdx + span - 1;
+    }
+  }
+  if (CLI_INTERRUPTED_LINE_RE.test(first)) return startIdx;
+  if (!CLI_INTERRUPTED_PREFIX_RE.test(first)) return -1;
+  for (let span = 2; span <= 3 && startIdx + span <= lines.length; span++) {
+    const parts: string[] = [];
+    let valid = true;
+    for (let k = 0; k < span; k++) {
+      const t = norm(startIdx + k);
+      if (!t) {
+        valid = false;
+        break;
+      }
+      parts.push(t);
+    }
+    if (!valid) break;
+    const cands = span === 2
+      ? [parts[0] + parts[1], `${parts[0]} ${parts[1]}`]
+      : [
+          parts[0] + parts[1] + parts[2],
+          `${parts[0]} ${parts[1]}${parts[2]}`,
+          `${parts[0]}${parts[1]} ${parts[2]}`,
+          `${parts[0]} ${parts[1]} ${parts[2]}`,
+        ];
+    if (cands.some((c) => CLI_INTERRUPTED_LINE_RE.test(c))) return startIdx + span - 1;
+  }
+  return -1;
+}
 
 // Parses agy's live bottom subagent status line, e.g.:
 // `● Agent(gemini-reviewer: E-⑧ 首领破绽节奏只读评审员) · Gemini 4 Neon   The inconsistent break dama... · 3m48s`
@@ -180,7 +244,7 @@ function isChromeLine(agent: AgentKind, raw: string): boolean {
   const t = raw.trim();
   if (!t) return true;
   if (RULE_RE.test(t) || EMBEDDED_RULE_RE.test(t)) return true;
-  if (TIP_LINE_RE.test(t) || FOOTER_NOISE_RE.test(t)) return true;
+  if (TIP_LINE_RE.test(t) || FOOTER_NOISE_RE.test(t) || CLI_INTERRUPTED_LINE_RE.test(t)) return true;
   if (agent === 'agy' && (AGY_STATS_RE.test(t) || AGY_MARKER_RE.test(t) || AGY_BANNER_RE.test(t))) return true;
   if ((agent === 'agy' || agent === 'fake') && (AGY_PROMO_RE.test(t) || AGY_PLACEHOLDER_PROMPT_RE.test(t) || AGY_TODO_LINE_RE.test(t))) return true;
   if (BRAILLE_SPINNER_RE.test(t)) return true;
@@ -221,6 +285,13 @@ export function extractPtyLiveFromLines(
       subagents.unshift(subBar);
       end--;
       continue;
+    }
+    if (
+      CLI_INTERRUPTED_LINE_RE.test(t) ||
+      (end >= 2 && matchWrappedCliInterrupted(lines, end - 2) === end - 1) ||
+      (end >= 3 && matchWrappedCliInterrupted(lines, end - 3) === end - 1)
+    ) {
+      break;
     }
     if (RULE_RE.test(t) || EMBEDDED_RULE_RE.test(t) || TIP_LINE_RE.test(t) || FOOTER_NOISE_RE.test(t)) {
       end--;
@@ -313,7 +384,14 @@ export function extractPtyLiveFromLines(
 
     const mutedLines: string[] = [];
     const answerLines: string[] = [];
-    for (const l of body.slice(anchor)) {
+    const agySlice = body.slice(anchor);
+    for (let i = 0; i < agySlice.length; i++) {
+      const intEnd = matchWrappedCliInterrupted(agySlice, i);
+      if (intEnd >= 0) {
+        i = intEnd;
+        continue;
+      }
+      const l = agySlice[i];
       const t = l.text.trim();
       if (!t) {
         if (answerLines.length > 0) answerLines.push('');
@@ -370,17 +448,24 @@ export function extractPtyLiveFromLines(
       };
     }
     const first = body[anchor].text.trim();
-    if (/^[⏺●]\s+[A-Z][A-Za-z0-9_]*\(/.test(first)) {
+    if (CLAUDE_TOOL_HEADER_RE.test(first)) {
       return {
         ...(spinnerThinking ? { thinkingText: spinnerThinking } : {}),
         ...(spinnerText ? { spinnerText } : {}),
         ...subPatch,
       };
     }
-    const linesOut = body
-      .slice(anchor)
-      .filter((l, idx) => idx === 0 || !isChromeLine('claude', l.text))
-      .map((l, idx) => (idx === 0 ? l.text.trim().replace(/^[⏺●]\s+/, '') : l.text.replace(/^ {2}/, '')));
+    const claudeSlice = body.slice(anchor);
+    const linesOut: string[] = [];
+    for (let i = 0; i < claudeSlice.length; i++) {
+      const intEnd = matchWrappedCliInterrupted(claudeSlice, i);
+      if (intEnd >= 0) {
+        i = intEnd;
+        continue;
+      }
+      if ((i > 0 || !/^[⏺●]\s/.test(claudeSlice[i].text.trim())) && isChromeLine('claude', claudeSlice[i].text)) continue;
+      linesOut.push(i === 0 ? claudeSlice[i].text.trim().replace(/^[⏺●]\s+/, '') : claudeSlice[i].text.replace(/^ {2}/, ''));
+    }
     const answerText = linesOut.join('\n').trim();
     return {
       ...(spinnerThinking ? { thinkingText: spinnerThinking } : {}),
@@ -418,10 +503,17 @@ export function extractPtyLiveFromLines(
         ...subPatch,
       };
     }
-    const linesOut = body
-      .slice(anchor)
-      .filter((l, idx) => idx === 0 || !isChromeLine('codex', l.text))
-      .map((l, idx) => (idx === 0 ? l.text.trim().replace(/^•\s+/, '') : l.text.replace(/^ {2}/, '')));
+    const codexSlice = body.slice(anchor);
+    const linesOut: string[] = [];
+    for (let i = 0; i < codexSlice.length; i++) {
+      const intEnd = matchWrappedCliInterrupted(codexSlice, i);
+      if (intEnd >= 0) {
+        i = intEnd;
+        continue;
+      }
+      if ((i > 0 || !/^•\s/.test(codexSlice[i].text.trim())) && isChromeLine('codex', codexSlice[i].text)) continue;
+      linesOut.push(i === 0 ? codexSlice[i].text.trim().replace(/^•\s+/, '') : codexSlice[i].text.replace(/^ {2}/, ''));
+    }
     const answerText = linesOut.join('\n').trim();
     return {
       ...(spinnerThinking ? { thinkingText: spinnerThinking } : {}),
@@ -442,9 +534,16 @@ export function extractPtyLiveFromLines(
     }
     let fakeThinking = spinnerThinking;
     const answerLines: string[] = [];
-    for (const l of body.slice(anchor)) {
+    const fakeSlice = body.slice(anchor);
+    for (let i = 0; i < fakeSlice.length; i++) {
+      const intEnd = matchWrappedCliInterrupted(fakeSlice, i);
+      if (intEnd >= 0) {
+        i = intEnd;
+        continue;
+      }
+      const l = fakeSlice[i];
       const t = l.text.trim();
-      if (!t || AGY_MARKER_RE.test(t) || TIP_LINE_RE.test(t) || FOOTER_NOISE_RE.test(t) || RULE_RE.test(t)) continue;
+      if (!t || AGY_MARKER_RE.test(t) || TIP_LINE_RE.test(t) || FOOTER_NOISE_RE.test(t) || RULE_RE.test(t) || CLI_INTERRUPTED_LINE_RE.test(t)) continue;
       if (t.startsWith('thinking:')) {
         fakeThinking = t.slice('thinking:'.length).trim();
         continue;
@@ -601,7 +700,7 @@ export function extractPtyPromptState(
   for (let i = end - 1; i >= minScan; i--) {
     const norm = lines[i].text.replace(/\u00a0/g, ' ').trimStart();
     if (!norm) continue;
-    if (RULE_RE.test(norm) || EMBEDDED_RULE_RE.test(norm) || AGY_STATS_RE.test(norm) || OUTPUT_STOP_RE.test(norm)) {
+    if (RULE_RE.test(norm) || EMBEDDED_RULE_RE.test(norm) || AGY_STATS_RE.test(norm) || OUTPUT_STOP_RE.test(norm) || CLI_INTERRUPTED_LINE_RE.test(norm)) {
       break;
     }
     if (norm.startsWith(glyph)) {
@@ -1113,7 +1212,7 @@ export function extractPtyInteractivePrompt(
       start = i + 1;
       break;
     }
-    if (AGY_MARKER_RE.test(t) || AGY_STATS_RE.test(t) || AGY_BANNER_RE.test(t) || OUTPUT_STOP_RE.test(t)) {
+    if (AGY_MARKER_RE.test(t) || AGY_STATS_RE.test(t) || AGY_BANNER_RE.test(t) || OUTPUT_STOP_RE.test(t) || CLI_INTERRUPTED_LINE_RE.test(t)) {
       // Do not truncate indented leading-checkmark options (e.g. `  ✓ 1. Option` / `  ✓ Option`) as tool markers.
       if (!(/^\s+/.test(unboxed) && parseOptionStart(raw))) {
         start = i + 1;
