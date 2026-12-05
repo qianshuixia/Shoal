@@ -17,7 +17,7 @@ const singleLine = (s: string, max: number): string => {
   return cps.length > max ? cps.slice(0, max).join('') + '…' : clean;
 };
 
-function resolveTranscriptPath(session: SessionInfo | undefined): string | undefined {
+export function resolveTranscriptPath(session: SessionInfo | undefined): string | undefined {
   if (!session) return undefined;
   if (session.agent === 'agy') {
     const healed = agyResumeId(session.nativeSessionId, session.transcriptPath);

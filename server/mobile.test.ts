@@ -495,6 +495,23 @@ describe('mobile gateway & security integration', () => {
     expect(conv.items.some(i => i.kind === 'user' && i.text.includes(`[图片附件: ${upJson.name}]`))).toBe(true);
     expect(JSON.stringify(conv)).not.toContain(tmp);
 
+    // Mobile full-text task search requires cookie auth, hits transcripts, scrubs local paths, and resists path-oracle probes
+    const unauthSearch = await fetch(`${mobOrigin}/api/mobile/tasks/search?q=${encodeURIComponent('转写内回复内容')}`);
+    expect(unauthSearch.status).toBe(401);
+    const searchRes = await fetch(`${mobOrigin}/api/mobile/tasks/search?q=${encodeURIComponent('转写内回复内容')}`, {
+      headers: { cookie: cookiePair },
+    });
+    expect(searchRes.status).toBe(200);
+    const searchJson = (await searchRes.json()) as { hits: { taskId: string; source: string; snippet: string }[] };
+    expect(searchJson.hits.some(h => h.taskId === createdTask.task.id && h.source === 'transcript')).toBe(true);
+    expect(JSON.stringify(searchJson)).not.toContain(tmp);
+    const oracleRes = await fetch(`${mobOrigin}/api/mobile/tasks/search?q=${encodeURIComponent(path.basename(tmp))}`, {
+      headers: { cookie: cookiePair },
+    });
+    expect(oracleRes.status).toBe(200);
+    const oracleJson = (await oracleRes.json()) as { hits: { taskId: string }[] };
+    expect(oracleJson.hits).toHaveLength(0);
+
     // After feedback card + state update, GET /api/state still scrubs disk paths everywhere
     const mobState2 = (await (await fetch(`${mobOrigin}/api/state`, { headers: { cookie: cookiePair } })).json()) as Snapshot;
     expect(JSON.stringify(mobState2.cards)).not.toContain(tmp);

@@ -229,6 +229,51 @@ test('Alt+K searches tasks: filter, Enter opens in the focused pane, Esc closes'
   await page.keyboard.press('Escape');
 });
 
+test('Alt+K task search matches prompt content, multi-term cross-field, Chinese abbreviations, and scopes', async ({ page, request }) => {
+  const visualDir = path.resolve('.tmp/task-search-mobile');
+  fs.mkdirSync(visualDir, { recursive: true });
+  const project = await createProject(request, token('srchplus'));
+  const rich = await createFakeTask(
+    request,
+    project.id,
+    '优化手机端任务搜索体验',
+    '排查 Cloudflare Turnstile 验证超时与重试退避',
+  );
+  const arch = await createFakeTask(request, project.id, '历史归档登录任务', '旧版 OAuth 回调排查');
+  await expect.poll(async () => (await state(request)).tasks.find((t) => t.id === arch.task.id)?.phase, { timeout: 15_000 }).toBe('review');
+  const archRes = await request.post(`/api/tasks/${arch.task.id}/archive`, { data: {} });
+  expect(archRes.ok()).toBeTruthy();
+
+  await page.goto('/');
+  await expect(row(page, rich.session.id)).toBeVisible({ timeout: 15_000 });
+
+  await page.keyboard.press('Alt+KeyK');
+  const input = page.getByTestId('task-search-input');
+
+  // 1. Prompt body match shows snippet
+  await input.fill('Turnstile');
+  await expect(page.getByTestId('task-search-item')).toHaveCount(1);
+  await expect(page.getByTestId('task-search-item').first()).toHaveAttribute('data-task-id', rich.task.id);
+  await page.screenshot({ path: path.join(visualDir, '05-desktop-task-search-prompt.png') });
+
+  // 2. Chinese abbreviation match ("手机搜索" -> "优化手机端任务搜索体验")
+  await input.fill('手机搜索');
+  await expect(page.getByTestId('task-search-item')).toHaveCount(1);
+  await expect(page.getByTestId('task-search-item').first()).toHaveAttribute('data-task-id', rich.task.id);
+
+  // 3. Cross-field multi-term (project name + prompt keyword)
+  await input.fill(`${project.name} OAuth`);
+  await expect(page.getByTestId('task-search-item')).toHaveCount(1);
+  await expect(page.getByTestId('task-search-item').first()).toHaveAttribute('data-task-id', arch.task.id);
+
+  // 4. Scope tabs filter active vs archived
+  await page.getByTestId('task-search-clear').click();
+  await page.getByTestId('task-search-scope-archived').click();
+  await expect(page.getByTestId('task-search-item')).toHaveCount(1);
+  await expect(page.getByTestId('task-search-item').first()).toHaveAttribute('data-task-id', arch.task.id);
+  await page.keyboard.press('Escape');
+});
+
 test('Alt+2 / Alt+1 move the focused pane in dual layout', async ({ page, request }) => {
   const project = await createProject(request, token('dual'));
   const a = await createFakeTask(request, project.id, 'left', '');

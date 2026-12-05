@@ -34,10 +34,13 @@ import type {
   SwitchResult,
   Task,
   TaskConversationResponse,
+  TaskSearchServerResponse,
 } from '../shared/protocol.ts';
 import type { ActivityTracker } from './activity.ts';
 import { buildTaskConversation } from './conversation.ts';
 import { createMobileNotifier, isAllowedWebhookUrl } from './notify.ts';
+import { createTaskSearcher } from './taskSearch.ts';
+import type { TaskSearchOptions } from './taskSearch.ts';
 import { createPowerBlocker } from './power.ts';
 import { readPrompt } from './prompt.ts';
 import { sendRawPreview } from './raw-stream.ts';
@@ -159,6 +162,7 @@ export interface MobileHandlers {
   forward(cardId: string, body: Record<string, unknown>): ForwardResult;
   setTaskPhase(task: Task, phase: 'approved' | 'active'): Task;
   archiveTask(id: string): Task;
+  searchTasks?(query: string, opts?: TaskSearchOptions): Promise<TaskSearchServerResponse>;
   saveAttachment(ext: string, data: Buffer): { path: string; name: string };
   listChanges(projectId: string): Promise<ProjectChanges>;
   readDiff(projectId: string, relPath: string): Promise<DiffPayload>;
@@ -273,10 +277,66 @@ function escapeRegExp(s: string): string {
 }
 
 const TRAILING_PATH_DELIM = String.raw`\s"'` + '`' + String.raw`),;\]\}>，。；：！？）」』】》”’、`;
+const TRAILING_DELIM_RE = new RegExp(`[${TRAILING_PATH_DELIM}]`);
+const SPACE_SEG_STOP_RE = new RegExp(`[${TRAILING_PATH_DELIM}:<>*?|]`);
 const GENERIC_ABS_PATH_RE = new RegExp(
   `(?:file:\\/\\/\\/?)?(?:[A-Za-z]:[\\\\/]|\\/(?:Users|home|tmp|var|opt|srv|mnt)[\\\\/])[^${TRAILING_PATH_DELIM}]*`,
   'g',
 );
+
+// Extends a matched absolute/project path across embedded spaces in directory segments (e.g. `C:\Repo\Private Folder\tail.txt`)
+// or inside matching quotes (`"C:\Repo\Private Folder\my file.txt"`) in strictly linear O(n) time without eating trailing prose.
+function extendPathMatchEnd(text: string, matchStart: number, matchEnd: number): number {
+  const maxEnd = Math.min(text.length, matchStart + 512);
+  let end = matchEnd;
+
+  // Quoted path: consume up to the matching closing quote on the same line.
+  const openQuote = matchStart > 0 ? text[matchStart - 1] : '';
+  if (openQuote === '"' || openQuote === "'" || openQuote === '`') {
+    let i = end;
+    while (i < maxEnd && text[i] !== '\n' && text[i] !== '\r' && text[i] !== openQuote) i++;
+    if (i < maxEnd && text[i] === openQuote) return i;
+  }
+
+  // Unquoted path: advance across space-separated segments ONLY when another `/` or `\` follows before any stop char.
+  while (end < maxEnd && text[end] === ' ') {
+    let probe = end;
+    let sepPos = -1;
+    while (probe < maxEnd && text[probe] !== '\n' && text[probe] !== '\r') {
+      const ch = text[probe];
+      if (ch === '\\' || ch === '/') {
+        sepPos = probe;
+        break;
+      }
+      if (ch !== ' ' && SPACE_SEG_STOP_RE.test(ch)) break;
+      probe++;
+    }
+    if (sepPos === -1) break;
+    // Consume the separator and the non-delimiter segment immediately following it.
+    let nextEnd = sepPos + 1;
+    while (nextEnd < maxEnd && !TRAILING_DELIM_RE.test(text[nextEnd])) nextEnd++;
+    end = nextEnd;
+  }
+  return end;
+}
+
+function replacePathsWithSpaces(text: string, re: RegExp, replacement: string): string {
+  re.lastIndex = 0;
+  let out = '';
+  let last = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index < last) {
+      re.lastIndex = last;
+      continue;
+    }
+    const end = extendPathMatchEnd(text, m.index, m.index + m[0].length);
+    out += text.slice(last, m.index) + replacement;
+    last = end;
+    re.lastIndex = end === m.index ? end + 1 : end;
+  }
+  return last === 0 ? text : out + text.slice(last);
+}
 
 function collectScrubDirs(stateDir?: string, extraDirs?: Iterable<string>): string[] {
   const raw: string[] = [];
@@ -306,11 +366,15 @@ function collectScrubDirs(stateDir?: string, extraDirs?: Iterable<string>): stri
   return [...norms].sort((a, b) => b.length - a.length);
 }
 
-export function scrubStatePaths(text: string, stateDir?: string, extraDirs?: Iterable<string>): string {
-  if (!text) return text;
-  let out = text;
+/** Precompiles mobile path-scrubbing regexes once per request/batch (avoids repeated fs.realpathSync per field). */
+export function createMobileScrubber(
+  stateDir?: string,
+  extraDirs?: Iterable<string>,
+  opts: { includeGenericAbsPaths?: boolean } = {},
+): (text: string) => string {
   const flags = process.platform === 'win32' ? 'gi' : 'g';
   const sep = '[\\\\/]';
+  const attachRes: RegExp[] = [];
   if (stateDir) {
     const resolved = path.resolve(stateDir);
     const stateNorms = new Set<string>();
@@ -324,23 +388,42 @@ export function scrubStatePaths(text: string, stateDir?: string, extraDirs?: Ite
       if (parts.length === 0) continue;
       const prefix = norm.startsWith('/') ? sep : '';
       const dirPattern = prefix + parts.map(escapeRegExp).join(sep);
-      const attachRe = new RegExp(String.raw`(?:file:\/\/\/?)?${dirPattern}${sep}attachments${sep}([^\\/:*?"<>|\x00-\x1f\s]+\.[a-zA-Z0-9]{1,12})(?=$|[${TRAILING_PATH_DELIM}])`, flags);
-      out = out.replace(attachRe, (_match, name: string) => `[${/\.(?:png|jpe?g|gif|webp|bmp|svg|ico|avif|heic|tiff?)$/i.test(name) ? '图片' : '文件'}附件: ${name}]`);
+      attachRes.push(new RegExp(String.raw`(?:file:\/\/\/?)?${dirPattern}${sep}attachments${sep}([^\\/:*?"<>|\x00-\x1f\s]+\.[a-zA-Z0-9]{1,12})(?=$|[${TRAILING_PATH_DELIM}])`, flags));
     }
   }
+  const dirRes: RegExp[] = [];
   for (const norm of collectScrubDirs(stateDir, extraDirs)) {
     const parts = norm.split('/').filter(Boolean);
     const prefix = norm.startsWith('/') ? sep : '';
     const dirPattern = `(?:file:\\/\\/\\/?)?${prefix}${parts.map(escapeRegExp).join(sep)}`;
-    const anyRe = new RegExp(`${dirPattern}(?:${sep}[^${TRAILING_PATH_DELIM}]*)?`, flags);
-    out = out.replace(anyRe, '[本机路径]');
+    dirRes.push(new RegExp(`${dirPattern}(?:${sep}[^${TRAILING_PATH_DELIM}]*)?`, flags));
   }
-  out = out.replace(new RegExp(`file:\\/\\/\\/?[A-Za-z]:[^${TRAILING_PATH_DELIM}]*`, 'gi'), '[本机路径]');
-  return out;
+  const fileUriRe = new RegExp(`file:\\/\\/\\/?[A-Za-z]:[^${TRAILING_PATH_DELIM}]*`, 'gi');
+  const genericRe = opts.includeGenericAbsPaths ? new RegExp(GENERIC_ABS_PATH_RE.source, 'g') : null;
+
+  return (text: string): string => {
+    if (!text) return text;
+    let out = text;
+    for (const attachRe of attachRes) {
+      out = out.replace(attachRe, (_match, name: string) => `[${/\.(?:png|jpe?g|gif|webp|bmp|svg|ico|avif|heic|tiff?)$/i.test(name) ? '图片' : '文件'}附件: ${name}]`);
+    }
+    for (const anyRe of dirRes) {
+      out = replacePathsWithSpaces(out, anyRe, '[本机路径]');
+    }
+    out = replacePathsWithSpaces(out, fileUriRe, '[本机路径]');
+    if (genericRe) out = replacePathsWithSpaces(out, genericRe, '[本机路径]');
+    return out;
+  };
+}
+
+export function scrubStatePaths(text: string, stateDir?: string, extraDirs?: Iterable<string>): string {
+  if (!text) return text;
+  return createMobileScrubber(stateDir, extraDirs, { includeGenericAbsPaths: false })(text);
 }
 
 export function scrubErrorForMobile(msg: string, stateDir?: string, extraDirs?: Iterable<string>): string {
-  return scrubStatePaths(msg, stateDir, extraDirs).replace(GENERIC_ABS_PATH_RE, '[本机路径]');
+  if (!msg) return msg;
+  return createMobileScrubber(stateDir, extraDirs, { includeGenericAbsPaths: true })(msg);
 }
 
 export function sanitizeProjectForMobile(p: Project): Project {
@@ -348,10 +431,18 @@ export function sanitizeProjectForMobile(p: Project): Project {
 }
 
 export function sanitizeTaskForMobile(t: Task, stateDir?: string, extraDirs?: Iterable<string>): Task {
-  const prompt = scrubStatePaths(t.prompt, stateDir, extraDirs);
-  const lastPrompt = t.lastPrompt !== undefined ? scrubStatePaths(t.lastPrompt, stateDir, extraDirs) : undefined;
-  if (prompt === t.prompt && lastPrompt === t.lastPrompt) return t;
-  return { ...t, prompt, ...(lastPrompt !== undefined ? { lastPrompt } : {}) };
+  const scrub = createMobileScrubber(stateDir, extraDirs, { includeGenericAbsPaths: true });
+  const prompt = scrub(t.prompt);
+  const lastPrompt = t.lastPrompt !== undefined ? scrub(t.lastPrompt) : undefined;
+  const brief = t.delegation?.brief !== undefined ? scrub(t.delegation.brief) : undefined;
+  const delegationChanged = Boolean(t.delegation && brief !== t.delegation.brief);
+  if (prompt === t.prompt && lastPrompt === t.lastPrompt && !delegationChanged) return t;
+  return {
+    ...t,
+    prompt,
+    ...(lastPrompt !== undefined ? { lastPrompt } : {}),
+    ...(delegationChanged && t.delegation ? { delegation: { ...t.delegation, brief: brief! } } : {}),
+  };
 }
 
 export function sanitizeCardForMobile(c: Card, stateDir?: string, extraDirs?: Iterable<string>): Card {
@@ -726,6 +817,9 @@ export function createMobileController(handlers: MobileHandlers) {
   notifier.seed(handlers.store.tasks().filter(t => !t.roomId), handlers.sessions.list());
 
   const getExtraDirs = () => handlers.store.projects().map(p => p.path);
+  const fallbackSearcher = handlers.searchTasks ? null : createTaskSearcher({ store: handlers.store, sessions: handlers.sessions });
+  const runTaskSearch = (q: string, opts: TaskSearchOptions) =>
+    handlers.searchTasks ? handlers.searchTasks(q, opts) : fallbackSearcher!.search(q, opts);
 
   let server: http.Server | null = null;
   let wss: WebSocketServer | null = null;
@@ -1243,6 +1337,28 @@ export function createMobileController(handlers: MobileHandlers) {
 
     if (method === 'GET' && pathname === '/api/state') {
       return sendJson(res, 200, sanitizeSnapshotForMobile(handlers.snapshot(), handlers.stateDir, extraDirs));
+    }
+
+    if (method === 'GET' && pathname === '/api/mobile/tasks/search') {
+      const sp = new URL(req.url ?? '/', 'http://x').searchParams;
+      const q = sp.get('q') ?? '';
+      const rawScope = sp.get('scope');
+      const scope = rawScope === 'active' || rawScope === 'archived' ? rawScope : 'all';
+      const ac = new AbortController();
+      const onAbort = () => ac.abort();
+      req.once('close', onAbort);
+      try {
+        const scrubber = createMobileScrubber(handlers.stateDir, extraDirs, { includeGenericAbsPaths: true });
+        const result = await runTaskSearch(q, {
+          scope,
+          includeLocalPaths: false,
+          sanitize: scrubber,
+          signal: ac.signal,
+        });
+        return sendJson(res, 200, result);
+      } finally {
+        req.off('close', onAbort);
+      }
     }
 
     const convMatch = pathname.match(/^\/api\/mobile\/tasks\/([^/]+)\/conversation$/);

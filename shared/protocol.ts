@@ -381,6 +381,21 @@ export interface IgnoredFileSearch {
 // Both sides cut the trimmed Ctrl+P query to this length, so the server's top matches are the ones the client re-ranks.
 export const FINDER_QUERY_MAX = 1024;
 
+// Server-side full-text task search (GET /api/tasks/search?q=... & GET /api/mobile/tasks/search?q=...).
+// Complements instant client-side matching by searching CLI session transcripts on disk with mtime+size caching.
+export interface TaskSearchServerHit {
+  taskId: string;
+  source: 'transcript' | 'card' | 'prompt';
+  snippet: string;
+}
+
+export interface TaskSearchServerResponse {
+  query: string;
+  hits: TaskSearchServerHit[];
+  scanned: number;
+  truncated: boolean;
+}
+
 /** Ctrl+P fuzzy score, shared by the client (tracked files) and the server (gitignored index). -1 means no match. */
 export function scoreFinderPath(candidate: string, query: string): number {
   if (!query) return 1;
@@ -1054,6 +1069,7 @@ export const TASK_COLORS = [
 // POST   /api/cards/:id/forward ForwardBody -> ForwardResult (sends the card to another task, queued like feedback 'same', or to a new task;
 //          400 empty card / same task / target has no conversation to reopen, 404 unknown card or target)
 // DELETE /api/tasks/:id                   -> { ok: true }       (kills the session if live, removes the task, its sessions and cards)
+// GET    /api/tasks/search?q=text         -> TaskSearchServerResponse (async transcript/full-text search across non-room tasks; mobile uses /api/mobile/tasks/search with path scrubbing)
 // DELETE /api/projects/:id                -> { ok: true }       (removes the project and all its tasks, archived ones included, with their
 //                                                sessions and cards; live sessions are killed. Disk dir, CLI transcripts and usage.json stay; 404 unknown)
 // GET    /api/dirs?path=<abs>|?drives=1   -> DirListing       (subdirectories only; no params = start dir; 400 { error } if missing/unreadable)

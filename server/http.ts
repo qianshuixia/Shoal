@@ -51,6 +51,7 @@ import { AgyOptimizeError, applyAgyOptimization, getAgyOptimizeStatus } from './
 import { discoverCliModels } from './cliModels.ts';
 import { getSlashCommands } from './slashCommands.ts';
 import { createRoomManager, RoomError } from './rooms.ts';
+import { createTaskSearcher } from './taskSearch.ts';
 
 const MAX_BODY = 1024 * 1024;
 const MAX_FILE_BODY = 5 * 1024 * 1024;
@@ -516,6 +517,7 @@ export function createApp(cfg: AppConfig) {
     getPendingInputs: id => sessions.getPendingInputs(id),
   });
   const desktopPromptLocks = new Map<string, Promise<void>>();
+  const taskSearcher = createTaskSearcher({ store, sessions });
   interface RelayBufferedDelivery {
     id: string;
     text: string;
@@ -1970,6 +1972,20 @@ export function createApp(cfg: AppConfig) {
     }
     if (method === 'POST' && pathname === '/api/sessions/resume-interrupted') return send(res, 200, resumeInterrupted(body));
     if (method === 'POST' && pathname === '/api/sessions/dismiss-interrupted') return send(res, 200, dismissInterrupted());
+    if (method === 'GET' && pathname === '/api/tasks/search') {
+      const sp = new URL(req.url ?? '/', 'http://x').searchParams;
+      const q = sp.get('q') ?? '';
+      const rawScope = sp.get('scope');
+      const scope = rawScope === 'active' || rawScope === 'archived' ? rawScope : 'all';
+      const ac = new AbortController();
+      const onAbort = () => ac.abort();
+      req.once('close', onAbort);
+      try {
+        return send(res, 200, await taskSearcher.search(q, { scope, includeLocalPaths: true, signal: ac.signal }));
+      } finally {
+        req.off('close', onAbort);
+      }
+    }
     const pas = pathname.match(/^\/api\/projects\/([^/]+)\/archive-stopped$/);
     if (method === 'POST' && pas) return send(res, 200, archiveStoppedTasks(safeDecode(pas[1])));
     const st = pathname.match(/^\/api\/tasks\/([^/]+)\/stream$/);
@@ -2469,6 +2485,7 @@ export function createApp(cfg: AppConfig) {
     forward,
     setTaskPhase: (task, phase) => setPhase(task, phase),
     archiveTask,
+    searchTasks: (q, opts) => taskSearcher.search(q, opts),
     saveAttachment,
     async listChanges(projectId) {
       const project = store.getProject(projectId);

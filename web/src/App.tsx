@@ -1082,8 +1082,12 @@ export function App() {
     setDialog(null);
     setFocusTick((n) => n + 1);
     if (task.phase === 'archived') await setPhase(task, 'unarchive');
-    if (task.sessionId) showSession(task.sessionId);
-    else setNotice(`任务「${task.title}」没有会话`);
+    if (task.sessionId) {
+      if (task.delegation) openChild(task.sessionId, task.delegation.parentTaskId);
+      else showSession(task.sessionId);
+    } else {
+      setNotice(`任务「${task.title}」没有会话`);
+    }
   };
 
   // Feedback on a finished task. A new session takes the old one's pane, like resume; true = sent.
@@ -2189,6 +2193,8 @@ export function App() {
           tasks={data.tasks}
           projects={sortedProjects}
           sessionsById={sessionsById}
+          cards={data.cards}
+          activityById={data.activity}
           cliTools={data.cliTools}
           onPick={(t) => void openFound(t)}
           onClose={() => {
