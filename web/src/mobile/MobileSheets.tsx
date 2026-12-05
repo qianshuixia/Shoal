@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { AgentKind, Card, ForwardBody, Project, Task } from '../../../shared/protocol.ts';
+import type { AgentKind, Card, CliToolInfo, ForwardBody, Project, Task } from '../../../shared/protocol.ts';
 import { agentLabel, AGY_MODELS, FORWARD_NOTE } from '../../../shared/protocol.ts';
 import { agentShortLabel } from '../agentIcons.tsx';
 import { AgentTilePicker } from '../AgentTilePicker.tsx';
@@ -15,6 +15,7 @@ function Sheet({ testId, title, onClose, children }: {
   return (
     <div className="mob-sheet-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div className="mob-sheet" data-testid={testId}>
+        <div className="mob-sheet-handle" />
         <div className="mob-task-top" style={{ justifyContent: 'space-between' }}>
           <h3>{title}</h3>
           <button type="button" className="mob-btn compact ghost" onClick={onClose}>关闭</button>
@@ -27,18 +28,24 @@ function Sheet({ testId, title, onClose, children }: {
 
 export function NewTaskSheet({
   projects,
+  initialProjectId,
   agents,
+  cliTools,
   defaultAgyModel,
   onCreated,
   onClose,
 }: {
   projects: Project[];
+  initialProjectId?: string | null;
   agents: AgentKind[];
+  cliTools?: CliToolInfo[];
   defaultAgyModel?: string;
   onCreated(taskId: string): void;
   onClose(): void;
 }) {
-  const [projectId, setProjectId] = useState(projects[0]?.id ?? '');
+  const [projectId, setProjectId] = useState(
+    (initialProjectId && projects.some((p) => p.id === initialProjectId) ? initialProjectId : projects[0]?.id) ?? '',
+  );
   const [agent, setAgent] = useState<AgentKind>(agents[0] ?? 'claude');
   const [agyModel, setAgyModel] = useState(defaultAgyModel ?? '');
   const [title, setTitle] = useState('');
@@ -137,6 +144,7 @@ export function NewTaskSheet({
         <span>启动工具</span>
         <AgentTilePicker
           agents={agents}
+          cliTools={cliTools}
           value={agent || null}
           onChange={(a) => { if (a) setAgent(a); }}
           compact
@@ -181,7 +189,7 @@ export function NewTaskSheet({
       {error && <div className="form-error">{error}</div>}
 
       <button type="button" className="mob-btn primary" disabled={busy || !projectId || agents.length === 0} onClick={() => void submit()}>
-        {busy ? '启动中…' : agent ? `用 ${agentShortLabel(agent)} 开始` : '创建并启动'}
+        {busy ? '启动中…' : agent ? `用 ${agentShortLabel(agent, cliTools)} 开始` : '创建并启动'}
       </button>
     </Sheet>
   );
@@ -190,12 +198,14 @@ export function NewTaskSheet({
 export function SwitchAgentSheet({
   task,
   agents,
+  cliTools,
   onDone,
   onClose,
 }: {
   task: Task;
   agents: AgentKind[];
-  onDone(): void;
+  cliTools?: CliToolInfo[];
+  onDone(agent: AgentKind): void;
   onClose(): void;
 }) {
   const candidates = agents.filter((a) => a !== task.agent);
@@ -213,7 +223,7 @@ export function SwitchAgentSheet({
         agent: target,
         ...(note.trim() ? { note: note.trim() } : {}),
       });
-      onDone();
+      onDone(target);
     } catch (e) {
       setError((e as Error).message);
       setBusy(false);
@@ -226,6 +236,7 @@ export function SwitchAgentSheet({
         <span>接手工具</span>
         <AgentTilePicker
           agents={agents}
+          cliTools={cliTools}
           value={target || null}
           onChange={(a) => { if (a) setTarget(a); }}
           badgeAgent={task.agent}
@@ -254,6 +265,7 @@ export function ForwardSheet({
   card,
   tasks,
   agents,
+  cliTools,
   onForwarded,
   onClose,
 }: {
@@ -261,10 +273,11 @@ export function ForwardSheet({
   card: Card;
   tasks: Task[];
   agents: AgentKind[];
+  cliTools?: CliToolInfo[];
   onForwarded(targetTaskId: string): void;
   onClose(): void;
 }) {
-  const peerTasks = tasks.filter((t) => t.id !== sourceTask.id && t.phase !== 'archived');
+  const peerTasks = tasks.filter((t) => !t.roomId && t.id !== sourceTask.id && t.phase !== 'archived');
   const [mode, setMode] = useState<'existing' | 'new'>(peerTasks.length > 0 ? 'existing' : 'new');
   const [targetTaskId, setTargetTaskId] = useState(peerTasks[0]?.id ?? '');
   const [newAgent, setNewAgent] = useState<AgentKind>(agents.find((a) => a !== sourceTask.agent) ?? agents[0] ?? 'claude');
@@ -307,12 +320,13 @@ export function ForwardSheet({
       {mode === 'existing' ? (
         <select className="mob-input" value={targetTaskId} onChange={(e) => setTargetTaskId(e.target.value)}>
           {peerTasks.map((t) => (
-            <option key={t.id} value={t.id}>{t.title}（{agentLabel(t.agent)}）</option>
+            <option key={t.id} value={t.id}>{t.title}（{agentLabel(t.agent, cliTools)}）</option>
           ))}
         </select>
       ) : (
         <AgentTilePicker
           agents={agents}
+          cliTools={cliTools}
           value={newAgent || null}
           onChange={(a) => { if (a) setNewAgent(a); }}
           compact
@@ -376,6 +390,7 @@ export function NewSessionSheet({
       </div>
       <textarea
         className="mob-textarea"
+        autoFocus
         value={text}
         placeholder="输入下一步修改要求…"
         onChange={(e) => setText(e.target.value)}
@@ -416,7 +431,18 @@ export function RenameSheet({
 
   return (
     <Sheet testId="mobile-rename-sheet" title="重命名任务" onClose={onClose}>
-      <input className="mob-input" value={title} onChange={(e) => setTitle(e.target.value)} />
+      <input
+        className="mob-input"
+        autoFocus
+        value={title}
+        onChange={(e) => setTitle(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+            e.preventDefault();
+            void submit();
+          }
+        }}
+      />
       {error && <div className="form-error">{error}</div>}
       <button type="button" className="mob-btn primary" disabled={busy || !title.trim()} onClick={() => void submit()}>
         {busy ? '保存中…' : '保存'}

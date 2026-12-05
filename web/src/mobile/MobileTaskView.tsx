@@ -1,13 +1,24 @@
 import { Component, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import type {
+  AgentKind,
   Card,
   ClientMsg,
   Snapshot,
   Task,
   TaskConversationResponse,
 } from '../../../shared/protocol.ts';
-import { agentLabel, awaitingDelegation, canResume } from '../../../shared/protocol.ts';
+import {
+  agentLabel,
+  awaitingDelegation,
+  canResume,
+  DELEGATION_LABEL,
+  DELEGATION_MODE_LABEL,
+  DELEGATION_MODE_SHORT,
+  delegationDisplayTitle,
+  delegationState,
+  quotaVendorOf,
+} from '../../../shared/protocol.ts';
 import { AgentIcon } from '../agentIcons.tsx';
 import { useAutoResizeTextarea } from '../autoResizeTextarea.ts';
 import { MarkdownPreview } from '../MarkdownPreview.tsx';
@@ -76,6 +87,8 @@ export function MobileTaskView({
   sendMsg,
   onBack,
   onOpenTask,
+  onTaskArchived,
+  onNotify,
 }: {
   task: Task;
   state: Snapshot;
@@ -86,6 +99,8 @@ export function MobileTaskView({
   sendMsg(msg: ClientMsg): void;
   onBack(): void;
   onOpenTask(taskId: string): void;
+  onTaskArchived(task: Task): void;
+  onNotify(text: string): void;
 }) {
   const sessionsById = useMemo(
     () => new Map(state.sessions.map((s) => [s.id, s])),
@@ -96,6 +111,34 @@ export function MobileTaskView({
     () => awaitingDelegation(task, state.tasks, sessionsById),
     [task, state.tasks, sessionsById],
   );
+  const parentTask = useMemo(
+    () => (task.delegation ? state.tasks.find((t) => t.id === task.delegation!.parentTaskId) : undefined),
+    [task.delegation, state.tasks],
+  );
+  const childTasks = useMemo(() => {
+    if (task.delegation) return [];
+    const kids = state.tasks.filter((t) => !t.roomId && t.delegation?.parentTaskId === task.id);
+    const active = kids
+      .filter((k) => k.phase !== 'archived')
+      .sort((a, b) => a.delegation!.createdAt - b.delegation!.createdAt);
+    const closed = kids
+      .filter((k) => k.phase === 'archived')
+      .sort((a, b) => (b.delegation?.settledAt ?? b.phaseSince) - (a.delegation?.settledAt ?? a.phaseSince));
+    return [...active, ...closed];
+  }, [task.id, task.delegation, state.tasks]);
+  const activeChildCount = useMemo(
+    () => childTasks.filter((k) => k.phase !== 'archived').length,
+    [childTasks],
+  );
+  const [subtasksExpanded, setSubtasksExpanded] = useState(() => activeChildCount > 0);
+  const prevActiveChildCountRef = useRef(activeChildCount);
+  useEffect(() => {
+    if (activeChildCount > 0 && prevActiveChildCountRef.current === 0) {
+      setSubtasksExpanded(true);
+    }
+    prevActiveChildCountRef.current = activeChildCount;
+  }, [activeChildCount]);
+
   const project = useMemo(() => state.projects.find((p) => p.id === task.projectId), [state.projects, task.projectId]);
   const git = state.git[task.projectId];
   const taskCards = useMemo(
@@ -159,6 +202,11 @@ export function MobileTaskView({
     }
   }, [prompt?.fingerprint, prompt?.waitSeq]);
   const stickBottomRef = useRef(true);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
   const sendingRef = useRef(false);
   const sendStatusTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const promptSeqRef = useRef(0);
@@ -371,13 +419,14 @@ export function MobileTaskView({
     }
   };
 
-  const runTaskAction = async (path: string, body: unknown = {}) => {
+  const runTaskAction = async (path: string, body: unknown = {}, successToast?: string) => {
     if (actionBusy) return;
     setActionBusy(true);
     setActionError('');
     try {
       await mobilePost(path, body);
       setSheet('none');
+      if (successToast) onNotify(successToast);
       await loadConversation();
     } catch (e) {
       // A 409 (stale review round, ...) carries the server's wording; the task itself is refreshed by the WS push.
@@ -388,48 +437,157 @@ export function MobileTaskView({
     }
   };
 
+  // Archiving/closing a task cleanly unwinds any open sheet layer and returns automatically to the task list.
+  const runArchiveAndClose = async () => {
+    if (actionBusy) return;
+    setActionBusy(true);
+    setActionError('');
+    try {
+      await mobilePost(`/api/tasks/${encodeURIComponent(task.id)}/archive`, {});
+      // If the user already left this task while the request was in flight, show the toast without navigating the new screen.
+      if (!mountedRef.current) {
+        onTaskArchived(task);
+        return;
+      }
+      // Schedule layer pop + back navigation BEFORE React flips layerOpen -> false so popThen owns the history transition.
+      layer.popThen(() => {
+        onTaskArchived(task);
+        onBack();
+      });
+      setSheet('none');
+    } catch (e) {
+      if (mountedRef.current) {
+        setActionError((e as Error).message);
+        setActionBusy(false);
+      }
+    }
+  };
+
   const canSendSameSession = Boolean(
     session && (session.status !== 'exited' || canResume(session)),
   );
   const statusText = session ? STATUS_LABEL[session.status] : '未启动';
   const titleShimmer = isTitleShimmering(task, session);
+  const displayTitle = task.delegation ? delegationDisplayTitle(task.title) : task.title;
+  const delegSt = delegationState(task, session);
 
   return (
     <div className="mob-root" data-testid="mobile-task-view">
       <header className={titleShimmer ? 'mob-header is-shimmer' : 'mob-header'}>
-        <button type="button" className="mob-btn compact ghost" data-testid="mobile-back-btn" onClick={onBack}>
+        <button type="button" className="mob-btn compact ghost mob-head-ico" data-testid="mobile-back-btn" onClick={onBack} aria-label="返回任务列表">
           ←
         </button>
-        <AgentIcon agent={session?.agent ?? task.agent} className="agent-icon" />
+        <AgentIcon
+          agent={session?.agent ?? task.agent}
+          fallbackAgent={quotaVendorOf(session?.agent ?? task.agent, state.cliTools)}
+          className="agent-icon"
+        />
         <div className="mob-title-wrap">
-          <span className={titleShimmer ? 'mob-title is-shimmer' : 'mob-title'} data-private="">{task.title}</span>
+          <span className={titleShimmer ? 'mob-title is-shimmer' : 'mob-title'} data-private="">{displayTitle}</span>
           <span className="mob-sub">
-            <span data-private="">{project?.name ?? '项目'}</span> · {agentLabel(session?.agent ?? task.agent, state.cliTools)} · {statusText}
-            {awaiting
-              ? (awaiting.needsYou > 0 ? ' · 子任务需要你' : awaiting.open > 0 ? (awaiting.open > 1 ? ` · 等委派 ${awaiting.open}` : ' · 等委派') : ' · 等回传')
-              : task.phase === 'review' && !task.delegation
-                ? ' · 待验收'
-                : task.phase === 'approved'
-                  ? ' · 已通过'
-                  : task.phase === 'archived'
-                    ? ' · 已归档'
-                    : ''}
+            <span data-private="">{project?.name ?? '项目'}</span> · {agentLabel(session?.agent ?? task.agent, state.cliTools)} · {delegSt ? DELEGATION_LABEL[delegSt] : statusText}
+            {!delegSt && (
+              awaiting
+                ? (awaiting.needsYou > 0 ? ' · 子任务需要你' : awaiting.open > 0 ? (awaiting.open > 1 ? ` · 等委派 ${awaiting.open}` : ' · 等委派') : ' · 等回传')
+                : task.phase === 'review'
+                  ? ' · 待验收'
+                  : task.phase === 'approved'
+                    ? ' · 已通过'
+                    : task.phase === 'archived'
+                      ? ' · 已归档'
+                      : ''
+            )}
           </span>
         </div>
-        <button type="button" className="mob-btn compact" data-testid="mobile-open-diff-btn" onClick={() => setDrawer('diff')}>
+        <button type="button" className="mob-btn compact mob-head-act" data-testid="mobile-open-diff-btn" onClick={() => setDrawer('diff')}>
           变更{git && git.dirty > 0 ? `(${git.dirty})` : ''}
         </button>
         {session && (
-          <button type="button" className="mob-btn compact" data-testid="mobile-open-term-btn" onClick={() => setDrawer('term')} title="应急只读终端">
+          <button type="button" className="mob-btn compact mob-head-ico" data-testid="mobile-open-term-btn" onClick={() => setDrawer('term')} title="应急只读终端">
             &gt;_
           </button>
         )}
-        <button type="button" className="mob-btn compact ghost" data-testid="mobile-task-more-btn" onClick={() => setSheet('more')} aria-label="更多操作">
+        <button type="button" className="mob-btn compact ghost mob-head-ico" data-testid="mobile-task-more-btn" onClick={() => setSheet('more')} aria-label="更多操作">
           ⋯
         </button>
       </header>
 
       <ConnBar wsConnected={wsConnected} lastSyncAt={lastSyncAt} />
+
+      {task.delegation && (
+        <div className="mob-rel-strip" data-testid="mobile-parent-strip">
+          <div className="mob-rel-info">
+            <span className={`mob-kind-badge ${task.delegation.mode ? `is-${task.delegation.mode}` : ''}`}>
+              子任务{task.delegation.mode ? ` · ${DELEGATION_MODE_LABEL[task.delegation.mode]}` : ''}
+              {task.delegation.round > 1 ? ` · R${task.delegation.round}` : ''}
+            </span>
+            {parentTask && (
+              <span className="mob-rel-parent" data-private="">隶属：{parentTask.title}</span>
+            )}
+          </div>
+          {parentTask && (
+            <button
+              type="button"
+              className="mob-btn compact"
+              data-testid="mobile-open-parent-btn"
+              onClick={() => onOpenTask(parentTask.id)}
+            >
+              主任务 →
+            </button>
+          )}
+        </div>
+      )}
+
+      {!task.delegation && childTasks.length > 0 && (
+        <div className="mob-subtasks-strip" data-testid="mobile-subtasks-strip">
+          <button
+            type="button"
+            className="mob-subtasks-strip-head"
+            aria-expanded={subtasksExpanded}
+            onClick={() => setSubtasksExpanded((v) => !v)}
+          >
+            <span>
+              {subtasksExpanded ? '▾' : '▸'} 子任务（{childTasks.length}）
+              {activeChildCount > 0 ? ` · ${activeChildCount} 进行中` : ' · 均已结束'}
+            </span>
+            <span className="mob-sub">{subtasksExpanded ? '收起' : '展开查看'}</span>
+          </button>
+          {subtasksExpanded && (
+            <div className="mob-subtasks-chips">
+              {childTasks.map((kid) => {
+                const ks = kid.sessionId ? sessionsById.get(kid.sessionId) : undefined;
+                const kSt = delegationState(kid, ks);
+                const tone =
+                  kSt === 'needs_you' ? 'is-warn'
+                    : kSt === 'working' || kSt === 'rework' ? 'is-working'
+                      : kSt === 'review' ? 'is-review'
+                        : kSt === 'accepted' ? 'is-ok'
+                          : 'is-muted';
+                return (
+                  <button
+                    key={kid.id}
+                    type="button"
+                    className={`mob-subtask-chip ${tone}`}
+                    data-testid={`mobile-child-chip-${kid.id}`}
+                    onClick={() => onOpenTask(kid.id)}
+                  >
+                    <AgentIcon
+                      agent={ks?.agent ?? kid.agent}
+                      fallbackAgent={quotaVendorOf(ks?.agent ?? kid.agent, state.cliTools)}
+                      className="agent-icon mob-subtask-ico"
+                    />
+                    <span className={`mob-kind-badge ${kid.delegation?.mode ? `is-${kid.delegation.mode}` : ''}`}>
+                      {kid.delegation?.mode ? DELEGATION_MODE_SHORT[kid.delegation.mode] : '子'}
+                    </span>
+                    <span className="mob-subtask-chip-title" data-private="">{delegationDisplayTitle(kid.title)}</span>
+                    <span className={`mob-pill compact ${tone}`}>{kSt ? DELEGATION_LABEL[kSt] : '已退出'}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
       {session?.blocked && (
         <div className="mob-prompt-banner" data-testid="mobile-blocked-banner">
@@ -536,11 +694,41 @@ export function MobileTaskView({
                 className="mob-btn compact primary"
                 data-testid="mobile-approve-btn"
                 disabled={actionBusy}
-                onClick={() => void runTaskAction(`/api/tasks/${encodeURIComponent(task.id)}/approve`, { phaseSince: task.phaseSince })}
+                onClick={() => void runTaskAction(`/api/tasks/${encodeURIComponent(task.id)}/approve`, { phaseSince: task.phaseSince }, '已验收通过')}
               >✓ 通过</button>
             </div>
           </div>
         )
+      )}
+
+      {task.phase === 'approved' && !task.delegation && (
+        <div className="mob-banner is-approved" data-testid="mobile-approved-bar">
+          <span>✓ 已验收通过，可继续追问或归档关闭</span>
+          <button
+            type="button"
+            className="mob-btn compact"
+            data-testid="mobile-approved-archive-btn"
+            disabled={actionBusy}
+            onClick={() => setConfirmArchive(true)}
+          >
+            归档关闭
+          </button>
+        </div>
+      )}
+
+      {task.phase === 'archived' && (
+        <div className="mob-banner is-archived" data-testid="mobile-archived-bar">
+          <span>此任务已归档</span>
+          <button
+            type="button"
+            className="mob-btn compact primary"
+            data-testid="mobile-archived-unarchive-btn"
+            disabled={actionBusy || !wsConnected}
+            onClick={() => void runTaskAction(`/api/tasks/${encodeURIComponent(task.id)}/unarchive`, {}, '已恢复为活跃任务')}
+          >
+            恢复活跃
+          </button>
+        </div>
       )}
 
       <div className="mob-scroll-wrap">
@@ -681,7 +869,7 @@ export function MobileTaskView({
             <button type="button" className="mob-btn primary" style={{ flex: 1 }} onClick={() => setSheet('new-session')}>
               新会话继续
             </button>
-            <button type="button" className="mob-btn" disabled={actionBusy} onClick={() => void runTaskAction(`/api/tasks/${encodeURIComponent(task.id)}/resume`, { fresh: true })}>
+            <button type="button" className="mob-btn" disabled={actionBusy} onClick={() => void runTaskAction(`/api/tasks/${encodeURIComponent(task.id)}/resume`, { fresh: true }, '已重启空白会话')}>
               重启空白会话
             </button>
           </div>
@@ -723,6 +911,12 @@ export function MobileTaskView({
                     : '继续追问或下达修改指令…'
               }
               onChange={(e) => setInput(e.target.value)}
+              onKeyDown={(e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                  e.preventDefault();
+                  void sendFeedback();
+                }
+              }}
             />
             <button
               type="button"
@@ -757,7 +951,9 @@ export function MobileTaskView({
       {sheet === 'more' && (
         <div className="mob-sheet-backdrop" onMouseDown={(e) => e.target === e.currentTarget && layer.close()}>
           <div className="mob-sheet" data-testid="mobile-task-more-sheet">
-            <h3>任务操作</h3>
+            <div className="mob-sheet-handle" />
+            <h3>{task.delegation ? '子任务操作' : '任务操作'}</h3>
+            {actionError && <div className="form-error">{actionError}</div>}
             <button type="button" className="mob-btn" onClick={() => setSheet('switch')}>切换 Agent 接力</button>
             <button type="button" className="mob-btn" onClick={() => setSheet('new-session')}>开新会话继续</button>
             {lastResultCard && (
@@ -769,21 +965,21 @@ export function MobileTaskView({
                 className="mob-btn"
                 data-testid="mobile-early-approve-btn"
                 disabled={actionBusy}
-                onClick={() => void runTaskAction(`/api/tasks/${encodeURIComponent(task.id)}/approve`, { phaseSince: task.phaseSince })}
+                onClick={() => void runTaskAction(`/api/tasks/${encodeURIComponent(task.id)}/approve`, { phaseSince: task.phaseSince }, '已提前验收通过')}
               >提前验收通过</button>
             )}
             <button type="button" className="mob-btn" onClick={() => setSheet('rename')}>重命名任务</button>
             {session?.status === 'exited' && canResume(session) && (
-              <button type="button" className="mob-btn" disabled={actionBusy} onClick={() => void runTaskAction(`/api/tasks/${encodeURIComponent(task.id)}/resume`, { fresh: false })}>
+              <button type="button" className="mob-btn" disabled={actionBusy} onClick={() => void runTaskAction(`/api/tasks/${encodeURIComponent(task.id)}/resume`, { fresh: false }, '已恢复原对话')}>
                 重新恢复原对话
               </button>
             )}
             {task.phase !== 'archived' ? (
               <button type="button" className="mob-btn danger" data-testid="mobile-archive-btn" disabled={actionBusy} onClick={() => setConfirmArchive(true)}>
-                归档并结束会话
+                {task.delegation ? '关闭并取消子任务' : '归档并结束会话'}
               </button>
             ) : (
-              <button type="button" className="mob-btn" disabled={actionBusy} onClick={() => void runTaskAction(`/api/tasks/${encodeURIComponent(task.id)}/unarchive`)}>
+              <button type="button" className="mob-btn" disabled={actionBusy} onClick={() => void runTaskAction(`/api/tasks/${encodeURIComponent(task.id)}/unarchive`, {}, '已恢复为活跃任务')}>
                 恢复为活跃任务
               </button>
             )}
@@ -796,8 +992,10 @@ export function MobileTaskView({
         <SwitchAgentSheet
           task={task}
           agents={state.agents}
-          onDone={() => {
+          cliTools={state.cliTools}
+          onDone={(target: AgentKind) => {
             setSheet('none');
+            onNotify(`已切换至 ${agentLabel(target, state.cliTools)}`);
             void loadConversation();
           }}
           onClose={layer.close}
@@ -810,6 +1008,7 @@ export function MobileTaskView({
           card={lastResultCard}
           tasks={state.tasks}
           agents={state.agents}
+          cliTools={state.cliTools}
           onForwarded={(targetId) => {
             setSheet('none');
             // Pop the layer entry first, then replace the current task entry with the target task.
@@ -824,6 +1023,7 @@ export function MobileTaskView({
           task={task}
           onDone={() => {
             setSheet('none');
+            onNotify('已开启新会话');
             void loadConversation();
           }}
           onClose={layer.close}
@@ -833,25 +1033,34 @@ export function MobileTaskView({
       {sheet === 'rename' && (
         <RenameSheet
           task={task}
-          onDone={() => setSheet('none')}
+          onDone={() => {
+            setSheet('none');
+            onNotify('已更新任务标题');
+          }}
           onClose={layer.close}
         />
       )}
 
       {confirmArchive && (
         <ConfirmSheet
-          title="归档这个任务？"
+          title={task.delegation ? '关闭这个子任务？' : '归档这个任务？'}
           message={
             session && session.status !== 'exited'
-              ? '会结束正在运行的会话，归档后恢复也不能续上这次进程。'
-              : '归档后任务移到「已归档」，可随时恢复为活跃任务。'
+              ? '会结束正在运行的会话，归档后恢复也不能续上这次进程；关闭后将自动返回任务列表。'
+              : '归档后任务移到「已归档」，可随时恢复为活跃任务；关闭后将自动返回任务列表。'
           }
-          confirmLabel={session && session.status !== 'exited' ? '归档并结束会话' : '归档'}
+          confirmLabel={
+            task.delegation
+              ? '关闭子任务'
+              : session && session.status !== 'exited'
+                ? '归档并结束会话'
+                : '归档并关闭'
+          }
           danger
           onCancel={() => setConfirmArchive(false)}
           onConfirm={() => {
             setConfirmArchive(false);
-            void runTaskAction(`/api/tasks/${encodeURIComponent(task.id)}/archive`);
+            void runArchiveAndClose();
           }}
         />
       )}

@@ -141,4 +141,28 @@ describe('useBackLayer', () => {
     expect(confirmed).toHaveBeenCalledTimes(1);
     menu.unmount();
   });
+
+  it('does not invoke popThen callback after unmount even when no layer history record exists', async () => {
+    const noLayer = await mount(false, () => {});
+    expect(index).toBe(0);
+    const fn = vi.fn();
+    noLayer.unmount();
+    noLayer.api.popThen(fn);
+    await microtasks();
+    land();
+    expect(fn).not.toHaveBeenCalled();
+  });
+
+  it('dropLayersForExit unwinds stacked layers cleanly for external task deletion', async () => {
+    const { dropLayersForExit } = await import('./useBackLayer.ts');
+    const sheet = await mount(true, () => {});
+    const confirm = await mount(true, () => {});
+    expect(index).toBe(2);
+    const count = dropLayersForExit();
+    expect(count).toBe(2);
+    // Calling again after drop reports 0, and subsequent popstate does not invoke stale callbacks.
+    expect(dropLayersForExit()).toBe(0);
+    sheet.unmount();
+    confirm.unmount();
+  });
 });

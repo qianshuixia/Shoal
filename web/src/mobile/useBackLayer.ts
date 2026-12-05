@@ -87,6 +87,21 @@ function markDead(rec: LayerRecord, callback?: () => void) {
   scheduleFlush();
 }
 
+/**
+ * Drops all currently tracked layer records when the owning view is torn down externally
+ * (e.g. the open task was deleted on desktop while a sheet/drawer was open) and returns
+ * how many layer history entries sit on top of the task entry so the caller can unwind them together.
+ */
+export function dropLayersForExit(): number {
+  let remaining = pendingTarget !== null ? Math.min(pendingTarget, records.length) : records.length;
+  for (let i = 0; i < remaining; i++) {
+    if (records[i].backPending) remaining--;
+  }
+  records.length = 0;
+  pendingTarget = null;
+  return Math.max(0, remaining);
+}
+
 export function useBackLayer(open: boolean, onPop: () => void) {
   const recRef = useRef<LayerRecord | null>(null);
   const entry = useRef<LayerEntry>({ mounted: true, onPop: () => {} });
@@ -148,12 +163,13 @@ export function useBackLayer(open: boolean, onPop: () => void) {
   const popThen = useCallback((fn: () => void) => {
     // The callback belongs to this layer's component: once it unmounted (the user went elsewhere), it must not run.
     const e = entry.current;
+    if (!e.mounted) return;
     const guarded = () => {
       if (e.mounted) fn();
     };
     const rec = current();
     if (!rec) {
-      fn();
+      guarded();
       return;
     }
     if (rec.layer === null) return; // a pop is already pending for this layer
@@ -167,7 +183,7 @@ export function useBackLayer(open: boolean, onPop: () => void) {
       markDead(rec, guarded);
     } else {
       markDead(rec);
-      fn();
+      guarded();
     }
   }, []);
 

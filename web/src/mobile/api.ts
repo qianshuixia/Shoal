@@ -18,8 +18,8 @@ async function handleResponse<T>(res: Response): Promise<T> {
   return parsed.v as T;
 }
 
-export async function mobileGet<T>(url: string): Promise<T> {
-  const res = await fetch(url, { credentials: 'same-origin' });
+export async function mobileGet<T>(url: string, signal?: AbortSignal): Promise<T> {
+  const res = await fetch(url, { credentials: 'same-origin', ...(signal ? { signal } : {}) });
   return handleResponse<T>(res);
 }
 

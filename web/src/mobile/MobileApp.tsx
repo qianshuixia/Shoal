@@ -1,14 +1,23 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import type { ClientMsg, MobileRouteVia, ServerMsg, SessionActivity, Snapshot } from '../../../shared/protocol.ts';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { ClientMsg, MobileRouteVia, ServerMsg, SessionActivity, Snapshot, Task } from '../../../shared/protocol.ts';
+import { delegationDisplayTitle } from '../../../shared/protocol.ts';
+import type { TaskSearchScope } from '../../../shared/taskSearch.ts';
 import { usePrivacy } from '../privacy.ts';
 import { connect, send } from '../ws.ts';
 import { isTransientError, mobileGet, mobilePost, setMobileUnauthorizedHandler } from './api.ts';
 import type { TermStreamEvent } from './EmergencyTerminalDrawer.tsx';
-import { MobileHome } from './MobileHome.tsx';
+import { buildMobileHomeHierarchy, type MobileHomeTab } from './homeModel.ts';
+import { MobileHome, type MobileServerSearchCache } from './MobileHome.tsx';
 import { NewTaskSheet } from './MobileSheets.tsx';
 import { MobileTaskView } from './MobileTaskView.tsx';
 import { PairScreen } from './PairScreen.tsx';
-import { useBackLayer } from './useBackLayer.ts';
+import { dropLayersForExit, useBackLayer } from './useBackLayer.ts';
+
+interface MobileToast {
+  id: number;
+  text: string;
+  action?: { label: string; onClick(): void };
+}
 
 function parseHashRoute(): { pairToken: string | null; taskId: string | null } {
   if (typeof location === 'undefined') return { pairToken: null, taskId: null };
@@ -35,7 +44,20 @@ function applyServerMsg(prev: Snapshot, m: ServerMsg): Snapshot {
     case 'project-removed': {
       const git = { ...prev.git };
       delete git[m.id];
-      return { ...prev, projects: prev.projects.filter((p) => p.id !== m.id), git };
+      const dropTaskIds = new Set(prev.tasks.filter((t) => t.projectId === m.id).map((t) => t.id));
+      const dropSessIds = new Set(prev.sessions.filter((s) => dropTaskIds.has(s.taskId)).map((s) => s.id));
+      const activity = prev.activity
+        ? Object.fromEntries(Object.entries(prev.activity).filter(([sid]) => !dropSessIds.has(sid)))
+        : prev.activity;
+      return {
+        ...prev,
+        projects: prev.projects.filter((p) => p.id !== m.id),
+        tasks: prev.tasks.filter((t) => !dropTaskIds.has(t.id)),
+        sessions: prev.sessions.filter((s) => !dropSessIds.has(s.id)),
+        cards: prev.cards.filter((c) => !dropTaskIds.has(c.taskId)),
+        activity,
+        git,
+      };
     }
     case 'task': {
       const idx = prev.tasks.findIndex((t) => t.id === m.task.id);
@@ -44,12 +66,19 @@ function applyServerMsg(prev: Snapshot, m: ServerMsg): Snapshot {
         : [...prev.tasks, m.task];
       return { ...prev, tasks };
     }
-    case 'task-removed':
+    case 'task-removed': {
+      const dropSessIds = new Set(prev.sessions.filter((s) => s.taskId === m.id).map((s) => s.id));
+      const activity = prev.activity
+        ? Object.fromEntries(Object.entries(prev.activity).filter(([sid]) => !dropSessIds.has(sid)))
+        : prev.activity;
       return {
         ...prev,
         tasks: prev.tasks.filter((t) => t.id !== m.id),
+        sessions: prev.sessions.filter((s) => s.taskId !== m.id),
         cards: prev.cards.filter((c) => c.taskId !== m.id),
+        activity,
       };
+    }
     case 'card': {
       const cards = prev.cards.some((c) => c.id === m.card.id)
         ? prev.cards.map((c) => (c.id === m.card.id ? m.card : c))
@@ -61,6 +90,11 @@ function applyServerMsg(prev: Snapshot, m: ServerMsg): Snapshot {
       const sessions = idx >= 0
         ? prev.sessions.map((s, i) => (i === idx ? m.session : s))
         : [...prev.sessions, m.session];
+      if (m.session.status !== 'working' && prev.activity?.[m.session.id]) {
+        const nextAct = { ...prev.activity };
+        delete nextAct[m.session.id];
+        return { ...prev, sessions, activity: nextAct };
+      }
       return { ...prev, sessions };
     }
     case 'settings':
@@ -102,11 +136,44 @@ export function MobileApp() {
   const [lastSyncAt, setLastSyncAt] = useState<number | null>(null);
   const lastSyncRef = useRef<number | null>(null);
   const [rttMs, setRttMs] = useState<number | null>(null);
+  const [newTaskProjectId, setNewTaskProjectId] = useState<string | null>(null);
   const [showNewTask, setShowNewTask] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const termSubsRef = useRef(new Set<(ev: TermStreamEvent) => void>());
 
-  const newTaskLayer = useBackLayer(showNewTask, () => setShowNewTask(false));
+  // Preserve home screen browsing state across task opens/returns for smooth navigation.
+  const [homeTab, setHomeTab] = useState<MobileHomeTab>('active');
+  const [homeQuery, setHomeQuery] = useState('');
+  const [homeSearchScope, setHomeSearchScope] = useState<TaskSearchScope>('all');
+  const [homeServerSearch, setHomeServerSearch] = useState<MobileServerSearchCache>(() => ({
+    query: '',
+    hitsByScope: {},
+    truncatedByScope: {},
+  }));
+  const [collapsedProjects, setCollapsedProjects] = useState<ReadonlySet<string>>(() => new Set());
+  const [collapsedTrees, setCollapsedTrees] = useState<ReadonlySet<string>>(() => new Set());
+  const [expandedClosedKids, setExpandedClosedKids] = useState<ReadonlySet<string>>(() => new Set());
+  const [expandedHistoryProjects, setExpandedHistoryProjects] = useState<ReadonlySet<string>>(() => new Set());
+  const homeScrollTopRef = useRef(0);
+
+  const [toast, setToast] = useState<MobileToast | null>(null);
+  const toastSeqRef = useRef(0);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
+  const showToast = useCallback((text: string, action?: { label: string; onClick(): void }) => {
+    clearTimeout(toastTimerRef.current);
+    const id = ++toastSeqRef.current;
+    setToast({ id, text, action });
+    toastTimerRef.current = setTimeout(() => {
+      setToast((cur) => (cur?.id === id ? null : cur));
+    }, action ? 5500 : 3200);
+  }, []);
+  useEffect(() => () => clearTimeout(toastTimerRef.current), []);
+
+  const newTaskLayer = useBackLayer(showNewTask, () => {
+    setShowNewTask(false);
+    setNewTaskProjectId(null);
+  });
   const privacy = usePrivacy();
 
   // 隐私模式挂在 <html> 上，sheet、抽屉等不在 .mob-root 里的层也一起模糊。
@@ -328,12 +395,89 @@ export function MobileApp() {
     }
   }, []);
 
+  // If the currently viewed task is deleted externally (e.g. from desktop), cleanly unwind any open layer entries
+  // together with the task entry in one atomic history jump so no deleted #task= entry remains in the back stack.
+  // Guard with exitedMissingTaskRef so intervening WS snapshots before popstate lands never trigger a second history.go().
+  const activeTask = selectedTaskId && state ? state.tasks.find((t) => t.id === selectedTaskId) : undefined;
+  const hasState = Boolean(state);
+  const hasActiveTask = Boolean(activeTask);
+  const exitedMissingTaskRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!selectedTaskId || hasActiveTask) {
+      exitedMissingTaskRef.current = null;
+      return;
+    }
+    if (!hasState) return;
+    if (exitedMissingTaskRef.current === selectedTaskId) return;
+    exitedMissingTaskRef.current = selectedTaskId;
+    const openLayers = dropLayersForExit();
+    if (history.state?.shoalTask) {
+      history.go(-(openLayers + 1));
+    } else if (openLayers > 0) {
+      history.go(-openLayers);
+      setSelectedTaskId(null);
+    } else {
+      history.replaceState(null, '', location.pathname + location.search);
+      setSelectedTaskId(null);
+    }
+    showToast('该任务已被移除，已返回列表');
+  }, [hasState, selectedTaskId, hasActiveTask, showToast]);
+
+  const sortedProjectsForNew = useMemo(() => {
+    if (!state) return [];
+    const sessionsById = new Map(state.sessions.map((s) => [s.id, s]));
+    return buildMobileHomeHierarchy(state.projects, state.tasks, sessionsById).sections.map((s) => s.project);
+  }, [state]);
+
+  const toggleSet = (setter: React.Dispatch<React.SetStateAction<ReadonlySet<string>>>, id: string) => {
+    setter((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const handleTaskArchived = useCallback((archived: Task) => {
+    const label = archived.delegation ? delegationDisplayTitle(archived.title) : archived.title;
+    showToast(
+      archived.delegation ? `已关闭子任务「${label}」` : `已归档「${label}」`,
+      {
+        label: '恢复',
+        onClick: () => {
+          setToast(null);
+          void mobilePost(`/api/tasks/${encodeURIComponent(archived.id)}/unarchive`, {})
+            .then(() => {
+              showToast(`已恢复「${label}」`, { label: '打开', onClick: () => openTask(archived.id) });
+            })
+            .catch((e: Error) => showToast(`恢复失败：${e.message}`));
+        },
+      },
+    );
+  }, [openTask, showToast]);
+
   // Throws when the server did not confirm: the caller shows the error and the device stays paired.
   const handleLogout = async () => {
     const res = await mobilePost<{ ok?: boolean }>('/api/mobile/logout', {});
     if (res?.ok !== true) throw new Error('服务端没有确认解除配对');
     dropToPair('已解除本机配对。');
   };
+
+  const toastNode = toast ? (
+    <div className="mob-toast" role="status" data-testid="mobile-toast">
+      <span className="mob-toast-text" data-private="">{toast.text}</span>
+      {toast.action && (
+        <button
+          type="button"
+          className="mob-toast-action"
+          data-testid="mobile-toast-action"
+          onClick={toast.action.onClick}
+        >
+          {toast.action.label}
+        </button>
+      )}
+    </div>
+  ) : null;
 
   if (auth === 'checking') {
     return (
@@ -370,22 +514,25 @@ export function MobileApp() {
     );
   }
 
-  const activeTask = selectedTaskId ? state.tasks.find((t) => t.id === selectedTaskId) : undefined;
-
   if (activeTask) {
     return (
-      <MobileTaskView
-        key={activeTask.id}
-        task={activeTask}
-        state={state}
-        now={now}
-        wsConnected={wsConnected}
-        lastSyncAt={lastSyncAt}
-        subscribeTerm={subscribeTerm}
-        sendMsg={sendMsg}
-        onBack={closeTask}
-        onOpenTask={(id) => openTask(id)}
-      />
+      <>
+        <MobileTaskView
+          key={activeTask.id}
+          task={activeTask}
+          state={state}
+          now={now}
+          wsConnected={wsConnected}
+          lastSyncAt={lastSyncAt}
+          subscribeTerm={subscribeTerm}
+          sendMsg={sendMsg}
+          onBack={closeTask}
+          onOpenTask={(id) => openTask(id)}
+          onTaskArchived={handleTaskArchived}
+          onNotify={(text) => showToast(text)}
+        />
+        {toastNode}
+      </>
     );
   }
 
@@ -398,24 +545,55 @@ export function MobileApp() {
         wsConnected={wsConnected}
         lastSyncAt={lastSyncAt}
         now={now}
+        viewState={{
+          tab: homeTab,
+          query: homeQuery,
+          searchScope: homeSearchScope,
+          serverSearch: homeServerSearch,
+          collapsedProjects,
+          collapsedTrees,
+          expandedClosedKids,
+          expandedHistoryProjects,
+          scrollTop: homeScrollTopRef.current,
+        }}
+        onChangeTab={(t) => {
+          setHomeTab(t);
+          homeScrollTopRef.current = 0;
+        }}
+        onChangeQuery={setHomeQuery}
+        onChangeSearchScope={setHomeSearchScope}
+        onUpdateServerSearch={setHomeServerSearch}
+        onToggleProject={(id) => toggleSet(setCollapsedProjects, id)}
+        onToggleTree={(id) => toggleSet(setCollapsedTrees, id)}
+        onToggleClosedKids={(id) => toggleSet(setExpandedClosedKids, id)}
+        onToggleProjectHistory={(id) => toggleSet(setExpandedHistoryProjects, id)}
+        onSaveScrollTop={(top) => { homeScrollTopRef.current = top; }}
         onSelectTask={(id) => openTask(id)}
-        onOpenNewTask={() => setShowNewTask(true)}
+        onOpenNewTask={(projId) => {
+          setNewTaskProjectId(projId ?? null);
+          setShowNewTask(true);
+        }}
+        onNotify={showToast}
         onLogout={handleLogout}
       />
       {showNewTask && (
         <NewTaskSheet
-          projects={state.projects}
+          projects={sortedProjectsForNew}
+          initialProjectId={newTaskProjectId}
           agents={state.agents}
+          cliTools={state.cliTools}
           defaultAgyModel={state.settings.agyModel}
           onCreated={(id) => {
             // The sheet's history entry becomes the task entry, so back returns to home.
             const tookOver = newTaskLayer.release();
             setShowNewTask(false);
+            setNewTaskProjectId(null);
             openTask(id, tookOver);
           }}
           onClose={newTaskLayer.close}
         />
       )}
+      {toastNode}
     </>
   );
 }

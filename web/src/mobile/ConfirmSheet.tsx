@@ -36,6 +36,7 @@ export function ConfirmSheet({
   return (
     <div className="mob-sheet-backdrop mob-confirm-backdrop" onMouseDown={(e) => e.target === e.currentTarget && cancel()}>
       <div className="mob-sheet" data-testid="mobile-confirm-sheet" role="alertdialog" aria-label={title}>
+        <div className="mob-sheet-handle" />
         <h3>{title}</h3>
         <div className="mob-sub" style={{ whiteSpace: 'normal', fontSize: '0.875rem', color: 'var(--text-2)' }} data-testid="mobile-confirm-message">{message}</div>
         <button

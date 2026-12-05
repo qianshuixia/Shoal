@@ -372,18 +372,21 @@ test.describe('mobile P0 batch 2: confirm banner, dangerous actions, idempotent 
     expect(st.tasks.find((t) => t.id === created.task.id)!.phase).not.toBe('archived');
     expect(st.sessions.find((s) => s.id === created.session.id)!.status).not.toBe('exited');
 
-    // Confirm archives and ends the session; the sheet closes and the page stays on the task.
+    // Confirm archives and ends the session; both sheets close and the page auto-returns to the task list with an undo toast.
     await page.getByTestId('mobile-task-more-btn').click();
     await page.getByTestId('mobile-archive-btn').click();
     await page.getByTestId('mobile-confirm-ok').click();
     await expect(page.getByTestId('mobile-confirm-sheet')).toHaveCount(0);
     await expect(page.getByTestId('mobile-task-more-sheet')).toHaveCount(0, { timeout: 10_000 });
+    await expect(page.getByTestId('mobile-home')).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByTestId('mobile-task-view')).toHaveCount(0);
+    expect(page.url()).toBe(`${MOBILE_ORIGIN}/`);
+    await expect(page.getByTestId('mobile-toast')).toContainText('已归档');
     await expect.poll(async () => {
       st = await state(request);
       return st.tasks.find((t) => t.id === created.task.id)!.phase;
     }).toBe('archived');
-    await expect(page.getByTestId('mobile-task-view')).toBeVisible();
-    expect(page.url()).toContain(taskUrlPart);
+    await page.screenshot({ path: path.join(OUT, 'archive-02-auto-home.png') });
     await page.close();
   });
 
@@ -544,6 +547,114 @@ test.describe('mobile P0 batch 2: confirm banner, dangerous actions, idempotent 
     await page.getByTestId('mobile-home-more-btn').click();
     await page.getByTestId('mobile-privacy-toggle').click();
     await expect(page.getByTestId('mobile-privacy-toggle')).toHaveAttribute('aria-pressed', 'false');
+    await page.close();
+  });
+
+  test('mobile home nests subtasks under main tasks, floats active windows first, supports search, and navigates parent/child & approved-close cleanly', async ({ request }) => {
+    await removeAllTasks(request);
+    const visualDir = path.resolve('.tmp/task-search-mobile');
+    fs.mkdirSync(visualDir, { recursive: true });
+
+    // Create an extra empty project and an extra active project to verify active-project prioritization.
+    const emptyDir = initGitProject('empty-proj');
+    const emptyProjRes = await request.post('/api/projects', { data: { name: 'mob-e2e-empty-first', path: emptyDir } });
+    expect(emptyProjRes.status()).toBe(200);
+    const emptyProjId = ((await emptyProjRes.json()) as { id: string }).id;
+
+    const hotDir = initGitProject('hot-proj');
+    const hotProjRes = await request.post('/api/projects', { data: { name: 'mob-e2e-active-hot', path: hotDir } });
+    expect(hotProjRes.status()).toBe(200);
+    const hotProjId = ((await hotProjRes.json()) as { id: string }).id;
+
+    // Older idle task in main project, plus an actively running parent task with a delegated review subtask in hotProjId.
+    const idleTask = await createFakeTask(request, projectId, '普通空闲主任务', '');
+    const hotParent = await createFakeTask(request, hotProjId, '优化手机端任务搜索与树状展示', 'sleep 30');
+    await expect.poll(() => fakeLines(hotParent.session.id).length, { timeout: 15_000 }).toBeGreaterThanOrEqual(1);
+
+    const revRes = await request.post(`/api/tasks/${hotParent.task.id}/review`, {
+      data: { agent: 'fake', note: '核查 Cloudflare 网关脱敏与子任务层级' },
+    });
+    expect(revRes.status()).toBe(200);
+    const childTask = ((await revRes.json()) as { task: { id: string } }).task;
+
+    const { page } = await newMobilePage(androidCtx);
+
+    // 1. Active tab (default): hides empty project; puts hotProjId (working + child) ABOVE idle project!
+    await expect(page.getByTestId(`mobile-project-${emptyProjId}`)).toHaveCount(0);
+    const projectIds = await page.locator('[data-testid^="mobile-project-"]').evaluateAll((els) =>
+      els.map((el) => el.getAttribute('data-testid')),
+    );
+    expect(projectIds[0]).toBe(`mobile-project-${hotProjId}`);
+    expect(projectIds).toContain(`mobile-project-${projectId}`);
+
+    // 2. Main task vs subtask tree hierarchy: child is nested inside parent's mobile-subtask-list
+    const family = page.getByTestId(`mobile-task-family-${hotParent.task.id}`);
+    await expect(family).toBeVisible();
+    await expect(page.getByTestId(`mobile-task-card-${hotParent.task.id}`)).toHaveAttribute('data-task-kind', 'main');
+    const subList = page.getByTestId(`mobile-subtask-list-${hotParent.task.id}`);
+    await expect(subList).toBeVisible();
+    const childCard = subList.getByTestId(`mobile-task-card-${childTask.id}`);
+    await expect(childCard).toBeVisible();
+    await expect(childCard).toHaveAttribute('data-task-kind', 'subtask');
+    await expect(childCard).toHaveAttribute('data-parent-task-id', hotParent.task.id);
+    await page.screenshot({ path: path.join(visualDir, '01-mobile-home-hierarchy.png') });
+
+    // Fold / unfold subtask tree toggle works without opening the main task
+    await page.getByTestId(`mobile-family-toggle-${hotParent.task.id}`).click();
+    await expect(subList).toHaveCount(0);
+    await expect(page.getByTestId('mobile-home')).toBeVisible();
+    await page.getByTestId(`mobile-family-toggle-${hotParent.task.id}`).click();
+    await expect(subList).toBeVisible();
+
+    // 3. Mobile search: Chinese abbreviation (ranks main task #1, also surfaces its subtask via parent title) + prompt/brief match
+    const searchInput = page.getByTestId('mobile-search-input');
+    expect(await searchInput.evaluate((el) => parseFloat(getComputedStyle(el).fontSize))).toBeGreaterThanOrEqual(16);
+    await searchInput.fill('手机搜索');
+    await expect(page.getByTestId('mobile-search-item')).toHaveCount(2);
+    await expect(page.getByTestId('mobile-search-item').nth(0)).toHaveAttribute('data-task-id', hotParent.task.id);
+    await expect(page.getByTestId('mobile-search-item').nth(1)).toHaveAttribute('data-task-id', childTask.id);
+    await page.screenshot({ path: path.join(visualDir, '02-mobile-search.png') });
+
+    await searchInput.fill('Cloudflare 脱敏');
+    await expect(page.getByTestId('mobile-search-item').first()).toHaveAttribute('data-task-id', childTask.id);
+    await page.getByTestId('mobile-search-clear').click();
+    await expect(searchInput).toHaveValue('');
+
+    // 4. Parent <-> Subtask navigation right inside MobileTaskView
+    await page.getByTestId(`mobile-task-card-${hotParent.task.id}`).click();
+    await expect(page.getByTestId('mobile-task-view')).toBeVisible();
+    await expect(page.getByTestId('mobile-subtasks-strip')).toBeVisible();
+    await page.screenshot({ path: path.join(visualDir, '03-mobile-parent-view.png') });
+    await page.getByTestId(`mobile-child-chip-${childTask.id}`).click();
+    await expect(page.getByTestId('mobile-parent-strip')).toBeVisible();
+    await page.screenshot({ path: path.join(visualDir, '04-mobile-subtask-view.png') });
+    await page.getByTestId('mobile-open-parent-btn').click();
+    await expect(page.getByTestId('mobile-subtasks-strip')).toBeVisible();
+    await page.getByTestId('mobile-back-btn').click();
+    await expect(page.getByTestId('mobile-home')).toBeVisible();
+
+    // 5. All tab shows empty projects collapsed at the bottom; approve -> quick archive auto-returns to home
+    const reviewTask = await createFakeTask(request, projectId, '验收后一键关闭', 'finish review flow');
+    await expect.poll(async () => (await state(request)).tasks.find((t) => t.id === reviewTask.task.id)?.phase, { timeout: 20_000 }).toBe('review');
+    await page.getByTestId(`mobile-attention-task-${reviewTask.task.id}`).click();
+    await expect(page.getByTestId('mobile-approve-btn')).toBeVisible();
+    await page.getByTestId('mobile-approve-btn').click();
+    await expect(page.getByTestId('mobile-approved-bar')).toBeVisible({ timeout: 10_000 });
+    await page.getByTestId('mobile-approved-archive-btn').click();
+    await expect(page.getByTestId('mobile-confirm-sheet')).toBeVisible();
+    await page.getByTestId('mobile-confirm-ok').click();
+    await expect(page.getByTestId('mobile-home')).toBeVisible({ timeout: 10_000 });
+    expect(page.url()).toBe(`${MOBILE_ORIGIN}/`);
+    await expect(page.getByTestId('mobile-toast')).toContainText('已归档');
+
+    // Verify archived tab lists the archived task & quick restore works
+    await page.getByTestId('mobile-tab-archived').click();
+    await expect(page.getByTestId(`mobile-task-card-${reviewTask.task.id}`)).toBeVisible();
+    await page.getByTestId(`mobile-unarchive-quick-${reviewTask.task.id}`).click();
+    await expect(page.getByTestId('mobile-toast')).toContainText('已恢复');
+
+    // Keep idleTask referenced cleanly
+    expect(idleTask.task.id).toBeTruthy();
     await page.close();
   });
 });
