@@ -96,4 +96,29 @@ describe('reconcileStreamState', () => {
     expect(mergedRetried.blocks[1]).not.toBe(prev.blocks[1]);
     expect(mergedRetried.blocks[1]).toBe(retriedNext.blocks[1]);
   });
+
+  it('structurally shares unchanged bgTasks and updates when outputTail or status changes', () => {
+    const prev: SessionStreamState = {
+      ...sampleState(1, 'ok'),
+      bgTasks: [
+        { id: 'bg-1', kind: 'shell', name: '后台自检', status: 'running', summary: 'step 1', outputTail: 'step 1' },
+      ],
+    };
+    const sameNext: SessionStreamState = {
+      ...prev,
+      rev: 2,
+      bgTasks: [{ id: 'bg-1', kind: 'shell', name: '后台自检', status: 'running', summary: 'step 1', outputTail: 'step 1' }],
+    };
+    const mergedSame = reconcileStreamState(prev, sameNext);
+    expect(mergedSame.bgTasks).toBe(prev.bgTasks);
+
+    const updatedNext: SessionStreamState = {
+      ...prev,
+      rev: 3,
+      bgTasks: [{ id: 'bg-1', kind: 'shell', name: '后台自检', status: 'running', summary: 'step 2', outputTail: 'step 1\nstep 2' }],
+    };
+    const mergedUpdated = reconcileStreamState(prev, updatedNext);
+    expect(mergedUpdated.bgTasks).not.toBe(prev.bgTasks);
+    expect(mergedUpdated.bgTasks?.[0].summary).toBe('step 2');
+  });
 });

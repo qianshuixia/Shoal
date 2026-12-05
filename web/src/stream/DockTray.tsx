@@ -1,5 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
-import type { DelegationState, StreamSubagentStatus, StreamTodoItem } from '../../../shared/protocol.ts';
+import type {
+  DelegationState, StreamBgTask, StreamBgTaskKind, StreamBgTaskStatus, StreamSubagentStatus, StreamTodoItem,
+} from '../../../shared/protocol.ts';
 import { DELEGATION_LABEL, DELEGATION_MODE_LABEL, delegationDisplayTitle } from '../../../shared/protocol.ts';
 import { AgentIcon } from '../agentIcons.tsx';
 import type { DelegateView } from '../DelegationHud.tsx';
@@ -8,13 +10,14 @@ import { fileBase, fmtCompactSec } from './format.ts';
 import type { MergedSubagent } from './subagents.ts';
 import { useTick } from './useTick.ts';
 
-type DockTrayTab = 'todo' | 'subagent';
+type DockTrayTab = 'todo' | 'subagent' | 'bgtask';
 type TrayChoice = DockTrayTab | 'closed' | null;
 
 const TRAY_KEY_PREFIX = 'shoal.stream.tray.';
 const STALE_MS = 90_000;
-// Completed-only internal subagents briefly linger as a collapsed `✓` pill, then disappear cleanly like the CLI bar.
+// Completed-only internal subagents & bg tasks briefly linger as a collapsed `✓` pill, then disappear cleanly.
 export const SUBAGENT_DONE_LINGER_MS = 60_000;
+export const BG_TASK_DONE_LINGER_MS = 60_000;
 
 const DELEGATION_SORT_RANK: Record<DelegationState, number> = {
   needs_you: 0,
@@ -32,11 +35,25 @@ const SUBAGENT_SORT_RANK: Record<StreamSubagentStatus, number> = {
   done: 2,
 };
 
+const BG_TASK_SORT_RANK: Record<StreamBgTaskStatus, number> = {
+  running: 0,
+  error: 1,
+  stopped: 2,
+  done: 3,
+};
+
+const BG_TASK_KIND_LABEL: Record<StreamBgTaskKind, string> = {
+  shell: '脚本',
+  monitor: '监听',
+  daemon: '守护',
+  task: '后台',
+};
+
 function loadTrayChoice(sessionId: string | null): TrayChoice {
   if (!sessionId) return null;
   try {
     const v = sessionStorage.getItem(TRAY_KEY_PREFIX + sessionId);
-    return v === 'todo' || v === 'subagent' || v === 'closed' ? v : null;
+    return v === 'todo' || v === 'subagent' || v === 'bgtask' || v === 'closed' ? v : null;
   } catch {
     return null;
   }
@@ -53,36 +70,44 @@ function saveTrayChoice(sessionId: string | null, choice: TrayChoice): void {
 }
 
 // "12s 前有进展", or the gentle stale mark once a running item has been silent for 90s.
-function activityNote(lastAt: number | undefined, now: number): { text: string; stale: boolean } | null {
+function activityNote(lastAt: number | undefined, now: number, noun = '进展'): { text: string; stale: boolean } | null {
   if (!lastAt || lastAt <= 0) return null;
   const idle = Math.max(0, now - lastAt);
-  if (idle > STALE_MS) return { text: '暂无新进展', stale: true };
-  if (idle < 5000) return { text: '刚有进展', stale: false };
-  return { text: `${fmtCompactSec(idle / 1000)} 前有进展`, stale: false };
+  if (idle > STALE_MS) return { text: `暂无新${noun}`, stale: true };
+  if (idle < 5000) return { text: `刚有${noun}`, stale: false };
+  return { text: `${fmtCompactSec(idle / 1000)} 前有${noun}`, stale: false };
 }
 
 export const DockTray = memo(function DockTray({
   sessionId,
   todos,
   subagents,
+  bgTasks = [],
   delegates,
   livePhase: _livePhase,
   hasPrompt,
   privacy,
   focusSubagentTick,
+  focusBgTaskTick = 0,
   onOpenDelegate,
   onInspectFile,
+  onOpenBgLog,
+  onOpenTerminal,
 }: {
   sessionId: string | null;
   todos: StreamTodoItem[];
   subagents: MergedSubagent[];
+  bgTasks?: StreamBgTask[];
   delegates: DelegateView[];
   livePhase?: string;
   hasPrompt: boolean;
   privacy: boolean;
   focusSubagentTick: number;
+  focusBgTaskTick?: number;
   onOpenDelegate?(sessionId: string): void;
   onInspectFile?(filePath: string): void;
+  onOpenBgLog?(bgTaskId: string): void;
+  onOpenTerminal?(): void;
 }) {
   const hasTodos = todos.length > 0;
   const sortedDelegates = useMemo(
@@ -93,12 +118,19 @@ export const DockTray = memo(function DockTray({
     () => [...subagents].sort((a, b) => SUBAGENT_SORT_RANK[a.status] - SUBAGENT_SORT_RANK[b.status]),
     [subagents],
   );
+  const sortedBgTasks = useMemo(
+    () => [...bgTasks].sort((a, b) => BG_TASK_SORT_RANK[a.status] - BG_TASK_SORT_RANK[b.status]),
+    [bgTasks],
+  );
 
-  // Remember first-seen completion clock for finished subagents that lack an explicit updatedAt.
+  // Remember first-seen completion clock for finished items that lack an explicit updatedAt.
   const doneSeenAtRef = useRef<Map<string, number>>(new Map());
+  const bgDoneSeenAtRef = useRef<Map<string, number>>(new Map());
   const [lingerRev, setLingerRev] = useState(0);
   const [dismissedDoneKey, setDismissedDoneKey] = useState<string | null>(null);
+  const [dismissedBgDoneKey, setDismissedBgDoneKey] = useState<string | null>(null);
   const [showDoneSubs, setShowDoneSubs] = useState(false);
+  const [showDoneBgs, setShowDoneBgs] = useState(false);
 
   const [userChoice, setUserChoiceState] = useState<TrayChoice>(() => loadTrayChoice(sessionId));
   const setUserChoice = (next: TrayChoice | ((cur: TrayChoice) => TrayChoice)) => {
@@ -120,6 +152,12 @@ export const DockTray = memo(function DockTray({
   const runningCount = runningDelegates.length + runningInternals.length;
   const needsAttention = needsYouCount > 0 || failedCount > 0 || reviewCount > 0;
 
+  const runningBgs = sortedBgTasks.filter((t) => t.status === 'running');
+  const errorBgs = sortedBgTasks.filter((t) => t.status === 'error');
+  const finishedBgs = sortedBgTasks.filter((t) => t.status === 'done' || t.status === 'stopped');
+  const runningBgCount = runningBgs.length;
+  const errorBgCount = errorBgs.length;
+
   // Completed-only internal subagents (no active subagents, no errors, no delegates) linger briefly,
   // then auto-clear cleanly like the native CLI bottom bar (unless the user currently has the drawer open).
   const doneOnlySignature = useMemo(() => {
@@ -128,6 +166,13 @@ export const DockTray = memo(function DockTray({
     }
     return doneInternals.map((s) => `${s.id}:${s.updatedAt ?? 0}`).join('|');
   }, [sortedDelegates.length, runningInternals.length, errorInternals.length, doneInternals]);
+
+  const doneOnlyBgSignature = useMemo(() => {
+    if (runningBgs.length > 0 || errorBgs.length > 0 || finishedBgs.length === 0) {
+      return null;
+    }
+    return finishedBgs.map((t) => `${t.id}:${t.status}:${t.updatedAt ?? 0}`).join('|');
+  }, [runningBgs.length, errorBgs.length, finishedBgs]);
 
   const nowCheck = Date.now();
   const latestDoneAt = useMemo(() => {
@@ -145,6 +190,21 @@ export const DockTray = memo(function DockTray({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [doneOnlySignature, doneInternals, lingerRev]);
 
+  const latestBgDoneAt = useMemo(() => {
+    if (!doneOnlyBgSignature) return 0;
+    let latest = 0;
+    for (const bg of finishedBgs) {
+      let t = bg.updatedAt ?? 0;
+      if (!t) {
+        const seen = bgDoneSeenAtRef.current.get(bg.id);
+        t = seen ?? nowCheck;
+      }
+      if (t > latest) latest = t;
+    }
+    return latest;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [doneOnlyBgSignature, finishedBgs, lingerRev]);
+
   useEffect(() => {
     const map = doneSeenAtRef.current;
     const liveIds = new Set(doneInternals.map((s) => s.id));
@@ -154,6 +214,16 @@ export const DockTray = memo(function DockTray({
       if (!s.updatedAt && !map.has(s.id)) map.set(s.id, ts);
     }
   }, [doneInternals]);
+
+  useEffect(() => {
+    const map = bgDoneSeenAtRef.current;
+    const liveIds = new Set(finishedBgs.map((t) => t.id));
+    for (const k of map.keys()) if (!liveIds.has(k)) map.delete(k);
+    const ts = Date.now();
+    for (const t of finishedBgs) {
+      if (!t.updatedAt && !map.has(t.id)) map.set(t.id, ts);
+    }
+  }, [finishedBgs]);
 
   // Schedule a single timeout (no 1s idle polling) to retire completed-only internal subagents after the linger window.
   useEffect(() => {
@@ -165,10 +235,24 @@ export const DockTray = memo(function DockTray({
     return () => window.clearTimeout(timer);
   }, [doneOnlySignature, latestDoneAt, userChoice, dismissedDoneKey]);
 
+  useEffect(() => {
+    if (!doneOnlyBgSignature || userChoice === 'bgtask') return;
+    if (dismissedBgDoneKey === doneOnlyBgSignature) return;
+    const remaining = latestBgDoneAt + BG_TASK_DONE_LINGER_MS - Date.now();
+    if (remaining <= 0) return;
+    const timer = window.setTimeout(() => setLingerRev((n) => n + 1), remaining + 20);
+    return () => window.clearTimeout(timer);
+  }, [doneOnlyBgSignature, latestBgDoneAt, userChoice, dismissedBgDoneKey]);
+
   const doneOnlyExpired =
     doneOnlySignature !== null &&
     userChoice !== 'subagent' &&
     (dismissedDoneKey === doneOnlySignature || nowCheck - latestDoneAt >= SUBAGENT_DONE_LINGER_MS);
+
+  const doneOnlyBgExpired =
+    doneOnlyBgSignature !== null &&
+    userChoice !== 'bgtask' &&
+    (dismissedBgDoneKey === doneOnlyBgSignature || nowCheck - latestBgDoneAt >= BG_TASK_DONE_LINGER_MS);
 
   const visibleInternals = doneOnlyExpired ? [] : sortedInternals;
   const visibleDoneInternals = doneOnlyExpired ? [] : doneInternals;
@@ -179,31 +263,54 @@ export const DockTray = memo(function DockTray({
   const totalSubs = sortedDelegates.length + visibleInternals.length;
   const hasSubs = totalSubs > 0;
 
-  // Auto-collapse the subagent drawer the moment all running subagents finish (no errors/attention),
-  // so completed subagents never remain stuck expanded above the composer.
+  const visibleBgTasks = doneOnlyBgExpired ? [] : sortedBgTasks;
+  const visibleFinishedBgs = doneOnlyBgExpired ? [] : finishedBgs;
+  const activeBgs = useMemo(
+    () => visibleBgTasks.filter((t) => t.status === 'running' || t.status === 'error'),
+    [visibleBgTasks],
+  );
+  const totalBgs = visibleBgTasks.length;
+  const hasBg = totalBgs > 0;
+
+  // Auto-collapse the subagent / bgtask drawer the moment all running items finish (no errors/attention),
+  // so completed items never remain stuck expanded above the composer.
   // Skip the session-switch transition so Session A's state never overwrites Session B's saved choice.
   const prevRunningRef = useRef(runningCount);
+  const prevRunningBgRef = useRef(runningBgCount);
   const prevSessionRef = useRef(sessionId);
   useEffect(() => {
     if (prevSessionRef.current !== sessionId) {
       prevSessionRef.current = sessionId;
       prevRunningRef.current = runningCount;
+      prevRunningBgRef.current = runningBgCount;
       return;
     }
     const prevRunning = prevRunningRef.current;
+    const prevRunningBg = prevRunningBgRef.current;
     prevRunningRef.current = runningCount;
+    prevRunningBgRef.current = runningBgCount;
     if (prevRunning > 0 && runningCount === 0 && !needsAttention && userChoice === 'subagent') {
       setUserChoice(null);
     }
-  }, [sessionId, runningCount, needsAttention, userChoice]);
+    if (prevRunningBg > 0 && runningBgCount === 0 && errorBgCount === 0 && userChoice === 'bgtask') {
+      setUserChoice(null);
+    }
+  }, [sessionId, runningCount, runningBgCount, needsAttention, errorBgCount, userChoice]);
 
-  // Reset stale 'subagent' choice when switching sessions if nothing is currently running/needs attention.
+  // Reset stale 'subagent' / 'bgtask' choice when switching sessions if nothing is currently running/needs attention.
   useEffect(() => {
     const loaded = loadTrayChoice(sessionId);
-    setUserChoiceState(loaded === 'subagent' && runningCount === 0 && !needsAttention ? null : loaded);
+    const nextChoice =
+      (loaded === 'subagent' && runningCount === 0 && !needsAttention) ||
+      (loaded === 'bgtask' && runningBgCount === 0 && errorBgCount === 0)
+        ? null
+        : loaded;
+    setUserChoiceState(nextChoice);
     setExpandedItemId(null);
     setShowDoneSubs(false);
+    setShowDoneBgs(false);
     setDismissedDoneKey(null);
+    setDismissedBgDoneKey(null);
   }, [sessionId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const doneCount = todos.filter((t) => t.status === 'done').length;
@@ -212,7 +319,7 @@ export const DockTray = memo(function DockTray({
   const todoPct = hasTodos ? Math.round((doneCount / todos.length) * 100) : 0;
 
   // Per-second clock only while something is actually running; an idle tray owns no timer.
-  const now = useTick(runningCount > 0);
+  const now = useTick(runningCount > 0 || runningBgCount > 0);
 
   const lastFocusTickRef = useRef(focusSubagentTick);
   useEffect(() => {
@@ -222,7 +329,15 @@ export const DockTray = memo(function DockTray({
     }
   }, [focusSubagentTick, hasSubs]);
 
-  if (!hasTodos && !hasSubs) return null;
+  const lastFocusBgTickRef = useRef(focusBgTaskTick);
+  useEffect(() => {
+    if (focusBgTaskTick !== lastFocusBgTickRef.current) {
+      lastFocusBgTickRef.current = focusBgTaskTick;
+      if (hasBg) setUserChoiceState('bgtask');
+    }
+  }, [focusBgTaskTick, hasBg]);
+
+  if (!hasTodos && !hasSubs && !hasBg) return null;
 
   let activeTab: DockTrayTab | null = null;
   if (!hasPrompt) {
@@ -232,9 +347,13 @@ export const DockTray = memo(function DockTray({
       activeTab = 'todo';
     } else if (userChoice === 'subagent' && hasSubs) {
       activeTab = 'subagent';
+    } else if (userChoice === 'bgtask' && hasBg) {
+      activeTab = 'bgtask';
     } else if (hasSubs && (needsAttention || runningCount > 0)) {
       // Stay steadily on subagent while any subagent/delegation is genuinely running (never flip-flop on livePhase).
       activeTab = 'subagent';
+    } else if (hasBg && (runningBgCount > 0 || errorBgCount > 0)) {
+      activeTab = 'bgtask';
     } else if (hasTodos && !allTodosDone) {
       activeTab = 'todo';
     }
@@ -270,7 +389,7 @@ export const DockTray = memo(function DockTray({
     subLabel = `子代理 ${failedCount} 失败`;
   } else if (runningCount > 0) {
     subStatusTone = 'is-running';
-    subLabel = runningCount === 1 && leadRunning && !hasTodos
+    subLabel = runningCount === 1 && leadRunning && !hasTodos && !hasBg
       ? `子代理 · ${leadRunning.name}`
       : `子代理 ${runningCount} 运行中`;
   } else if (reviewCount > 0) {
@@ -278,8 +397,120 @@ export const DockTray = memo(function DockTray({
     subLabel = `委派待验收 ${reviewCount}`;
   }
 
+  const leadBg = runningBgs[0];
+  let bgElapsed = '';
+  if (runningBgCount > 0) {
+    const starts = runningBgs.map((t) => t.startedAt).filter((v): v is number => typeof v === 'number' && v > 0);
+    if (starts.length > 0) bgElapsed = fmtCompactSec((now - Math.min(...starts)) / 1000);
+  }
+  let bgStatusTone = 'is-done';
+  let bgLabel = `后台脚本 ${totalBgs} ✓`;
+  if (errorBgCount > 0 && runningBgCount === 0) {
+    bgStatusTone = 'is-error';
+    bgLabel = `后台脚本 ${errorBgCount} 失败`;
+  } else if (runningBgCount > 0) {
+    bgStatusTone = 'is-running';
+    bgLabel = runningBgCount === 1 && leadBg && !hasTodos && !hasSubs
+      ? `后台脚本 · ${leadBg.name}`
+      : `后台脚本 ${runningBgCount} 运行中`;
+  } else if (visibleBgTasks.length > 0 && visibleBgTasks.every((t) => t.status === 'stopped')) {
+    bgLabel = `后台脚本 ${totalBgs} 已停止`;
+  }
+
   const hasActiveOrDelegate = activeInternals.length > 0 || sortedDelegates.length > 0;
   const shownDoneInternals = !hasActiveOrDelegate || showDoneSubs ? visibleDoneInternals : [];
+  const hasActiveBg = activeBgs.length > 0;
+  const shownDoneBgs = !hasActiveBg || showDoneBgs ? visibleFinishedBgs : [];
+
+  const renderBgTaskItem = (bg: StreamBgTask) => {
+    const key = `bg:${bg.id}`;
+    const isOpen = expandedItemId === key;
+    const hasDetail = Boolean(bg.command || bg.outputTail || bg.status === 'running');
+    const elapsed = bg.status === 'running'
+      ? (bg.startedAt ? fmtCompactSec((now - bg.startedAt) / 1000) : '')
+      : (bg.startedAt && bg.updatedAt && bg.updatedAt > bg.startedAt
+        ? fmtCompactSec((bg.updatedAt - bg.startedAt) / 1000)
+        : '');
+    const hasOutput = Boolean(bg.outputTail || (bg.outputBytes !== undefined && bg.outputBytes > 0));
+    const note = bg.status === 'running' && hasOutput ? activityNote(bg.updatedAt, now, '输出') : null;
+    const previewLine = bg.summary || (bg.command ? `$ ${bg.command}` : '');
+    const exitTone = bg.exitCode !== undefined ? (bg.exitCode === 0 ? 'st-accepted' : 'st-failed') : '';
+    return (
+      <div
+        key={key}
+        className={`sv-sub-item sv-bg-item is-${bg.status}`}
+        data-testid="sv-bgtask-item"
+        data-kind={bg.kind}
+        data-status={bg.status}
+      >
+        <div
+          className={`sv-sub-row ${hasDetail ? 'is-clickable' : ''}`}
+          onClick={() => hasDetail && setExpandedItemId((cur) => (cur === key ? null : key))}
+        >
+          <span className={`sv-sub-mark is-${bg.status}`} aria-hidden="true">
+            {bg.status === 'running' ? '' : bg.status === 'error' ? '!' : bg.status === 'stopped' ? '■' : '✓'}
+          </span>
+          <span className="sv-sub-name" data-private="">{bg.name}</span>
+          <span className="sv-sub-tag">{BG_TASK_KIND_LABEL[bg.kind]}</span>
+          {bg.exitCode !== undefined && bg.status !== 'running' && (
+            <span className={`sv-sub-chip ${exitTone}`}>退出码 {bg.exitCode}</span>
+          )}
+          {bg.status === 'stopped' && bg.exitCode === undefined && (
+            <span className="sv-sub-chip">已停止</span>
+          )}
+          {elapsed && <span className="sv-sub-time">{elapsed}</span>}
+          {note && <span className={`sv-sub-note ${note.stale ? 'is-stale' : ''}`}>{note.text}</span>}
+          {bg.outputFile && onOpenBgLog && (
+            <button
+              type="button"
+              className="sv-sub-open-btn"
+              data-testid="sv-bgtask-open-log"
+              title={privacy ? undefined : `打开完整输出日志 ${bg.outputFile}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenBgLog(bg.id);
+              }}
+            >
+              日志
+            </button>
+          )}
+          {bg.status === 'running' && onOpenTerminal && (
+            <button
+              type="button"
+              className="sv-sub-open-btn"
+              data-testid="sv-bgtask-terminal"
+              title="切到终端查看交互或按 ↓ 管理后台脚本"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenTerminal();
+              }}
+            >
+              到终端管理
+            </button>
+          )}
+        </div>
+        {previewLine && !isOpen && (
+          <div className="sv-sub-summary sv-bg-preview" data-private="" title={privacy ? undefined : previewLine}>
+            {previewLine}
+          </div>
+        )}
+        {isOpen && hasDetail && (
+          <div className="sv-sub-detail">
+            {bg.command && (
+              <div className="sv-bg-cmd" data-testid="sv-bgtask-cmd" data-private="">
+                $ {bg.command}
+              </div>
+            )}
+            {bg.outputTail ? (
+              <pre className="sv-bg-output" data-testid="sv-bgtask-output" data-private="">{bg.outputTail}</pre>
+            ) : bg.status === 'running' ? (
+              <div className="sv-bg-empty-out">脚本正在后台运行，尚无标准输出…</div>
+            ) : null}
+          </div>
+        )}
+      </div>
+    );
+  };
   const renderInternalItem = (sub: MergedSubagent) => {
     const key = `int:${sub.id}`;
     const isOpen = expandedItemId === key;
@@ -364,9 +595,10 @@ export const DockTray = memo(function DockTray({
 
   return (
     <div
-      className={`sv-todo-card sv-dock-tray ${activeTab ? 'is-open' : 'is-collapsed'} ${!activeTab && allTodosDone && runningCount === 0 && !needsAttention ? 'is-all-done' : ''}`}
-      data-testid={hasTodos ? 'sv-todo-card' : 'sv-subagents-card'}
+      className={`sv-todo-card sv-dock-tray ${activeTab ? 'is-open' : 'is-collapsed'} ${!activeTab && allTodosDone && runningCount === 0 && runningBgCount === 0 && !needsAttention && errorBgCount === 0 ? 'is-all-done' : ''}`}
+      data-testid={hasTodos ? 'sv-todo-card' : hasSubs ? 'sv-subagents-card' : 'sv-bgtasks-card'}
       data-has-subagents={hasSubs ? 'true' : 'false'}
+      data-has-bgtasks={hasBg ? 'true' : 'false'}
     >
       <div className="sv-tray-bar">
         {hasTodos && (
@@ -383,7 +615,7 @@ export const DockTray = memo(function DockTray({
             <span className="sv-todo-bar" aria-hidden="true">
               <span className="sv-todo-bar-fill" style={{ width: `${todoPct}%` }} />
             </span>
-            {!hasSubs && activeTab !== 'todo' && activeTodo && (
+            {!hasSubs && !hasBg && activeTab !== 'todo' && activeTodo && (
               <span className="sv-todo-current" data-private="">{activeTodo.title}</span>
             )}
             <svg className={`sv-chev ${activeTab === 'todo' ? 'on' : ''}`} viewBox="0 0 16 16" aria-hidden="true">
@@ -406,7 +638,7 @@ export const DockTray = memo(function DockTray({
               <span className={`sv-sub-dot ${subStatusTone}`} aria-hidden="true" />
               <span className="sv-sub-seg-label">{subLabel}</span>
               {subElapsed && runningCount > 0 && <span className="sv-sub-elapsed">{subElapsed}</span>}
-              {!hasTodos && activeTab !== 'subagent' && leadRunning?.summary && (
+              {!hasTodos && !hasBg && activeTab !== 'subagent' && leadRunning?.summary && (
                 <span className="sv-todo-current" data-private="">{leadRunning.summary}</span>
               )}
               <svg className={`sv-chev ${activeTab === 'subagent' ? 'on' : ''}`} viewBox="0 0 16 16" aria-hidden="true">
@@ -423,6 +655,45 @@ export const DockTray = memo(function DockTray({
                 onClick={() => {
                   setDismissedDoneKey(doneOnlySignature);
                   if (userChoice === 'subagent') setUserChoice(null);
+                }}
+              >
+                ×
+              </button>
+            )}
+          </div>
+        )}
+
+        {(hasTodos || hasSubs) && hasBg && <span className="sv-tray-sep" aria-hidden="true" />}
+
+        {hasBg && (
+          <div className="sv-tray-sub-wrap">
+            <button
+              type="button"
+              className={`sv-tray-seg sv-tray-sub sv-tray-bg ${bgStatusTone} ${activeTab === 'bgtask' ? 'is-active' : ''}`}
+              data-testid="sv-bgtasks-toggle"
+              aria-expanded={activeTab === 'bgtask'}
+              onClick={() => toggleTab('bgtask')}
+            >
+              <span className={`sv-sub-dot ${bgStatusTone}`} aria-hidden="true" />
+              <span className="sv-sub-seg-label" data-private="">{bgLabel}</span>
+              {bgElapsed && runningBgCount > 0 && <span className="sv-sub-elapsed">{bgElapsed}</span>}
+              {!hasTodos && !hasSubs && activeTab !== 'bgtask' && leadBg?.summary && (
+                <span className="sv-todo-current" data-private="">{leadBg.summary}</span>
+              )}
+              <svg className={`sv-chev ${activeTab === 'bgtask' ? 'on' : ''}`} viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M5 6.5l3 3 3-3" />
+              </svg>
+            </button>
+            {doneOnlyBgSignature !== null && (
+              <button
+                type="button"
+                className="sv-tray-dismiss"
+                data-testid="sv-bgtasks-dismiss"
+                title="隐藏已完成的后台脚本"
+                aria-label="隐藏已完成的后台脚本"
+                onClick={() => {
+                  setDismissedBgDoneKey(doneOnlyBgSignature);
+                  if (userChoice === 'bgtask') setUserChoice(null);
                 }}
               >
                 ×
@@ -537,6 +808,29 @@ export const DockTray = memo(function DockTray({
           )}
 
           {shownDoneInternals.map(renderInternalItem)}
+        </div>
+      )}
+
+      {activeTab === 'bgtask' && hasBg && (
+        <div className="sv-subagents-list sv-bgtasks-list" data-testid="sv-bgtasks-list">
+          {activeBgs.map(renderBgTaskItem)}
+
+          {hasActiveBg && visibleFinishedBgs.length > 0 && (
+            <button
+              type="button"
+              className="sv-sub-done-toggle"
+              data-testid="sv-bgtasks-done-toggle"
+              aria-expanded={showDoneBgs}
+              onClick={() => setShowDoneBgs((v) => !v)}
+            >
+              <span>{showDoneBgs ? `收起已结束的后台脚本 (${visibleFinishedBgs.length})` : `已结束的后台脚本 (${visibleFinishedBgs.length})`}</span>
+              <svg className={`sv-chev ${showDoneBgs ? 'on' : ''}`} viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M5 6.5l3 3 3-3" />
+              </svg>
+            </button>
+          )}
+
+          {shownDoneBgs.map(renderBgTaskItem)}
         </div>
       )}
     </div>

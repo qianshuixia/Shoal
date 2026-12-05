@@ -24,6 +24,8 @@ function ToolRow({
   blockAt,
   pathMutations,
   runningSubagentIds,
+  runningBgTaskIds,
+  onFocusBgTasks,
   onInspectFile,
   onFileContextMenu,
 }: {
@@ -34,13 +36,16 @@ function ToolRow({
   blockAt?: number;
   pathMutations?: readonly PathMutationEvent[];
   runningSubagentIds?: ReadonlySet<string>;
+  runningBgTaskIds?: ReadonlySet<string>;
+  onFocusBgTasks?: () => void;
   onInspectFile?: (filePath: string) => void;
   onFileContextMenu?: (req: FileContextMenuRequest) => void;
 }) {
   const [open, setOpen] = useState(false);
   const detailOpen = expanded || open;
   const subRunning = Boolean(tool.subagentId && runningSubagentIds?.has(tool.subagentId));
-  const effectiveStatus = subRunning ? 'running' : tool.status;
+  const bgRunning = Boolean(tool.bgTaskId && runningBgTaskIds?.has(tool.bgTaskId));
+  const effectiveStatus = (subRunning || bgRunning) ? 'running' : tool.status;
   return (
     <div className={`sv-tool-item is-${effectiveStatus}`} data-testid="sv-tool-item">
       <div className="sv-tool-row" onClick={() => tool.detail && setOpen((v) => !v)}>
@@ -50,6 +55,23 @@ function ToolRow({
         <ToolGlyph cls={classifyTool(tool.name)} />
         <span className="sv-tool-summary" data-private="">{tool.summary}</span>
         {subRunning && <span className="sv-tool-sub-badge">后台运行中</span>}
+        {!subRunning && bgRunning && (
+          onFocusBgTasks ? (
+            <button
+              type="button"
+              className="sv-tool-sub-badge is-clickable"
+              data-testid="sv-tool-bg-badge"
+              onClick={(e) => {
+                e.stopPropagation();
+                onFocusBgTasks();
+              }}
+            >
+              后台运行中
+            </button>
+          ) : (
+            <span className="sv-tool-sub-badge" data-testid="sv-tool-bg-badge">后台运行中</span>
+          )
+        )}
         {tool.files && tool.files.length > 0 && onInspectFile && (
           <span className="sv-tool-files" onClick={(e) => e.stopPropagation()}>
             {tool.files.slice(0, 3).map((fp) => {
@@ -101,6 +123,8 @@ export const StepBlockView = memo(function StepBlockView({
   pathMutations,
   fresh = false,
   runningSubagentIds,
+  runningBgTaskIds,
+  onFocusBgTasks,
   onInspectFile,
   onFileContextMenu,
 }: {
@@ -111,6 +135,8 @@ export const StepBlockView = memo(function StepBlockView({
   pathMutations?: readonly PathMutationEvent[];
   fresh?: boolean; // newly arrived block: glide in and animate the thinking text
   runningSubagentIds?: ReadonlySet<string>;
+  runningBgTaskIds?: ReadonlySet<string>;
+  onFocusBgTasks?: () => void;
   onInspectFile?: (filePath: string) => void;
   onFileContextMenu?: (req: FileContextMenuRequest) => void;
 }) {
@@ -184,6 +210,8 @@ export const StepBlockView = memo(function StepBlockView({
                   blockAt={blockAt}
                   pathMutations={pathMutations}
                   runningSubagentIds={runningSubagentIds}
+                  runningBgTaskIds={runningBgTaskIds}
+                  onFocusBgTasks={onFocusBgTasks}
                   onInspectFile={onInspectFile}
                   onFileContextMenu={onFileContextMenu}
                 />
@@ -210,6 +238,8 @@ export const StepGroup = memo(
     pathMutations,
     fresh = false,
     runningSubagentIds,
+    runningBgTaskIds,
+    onFocusBgTasks,
     onInspectFile,
     onFileContextMenu,
   }: {
@@ -220,6 +250,8 @@ export const StepGroup = memo(
     pathMutations?: readonly PathMutationEvent[];
     fresh?: boolean;
     runningSubagentIds?: ReadonlySet<string>;
+    runningBgTaskIds?: ReadonlySet<string>;
+    onFocusBgTasks?: () => void;
     onInspectFile?: (filePath: string) => void;
     onFileContextMenu?: (req: FileContextMenuRequest) => void;
   }) {
@@ -255,6 +287,8 @@ export const StepGroup = memo(
                 projectPath={projectPath}
                 pathMutations={pathMutations}
                 runningSubagentIds={b.tools.some((t) => t.subagentId) ? runningSubagentIds : undefined}
+                runningBgTaskIds={b.tools.some((t) => t.bgTaskId) ? runningBgTaskIds : undefined}
+                onFocusBgTasks={onFocusBgTasks}
                 onInspectFile={onInspectFile}
                 onFileContextMenu={onFileContextMenu}
               />
@@ -272,6 +306,8 @@ export const StepGroup = memo(
     a.pathMutations === b.pathMutations &&
     a.fresh === b.fresh &&
     a.runningSubagentIds === b.runningSubagentIds &&
+    a.runningBgTaskIds === b.runningBgTaskIds &&
+    a.onFocusBgTasks === b.onFocusBgTasks &&
     a.onInspectFile === b.onInspectFile &&
     a.onFileContextMenu === b.onFileContextMenu,
 );

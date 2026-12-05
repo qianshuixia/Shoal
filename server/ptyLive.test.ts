@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import type { StreamBlock } from '../shared/protocol.ts';
 import {
-  dedupeLiveAnswer, extractPtyInteractivePrompt, extractPtyLiveFromLines, extractPtyPromptState,
+  dedupeLiveAnswer, extractPtyBgTasks, extractPtyInteractivePrompt, extractPtyLiveFromLines, extractPtyPromptState,
   type TermLineSample,
 } from '../shared/ptyLive.ts';
 
@@ -785,4 +785,101 @@ it('filters CLI interrupted banners out of live thinkingText and answerText acro
   ]), undefined, false);
   expect(codexDirectWrapped.answerText).toBeUndefined();
   expect(codexDirectWrapped.thinkingText).toBeUndefined();
+});
+
+it('extractPtyBgTasks detects Claude/agy/Codex background script footers while rejecting conversation prose', () => {
+  // Real Claude Code idle footer with 1 running background shell (matches user screenshot!).
+  const claude1 = extractPtyBgTasks('claude', mkLines([
+    '● 已启动后台测试脚本。',
+    '────────────────────────────────────────────────────────────────────────────',
+    '❯ ',
+    '────────────────────────────────────────────────────────────────────────────',
+    'G:\\H5-game\\Godot\\xia-kan  main* +9865 -1267 ?222',
+    '5h ━━━ 29% ↺2h37m | 7d ━━━ 4% ↺6d20h | ctx ━━━',
+    'Opus 5.5 (high) · 5h49m · $9.03 · 123.5M tokens · +247 -0',
+    '▸▸ bypass permissions on · 1 shell · ↓ to manage',
+  ]), false);
+  expect(claude1).toEqual({ count: 1, label: '1 shell', footerClear: false });
+
+  // Multiple background scripts + monitor; local agents are NOT counted as background scripts.
+  const claudeMulti = extractPtyBgTasks('claude', mkLines([
+    '──────────────────────────────',
+    '▸▸ accept edits on · 2 shells, 1 monitor, 1 local agent · ↓ to manage',
+  ]), false);
+  expect(claudeMulti).toEqual({ count: 3, label: '2 shells · 1 monitor', footerClear: false });
+
+  // Clean Claude idle footer confirms zero background shells.
+  const claudeClear = extractPtyBgTasks('claude', mkLines([
+    '● 上面对话里提到 1 shell · ↓ to manage 只是示例说明，不应误报。',
+    '──────────────────────────────',
+    '❯ ',
+    '──────────────────────────────',
+    '▸▸ bypass permissions on (shift+tab to cycle)',
+  ]), false);
+  expect(claudeClear).toEqual({ count: 0, footerClear: true });
+
+  // Only a local agent (no shell) -> count 0, and footerClear is false because ↓ to manage is present.
+  const claudeAgentOnly = extractPtyBgTasks('claude', mkLines([
+    '──────────────────────────────',
+    '▸▸ bypass permissions on · 1 local agent · ↓ to manage',
+  ]), false);
+  expect(claudeAgentOnly).toEqual({ count: 0, footerClear: false });
+
+  // Alternate screen (vim/less) returns neutral state.
+  expect(extractPtyBgTasks('claude', mkLines(['▸▸ bypass permissions on · 1 shell · ↓ to manage']), true))
+    .toEqual({ count: 0, footerClear: false });
+
+  // Antigravity live background command row beneath prompt box.
+  const agyBg = extractPtyBgTasks('agy', mkLines([
+    '────────────────────────────────────────────────────────────────────────────',
+    '>',
+    '────────────────────────────────────────────────────────────────────────────',
+    '  ● [15:35:44] pnpm exec wrangler dev running',
+    '────────────────────────────────────────────────────────────────────────────',
+    '? for shortcuts                                      auto · Gemini 4 Neon · xhigh',
+  ]), false);
+  expect(agyBg).toEqual({ count: 1, label: 'pnpm exec wrangler dev', footerClear: false });
+
+  // Codex background terminal indicator.
+  const codexBg = extractPtyBgTasks('codex', mkLines([
+    '› ',
+    '  2 background terminals running · /ps to view',
+  ]), false);
+  expect(codexBg).toEqual({ count: 2, label: '2 background terminals', footerClear: false });
+
+  // Regression: Codex prose mentioning "2 background terminals" MUST NOT be swallowed by FOOTER_NOISE_RE or counted!
+  const codexProseLines = mkLines([
+    '• The deployment has 2 background terminals and 1 service.',
+    '› ',
+  ]);
+  expect(extractPtyLiveFromLines('codex', codexProseLines, undefined, false).answerText)
+    .toBe('The deployment has 2 background terminals and 1 service.');
+  expect(extractPtyBgTasks('codex', codexProseLines, false).count).toBe(0);
+
+  // Regression: multi-line terminal drafts, promptless prose, and wrapped LiveTail lines MUST NOT false-positive or be swallowed!
+  expect(extractPtyBgTasks('codex', mkLines([
+    '› Please check:',
+    '  2 background terminals',
+  ]), false).count).toBe(0);
+  expect(extractPtyBgTasks('codex', mkLines([
+    '› Please check:',
+    '  2 background terminals running',
+  ]), false).count).toBe(0);
+  expect(extractPtyBgTasks('agy', mkLines([
+    '2 background tasks',
+  ]), false).count).toBe(0);
+  expect(extractPtyBgTasks('agy', mkLines([
+    '────────────────────────────────────────',
+    '> Please check:',
+    '  2 background tasks',
+    '────────────────────────────────────────',
+    '? for shortcuts',
+  ]), false).count).toBe(0);
+  const codexWrappedProse = mkLines([
+    '• Currently there are',
+    '2 background terminals running on port 3000 and 3001.',
+    '› ',
+  ]);
+  expect(extractPtyLiveFromLines('codex', codexWrappedProse, undefined, false).answerText)
+    .toBe('Currently there are\n2 background terminals running on port 3000 and 3001.');
 });

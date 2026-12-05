@@ -2,11 +2,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
-import type { Card, SessionInfo, SessionStreamState, Task } from '../shared/protocol.ts';
+import type { Card, SessionInfo, SessionStreamState, StreamBlock, Task } from '../shared/protocol.ts';
 import { dedupeLiveThinking } from '../shared/ptyLive.ts';
 import {
   buildStreamBlocks,
   buildStreamData,
+  checkedBgOutputPath,
   composeLiveTail,
   createStreamWatcher,
   dedupeLiveAnswer,
@@ -1588,6 +1589,373 @@ describe('turn errors & interruption visibility across CLIs', () => {
       terminationReason: 'USER_CANCELED',
     }, tBase + 1000);
     expect(JSON.parse(sent.at(-1)!).state.subagents?.[0]?.status).toBe('error');
+  });
+
+  it('claude: tracks background Bash scripts across idle turns, enforces session/taskId output boundaries, catches late .output flushes via poll, and filters pre-resume/4MB ghosts', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shoal-bg-claude-'));
+    dirs.push(dir);
+    const projSlug = `shoal-test-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const nativeSid = '6b0d88d9-7e4b-4b73-aa4b-245d33552de5';
+    const otherSid = '99999999-8888-7777-6666-555555555555';
+    const claudeProjRoot = path.join(os.tmpdir(), 'claude', projSlug);
+    const claudeTasksDir = path.join(claudeProjRoot, nativeSid, 'tasks');
+    const otherTasksDir = path.join(claudeProjRoot, otherSid, 'tasks');
+    fs.mkdirSync(claudeTasksDir, { recursive: true });
+    fs.mkdirSync(otherTasksDir, { recursive: true });
+    dirs.push(claudeProjRoot);
+
+    const safeOut = path.join(claudeTasksDir, 'b4kk3yjfg.output');
+    const wrongTaskOut = path.join(claudeTasksDir, 'different_task.output');
+    const otherSessionOut = path.join(otherTasksDir, 'bother001.output');
+    const outsideOut = path.join(dir, 'outside.output');
+    const lateOut = path.join(claudeTasksDir, 'blate0001.output');
+    fs.writeFileSync(safeOut, '\x1b[32mimport 0\x1b[0m\nselftest 0\n', 'utf8');
+    fs.writeFileSync(wrongTaskOut, 'WRONG_TASK_SECRET\n', 'utf8');
+    fs.writeFileSync(otherSessionOut, 'OTHER_SESSION_SECRET\n', 'utf8');
+    fs.writeFileSync(outsideOut, 'SECRET_LEAK\n', 'utf8');
+
+    const tp = path.join(dir, 'claude-bg.jsonl');
+    fs.writeFileSync(tp, jl(
+      { type: 'user', timestamp: '2026-12-05T07:58:20Z', message: { role: 'user', content: '后台跑自检' } },
+      {
+        type: 'assistant',
+        timestamp: '2026-12-05T07:58:28Z',
+        message: {
+          role: 'assistant',
+          content: [
+            { type: 'tool_use', id: 'toolu_bg1', name: 'Bash', input: { command: 'bash .tmp/run.sh', description: '后台跑制作人全套自检', run_in_background: true } },
+            { type: 'tool_use', id: 'toolu_bg2', name: 'Bash', input: { command: 'python watch.py', description: '外部路径测试', run_in_background: true } },
+            { type: 'tool_use', id: 'toolu_bg3', name: 'Bash', input: { command: 'echo cross', description: '跨会话路径测试', run_in_background: true } },
+            { type: 'tool_use', id: 'toolu_bg4', name: 'Bash', input: { command: 'echo wrongtask', description: '跨任务路径测试', run_in_background: true } },
+          ],
+        },
+      },
+      {
+        type: 'user',
+        timestamp: '2026-12-05T07:58:29Z',
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_bg1', content: `Command running in background with ID: b4kk3yjfg. Output is being written to: ${safeOut}.`, is_error: false }] },
+        toolUseResult: { backgroundTaskId: 'b4kk3yjfg' },
+      },
+      {
+        type: 'user',
+        timestamp: '2026-12-05T07:58:30Z',
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_bg2', content: `Command running in background with ID: bunsafe01. Output is being written to: ${outsideOut}.`, is_error: false }] },
+        toolUseResult: { backgroundTaskId: 'bunsafe01' },
+      },
+      {
+        type: 'user',
+        timestamp: '2026-12-05T07:58:31Z',
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_bg3', content: `Command running in background with ID: bother001. Output is being written to: ${otherSessionOut}.`, is_error: false }] },
+        toolUseResult: { backgroundTaskId: 'bother001' },
+      },
+      {
+        type: 'user',
+        timestamp: '2026-12-05T07:58:32Z',
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_bg4', content: `Command running in background with ID: bwrong001. Output is being written to: ${wrongTaskOut}.`, is_error: false }] },
+        toolUseResult: { backgroundTaskId: 'bwrong001' },
+      },
+      {
+        type: 'assistant',
+        timestamp: '2026-12-05T07:58:35Z',
+        message: { role: 'assistant', content: [{ type: 'text', text: '已在后台启动，等它跑完。' }] },
+      },
+    ) + '\n');
+
+    const task: Task = {
+      id: 't-bg-c', projectId: 'p1', title: '后台脚本', prompt: '后台跑自检', titleAuto: false,
+      color: '#fff', agent: 'claude', sessionId: 's-bg-c', createdAt: 1000, phase: 'active', phaseSince: 1000,
+    };
+    const session: SessionInfo = {
+      id: 's-bg-c', taskId: 't-bg-c', agent: 'claude', nativeSessionId: nativeSid,
+      status: 'needs_you', statusSince: Date.parse('2026-12-05T07:58:36Z'),
+      startedAt: Date.parse('2026-12-05T07:50:00Z'), exitCode: null, cols: 120, rows: 36, transcriptPath: tp,
+    };
+
+    const built = buildStreamData({ task, session, cards: [] });
+    expect(built.bgTasks).toHaveLength(4);
+    expect(built.bgTasks[0]).toMatchObject({
+      id: 'b4kk3yjfg',
+      kind: 'shell',
+      name: '后台跑制作人全套自检',
+      command: 'bash .tmp/run.sh',
+      status: 'running',
+      summary: 'selftest 0',
+      outputTail: 'import 0\nselftest 0',
+    });
+    expect(built.bgTasks[0].outputFile).toBeTruthy();
+    // Outside-claude, cross-session, and wrong-taskId paths MUST all be rejected!
+    expect(built.bgTasks[1].outputTail).toBeUndefined();
+    expect(built.bgTasks[1].outputFile).toBeUndefined();
+    expect(built.bgTasks[2].outputTail).toBeUndefined();
+    expect(built.bgTasks[2].outputFile).toBeUndefined();
+    expect(built.bgTasks[3].outputTail).toBeUndefined();
+    expect(built.bgTasks[3].outputFile).toBeUndefined();
+    const stepBlock = built.blocks.find((b): b is Extract<StreamBlock, { kind: 'step' }> => b.kind === 'step');
+    expect(stepBlock?.tools[0]?.bgTaskId).toBe('b4kk3yjfg');
+
+    // Watcher poll catches .output-only appends AND late .output creation/flush AFTER <task-notification>!
+    const watcher = createStreamWatcher({
+      getSession: id => (id === 's-bg-c' ? session : undefined),
+      getTask: id => (id === 't-bg-c' ? task : undefined),
+      getCards: () => [],
+      getActivity: () => null,
+      getPromptWait: () => null,
+    });
+    const frames: string[] = [];
+    watcher.watch({ readyState: 1, send: d => frames.push(d) }, 's-bg-c');
+    expect(watcher.resolveBgOutputFile('s-bg-c', 'b4kk3yjfg')).toBeTruthy();
+    expect(watcher.resolveBgOutputFile('s-bg-c', 'bother001')).toBeUndefined();
+
+    // 1) Pure .output append while idle (NO parent transcript change, NO manual onHook) -> pushed via poll!
+    const framesBeforeAppend = frames.length;
+    fs.appendFileSync(safeOut, 'meta_all 0\n', 'utf8');
+    await vi.waitFor(() => {
+      expect(frames.length).toBeGreaterThan(framesBeforeAppend);
+      expect(JSON.parse(frames.at(-1)!).state.bgTasks[0].summary).toBe('meta_all 0');
+    }, { timeout: 2000 });
+
+    // 2) Task completes BEFORE its .output file exists -> late creation & subsequent flush are STILL captured by poll!
+    fs.appendFileSync(tp, jl(
+      { type: 'assistant', timestamp: '2026-12-05T08:14:10Z', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_late', name: 'Bash', input: { command: 'echo late', description: '延迟落盘测试', run_in_background: true } }] } },
+      { type: 'user', timestamp: '2026-12-05T08:14:11Z', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_late', content: `Command running in background with ID: blate0001. Output is being written to: ${lateOut}.`, is_error: false }] }, toolUseResult: { backgroundTaskId: 'blate0001' } },
+      {
+        type: 'queue-operation',
+        operation: 'enqueue',
+        timestamp: '2026-12-05T08:14:22Z',
+        content: `<task-notification>\n<task-id>b4kk3yjfg</task-id>\n<tool-use-id>toolu_bg1</tool-use-id>\n<output-file>${safeOut}</output-file>\n<status>completed</status>\n<summary>Background command "后台跑制作人全套自检" completed (exit code 0)</summary>\n</task-notification>\n<task-notification>\n<task-id>blate0001</task-id>\n<tool-use-id>toolu_late</tool-use-id>\n<output-file>${lateOut}</output-file>\n<status>completed</status>\n<summary>Background command "延迟落盘测试" completed (exit code 0)</summary>\n</task-notification>`,
+      },
+      {
+        type: 'user',
+        timestamp: '2026-12-05T08:14:23Z',
+        message: {
+          role: 'user',
+          content: `<task-notification>\n<task-id>b4kk3yjfg</task-id>\n<status>completed</status>\n<summary>Background command "后台跑制作人全套自检" completed (exit code 0)</summary>\n</task-notification>`,
+        },
+      },
+      { type: 'assistant', timestamp: '2026-12-05T08:14:25Z', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_stop2', name: 'TaskStop', input: { task_id: 'bunsafe01' } }] } },
+      { type: 'user', timestamp: '2026-12-05T08:14:26Z', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_stop2', content: '{"message":"Successfully stopped task: bunsafe01"}', is_error: false }] } },
+    ) + '\n');
+
+    await vi.waitFor(() => {
+      const st = JSON.parse(frames.at(-1)!).state;
+      const late = st.bgTasks.find((t: { id: string }) => t.id === 'blate0001');
+      expect(late?.status).toBe('done');
+    }, { timeout: 2000 });
+
+    // Create `lateOut` AFTER completion notification, then flush a final line into `safeOut` AFTER completion.
+    fs.writeFileSync(lateOut, 'late flush ok\n\n[exited with code 0]\n', 'utf8');
+    fs.appendFileSync(safeOut, 'parity 0\n\n[exited with code 0]\n', 'utf8');
+    await vi.waitFor(() => {
+      const st = JSON.parse(frames.at(-1)!).state;
+      const mainBg = st.bgTasks.find((t: { id: string }) => t.id === 'b4kk3yjfg');
+      const late = st.bgTasks.find((t: { id: string }) => t.id === 'blate0001');
+      expect(mainBg?.summary).toBe('parity 0');
+      expect(late?.summary).toBe('late flush ok');
+    }, { timeout: 2000 });
+
+    const finalState = JSON.parse(frames.at(-1)!).state;
+    // `<task-notification>` MUST NOT leak as a user bubble!
+    expect(finalState.blocks.filter((b: StreamBlock) => b.kind === 'user')).toHaveLength(1);
+    expect(finalState.bgTasks.find((t: { id: string }) => t.id === 'bunsafe01')?.status).toBe('stopped');
+
+    // Directory junctions / symlinks MUST be rejected in both directions (escaping out of claude temp OR aliasing into it).
+    const juncSid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+    const juncParent = path.join(claudeProjRoot, juncSid);
+    fs.mkdirSync(juncParent, { recursive: true });
+    const escapeTasks = path.join(juncParent, 'tasks');
+    const escapeFile = path.join(dir, 'bjunc0001.output');
+    fs.writeFileSync(escapeFile, 'ESCAPE_SECRET\n', 'utf8');
+    fs.symlinkSync(dir, escapeTasks, process.platform === 'win32' ? 'junction' : 'dir');
+    expect(checkedBgOutputPath(path.join(escapeTasks, 'bjunc0001.output'), { nativeSessionId: juncSid, taskId: 'bjunc0001' })).toBeUndefined();
+
+    const aliasDir = path.join(dir, 'alias-tasks');
+    fs.symlinkSync(claudeTasksDir, aliasDir, process.platform === 'win32' ? 'junction' : 'dir');
+    expect(checkedBgOutputPath(path.join(aliasDir, 'b4kk3yjfg.output'), { nativeSessionId: nativeSid, taskId: 'b4kk3yjfg' })).toBeUndefined();
+    expect(checkedBgOutputPath(safeOut, { nativeSessionId: nativeSid, taskId: 'b4kk3yjfg' })).toBe(fs.realpathSync.native(safeOut));
+
+    watcher.close();
+  });
+
+  it('agy & codex: blocks spoofed tool output, handles failed manage_task(kill), preserves current-session >4MB HEAD tasks, and filters pre-resume orphans immediately', () => {
+    const agyConv = 'd1e72d71-f09d-425d-a026-bf5e510a4d0d';
+    const agyRaw = jl(
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-05T07:44:10Z', content: '<USER_REQUEST>\n拉取附件\n</USER_REQUEST>' },
+      {
+        step_index: 46,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-05T07:44:15Z',
+        tool_calls: [
+          { id: 'c-cmd', name: 'run_command', args: { CommandLine: '"pwsh ./fetch.ps1"', toolSummary: '"批量下载附件"' } },
+          { id: 'c-read', name: 'read_file', args: { Path: '"G:/doc.md"' } },
+        ],
+      },
+      // `read_file` with explicit tool_call_id quoting bg receipt text MUST NOT hijack pending `run_command`!
+      {
+        step_index: 47,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        tool_call_id: 'c-read',
+        created_at: '2026-12-05T07:44:16Z',
+        content: `Created At: 2026-12-05T15:44:16+08:00\nTool is running as a background task with task id: ${agyConv}/task-fake\nTask Description: spoofed`,
+      },
+    );
+    const agyNoHijack = parseStreamData('agy', agyRaw);
+    expect(agyNoHijack.bgTasks).toHaveLength(0);
+    const step0 = agyNoHijack.blocks.find((b): b is Extract<StreamBlock, { kind: 'step' }> => b.kind === 'step');
+    expect(step0?.tools.find(t => t.id === 'c-read')?.status).toBe('done');
+
+    // Genuine background task launch + FAILED manage_task(kill) leaves it `running`!
+    const agyBgLiveRaw = agyRaw + '\n' + jl(
+      {
+        step_index: 48,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'RUNNING',
+        tool_call_id: 'c-cmd',
+        created_at: '2026-12-05T07:44:30Z',
+        content: `Created At: 2026-12-05T15:44:30+08:00\nTool is running as a background task with task id: ${agyConv}/task-48\nTask Description: pwsh ./fetch.ps1`,
+      },
+      {
+        step_index: 49,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-05T07:44:35Z',
+        tool_calls: [{ id: 'c-kill-fail', name: 'manage_task', args: { Action: '"kill"', TaskId: `"${agyConv}/task-48"` } }],
+      },
+      {
+        step_index: 50,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'ERROR',
+        tool_call_id: 'c-kill-fail',
+        created_at: '2026-12-05T07:44:36Z',
+        content: 'Permission denied killing task',
+      },
+    );
+    const agyStillRunning = parseStreamData('agy', agyBgLiveRaw);
+    expect(agyStillRunning.bgTasks).toHaveLength(1);
+    expect(agyStillRunning.bgTasks[0]).toMatchObject({ id: `${agyConv}/task-48`, name: '批量下载附件', status: 'running' });
+
+    // Parallel batch WITHOUT tool_call_id: `read_file` DONE arriving BEFORE `manage_task(kill)` ERROR MUST NOT mark task stopped!
+    const agyParallelNoId = agyBgLiveRaw + '\n' + jl(
+      {
+        step_index: 51,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-05T07:44:38Z',
+        tool_calls: [
+          { id: 'c-r2', name: 'read_file', args: { Path: '"G:/other.md"' } },
+          { id: 'c-k2', name: 'manage_task', args: { Action: '"kill"', TaskId: `"${agyConv}/task-48"` } },
+        ],
+      },
+      {
+        step_index: 52,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-12-05T07:44:39Z',
+        content: 'Showing lines 1-10 of 10\n1: hello',
+      },
+      {
+        step_index: 53,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'ERROR',
+        created_at: '2026-12-05T07:44:40Z',
+        content: `Failed to kill task ${agyConv}/task-48: access denied`,
+      },
+    );
+    const agyStillAfterParallel = parseStreamData('agy', agyParallelNoId);
+    expect(agyStillAfterParallel.bgTasks[0]).toMatchObject({ id: `${agyConv}/task-48`, status: 'running' });
+
+    // Successful SYSTEM_MESSAGE settles cleanly.
+    const agyDone = parseStreamData('agy', agyBgLiveRaw + '\n' + jl({
+      step_index: 57,
+      source: 'SYSTEM',
+      type: 'SYSTEM_MESSAGE',
+      status: 'DONE',
+      created_at: '2026-12-05T07:44:52Z',
+      content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-05T07:44:48Z sender=${agyConv}/task-48 priority=MESSAGE_PRIORITY_HIGH content=Task id "${agyConv}/task-48" finished with result:\nDuration: 17s\nCommand exited with code 0.\n\nCommand output:\ndownloaded 6/6 files\n</SYSTEM_MESSAGE>`,
+    }));
+    expect(agyDone.bgTasks[0]).toMatchObject({ status: 'done', exitCode: 0, summary: 'downloaded 6/6 files' });
+
+    // Codex: command exiting with code 0 whose stdout quotes "Process running with session ID" MUST NOT spawn a bgTask!
+    const codexSpoof = parseStreamData('codex', jl(
+      { timestamp: '2026-12-05T07:21:40Z', type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '搜索源码' }] } },
+      { timestamp: '2026-12-05T07:21:41Z', type: 'response_item', payload: { type: 'function_call', name: 'exec_command', call_id: 'call_rg', arguments: JSON.stringify({ cmd: 'rg session' }) } },
+      { timestamp: '2026-12-05T07:21:42Z', type: 'response_item', payload: { type: 'function_call_output', call_id: 'call_rg', output: 'Chunk ID: a1\nWall time: 0.1s\nProcess exited with code 0\nOutput:\nProcess running with session ID 99999\n' } },
+    ));
+    expect(codexSpoof.bgTasks).toHaveLength(0);
+
+    // Genuine Codex running process -> settled by item_completed.
+    const codexReal = parseStreamData('codex', jl(
+      { timestamp: '2026-12-05T07:21:40Z', type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '跑长测' }] } },
+      { timestamp: '2026-12-05T07:21:45Z', type: 'response_item', payload: { type: 'function_call', name: 'exec_command', call_id: 'call_cx1', arguments: JSON.stringify({ cmd: 'npm run test:long' }) } },
+      { timestamp: '2026-12-05T07:21:55Z', type: 'response_item', payload: { type: 'function_call_output', call_id: 'call_cx1', output: 'Chunk ID: 8df2d0\nWall time: 10.0076 seconds\nProcess running with session ID 13220\nOriginal token count: 12\nOutput:\nstep 1 ok\n' } },
+      { timestamp: '2026-12-05T07:22:05Z', type: 'event_msg', payload: { type: 'item_completed', item: { type: 'CommandExecution', id: 'call_cx1', process_id: '13220', status: 'failed', exit_code: 1 } } },
+    ));
+    expect(codexReal.bgTasks).toHaveLength(1);
+    expect(codexReal.bgTasks[0]).toMatchObject({ id: 'codex-proc-13220', status: 'error', exitCode: 1 });
+
+    // Resumed session filters pre-resume orphans IMMEDIATELY (even started only 5s before resume!) before any new turn arrives.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shoal-bg-resume-'));
+    dirs.push(dir);
+    const tp = path.join(dir, 'resumed.jsonl');
+    fs.writeFileSync(tp, jl(
+      { type: 'user', timestamp: '2026-12-05T10:19:54Z', message: { role: 'user', content: '旧会话跑脚本' } },
+      { type: 'assistant', timestamp: '2026-12-05T10:19:55Z', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_old', name: 'Bash', input: { command: 'sleep 999', description: '5秒前旧进程残留', run_in_background: true } }] } },
+      { type: 'user', timestamp: '2026-12-05T10:19:55Z', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_old', content: 'Command running in background with ID: bold12345.', is_error: false }] }, toolUseResult: { backgroundTaskId: 'bold12345' } },
+    ) + '\n');
+    const task: Task = {
+      id: 't-res', projectId: 'p1', title: '续接', prompt: '', titleAuto: false,
+      color: '#fff', agent: 'claude', sessionId: 's-res', createdAt: 1000, phase: 'active', phaseSince: 1000,
+    };
+    const resumedSession: SessionInfo = {
+      id: 's-res', taskId: 't-res', agent: 'claude', nativeSessionId: 'res-1', resumable: true,
+      status: 'idle', statusSince: Date.parse('2026-12-05T10:20:01Z'),
+      startedAt: Date.parse('2026-12-05T10:20:00Z'), exitCode: null, cols: 120, rows: 36, transcriptPath: tp,
+    };
+    expect(buildStreamData({ task, session: resumedSession, cards: [] }).bgTasks).toHaveLength(0);
+
+    // >4MB truncated transcript preserves a CURRENT-SESSION HEAD task both while running AND when it completes in TAIL!
+    const bigProjSlug = `shoal-big-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const bigProjRoot = path.join(os.tmpdir(), 'claude', bigProjSlug);
+    const bigTasksDir = path.join(bigProjRoot, 'res-1', 'tasks');
+    fs.mkdirSync(bigTasksDir, { recursive: true });
+    dirs.push(bigProjRoot);
+    const bigOut = path.join(bigTasksDir, 'bheadlive.output');
+    fs.writeFileSync(bigOut, 'head boot ok\n', 'utf8');
+
+    const bigTp = path.join(dir, 'big-claude.jsonl');
+    const bigHead = jl(
+      { type: 'user', timestamp: '2026-12-05T10:20:05Z', message: { role: 'user', content: '启动长跑服务' } },
+      { type: 'assistant', timestamp: '2026-12-05T10:20:06Z', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_head', name: 'Bash', input: { command: 'npm run dev', description: '当前进程长跑服务', run_in_background: true } }] } },
+      { type: 'user', timestamp: '2026-12-05T10:20:07Z', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_head', content: `Command running in background with ID: bheadlive. Output is being written to: ${bigOut}.`, is_error: false }] }, toolUseResult: { backgroundTaskId: 'bheadlive' } },
+    );
+    const padLine = JSON.stringify({ type: 'assistant', timestamp: '2026-12-05T10:25:00Z', message: { role: 'assistant', content: [{ type: 'text', text: 'x'.repeat(20_000) }] } }) + '\n';
+    const bigBody = padLine.repeat(220); // >4.4 MB triggers HEAD+TAIL slicing
+    const bigTail = jl({ type: 'user', timestamp: '2026-12-05T10:30:00Z', message: { role: 'user', content: '最新一轮' } }) + '\n';
+    fs.writeFileSync(bigTp, bigHead + '\n' + bigBody + bigTail, 'utf8');
+    const bigBuilt = buildStreamData({ task, session: { ...resumedSession, transcriptPath: bigTp }, cards: [] });
+    expect(bigBuilt.truncated).toBe(true);
+    expect(bigBuilt.bgTasks.some(t => t.id === 'bheadlive' && t.status === 'running')).toBe(true);
+
+    // When `<task-notification>` arrives in TAIL for that HEAD task, it MUST stay visible as `done` AND keep watching `.output`!
+    fs.appendFileSync(bigTp, jl({
+      type: 'queue-operation',
+      operation: 'enqueue',
+      timestamp: '2026-12-05T10:30:05Z',
+      content: `<task-notification>\n<task-id>bheadlive</task-id>\n<tool-use-id>toolu_head</tool-use-id>\n<output-file>${bigOut}</output-file>\n<status>completed</status>\n<summary>Background command "当前进程长跑服务" completed (exit code 0)</summary>\n</task-notification>`,
+    }) + '\n', 'utf8');
+    const bigDone = buildStreamData({ task, session: { ...resumedSession, transcriptPath: bigTp }, cards: [] });
+    expect(bigDone.truncated).toBe(true);
+    expect(bigDone.bgTasks.find(t => t.id === 'bheadlive')).toMatchObject({ status: 'done', exitCode: 0, summary: 'head boot ok' });
+    expect(bigDone.bgOutputFiles.some(f => f.taskId === 'bheadlive')).toBe(true);
   });
 });
 

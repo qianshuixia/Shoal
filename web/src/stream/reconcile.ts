@@ -1,5 +1,6 @@
 import type {
   SessionStreamState,
+  StreamBgTask,
   StreamBlock,
   StreamSubagent,
   StreamTodoItem,
@@ -21,6 +22,7 @@ function sameToolEntry(a: StreamToolEntry, b: StreamToolEntry): boolean {
     a.detail === b.detail &&
     a.status === b.status &&
     a.subagentId === b.subagentId &&
+    a.bgTaskId === b.bgTaskId &&
     sameStringArray(a.files, b.files)
   );
 }
@@ -117,6 +119,23 @@ function sameSubagent(a: StreamSubagent, b: StreamSubagent): boolean {
   return true;
 }
 
+function sameBgTask(a: StreamBgTask, b: StreamBgTask): boolean {
+  return (
+    a.id === b.id &&
+    a.kind === b.kind &&
+    a.name === b.name &&
+    a.command === b.command &&
+    a.status === b.status &&
+    a.startedAt === b.startedAt &&
+    a.updatedAt === b.updatedAt &&
+    a.exitCode === b.exitCode &&
+    a.summary === b.summary &&
+    a.outputTail === b.outputTail &&
+    a.outputFile === b.outputFile &&
+    a.outputBytes === b.outputBytes
+  );
+}
+
 /**
  * Structurally shares unchanged `blocks`, `todos`, and `subagents` across incoming WebSocket `stream` frames.
  * Without this, every 120ms JSON-parsed snapshot creates fresh object identities for all historical blocks,
@@ -162,10 +181,21 @@ export function reconcileStreamState(
     subagents = prev.subagents;
   }
 
+  let bgTasks = next.bgTasks;
+  if (
+    prev.bgTasks &&
+    next.bgTasks &&
+    prev.bgTasks.length === next.bgTasks.length &&
+    prev.bgTasks.every((t, i) => sameBgTask(t, next.bgTasks![i]))
+  ) {
+    bgTasks = prev.bgTasks;
+  }
+
   return {
     ...next,
     blocks: blocksAllSame ? prev.blocks : blocks,
     ...(todos !== undefined ? { todos } : {}),
     ...(subagents !== undefined ? { subagents } : {}),
+    ...(bgTasks !== undefined ? { bgTasks } : {}),
   };
 }

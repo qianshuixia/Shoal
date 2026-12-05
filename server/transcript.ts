@@ -45,7 +45,7 @@ export function readTranscript(agent: AgentKind, file: string): Turn[] {
   }
 }
 
-const SKIP_USER_PREFIX = ['<command-', '<local-command', '<system-reminder>'];
+const SKIP_USER_PREFIX = ['<command-', '<local-command', '<system-reminder>', '<task-notification'];
 const CLAUDE_COMPACT_SUMMARY_RE = /^This session is being continued from a previous conversation that ran out of context\./i;
 
 function claudeTurns(v: Obj, out: Turn[]) {

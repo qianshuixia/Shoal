@@ -651,6 +651,100 @@ function submit() {
       hook('Stop', { last_assistant_message: finalReply });
       out('\r\n> ');
     }, holdMs);
+  } else if (cmd === 'bgtask') {
+    // Simulates a background script that keeps running AFTER the main turn settles to idle (`needs_you`),
+    // then finishes asynchronously with output and exit code.
+    const holdMs = Math.max(800, Number(arg) || 3500);
+    const t0 = Date.now();
+    const bgConv = '22222222-3333-4444-5555-666666666666';
+    const bgId = `${bgConv}/task-47`;
+    const scriptCmd = 'bash .tmp/gear-dev/A2P/producer/run.sh';
+    fs.appendFileSync(transcript, JSON.stringify({
+      step_index: 10,
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      status: 'DONE',
+      created_at: new Date(t0).toISOString(),
+      content: '<USER_REQUEST>\n后台跑制作人全套自检\n</USER_REQUEST>',
+    }) + '\n');
+    fs.appendFileSync(transcript, JSON.stringify({
+      step_index: 11,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: new Date(t0 + 40).toISOString(),
+      model: 'gemini-4-neon-high',
+      thinking: '启动后台自检脚本，完成后通知。',
+      tool_calls: [
+        {
+          id: 'call-bg-1',
+          name: 'run_command',
+          args: {
+            CommandLine: JSON.stringify(scriptCmd),
+            toolSummary: '"后台跑制作人全套自检"',
+            WaitMsBeforeAsync: 500,
+          },
+        },
+      ],
+    }) + '\n');
+    fs.appendFileSync(transcript, JSON.stringify({
+      step_index: 12,
+      source: 'MODEL',
+      type: 'GENERIC',
+      status: 'RUNNING',
+      tool_call_id: 'call-bg-1',
+      created_at: new Date(t0 + 90).toISOString(),
+      content: `Created At: ${new Date(t0 + 90).toISOString()}\nTool is running as a background task with task id: ${bgId}\nTask Description: ${scriptCmd}`,
+    }) + '\n');
+    const idleReply = '已在后台启动制作人全套自检脚本，本轮先交回控制权，跑完后会自动汇总。';
+    fs.appendFileSync(transcript, JSON.stringify({
+      step_index: 13,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: new Date(t0 + 130).toISOString(),
+      model: 'gemini-4-neon-high',
+      content: idleReply,
+      tool_calls: [],
+    }) + '\n');
+    // End the main turn right away (needs_you!) while keeping the background script alive!
+    mode = 'idle';
+    out(
+      `\r\n  ${idleReply}`
+      + '\r\n────────────────────────────────────────────────────────────'
+      + '\r\n> '
+      + '\r\n────────────────────────────────────────────────────────────'
+      + `\r\n  ● [16:12:48] ${scriptCmd} running`
+      + '\r\n────────────────────────────────────────────────────────────'
+      + '\r\n? for shortcuts',
+    );
+    hook('Stop', { last_assistant_message: idleReply });
+    const bgFinishTimer = setTimeout(() => {
+      fs.appendFileSync(transcript, JSON.stringify({
+        step_index: 14,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        created_at: new Date(Date.now()).toISOString(),
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=${new Date().toISOString()} sender=${bgId} priority=MESSAGE_PRIORITY_HIGH content=Task id "${bgId}" finished with result:\nDuration: 4s\nCommand exited with code 0.\n\nCommand output:\nimport 0\nselftest 0\nparity 0\n</SYSTEM_MESSAGE>`,
+      }) + '\n');
+      out('\r\n────────────────────────────────────────────────────────────\r\n> ');
+    }, holdMs);
+    bgFinishTimer.unref?.();
+  } else if (cmd === 'bgtask-pty') {
+    // Simulates a PTY-footer-only background shell (e.g. >4MB truncated transcript or Ctrl+B) while idle.
+    const t0 = Date.now();
+    const reply = '终端中仍有后台脚本在运行。';
+    fs.appendFileSync(transcript, JSON.stringify({ role: 'assistant', text: reply, at: t0 + 30 }) + '\n');
+    mode = 'idle';
+    out(
+      `\r\n  ${reply}`
+      + '\r\n────────────────────────────────────────────────────────────'
+      + '\r\n> '
+      + '\r\n────────────────────────────────────────────────────────────'
+      + '\r\n▸▸ bypass permissions on · 1 shell · ↓ to manage',
+    );
+    hook('Stop', { last_assistant_message: reply });
   } else if (cmd === 'rich') {
     const t0 = Date.now();
     const richMd = [

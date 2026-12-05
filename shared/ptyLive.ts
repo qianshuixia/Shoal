@@ -71,6 +71,15 @@ export interface PtyLiveExtract {
   subagents?: PtyLiveSubagent[];
 }
 
+export interface PtyBgTasksState {
+  /** Number of active background shells/scripts/monitors observed in the CLI bottom status footer. */
+  count: number;
+  /** Concise matched footer label(s), e.g. "1 shell" or "2 shells · 1 monitor". */
+  label?: string;
+  /** True when the CLI's idle status footer was positively observed with zero background scripts/tasks. */
+  footerClear: boolean;
+}
+
 const MAX_LIVE_TEXT = 16_000;
 
 const capLive = (s: string, max = MAX_LIVE_TEXT): string =>
@@ -100,7 +109,7 @@ const AGY_PROMO_RE = /^┃(?:\s|$)/;
 const AGY_PLACEHOLDER_PROMPT_RE = /^>\s+(?:Auto mode:|Plan mode:|Type a message|Ask anything)/i;
 const AGY_TODO_LINE_RE = /^(?:⎿\s+)?[✓✔●○✗✕⊘–-]\s+\S/;
 const FOOTER_NOISE_RE =
-  /(esc to (cancel|interrupt|dismiss)|for shortcuts|ctrl\+o to|Tip:\s|context left|auto\s*·\s*Gemini|Gemini\s+\d|\b\d+(?:\.\d+)?\s+(?:Neon|Carbon|Hydrogen|Pro|Flash)\s*·\s*(?:low|medium|high|xhigh|max)\b|Claude\s+|Auto-accept|bypass permissions|Effort set to\b|[●○]\s+(?:Running|Editing|Loading|Working)\b)/i;
+  /(esc to (cancel|interrupt|dismiss)|for shortcuts|ctrl\+o to|Tip:\s|context left|auto\s*·\s*Gemini|Gemini\s+\d|\b\d+(?:\.\d+)?\s+(?:Neon|Carbon|Hydrogen|Pro|Flash)\s*·\s*(?:low|medium|high|xhigh|max)\b|Claude\s+|Auto-accept|bypass permissions|accept edits on|plan mode on|↓\s+to\s+manage|^\s*\d+\s+background\s+terminals?\s+running\s*·|Effort set to\b|[●○]\s+(?:Running|Editing|Loading|Working)\b)/i;
 const AGY_MARKER_RE = /^[▸▾○●◆◇✓✗]\s/;
 const AGY_BANNER_RE = /^(?:[▄▀█░▒▓\s]{3,}|Antigravity CLI\s|\S+@\S+\s*\()/;
 const AGY_SUBAGENT_BAR_WITH_META_RE = /^([●○◉◐◓◑◒✓✗!⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷])\s+(Agent|Swarm)\((.+)\)\s*·\s*(.+)$/;
@@ -727,6 +736,175 @@ export function extractPtyPromptDraft(
   isAlternate = false,
 ): PtyPromptDraft | null {
   return extractPtyPromptState(agent, lines, isAlternate).draft;
+}
+
+const CLAUDE_BG_FOOTER_CHROME_RE = /(?:↓\s*to\s+manage|\bto\s+manage\b|\bto\s+view\b|bypass\s+permissions\s+on|accept\s+edits\s+on|auto-accept\s+edits\s+on|plan\s+mode\s+on|shift\+tab\s+to\s+cycle|\?\s+for\s+shortcuts)/i;
+const CLAUDE_IDLE_FOOTER_RE = /(?:bypass\s+permissions\s+on|accept\s+edits\s+on|auto-accept\s+edits\s+on|plan\s+mode\s+on|\?\s+for\s+shortcuts)/i;
+const CLAUDE_BG_ITEM_RE = /\b(\d+)\s+(?:local\s+)?(shells?|bash(?:es)?|monitors?|background\s+tasks?|background\s+shells?|background\s+commands?|daemons?)\b/gi;
+const CLAUDE_ANY_MANAGE_ITEM_RE = /(?:↓\s*to\s+manage|\b\d+\s+(?:local\s+)?(?:shells?|bash(?:es)?|monitors?|background\s+(?:tasks?|shells?|commands?)|daemons?|local\s+agents?|agents?)\b)/i;
+const CODEX_BG_TERM_WITH_CHROME_RE = /^(\d+)\s+background\s+terminals?\s+running\s*·.*$/i;
+const CODEX_BG_TERM_PLAIN_RE = /^(\d+)\s+background\s+terminals?\s+running$/i;
+const AGY_BG_TASK_LINE_RE = /^(?:[●○◉▸]\s+)?(\d+)\s+background\s+(?:tasks?|shells?|commands?)(?:\s+(?:running|active))?(?:\s*·.*)?$/i;
+const AGY_BG_RUNNING_LINE_RE = /^[●○◉◐◓◑◒⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+\[\d{2}:\d{2}:\d{2}\]\s+(.+?)\s+running$/i;
+
+// Reads background script/shell/monitor indicators from the live CLI status footer (below the input box).
+// Runs in both `working` and idle (`needs_you`/`idle`) states so background scripts that outlive a turn remain visible.
+export function extractPtyBgTasks(
+  agent: AgentKind,
+  lines: TermLineSample[],
+  isAlternate = false,
+): PtyBgTasksState {
+  if (isAlternate || lines.length === 0) return { count: 0, footerClear: false };
+
+  let count = 0;
+  const labels: string[] = [];
+  let sawIdleFooter = false;
+  let sawAnyManageHint = false;
+
+  // Locate a reliable composer/footer boundary so conversation prose or multi-line drafts can never trigger false positives.
+  let minFooterIdx = 0;
+  let codexHasActiveDraft = false;
+  if (agent === 'agy' || agent === 'fake') {
+    let lastPromptIdx = -1;
+    for (let i = lines.length - 1; i >= Math.max(0, lines.length - 36); i--) {
+      const t = lines[i].text.replace(/\u00a0/g, ' ').trim();
+      if (/^>(?:\s|$)/.test(t)) {
+        lastPromptIdx = i;
+        break;
+      }
+    }
+    if (lastPromptIdx >= 0) {
+      let bottomRuleIdx = -1;
+      for (let i = lastPromptIdx + 1; i < lines.length; i++) {
+        if (RULE_RE.test(lines[i].text.replace(/\u00a0/g, ' ').trim())) {
+          bottomRuleIdx = i;
+          break;
+        }
+      }
+      // Strictly scan only below the framed composer bottom rule; if unframed or no prompt box, scan nothing.
+      minFooterIdx = bottomRuleIdx >= 0 ? bottomRuleIdx + 1 : lines.length;
+    } else {
+      minFooterIdx = lines.length;
+    }
+  } else if (agent === 'codex') {
+    let lastPromptIdx = -1;
+    for (let i = lines.length - 1; i >= Math.max(0, lines.length - 36); i--) {
+      const t = lines[i].text.replace(/\u00a0/g, ' ').trimStart();
+      if (/^›(?:\s|$)/.test(t)) {
+        lastPromptIdx = i;
+        break;
+      }
+    }
+    if (lastPromptIdx < 0) {
+      minFooterIdx = lines.length;
+    } else {
+      const promptLine = lines[lastPromptIdx];
+      const promptNorm = promptLine.text.replace(/\u00a0/g, ' ').trim();
+      codexHasActiveDraft =
+        promptNorm !== '›'
+        && !CODEX_PLACEHOLDER_RE.test(promptNorm)
+        && !promptLine.promptTextMuted
+        && !promptLine.muted;
+      let cursor = lastPromptIdx + 1;
+      if (codexHasActiveDraft) {
+        // Advance past indented multi-line draft continuations (`  ...`) before scanning footer rows.
+        while (cursor < lines.length) {
+          const raw = lines[cursor].text.replace(/\u00a0/g, ' ');
+          const trimmed = raw.trim();
+          if (!trimmed) break;
+          if (
+            CODEX_BG_TERM_WITH_CHROME_RE.test(trimmed)
+            || PROMPT_FOOTER_EXTRA_RE.test(trimmed)
+            || /\bcontext\s+left\b/i.test(trimmed)
+          ) {
+            break;
+          }
+          if (/^ {2,}\S/.test(raw)) {
+            cursor++;
+            continue;
+          }
+          break;
+        }
+      }
+      minFooterIdx = cursor;
+    }
+  }
+
+  const maxScan = agent === 'claude' ? 12 : 10;
+  let nonEmpty = 0;
+  for (let i = lines.length - 1; i >= minFooterIdx && nonEmpty < maxScan; i--) {
+    const raw = lines[i].text.replace(/\u00a0/g, ' ');
+    const t = raw.trim();
+    if (!t) continue;
+    // Stop strictly at the composer boundary (horizontal rule for claude/codex, prompt glyph for all CLIs)
+    // so regular conversation prose or multi-line drafts can never trigger false positives.
+    if (agent !== 'agy' && agent !== 'fake' && RULE_RE.test(t)) break;
+    if (agent === 'codex' && /^›(?:\s|$)/.test(t)) break;
+    if ((agent === 'agy' || agent === 'fake') && /^>(?:\s|$)/.test(t)) break;
+    if (agent === 'claude' && /^❯(?:\s|$)/.test(t)) break;
+    if (RULE_RE.test(t)) continue;
+    nonEmpty++;
+
+    if (agent === 'claude') {
+      if (!CLAUDE_BG_FOOTER_CHROME_RE.test(t)) continue;
+      if (CLAUDE_IDLE_FOOTER_RE.test(t)) sawIdleFooter = true;
+      if (CLAUDE_ANY_MANAGE_ITEM_RE.test(t)) sawAnyManageHint = true;
+      CLAUDE_BG_ITEM_RE.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = CLAUDE_BG_ITEM_RE.exec(t)) !== null) {
+        const n = Number(m[1]);
+        if (Number.isFinite(n) && n > 0) {
+          count += n;
+          labels.push(`${n} ${m[2].toLowerCase()}`);
+        }
+      }
+    } else if (agent === 'codex') {
+      if (/\bcontext\s+left\b|\?\s+for\s+shortcuts/i.test(t)) sawIdleFooter = true;
+      const cm = CODEX_BG_TERM_WITH_CHROME_RE.exec(t)
+        ?? (!codexHasActiveDraft && (sawIdleFooter || !/^ {2,}\S/.test(raw)) ? CODEX_BG_TERM_PLAIN_RE.exec(t) : null);
+      if (cm) {
+        const n = Number(cm[1]);
+        if (Number.isFinite(n) && n > 0) {
+          count += n;
+          labels.push(`${n} background terminal${n > 1 ? 's' : ''}`);
+        }
+      }
+    } else if (agent === 'agy' || agent === 'fake') {
+      const agyRun = AGY_BG_RUNNING_LINE_RE.exec(t);
+      if (agyRun) {
+        count += 1;
+        labels.push(agyRun[1].trim());
+        continue;
+      }
+      const am = AGY_BG_TASK_LINE_RE.exec(t);
+      if (am) {
+        const n = Number(am[1]);
+        if (Number.isFinite(n) && n > 0) {
+          count += n;
+          labels.push(`${n} background task${n > 1 ? 's' : ''}`);
+        }
+        continue;
+      }
+      if (agent === 'fake' && CLAUDE_BG_FOOTER_CHROME_RE.test(t)) {
+        CLAUDE_BG_ITEM_RE.lastIndex = 0;
+        let m: RegExpExecArray | null;
+        while ((m = CLAUDE_BG_ITEM_RE.exec(t)) !== null) {
+          if (m[2].toLowerCase().startsWith('background')) continue;
+          const n = Number(m[1]);
+          if (Number.isFinite(n) && n > 0) {
+            count += n;
+            labels.push(`${n} ${m[2].toLowerCase()}`);
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    count,
+    ...(labels.length > 0 ? { label: labels.join(' · ') } : {}),
+    footerClear: count === 0 && sawIdleFooter && !sawAnyManageHint,
+  };
 }
 
 // ---- Live Interactive Question / Choice TUI Extractor ----

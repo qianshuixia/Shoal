@@ -4,8 +4,8 @@ import { createPortal } from 'react-dom';
 import type { FsDeleteResult, FsRenameResult, InteractiveKey, OpenMode, Project, SessionActivity, SessionContext, SessionInfo, SessionStreamState, SlashCommandItem, SlashCommandsResult, StreamBlock, Task } from '../../shared/protocol.ts';
 import { agentLabel, MAX_INTERACTIVE_TEXT } from '../../shared/protocol.ts';
 import {
-  composeLiveTail, extractPtyInteractivePrompt, extractPtyLiveFromLines, extractPtyPromptState,
-  type PtyInteractivePrompt, type PtyLiveExtract, type PtyPromptState,
+  composeLiveTail, extractPtyBgTasks, extractPtyInteractivePrompt, extractPtyLiveFromLines, extractPtyPromptState,
+  type PtyBgTasksState, type PtyInteractivePrompt, type PtyLiveExtract, type PtyPromptState,
 } from '../../shared/ptyLive.ts';
 import {
   ContextMenu, NamePromptDialog, copyText, isMacClient, joinProjectPath,
@@ -55,6 +55,7 @@ import {
   setQuestionWriteInDraft, subscribeInteractiveInputResult, waitInteractiveInputResult,
   type InteractiveActionWait,
 } from './stream/interactiveActions.ts';
+import { FOOTER_CLEAR_GRACE_MS, mergeBgTasks } from './stream/bgTasks.ts';
 import { mergeSubagents } from './stream/subagents.ts';
 import { buildFlow, WINDOW_SIZE, windowFlow } from './stream/steps.ts';
 import { parseUserMessage } from './stream/attachments.ts';
@@ -179,6 +180,7 @@ function StreamViewImpl({
   // any newer terminal keystroke bumps terminalDraftSeq and automatically re-arms the guard.
   const [dismissedDraftSeq, setDismissedDraftSeq] = useState<number | null>(null);
   const [focusSubagentTick, setFocusSubagentTick] = useState(0);
+  const [focusBgTaskTick, setFocusBgTaskTick] = useState(0);
 
   const flashTimerRef = useRef(0);
   const sessionIdRef = useRef(sessionId);
@@ -264,6 +266,13 @@ function StreamViewImpl({
     const snap = readTermLiveSnapshot(sessionId);
     return snap ? extractPtyInteractivePrompt(agent, snap.lines, snap.isAlternate) : null;
   });
+  const [ptyBg, setPtyBg] = useState<PtyBgTasksState>(() => {
+    if (!sessionId) return { count: 0, footerClear: false };
+    const snap = readTermLiveSnapshot(sessionId);
+    return snap ? extractPtyBgTasks(agent, snap.lines, snap.isAlternate) : { count: 0, footerClear: false };
+  });
+  const [ptyBgClearConfirmedAt, setPtyBgClearConfirmedAt] = useState<number | null>(null);
+  const [bgGraceAt, setBgGraceAt] = useState<number | null>(null);
   const lastLiveAnswerLenRef = useRef(0);
   const liveExtRef = useRef<PtyLiveExtract | null>(null); // newest raw sample, read by the 220ms hold timer
   const lastUserPrompt = useMemo(() => {
@@ -290,12 +299,21 @@ function StreamViewImpl({
       setPtyExtract(null);
       setPtyPrompt({ found: false, draft: null });
       setPtyQuestion(null);
+      setPtyBg({ count: 0, footerClear: false });
       liveExtRef.current = null;
       return;
     }
     if (!working) setPtyExtract(null);
     const HOLD_MS = 260;
     let throttleTimer: number | undefined;
+    let bgHoldTimer: number | undefined;
+    let heldBg: PtyBgTasksState | null = null;
+    let latestRawBg: PtyBgTasksState = { count: 0, footerClear: false };
+    const emitBg = (next: PtyBgTasksState) => {
+      setPtyBg((prev) =>
+        prev.count === next.count && prev.label === next.label && prev.footerClear === next.footerClear ? prev : next,
+      );
+    };
     const emitMerged = (next: PtyLiveExtract | null) => {
       setPtyExtract((prev) => (samePtyLiveExtract(prev, next) ? prev : next));
     };
@@ -318,6 +336,29 @@ function StreamViewImpl({
 
       const nextInteractive = extractPtyInteractivePrompt(agent, snap.lines, snap.isAlternate);
       setPtyQuestion((prev) => (prev?.fingerprint === nextInteractive?.fingerprint ? prev : nextInteractive));
+
+      // Extract background shell/task footer indicators in BOTH `working` and idle (`needs_you`/`idle`) states,
+      // with 260ms transient-blank hold so ConPTY mid-redraw frames never cause the tray pill to flicker.
+      const nextBg = extractPtyBgTasks(agent, snap.lines, snap.isAlternate);
+      latestRawBg = nextBg;
+      if (nextBg.count > 0) {
+        if (bgHoldTimer !== undefined) {
+          clearTimeout(bgHoldTimer);
+          bgHoldTimer = undefined;
+        }
+        heldBg = nextBg;
+        emitBg(nextBg);
+      } else if (heldBg) {
+        if (bgHoldTimer === undefined) {
+          bgHoldTimer = window.setTimeout(() => {
+            bgHoldTimer = undefined;
+            heldBg = latestRawBg.count > 0 ? latestRawBg : null;
+            emitBg(heldBg ?? latestRawBg);
+          }, HOLD_MS);
+        }
+      } else {
+        emitBg(nextBg);
+      }
 
       if (!working) return;
       if (nextInteractive) {
@@ -343,11 +384,44 @@ function StreamViewImpl({
     return () => {
       unsub();
       clearTimeout(throttleTimer);
+      clearTimeout(bgHoldTimer);
       holdBuffer.dispose();
     };
   }, [working, exited, sessionId, agent]);
 
-  // Re-sample only prompt/question state when blocked or server draft flags flip without resetting live hold timers.
+  // Confirm Claude's idle status footer is stably clear of background shells before reconciling stale ghosts.
+  useEffect(() => {
+    if (agent !== 'claude' || working || exited || !ptyBg.footerClear) {
+      setPtyBgClearConfirmedAt(null);
+      setBgGraceAt(null);
+      return;
+    }
+    const timer = window.setTimeout(() => setPtyBgClearConfirmedAt(Date.now()), 1500);
+    return () => window.clearTimeout(timer);
+  }, [agent, working, exited, ptyBg.footerClear]);
+
+  // If Claude's footer cleared while a running task was still inside the 5s launch grace window, schedule a single
+  // wakeup when the earliest grace window expires so `mergeBgTasks` can settle it without polling.
+  useEffect(() => {
+    if (ptyBgClearConfirmedAt === null || !ptyBg.footerClear || exited) {
+      setBgGraceAt(null);
+      return;
+    }
+    const nowMs = Date.now();
+    let nextWakeAt: number | null = null;
+    for (const t of streamState?.bgTasks ?? []) {
+      if (t.status !== 'running' || !t.startedAt) continue;
+      const expireAt = t.startedAt + FOOTER_CLEAR_GRACE_MS + 50;
+      if (expireAt > nowMs && (nextWakeAt === null || expireAt < nextWakeAt)) {
+        nextWakeAt = expireAt;
+      }
+    }
+    if (nextWakeAt === null) return;
+    const timer = window.setTimeout(() => setBgGraceAt(Date.now()), nextWakeAt - nowMs);
+    return () => window.clearTimeout(timer);
+  }, [ptyBgClearConfirmedAt, ptyBg.footerClear, exited, streamState?.bgTasks, bgGraceAt]);
+
+  // Re-sample only prompt/question/bg state when blocked or server draft flags flip without resetting live hold timers.
   useEffect(() => {
     if (!sessionId || exited) return;
     const snap = readTermLiveSnapshot(sessionId);
@@ -363,6 +437,10 @@ function StreamViewImpl({
     );
     const nextInteractive = extractPtyInteractivePrompt(agent, snap.lines, snap.isAlternate);
     setPtyQuestion((prev) => (prev?.fingerprint === nextInteractive?.fingerprint ? prev : nextInteractive));
+    const nextBg = extractPtyBgTasks(agent, snap.lines, snap.isAlternate);
+    setPtyBg((prev) =>
+      prev.count === nextBg.count && prev.label === nextBg.label && prev.footerClear === nextBg.footerClear ? prev : nextBg,
+    );
   }, [sessionId, exited, agent, session?.blocked, session?.hasTerminalDraft]);
 
   const activeQuestion = !exited && !prompt && !session?.blocked ? ptyQuestion : null;
@@ -388,6 +466,21 @@ function StreamViewImpl({
   const runningSubagentIds = useMemo(
     () => new Set(mergedSubagents.filter((s) => s.status === 'running').map((s) => s.id)),
     [mergedSubagents],
+  );
+  const mergedBgTasks = useMemo(
+    () => mergeBgTasks(streamState?.bgTasks, ptyBg, !!exited, {
+      clearConfirmedAt: ptyBgClearConfirmedAt,
+      now: bgGraceAt !== null ? Math.max(bgGraceAt, Date.now()) : undefined,
+    }),
+    [streamState?.bgTasks, ptyBg, exited, ptyBgClearConfirmedAt, bgGraceAt],
+  );
+  const runningBgTaskKey = useMemo(
+    () => mergedBgTasks.filter((t) => t.status === 'running').map((t) => t.id).join('\0'),
+    [mergedBgTasks],
+  );
+  const runningBgTaskIds = useMemo(
+    () => new Set(runningBgTaskKey ? runningBgTaskKey.split('\0') : []),
+    [runningBgTaskKey],
   );
   const runningSubagentCount = useMemo(() => {
     const internalRunning = mergedSubagents.filter((s) => s.status === 'running').length;
@@ -1235,6 +1328,7 @@ function StreamViewImpl({
     }
   }, [sessionId, reuseText]);
   const focusSubagents = useCallback(() => setFocusSubagentTick((t) => t + 1), []);
+  const focusBgTasks = useCallback(() => setFocusBgTaskTick((t) => t + 1), []);
   const handleQuickContinue = useCallback(async () => {
     if (!sessionId || sending || termBusy || working || exited || session?.blocked) return;
     let livePrompt = ptyPrompt;
@@ -1360,6 +1454,23 @@ function StreamViewImpl({
         }
       })
       .catch((e: Error) => notify(`打开失败：${e.message}`));
+  }, [notify]);
+
+  const openBgTaskLog = useCallback((bgTaskId: string) => {
+    const sid = sessionIdRef.current;
+    if (!sid) return;
+    void fetch(`/api/sessions/${encodeURIComponent(sid)}/bgtasks/${encodeURIComponent(bgTaskId)}/open`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    })
+      .then(async (res) => {
+        if (!res.ok) {
+          const json = (await res.json().catch(() => ({}))) as { error?: string };
+          notify(json.error ?? `打开日志失败 (${res.status})`);
+        }
+      })
+      .catch((e: Error) => notify(`打开日志失败：${e.message}`));
   }, [notify]);
 
   const openFileContextMenu = useCallback((req: FileContextMenuRequest) => {
@@ -1637,6 +1748,7 @@ function StreamViewImpl({
           {windowed.items.map((item) => {
             if (item.type === 'steps') {
               const hasSub = item.blocks.some((b) => b.tools.some((t) => t.subagentId));
+              const hasBgRef = item.blocks.some((b) => b.tools.some((t) => t.bgTaskId));
               const lastStep = item.blocks[item.blocks.length - 1];
               return (
                 <StepGroup
@@ -1648,6 +1760,8 @@ function StreamViewImpl({
                   pathMutations={pathMutations}
                   fresh={fresh.isFresh(lastStep.id)}
                   runningSubagentIds={hasSub ? runningSubagentIds : undefined}
+                  runningBgTaskIds={hasBgRef ? runningBgTaskIds : undefined}
+                  onFocusBgTasks={hasBgRef ? focusBgTasks : undefined}
                   onInspectFile={onInspectFile}
                   onFileContextMenu={openFileContextMenu}
                 />
@@ -1677,6 +1791,7 @@ function StreamViewImpl({
               );
             }
             if (block.kind === 'step') {
+              const hasBgRef = block.tools.some((t) => t.bgTaskId);
               return (
                 <StepBlockView
                   key={block.id}
@@ -1687,6 +1802,8 @@ function StreamViewImpl({
                   pathMutations={pathMutations}
                   fresh={fresh.isFresh(block.id)}
                   runningSubagentIds={block.tools.some((t) => t.subagentId) ? runningSubagentIds : undefined}
+                  runningBgTaskIds={hasBgRef ? runningBgTaskIds : undefined}
+                  onFocusBgTasks={hasBgRef ? focusBgTasks : undefined}
                   onInspectFile={onInspectFile}
                   onFileContextMenu={openFileContextMenu}
                 />
@@ -1780,13 +1897,17 @@ function StreamViewImpl({
           sessionId={sessionId}
           todos={todos}
           subagents={mergedSubagents}
+          bgTasks={mergedBgTasks}
           delegates={delegates}
           livePhase={live?.phase}
           hasPrompt={!!prompt || !!activeQuestion}
           privacy={privacy}
           focusSubagentTick={focusSubagentTick}
+          focusBgTaskTick={focusBgTaskTick}
           onOpenDelegate={onOpenDelegate}
           onInspectFile={onInspectFile}
+          onOpenBgLog={openBgTaskLog}
+          onOpenTerminal={onSwitchToTerminal}
         />
 
         {prompt && (

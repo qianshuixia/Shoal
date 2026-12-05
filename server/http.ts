@@ -1818,6 +1818,16 @@ export function createApp(cfg: AppConfig) {
       return send(res, 200, { quota: quota.all(), context: currentContexts() });
     }
     if (method === 'POST' && pathname === '/api/open') return send(res, 200, openTarget(body));
+    const bgOpen = method === 'POST' ? /^\/api\/sessions\/([^/]+)\/bgtasks\/([^/]+)\/open$/.exec(pathname) : null;
+    if (bgOpen) {
+      const sid = safeDecode(bgOpen[1]);
+      const bgId = safeDecode(bgOpen[2]);
+      const validated = streamWatcher.resolveBgOutputFile(sid, bgId);
+      if (!validated) throw new HttpError(404, '后台脚本输出日志不存在或不属于当前会话');
+      const action = openAction({ path: validated }, false, findEditor(), process.platform, 'default');
+      runOpen(action);
+      return send(res, 200, { action: action.kind, path: validated });
+    }
     if (method === 'GET' && pathname === '/api/clis') return send(res, 200, getCachedCliScan(store.settings()));
     if (method === 'POST' && pathname === '/api/clis/scan') {
       const scanned = await scanCliTools(store.settings());

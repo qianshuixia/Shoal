@@ -1204,3 +1204,74 @@ test('StreamView Esc stop settles without Stop hook, avoids leaking Interrupted 
   await expectStatus(page, sid, 'needs_you', 10_000);
   await expect(sv.getByTestId('sv-queued')).toHaveCount(0);
 });
+
+test('StreamView background scripts visibility: stays visible across idle turn, expands command & output, jumps to terminal, and settles cleanly', async ({ page, request }) => {
+  await page.setViewportSize({ width: 1360, height: 920 });
+  const projName = token('bgtask');
+  const project = await createProject(request, projName);
+  const bgOutDir = path.join(process.cwd(), '.tmp', 'bg-tasks');
+  fs.mkdirSync(bgOutDir, { recursive: true });
+
+  await page.goto('/');
+
+  // 1. Transcript-backed background script that continues running AFTER the turn finishes (`needs_you`).
+  const { session } = await createFakeTask(request, project.id, '后台脚本可视化验证', 'bgtask 4500');
+  const sid = session.id;
+  const p0 = pane(page, 0);
+  await row(page, sid).click();
+  await expect(p0).toHaveAttribute('data-session-id', sid);
+  await expectStatus(page, sid, 'needs_you', 8_000);
+
+  // Switch into Dialog mode while the session is IDLE (`needs_you`) and the background script is STILL running!
+  await p0.getByTestId('pane-mode-stream').click();
+  const sv = p0.getByTestId('stream-view');
+  await expect(sv).toBeVisible();
+
+  // DockTray surfaces the running `后台脚本` segment and auto-opens the drawer even though the turn already ended!
+  const bgToggle = sv.getByTestId('sv-bgtasks-toggle');
+  await expect(bgToggle).toBeVisible({ timeout: 5_000 });
+  await expect(bgToggle).toContainText('后台脚本');
+  const bgItem = sv.getByTestId('sv-bgtask-item').first();
+  await expect(bgItem).toBeVisible();
+  await expect(bgItem).toHaveAttribute('data-status', 'running');
+  await expect(bgItem).toContainText('后台跑制作人全套自检');
+
+  // Inline step tool row also shows the clickable `后台运行中` badge.
+  await expect(sv.getByTestId('sv-tool-bg-badge')).toBeVisible();
+
+  // Expand background script row -> reveals command line and running output placeholder, then capture visual evidence!
+  await bgItem.locator('.sv-sub-row').click();
+  await expect(bgItem.getByTestId('sv-bgtask-cmd')).toContainText('bash .tmp/gear-dev/A2P/producer/run.sh');
+  await page.screenshot({ path: path.join(bgOutDir, '01-bgtask-idle-running.png') });
+
+  // Clicking 「到终端管理」 switches cleanly back to Terminal mode, and switching back to Dialog still shows the task.
+  await bgItem.getByTestId('sv-bgtask-terminal').click();
+  await expect(p0.getByTestId('pane-mode-term')).toHaveAttribute('aria-checked', 'true');
+  await p0.getByTestId('pane-mode-stream').click();
+  await expect(sv).toBeVisible();
+
+  // Wait for async completion -> status settles to done with exit code 0, auto-collapses, and shows output when re-opened!
+  await expect(bgToggle).toContainText('✓', { timeout: 10_000 });
+  await expect(sv.getByTestId('sv-bgtasks-list')).toHaveCount(0);
+  await expect(sv.getByTestId('sv-bgtasks-dismiss')).toBeVisible();
+  await bgToggle.click();
+  const doneItem = sv.getByTestId('sv-bgtask-item').first();
+  await expect(doneItem).toHaveAttribute('data-status', 'done');
+  await expect(doneItem).toContainText('退出码 0');
+  await doneItem.locator('.sv-sub-row').click();
+  await expect(doneItem.getByTestId('sv-bgtask-output')).toContainText('parity 0');
+  await page.screenshot({ path: path.join(bgOutDir, '02-bgtask-completed-output.png') });
+
+  // 2. PTY-footer-only fallback (`▸▸ bypass permissions on · 1 shell · ↓ to manage`) while idle.
+  const { session: ptySess } = await createFakeTask(request, project.id, '终端底栏兜底验证', 'bgtask-pty');
+  await row(page, ptySess.id).click();
+  await expect(p0).toHaveAttribute('data-session-id', ptySess.id);
+  await expectStatus(page, ptySess.id, 'needs_you', 8_000);
+  await p0.getByTestId('pane-mode-stream').click();
+  const ptySv = p0.getByTestId('stream-view');
+  await expect(ptySv.getByTestId('sv-bgtasks-toggle')).toBeVisible({ timeout: 5_000 });
+  const ptyBgItem = ptySv.getByTestId('sv-bgtask-item').first();
+  await expect(ptyBgItem).toContainText('终端后台脚本');
+  await expect(ptyBgItem).toContainText('1 shell');
+  await expect(ptyBgItem.getByTestId('sv-bgtask-terminal')).toBeVisible();
+});

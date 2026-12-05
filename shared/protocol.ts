@@ -2240,6 +2240,25 @@ export interface StreamToolEntry {
   status: 'running' | 'done' | 'error';
   files?: string[];
   subagentId?: string; // links invoke_subagent / swarm / Agent / Task tool calls to StreamSubagent.id
+  bgTaskId?: string; // links backgrounded Bash / Monitor / run_command / exec_command calls to StreamBgTask.id
+}
+
+export type StreamBgTaskStatus = 'running' | 'done' | 'error' | 'stopped';
+export type StreamBgTaskKind = 'shell' | 'monitor' | 'daemon' | 'task';
+
+export interface StreamBgTask {
+  id: string;
+  kind: StreamBgTaskKind;
+  name: string;
+  command?: string;
+  status: StreamBgTaskStatus;
+  startedAt?: number;
+  updatedAt?: number;
+  exitCode?: number;
+  summary?: string;
+  outputTail?: string;
+  outputFile?: string;
+  outputBytes?: number;
 }
 
 export type StreamSubagentStatus = 'running' | 'done' | 'error';
@@ -2336,6 +2355,7 @@ export interface SessionStreamState {
   blocks: StreamBlock[];
   todos?: StreamTodoItem[];
   subagents?: StreamSubagent[];
+  bgTasks?: StreamBgTask[];
   live: LiveStreamTail | null;
   prompt: PromptView | null;
   truncated?: boolean; // true when large transcript head+tail slicing omitted middle turns

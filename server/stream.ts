@@ -3,10 +3,11 @@ import os from 'node:os';
 import path from 'node:path';
 import type {
   AgentKind, Card, PromptView, SessionActivity, SessionInfo, SessionStreamState,
+  StreamBgTask, StreamBgTaskKind, StreamBgTaskStatus,
   StreamBlock, StreamSubagent, StreamSubagentStatus, StreamSubagentStep, StreamTodoItem, StreamTodoStatus, StreamToolEntry, Task,
 } from '../shared/protocol.ts';
 import {
-  composeLiveTail, dedupeLiveAnswer, extractPtyInteractivePrompt, extractPtyLiveFromLines, extractPtyPromptDraft,
+  composeLiveTail, dedupeLiveAnswer, extractPtyBgTasks, extractPtyInteractivePrompt, extractPtyLiveFromLines, extractPtyPromptDraft,
   extractPtyPromptState, parsePtySubagentLine,
 } from '../shared/ptyLive.ts';
 import { FALLBACK_CARD_SKEW_MS, PENDING_TRANSCRIPT_ADVANCE_MS, PENDING_USER_CLOCK_SKEW_MS, feedbackMatchesUserText } from '../shared/textMatch.ts';
@@ -19,7 +20,7 @@ import { readTranscriptRaw } from './stream/incrementalReader.ts';
 import type { TranscriptRead } from './stream/incrementalReader.ts';
 
 export {
-  composeLiveTail, dedupeLiveAnswer, extractPtyInteractivePrompt, extractPtyLiveFromLines, extractPtyPromptDraft,
+  composeLiveTail, dedupeLiveAnswer, extractPtyBgTasks, extractPtyInteractivePrompt, extractPtyLiveFromLines, extractPtyPromptDraft,
   extractPtyPromptState, parsePtySubagentLine,
 };
 
@@ -31,11 +32,15 @@ const str = (v: unknown) => (typeof v === 'string' ? v : '');
 const MAX_BLOCK_TEXT = 64_000;
 const MAX_THINKING_TEXT = 24_000;
 const SUBAGENT_TAIL_BYTES = 64 * 1024;
+const BG_OUTPUT_TAIL_BYTES = 8 * 1024;
+const MAX_BG_OUTPUT_CHARS = 4_000;
+const MAX_BG_OUTPUT_LINES = 24;
 const MAX_VISIBLE_SUBAGENTS = 8;
+const MAX_VISIBLE_BG_TASKS = 8;
 const TRANSCRIPT_POLL_MS = 120;
 const PROMPT_POLL_MS = 350;
 
-const SKIP_USER_PREFIX = ['<command-', '<local-command', '<system-reminder>'];
+const SKIP_USER_PREFIX = ['<command-', '<local-command', '<system-reminder>', '<task-notification'];
 const CLAUDE_USER_INTERRUPTED_RE = /^\[Request interrupted by user(?:\s+for\s+tool\s+use)?\]$/i;
 const CLAUDE_COMPACT_SUMMARY_RE = /^This session is being continued from a previous conversation that ran out of context\./i;
 
@@ -46,7 +51,22 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const SUBAGENT_RECEIPT_START_RE = /(?:^|\r?\n)Created the following subagent:\s*\{/i;
 const SUBAGENT_RECEIPT_CONV_RE = /"conversationId"\s*:\s*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"/i;
 const SYSTEM_SENDER_RE = /sender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?![/\w-])/i;
+const SYSTEM_BG_TASK_SENDER_RE = /sender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/task-[^\s]+)/i;
 const SYSTEM_CONTENT_RE = /\bcontent=([\s\S]+)$/;
+const AGY_BG_TASK_ID_RE = /^(?:Created At:[^\r\n]*\r?\n)?(?:Completed At:[^\r\n]*\r?\n)?Tool is running as a background task with task id:\s*([^\r\n]+)/i;
+const AGY_BG_TASK_DESC_RE = /Task Description:\s*([\s\S]+)$/i;
+const AGY_BG_FINISHED_RE = /Task id "([^"]+)" finished with result:/i;
+const AGY_EXIT_CODE_RE = /Command exited with code\s+(-?\d+)/i;
+const CLAUDE_BG_ID_RE = /(?:Command|Monitor|Shell|Task)\s+(?:is\s+)?running in background with ID:\s*([a-zA-Z0-9_-]+)/i;
+const TASK_NOTIFICATION_BLOCK_RE = /<task-notification\b[^>]*>[\s\S]*?<\/task-notification>/gi;
+const CLAUDE_BG_OUTPUT_FILE_RE = /Output is being written to:\s*(.+?\.output)(?=\.(?:\s|$)|\s|$)/i;
+const CLAUDE_EXITED_MARKER_RE = /^\[exited with code\s+(-?\d+)\]$/i;
+const CLAUDE_SUMMARY_EXIT_RE = /exit code\s+(-?\d+)/i;
+const CODEX_BG_RUNNING_RE = /Process running with session ID\s+(\d+)/i;
+const CODEX_BG_EXITED_RE = /Process exited with code\s+(-?\d+)/i;
+const CODEX_BG_GONE_RE = /(?:Unknown session|No running process|session\s+\d+\s+not found)/i;
+const ANSI_ESC_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
+const BG_OUTPUT_BASENAME_RE = /^[a-zA-Z0-9._-]+\.output$/i;
 
 // Extracts the spawned subagent conversation UUID from agy's GENERIC receipt content.
 // Real agy wraps the JSON payload with leading `Created At:`/`Completed At:` lines and trailing guidance text,
@@ -128,9 +148,242 @@ function unquoteObj(raw: unknown): Obj {
 
 const isUnc = (file: string) => /^[\\/]{2}/.test(file);
 const inside = (root: string, file: string) => {
-  const relative = path.relative(root, file);
+  const relative = process.platform === 'win32'
+    ? path.win32.relative(root.toLowerCase(), file.toLowerCase())
+    : path.relative(root, file);
   return !!relative && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 };
+const segEq = (a: string, b: string) => (process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b);
+
+function claudeTempRoot(): string {
+  return path.resolve(os.tmpdir(), 'claude');
+}
+
+export interface BgOutputScope {
+  nativeSessionId?: string | null;
+  taskId?: string;
+}
+
+function sessionBgIdOf(session: SessionInfo | undefined): string | null {
+  if (!session) return null;
+  if (session.nativeSessionId?.trim()) return session.nativeSessionId.trim();
+  if (session.transcriptPath) {
+    const base = path.basename(session.transcriptPath, path.extname(session.transcriptPath)).trim();
+    if (base) return base;
+  }
+  return null;
+}
+
+interface CheckedBgOutput {
+  filePath: string;
+  stat: fs.BigIntStats;
+}
+
+function checkedBgOutputPathWithStat(file: string, scope?: BgOutputScope): CheckedBgOutput | undefined {
+  if (!file || isUnc(file) || !path.isAbsolute(file)) return undefined;
+  const base = path.basename(file);
+  if (!BG_OUTPUT_BASENAME_RE.test(base)) return undefined;
+  const rootDir = claudeTempRoot();
+  if (isUnc(rootDir)) return undefined;
+  try {
+    const root = fs.realpathSync.native(rootDir);
+    if (isUnc(root)) return undefined;
+    // Resolve 8.3 short paths (e.g. ADMINI~1 on Windows) before verifying containment.
+    const real = fs.realpathSync.native(file);
+    if (isUnc(real) || !inside(root, real)) return undefined;
+    const rel = process.platform === 'win32'
+      ? path.win32.relative(root, real)
+      : path.relative(root, real);
+    const segments = rel.split(path.sep).filter(Boolean);
+    // Claude layout: <tmpdir>/claude/<project-key>/<nativeSessionId>/tasks/<taskId>.output
+    // (or <tmpdir>/claude/<nativeSessionId>/tasks/<taskId>.output)
+    if ((segments.length !== 3 && segments.length !== 4) || !segEq(segments[segments.length - 2], 'tasks')) {
+      return undefined;
+    }
+    if (scope) {
+      const wantSession = scope.nativeSessionId?.trim();
+      const wantTask = scope.taskId?.trim();
+      if (!wantSession || !segEq(segments[segments.length - 3], wantSession)) return undefined;
+      if (wantTask && !segEq(segments[segments.length - 1], `${wantTask}.output`)) return undefined;
+    }
+    // Walk UP from the original input path `file` to `root` checking `lstatSync` at every component
+    // so neither `file` itself nor any intermediate directory under `root` can be a symlink or junction.
+    let probe = path.resolve(file);
+    let reachedRoot = false;
+    for (let depth = 0; depth <= segments.length; depth++) {
+      const st = fs.lstatSync(probe, { bigint: true });
+      if (st.isSymbolicLink()) return undefined;
+      const probeReal = fs.realpathSync.native(probe);
+      if (segEq(probeReal, root)) {
+        reachedRoot = true;
+        break;
+      }
+      if (!inside(root, probeReal)) return undefined;
+      const parent = path.dirname(probe);
+      if (parent === probe) return undefined;
+      probe = parent;
+    }
+    if (!reachedRoot) return undefined;
+
+    // Also walk DOWN from `root` along canonical segments and capture the leaf `lstatSync`.
+    let cur = root;
+    let leafStat: fs.BigIntStats | undefined;
+    for (let i = 0; i < segments.length; i++) {
+      const next = path.join(cur, segments[i]);
+      const st = fs.lstatSync(next, { bigint: true });
+      if (st.isSymbolicLink()) return undefined;
+      cur = fs.realpathSync.native(next);
+      if (isUnc(cur) || !inside(root, cur)) return undefined;
+      if (i === segments.length - 1) leafStat = st;
+    }
+    if (!leafStat || !leafStat.isFile()) return undefined;
+    return { filePath: cur, stat: leafStat };
+  } catch {
+    return undefined;
+  }
+}
+
+export function checkedBgOutputPath(file: string, scope?: BgOutputScope): string | undefined {
+  return checkedBgOutputPathWithStat(file, scope)?.filePath;
+}
+
+function openCheckedBgOutput(file: string, scope?: BgOutputScope): { fd: number; filePath: string; stat: fs.BigIntStats } {
+  const pre = checkedBgOutputPathWithStat(file, scope);
+  if (!pre) throw new Error('Invalid background output path');
+  const flags = fs.constants.O_RDONLY | (process.platform === 'win32' ? 0 : (fs.constants.O_NONBLOCK | (fs.constants.O_NOFOLLOW ?? 0)));
+  const fd = fs.openSync(pre.filePath, flags);
+  try {
+    const actual = fs.fstatSync(fd, { bigint: true });
+    // Verify opened fd matches BOTH pre-open and post-open symlink-free `lstatSync` identities so neither
+    // a pre-open swap nor a post-open symlink swap can bypass containment.
+    if (!actual.isFile() || actual.dev !== pre.stat.dev || actual.ino !== pre.stat.ino) {
+      throw new Error('Background output identity mismatch');
+    }
+    const post = checkedBgOutputPathWithStat(file, scope);
+    if (post && actual.dev === post.stat.dev && actual.ino === post.stat.ino) {
+      return { fd, filePath: post.filePath, stat: actual };
+    }
+    throw new Error('Background output identity mismatch');
+  } catch (err) {
+    fs.closeSync(fd);
+    throw err;
+  }
+}
+
+interface BgOutputTailInfo {
+  filePath: string;
+  fileSig: string;
+  outputTail?: string;
+  lastLine?: string;
+  exitedCode?: number;
+  bytes: number;
+  updatedAt: number;
+}
+
+const BG_OUTPUT_CACHE_MAX = 64;
+const bgOutputTailCache = new Map<string, { sig: string; info: BgOutputTailInfo }>();
+
+function formatOutputTail(raw: string): { outputTail?: string; lastLine?: string; exitedCode?: number } {
+  if (!raw) return {};
+  const cleaned = raw.replace(ANSI_ESC_RE, '').replace(/\r\n/g, '\n');
+  const lines = cleaned.split('\n').map(l => {
+    // Handle carriage-return progress bars: keep the final overwritten frame on each line.
+    const cr = l.lastIndexOf('\r');
+    return (cr >= 0 ? l.slice(cr + 1) : l).trimEnd();
+  });
+  while (lines.length > 0 && !lines[lines.length - 1].trim()) lines.pop();
+  if (lines.length === 0) return {};
+  const kept = lines.slice(-MAX_BG_OUTPUT_LINES);
+  const tailLine = kept[kept.length - 1]?.trim() ?? '';
+  const exitMatch = CLAUDE_EXITED_MARKER_RE.exec(tailLine);
+  const exitedCode = exitMatch ? Number(exitMatch[1]) : undefined;
+  let outputTail = kept.join('\n').trim();
+  if (outputTail.length > MAX_BG_OUTPUT_CHARS) {
+    outputTail = `…\n${outputTail.slice(outputTail.length - MAX_BG_OUTPUT_CHARS)}`;
+  }
+  let lastLine: string | undefined;
+  for (let i = kept.length - 1; i >= 0; i--) {
+    const t = kept[i].trim();
+    if (!t || CLAUDE_EXITED_MARKER_RE.test(t)) continue;
+    lastLine = compactCommandName(t, 96);
+    break;
+  }
+  return {
+    ...(outputTail ? { outputTail } : {}),
+    ...(lastLine ? { lastLine } : {}),
+    ...(exitedCode !== undefined ? { exitedCode } : {}),
+  };
+}
+
+function bgStatSig(filePath: string, st: fs.BigIntStats): string {
+  return `${filePath}:${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+}
+
+function readBgOutputTail(rawPath: string, scope?: BgOutputScope): BgOutputTailInfo | null {
+  const checked = checkedBgOutputPathWithStat(rawPath, scope);
+  if (!checked) return null;
+  const preSt = checked.stat;
+  const preSig = `${preSt.dev}:${preSt.ino}:${preSt.size}:${preSt.mtimeNs}:${preSt.ctimeNs}`;
+  const cached = bgOutputTailCache.get(checked.filePath);
+  if (cached && cached.sig === preSig) return { ...cached.info };
+  try {
+    const { fd, filePath, stat } = openCheckedBgOutput(rawPath, scope);
+    let text = '';
+    try {
+      const size = Number(stat.size);
+      if (size > 0) {
+        if (size <= BG_OUTPUT_TAIL_BYTES) {
+          const buf = Buffer.allocUnsafe(size);
+          const n = fs.readSync(fd, buf, 0, size, 0);
+          text = buf.subarray(0, n).toString('utf8');
+        } else {
+          const buf = Buffer.allocUnsafe(BG_OUTPUT_TAIL_BYTES);
+          const n = fs.readSync(fd, buf, 0, BG_OUTPUT_TAIL_BYTES, size - BG_OUTPUT_TAIL_BYTES);
+          const rawStr = buf.subarray(0, n).toString('utf8');
+          const nl = rawStr.indexOf('\n');
+          text = nl >= 0 ? rawStr.slice(nl + 1) : rawStr;
+        }
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+    const sig = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+    const { outputTail, lastLine, exitedCode } = formatOutputTail(text);
+    const info: BgOutputTailInfo = {
+      filePath,
+      fileSig: bgStatSig(filePath, stat),
+      ...(outputTail ? { outputTail } : {}),
+      ...(lastLine ? { lastLine } : {}),
+      ...(exitedCode !== undefined ? { exitedCode } : {}),
+      bytes: Number(stat.size),
+      updatedAt: Number(stat.mtimeMs),
+    };
+    bgOutputTailCache.set(filePath, { sig, info });
+    if (bgOutputTailCache.size > BG_OUTPUT_CACHE_MAX) {
+      const oldest = bgOutputTailCache.keys().next().value;
+      if (oldest) bgOutputTailCache.delete(oldest);
+    }
+    return { ...info };
+  } catch {
+    return null;
+  }
+}
+
+function compactCommandName(raw: string, max = 48): string {
+  const first = raw
+    .split(/\r?\n/)
+    .map(l => l.trim())
+    .find(Boolean) ?? '';
+  const oneLine = first.replace(/\s+/g, ' ').trim();
+  if (!oneLine) return '';
+  const cps = [...oneLine];
+  return cps.length > max ? cps.slice(0, max).join('') + '…' : oneLine;
+}
+
+function extractXmlTag(text: string, tag: string): string {
+  const m = new RegExp(`<${tag}>([\\s\\S]*?)<\\/${tag}>`, 'i').exec(text);
+  return m ? m[1].trim() : '';
+}
 
 function agyBrainRoot(): string {
   return path.resolve(process.env.AGY_CONFIG_DIR ?? path.join(os.homedir(), '.gemini', 'antigravity-cli'), 'brain');
@@ -533,10 +786,20 @@ interface RawSubagent extends StreamSubagent {
   replySummary?: string;
 }
 
+interface RawBgTask extends StreamBgTask {
+  toolUseId?: string;
+  rawOutputFile?: string;
+  completionSummary?: string;
+  turnIdx: number;
+  completedTurnIdx?: number;
+  inTruncatedHead?: boolean;
+}
+
 export interface ParsedTranscriptStream {
   blocks: StreamBlock[];
   todos: StreamTodoItem[];
   subagents: StreamSubagent[];
+  bgTasks: StreamBgTask[];
 }
 
 function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
@@ -545,6 +808,35 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
   const toolIndex = new Map<string, { step: Extract<StreamBlock, { kind: 'step' }>; entry: StreamToolEntry }>();
   const rawSubagents: RawSubagent[] = [];
   const subagentsById = new Map<string, RawSubagent>();
+  const rawBgTasks: RawBgTask[] = [];
+  const bgTasksById = new Map<string, RawBgTask>();
+  const bgTasksByToolUse = new Map<string, RawBgTask>();
+  const claudePendingCmds = new Map<string, {
+    kind: StreamBgTaskKind;
+    name: string;
+    command?: string;
+    startedAt?: number;
+    entry: StreamToolEntry;
+  }>();
+  const claudePendingStops = new Map<string, string>();
+  const pendingAgyCmds: Array<{
+    callId: string;
+    stepIdx: number;
+    kind: StreamBgTaskKind;
+    name: string;
+    command?: string;
+    startedAt?: number;
+    entry: StreamToolEntry;
+    step?: Extract<StreamBlock, { kind: 'step' }>;
+  }> = [];
+  const pendingAgyKills: Array<{ callId: string; stepIdx: number; totalTools: number; taskId: string }> = [];
+  const codexPendingCmds = new Map<string, {
+    name: string;
+    command?: string;
+    startedAt?: number;
+    entry: StreamToolEntry;
+  }>();
+  const codexPendingStdin = new Map<string, string>();
   const pendingAgySpawns: Array<{
     sub: RawSubagent;
     entry: StreamToolEntry;
@@ -561,6 +853,7 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
   let recordId = '';
   let recordToolSeq = 0;
   let lastEventAt: number | undefined;
+  let appendingTruncatedHead = false;
   let pendingCodexThinking = '';
   let pendingCodexAt: number | undefined;
   const seenAgyKeys = new Set<string>();
@@ -578,6 +871,58 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
     return sub;
   };
   const lookupSubagent = (id: string): RawSubagent | undefined => subagentsById.get(id.toLowerCase());
+  const registerBgTask = (bg: RawBgTask) => {
+    const key = bg.id.toLowerCase();
+    const existing = bgTasksById.get(key);
+    if (existing) {
+      Object.assign(existing, bg);
+      if (bg.toolUseId) bgTasksByToolUse.set(bg.toolUseId, existing);
+      return existing;
+    }
+    rawBgTasks.push(bg);
+    bgTasksById.set(key, bg);
+    if (bg.toolUseId) bgTasksByToolUse.set(bg.toolUseId, bg);
+    return bg;
+  };
+  const lookupBgTask = (id: string): RawBgTask | undefined => bgTasksById.get(id.toLowerCase());
+  const lookupBgTaskByToolUse = (toolUseId: string): RawBgTask | undefined => bgTasksByToolUse.get(toolUseId);
+
+  const applyClaudeTaskNotification = (raw: string, at?: number): boolean => {
+    if (!raw.includes('<task-notification')) return false;
+    const segments = raw.match(TASK_NOTIFICATION_BLOCK_RE) ?? [raw];
+    for (const seg of segments) {
+      const taskId = extractXmlTag(seg, 'task-id');
+      const toolUseId = extractXmlTag(seg, 'tool-use-id');
+      const outputFile = extractXmlTag(seg, 'output-file');
+      const rawStatus = extractXmlTag(seg, 'status').toLowerCase();
+      const summaryRaw = extractXmlTag(seg, 'summary');
+      const exitMatch = CLAUDE_SUMMARY_EXIT_RE.exec(summaryRaw);
+      const exitCode = exitMatch ? Number(exitMatch[1]) : undefined;
+      let nextStatus: StreamBgTaskStatus = 'done';
+      if (rawStatus === 'failed' || rawStatus === 'error') nextStatus = 'error';
+      else if (rawStatus === 'killed' || rawStatus === 'stopped' || rawStatus === 'canceled' || rawStatus === 'cancelled') nextStatus = 'stopped';
+      else if (exitCode !== undefined && exitCode !== 0) nextStatus = 'error';
+
+      const bg = (taskId ? lookupBgTask(taskId) : undefined) ?? (toolUseId ? lookupBgTaskByToolUse(toolUseId) : undefined);
+      if (bg) {
+        bg.status = nextStatus;
+        if (exitCode !== undefined) bg.exitCode = exitCode;
+        if (outputFile && !bg.rawOutputFile) bg.rawOutputFile = outputFile;
+        if (summaryRaw) bg.completionSummary = compactCommandName(summaryRaw, 96);
+        if (at) bg.updatedAt = Math.max(bg.updatedAt ?? 0, at);
+        bg.completedTurnIdx = userTurnIdx;
+        continue;
+      }
+
+      const sub = (toolUseId ? lookupSubagent(toolUseId) : undefined) ?? (taskId ? lookupSubagent(taskId) : undefined);
+      if (sub) {
+        sub.status = nextStatus === 'error' ? 'error' : 'done';
+        if (at) sub.updatedAt = Math.max(sub.updatedAt ?? 0, at);
+        if (summaryRaw) sub.replySummary = clipSummary(summaryRaw, 96);
+      }
+    }
+    return true;
+  };
 
   const markLatestStepAllDone = () => {
     for (let i = blocks.length - 1; i >= 0; i--) {
@@ -828,6 +1173,27 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
             if (snippet) sub.replySummary = snippet;
           }
         }
+        return;
+      }
+      const bgId = SYSTEM_BG_TASK_SENDER_RE.exec(content)?.[1] ?? AGY_BG_FINISHED_RE.exec(content)?.[1];
+      if (bgId) {
+        const bg = lookupBgTask(bgId.trim());
+        if (bg) {
+          const exitMatch = AGY_EXIT_CODE_RE.exec(content);
+          const exitCode = exitMatch ? Number(exitMatch[1]) : undefined;
+          const outMarker = 'Command output:\n';
+          const outIdx = content.indexOf(outMarker);
+          const rawOut = outIdx >= 0
+            ? content.slice(outIdx + outMarker.length).replace(/\s*<\/SYSTEM_MESSAGE>\s*$/i, '')
+            : '';
+          const formatted = formatOutputTail(rawOut);
+          bg.status = exitCode !== undefined && exitCode !== 0 ? 'error' : 'done';
+          if (exitCode !== undefined) bg.exitCode = exitCode;
+          if (formatted.outputTail) bg.outputTail = formatted.outputTail;
+          bg.completionSummary = formatted.lastLine || (exitCode !== undefined ? `已退出（退出码 ${exitCode}）` : '后台任务已完成');
+          if (at) bg.updatedAt = Math.max(bg.updatedAt ?? 0, at);
+          bg.completedTurnIdx = userTurnIdx;
+        }
       }
       return;
     }
@@ -840,6 +1206,7 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
       }
       markLatestStepAllDone();
       markTrailingErrorRecovered();
+      pendingAgyKills.length = 0;
       const thinking = str(v.thinking).trim();
       const content = str(v.content).trim();
       const calls = Array.isArray(v.tool_calls) ? v.tool_calls.filter(isObj) : [];
@@ -965,6 +1332,31 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
             dispatchedAgyRecipients.set(key, { at: at ?? Date.now(), turnIdx: userTurnIdx });
             entry.subagentId = recipient;
           }
+        } else if (shortName === 'run_command' || shortName === 'schedule') {
+          const a = unquoteObj(c.args);
+          const cmd = str(a.CommandLine || a.command || a.Prompt || a.prompt).trim();
+          const summaryName = str(a.toolSummary).trim() || compactCommandName(cmd) || (shortName === 'schedule' ? '定时任务' : '后台命令');
+          const kind: StreamBgTaskKind = a.IsDaemon === true ? 'daemon' : shortName === 'schedule' ? 'task' : 'shell';
+          pendingAgyCmds.push({
+            callId,
+            stepIdx,
+            kind,
+            name: summaryName,
+            ...(cmd ? { command: cap(cmd, 500) } : {}),
+            startedAt: at,
+            entry,
+          });
+          if (pendingAgyCmds.length > 24) pendingAgyCmds.shift();
+        } else if (shortName === 'manage_task') {
+          const a = unquoteObj(c.args);
+          const act = str(a.Action || a.action).toLowerCase();
+          if (act === 'kill') {
+            const tid = str(a.TaskId || a.taskId).trim();
+            if (tid) {
+              pendingAgyKills.push({ callId, stepIdx, totalTools: calls.length, taskId: tid });
+              if (pendingAgyKills.length > 24) pendingAgyKills.shift();
+            }
+          }
         }
 
         return entry;
@@ -986,6 +1378,9 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
         for (const p of pendingAgySpawns) {
           if (!p.step && tools.includes(p.entry)) p.step = stepBlock;
         }
+        for (const c of pendingAgyCmds) {
+          if (!c.step && tools.includes(c.entry)) c.step = stepBlock;
+        }
       }
       if (content) {
         blocks.push({
@@ -1001,16 +1396,82 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
     }
 
     if (type === 'GENERIC') {
+      const explicitCallId = (str(v.tool_call_id) || str(v.call_id)).trim();
+      const content = str(v.content);
+      const byCmdCall = explicitCallId ? pendingAgyCmds.findIndex(c => c.callId === explicitCallId) : -1;
+      // Only treat GENERIC content as a background-task launch receipt when it belongs to a pending
+      // `run_command`/`schedule` call (or has status=RUNNING/PENDING without an explicit call_id),
+      // so `read_file` or other completed tools quoting receipt text can NEVER hijack a pending command.
+      const canBeBgReceipt = pendingAgyCmds.length > 0 && (explicitCallId ? byCmdCall >= 0 : (status === 'RUNNING' || status === 'PENDING'));
+      const bgMatch = canBeBgReceipt ? AGY_BG_TASK_ID_RE.exec(content) : null;
+      if (bgMatch) {
+        const bgId = bgMatch[1].trim();
+        const desc = (AGY_BG_TASK_DESC_RE.exec(content)?.[1] ?? '').trim();
+        let matchIdx = byCmdCall;
+        if (matchIdx < 0 && stepIdx >= 0) {
+          matchIdx = pendingAgyCmds.findIndex(c => c.stepIdx >= 0 && stepIdx >= c.stepIdx + 1 && stepIdx <= c.stepIdx + 8);
+        }
+        if (matchIdx < 0 && desc) {
+          const head = desc.slice(0, 48);
+          matchIdx = pendingAgyCmds.findIndex(c => c.command && c.command.startsWith(head));
+        }
+        if (matchIdx < 0 && pendingAgyCmds.length > 0) matchIdx = pendingAgyCmds.length - 1;
+        const matched = matchIdx >= 0 ? pendingAgyCmds.splice(matchIdx, 1)[0] : undefined;
+        registerBgTask({
+          id: bgId,
+          ...(explicitCallId ? { toolUseId: explicitCallId } : {}),
+          kind: matched?.kind ?? 'shell',
+          name: matched?.name || compactCommandName(desc) || '后台脚本',
+          ...(matched?.command ? { command: matched.command } : desc ? { command: cap(desc, 500) } : {}),
+          status: 'running',
+          startedAt: matched?.startedAt ?? at,
+          updatedAt: at,
+          turnIdx: userTurnIdx,
+          ...(appendingTruncatedHead ? { inTruncatedHead: true } : {}),
+        });
+        if (matched) {
+          matched.entry.bgTaskId = bgId;
+          if (matched.step) markToolEntry({ step: matched.step, entry: matched.entry }, false);
+        }
+        if (at) lastEventAt = at;
+        return;
+      }
       // Real agy 1.5.x writes GENERIC with status=RUNNING while a tool starts, and status=DONE/ERROR once finished.
       if (status === 'RUNNING' || status === 'PENDING') return;
-      const explicitCallId = (str(v.tool_call_id) || str(v.call_id)).trim();
       if (stepIdx >= 0) {
         const key = `${stepIdx}:GENERIC:FINAL:${explicitCallId || recordOffset}`;
         if (seenAgyKeys.has(key)) return;
         seenAgyKeys.add(key);
       }
       const failed = status === 'ERROR' || status === 'FAILED';
-      const content = str(v.content);
+      // Synchronous run_command/schedule completed directly without backgrounding: drop from pendingCmds.
+      if (byCmdCall >= 0) pendingAgyCmds.splice(byCmdCall, 1);
+      // Settle pending `manage_task(kill)` ONLY when the kill tool itself succeeded (never on ERROR/FAILED),
+      // and when `tool_call_id` is absent in a parallel tool batch, require content to explicitly identify the
+      // killed task so an earlier sibling tool (e.g. `read_file` DONE) can never hijack the kill confirmation.
+      if (pendingAgyKills.length > 0) {
+        let killIdx = explicitCallId ? pendingAgyKills.findIndex(k => k.callId === explicitCallId) : -1;
+        if (killIdx < 0 && !explicitCallId) {
+          const contentLower = content.toLowerCase();
+          const looksLikeFileRead = /^Showing lines \d+/i.test(content);
+          const hasKillOutcome = /\b(?:kill(?:ed|ing)?|terminat(?:ed|ing)?|cancel(?:led|ed)?|stopp?ed)\b/i.test(content);
+          killIdx = pendingAgyKills.findIndex(k => {
+            if (k.totalTools === 1 && stepIdx >= 0 && k.stepIdx >= 0 && stepIdx === k.stepIdx + 1) return true;
+            return !looksLikeFileRead && hasKillOutcome && contentLower.includes(k.taskId.toLowerCase());
+          });
+        }
+        if (killIdx >= 0) {
+          const [killReq] = pendingAgyKills.splice(killIdx, 1);
+          if (!failed) {
+            const bg = lookupBgTask(killReq.taskId);
+            if (bg) {
+              bg.status = 'stopped';
+              if (at) bg.updatedAt = Math.max(bg.updatedAt ?? 0, at);
+              bg.completedTurnIdx = userTurnIdx;
+            }
+          }
+        }
+      }
       let matchedTool = explicitCallId ? toolIndex.get(explicitCallId) : undefined;
       const byCall = explicitCallId ? pendingAgySpawns.findIndex(p => p.callId === explicitCallId) : -1;
       // If `explicitCallId` is present for a non-spawn tool (e.g. `read_file`), its content must NEVER
@@ -1060,6 +1521,16 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
   const applyClaude = (v: Obj) => {
     if (v.isSidechain === true) return;
     const at = parseMs(v.timestamp);
+
+    if (v.type === 'queue-operation') {
+      const qContent = str(v.content);
+      if (qContent.includes('<task-notification')) {
+        applyClaudeTaskNotification(qContent, at);
+        if (at) lastEventAt = at;
+      }
+      return;
+    }
+
     const message = isObj(v.message) ? v.message : {};
     const content = message.content;
 
@@ -1080,6 +1551,7 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
       if (Array.isArray(content)) {
         let sawResult = false;
         const userParts: string[] = [];
+        const tur = isObj(v.toolUseResult) ? v.toolUseResult : null;
         for (const b of content) {
           if (!isObj(b)) continue;
           if (b.type === 'tool_result') {
@@ -1090,13 +1562,55 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
               hit.entry.status = b.is_error === true ? 'error' : 'done';
               if (hit.step.tools.every(t => t.status !== 'running')) hit.step.active = false;
             }
+            const resText = typeof b.content === 'string'
+              ? b.content
+              : Array.isArray(b.content)
+                ? b.content.filter(isObj).map(x => str(x.text)).filter(Boolean).join('\n')
+                : '';
+            const stopTarget = id ? claudePendingStops.get(id) : undefined;
+            if (stopTarget) {
+              claudePendingStops.delete(id);
+              if (b.is_error !== true) {
+                const bg = lookupBgTask(stopTarget);
+                if (bg) {
+                  bg.status = 'stopped';
+                  if (at) bg.updatedAt = Math.max(bg.updatedAt ?? 0, at);
+                  bg.completedTurnIdx = userTurnIdx;
+                } else {
+                  const stoppedSub = lookupSubagent(stopTarget);
+                  if (stoppedSub) {
+                    stoppedSub.status = 'done';
+                    if (at) stoppedSub.updatedAt = Math.max(stoppedSub.updatedAt ?? 0, at);
+                  }
+                }
+              }
+            }
+            const cmdMeta = id ? claudePendingCmds.get(id) : undefined;
+            const bgId = b.is_error !== true
+              ? (str(tur?.backgroundTaskId).trim() || CLAUDE_BG_ID_RE.exec(resText)?.[1]?.trim() || '')
+              : '';
+            if (bgId) {
+              if (id) claudePendingCmds.delete(id);
+              const rawOutputFile = (str(tur?.outputFile).trim() || CLAUDE_BG_OUTPUT_FILE_RE.exec(resText)?.[1]?.trim() || '') || undefined;
+              registerBgTask({
+                id: bgId,
+                ...(id ? { toolUseId: id } : {}),
+                kind: cmdMeta?.kind ?? 'shell',
+                name: cmdMeta?.name || '后台脚本',
+                ...(cmdMeta?.command ? { command: cmdMeta.command } : {}),
+                status: 'running',
+                startedAt: cmdMeta?.startedAt ?? at,
+                updatedAt: at,
+                ...(rawOutputFile ? { rawOutputFile } : {}),
+                turnIdx: userTurnIdx,
+                ...(appendingTruncatedHead ? { inTruncatedHead: true } : {}),
+              });
+              if (hit) hit.entry.bgTaskId = bgId;
+            } else if (id && cmdMeta) {
+              claudePendingCmds.delete(id);
+            }
             const sub = id ? lookupSubagent(id) : undefined;
             if (sub) {
-              const resText = typeof b.content === 'string'
-                ? b.content
-                : Array.isArray(b.content)
-                  ? b.content.filter(isObj).map(x => str(x.text)).filter(Boolean).join('\n')
-                  : '';
               const isAsyncLaunch = !b.is_error && /async agent launched|running in the background/i.test(resText);
               if (!isAsyncLaunch) {
                 sub.status = b.is_error === true ? 'error' : 'done';
@@ -1107,7 +1621,11 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
             }
           } else if (b.type === 'text') {
             const t = str(b.text).trim();
-            if (t && !SKIP_USER_PREFIX.some(p => t.startsWith(p))) userParts.push(t);
+            if (t.startsWith('<task-notification')) {
+              applyClaudeTaskNotification(t, at);
+            } else if (t && !SKIP_USER_PREFIX.some(p => t.startsWith(p))) {
+              userParts.push(t);
+            }
           }
         }
         if (sawResult && userParts.length === 0) {
@@ -1130,7 +1648,9 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
         }
       } else if (typeof content === 'string') {
         const text = content.trim();
-        if (text && !SKIP_USER_PREFIX.some(p => text.startsWith(p))) {
+        if (text.startsWith('<task-notification')) {
+          applyClaudeTaskNotification(text, at);
+        } else if (text && !SKIP_USER_PREFIX.some(p => text.startsWith(p))) {
           if (isClaudeCompactSummary(v, text)) {
             markLatestStepAllDone();
             blocks.push({ id: nextId('cmp'), kind: 'compact', summary: cap(text, MAX_BLOCK_TEXT), at });
@@ -1212,6 +1732,25 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
               turnIdx: userTurnIdx,
             });
             entry.subagentId = id;
+          } else if (rawName === 'Bash' || rawName === 'Monitor') {
+            const inp = isObj(b.input) ? b.input : {};
+            const cmd = str(inp.command || inp.cmd).trim();
+            const desc = str(inp.description).trim();
+            claudePendingCmds.set(id, {
+              kind: rawName === 'Monitor' ? 'monitor' : 'shell',
+              name: desc || compactCommandName(cmd) || (rawName === 'Monitor' ? '后台监听' : '后台脚本'),
+              ...(cmd ? { command: cap(cmd, 500) } : {}),
+              startedAt: at,
+              entry,
+            });
+            if (claudePendingCmds.size > 48) {
+              const oldest = claudePendingCmds.keys().next().value;
+              if (oldest) claudePendingCmds.delete(oldest);
+            }
+          } else if (rawName === 'TaskStop') {
+            const inp = isObj(b.input) ? b.input : {};
+            const targetId = str(inp.task_id || inp.taskId).trim();
+            if (targetId) claudePendingStops.set(id, targetId);
           }
           tools.push(entry);
         }
@@ -1261,6 +1800,22 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
           at,
         });
         if (at) lastEventAt = at;
+      } else if (ep.type === 'item_completed' && isObj(ep.item) && ep.item.type === 'CommandExecution') {
+        const procId = str(ep.item.process_id).trim();
+        const callId = str(ep.item.id).trim();
+        const bg = (procId ? lookupBgTask(`codex-proc-${procId}`) : undefined)
+          ?? (callId ? lookupBgTaskByToolUse(callId) : undefined);
+        if (bg) {
+          const exitCode = typeof ep.item.exit_code === 'number' ? ep.item.exit_code : undefined;
+          const st = str(ep.item.status).toLowerCase();
+          bg.status = st === 'failed' || (exitCode !== undefined && exitCode !== 0) ? 'error' : 'done';
+          if (exitCode !== undefined) bg.exitCode = exitCode;
+          if (at) bg.updatedAt = Math.max(bg.updatedAt ?? 0, at);
+          bg.completedTurnIdx = userTurnIdx;
+          if (!bg.completionSummary && exitCode !== undefined) {
+            bg.completionSummary = `已退出（退出码 ${exitCode}）`;
+          }
+        }
       }
       return;
     }
@@ -1323,6 +1878,23 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
           sub.status = 'done';
           if (at) sub.updatedAt = at;
         }
+      } else if (rawName === 'exec_command') {
+        const a = isObj(args) ? args : {};
+        const cmd = str(a.cmd || a.command).trim();
+        codexPendingCmds.set(id, {
+          name: compactCommandName(cmd) || '后台命令',
+          ...(cmd ? { command: cap(cmd, 500) } : {}),
+          startedAt: at,
+          entry,
+        });
+        if (codexPendingCmds.size > 48) {
+          const oldest = codexPendingCmds.keys().next().value;
+          if (oldest) codexPendingCmds.delete(oldest);
+        }
+      } else if (rawName === 'write_stdin') {
+        const a = isObj(args) ? args : {};
+        const sid = a.session_id !== undefined && a.session_id !== null ? String(a.session_id).trim() : '';
+        if (sid) codexPendingStdin.set(id, sid);
       }
       const prev = blocks.at(-1);
       if (prev && prev.kind === 'step' && prev.active && !pendingCodexThinking) {
@@ -1362,6 +1934,60 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
             subagentsById.set(outObj.agent_id.toLowerCase(), sub);
           }
         } catch { /* ignore */ }
+      }
+      if (typeof p.output === 'string') {
+        const outStr = p.output;
+        // Parse Codex lifecycle markers strictly from the metadata header BEFORE `Output:\n` so command stdout
+        // quoting "Process running with session ID" can never spoof a background process.
+        const outBodyMatch = /(?:^|\r?\n)Output:\r?\n/.exec(outStr);
+        const outHeader = outBodyMatch ? outStr.slice(0, outBodyMatch.index) : outStr;
+        const outBody = outBodyMatch ? outStr.slice(outBodyMatch.index + outBodyMatch[0].length) : '';
+        const stdinSid = id ? codexPendingStdin.get(id) : undefined;
+        if (stdinSid) {
+          codexPendingStdin.delete(id);
+          const bg = lookupBgTask(`codex-proc-${stdinSid}`);
+          if (bg) {
+            const formatted = formatOutputTail(outBody);
+            if (formatted.outputTail) bg.outputTail = formatted.outputTail;
+            if (formatted.lastLine) bg.summary = formatted.lastLine;
+            if (at) bg.updatedAt = Math.max(bg.updatedAt ?? 0, at);
+            const exitedMatch = CODEX_BG_EXITED_RE.exec(outHeader);
+            if (exitedMatch) {
+              const exitCode = Number(exitedMatch[1]);
+              bg.status = exitCode !== 0 ? 'error' : 'done';
+              bg.exitCode = exitCode;
+              bg.completedTurnIdx = userTurnIdx;
+              if (!formatted.lastLine) bg.completionSummary = `已退出（退出码 ${exitCode}）`;
+            } else if (CODEX_BG_GONE_RE.test(outHeader)) {
+              bg.status = 'done';
+              bg.completedTurnIdx = userTurnIdx;
+            }
+          }
+        } else {
+          const cmdMeta = id ? codexPendingCmds.get(id) : undefined;
+          if (id && cmdMeta) codexPendingCmds.delete(id);
+          const alreadyExited = CODEX_BG_EXITED_RE.test(outHeader);
+          const runMatch = alreadyExited ? null : CODEX_BG_RUNNING_RE.exec(outHeader);
+          if (runMatch) {
+            const bgId = `codex-proc-${runMatch[1]}`;
+            const formatted = formatOutputTail(outBody);
+            registerBgTask({
+              id: bgId,
+              ...(id ? { toolUseId: id } : {}),
+              kind: 'shell',
+              name: cmdMeta?.name || '后台命令',
+              ...(cmdMeta?.command ? { command: cmdMeta.command } : {}),
+              status: 'running',
+              startedAt: cmdMeta?.startedAt ?? at,
+              updatedAt: at,
+              ...(formatted.outputTail ? { outputTail: formatted.outputTail } : {}),
+              ...(formatted.lastLine ? { summary: formatted.lastLine } : {}),
+              turnIdx: userTurnIdx,
+              ...(appendingTruncatedHead ? { inTruncatedHead: true } : {}),
+            });
+            if (hit) hit.entry.bgTaskId = bgId;
+          }
+        }
       }
       if (at) lastEventAt = at;
       return;
@@ -1433,7 +2059,8 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
 
   const each = agent === 'claude' ? applyClaude : agent === 'codex' ? applyCodex : agent === 'agy' ? applyAgy : applyFake;
   return {
-    append(raw: string, offset = 0) {
+    append(raw: string, offset = 0, truncatedHead = false) {
+      appendingTruncatedHead = truncatedHead;
       for (const line of raw.split('\n')) {
         recordOffset = offset;
         offset += Buffer.byteLength(line) + 1;
@@ -1447,16 +2074,17 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
         recordToolSeq = 0;
         each(parsed);
       }
+      appendingTruncatedHead = false;
     },
     resolvePendingReceipts,
-    snapshot: (): ParsedParentCache => ({ blocks, todos: latestTodos, rawSubagents, lastUserTurnIdx: userTurnIdx }),
+    snapshot: (): ParsedParentCache => ({ blocks, todos: latestTodos, rawSubagents, rawBgTasks, lastUserTurnIdx: userTurnIdx }),
   };
 }
 
 function parseStreamDataInternal(agent: AgentKind, raw: string, keyPrefix = 's', tail?: TranscriptRead['tail']): ParsedParentCache {
   const parser = createTranscriptParser(agent, keyPrefix);
-  parser.append(raw);
-  if (tail) parser.append(tail.raw, tail.offset);
+  parser.append(raw, 0, Boolean(tail));
+  if (tail) parser.append(tail.raw, tail.offset, false);
   parser.resolvePendingReceipts();
   return parser.snapshot();
 }
@@ -1484,14 +2112,39 @@ function finalizeSubagent(raw: RawSubagent, working: boolean): StreamSubagent {
   };
 }
 
-// Parses a CLI transcript (JSONL) into rich video-style blocks + latest live todo checklist + subagents.
+function finalizeBgTask(raw: RawBgTask, exited: boolean): StreamBgTask {
+  const status: StreamBgTaskStatus = exited && raw.status === 'running' ? 'stopped' : raw.status;
+  const summary = status === 'running'
+    ? (raw.summary || undefined)
+    : (raw.summary || raw.completionSummary || (raw.exitCode !== undefined ? `已退出（退出码 ${raw.exitCode}）` : undefined));
+  return {
+    id: raw.id,
+    kind: raw.kind,
+    name: raw.name,
+    ...(raw.command ? { command: raw.command } : {}),
+    status,
+    ...(raw.startedAt ? { startedAt: raw.startedAt } : {}),
+    ...(raw.updatedAt ? { updatedAt: raw.updatedAt } : {}),
+    ...(raw.exitCode !== undefined ? { exitCode: raw.exitCode } : {}),
+    ...(summary ? { summary } : {}),
+    ...(raw.outputTail ? { outputTail: raw.outputTail } : {}),
+    ...(raw.outputFile ? { outputFile: raw.outputFile } : {}),
+    ...(raw.outputBytes !== undefined ? { outputBytes: raw.outputBytes } : {}),
+  };
+}
+
+// Parses a CLI transcript (JSONL) into rich video-style blocks + latest live todo checklist + subagents + background tasks.
 export function parseStreamData(agent: AgentKind, raw: string, keyPrefix = 's'): ParsedTranscriptStream {
   const res = parseStreamDataInternal(agent, raw, keyPrefix);
   const kept = res.rawSubagents
     .filter(s => s.status === 'running' || s.turnIdx === res.lastUserTurnIdx)
     .slice(-MAX_VISIBLE_SUBAGENTS)
     .map(s => finalizeSubagent(s, true));
-  return { blocks: res.blocks, todos: res.todos, subagents: kept };
+  const bgTasks = res.rawBgTasks
+    .filter(b => !b.inTruncatedHead && (b.status === 'running' || b.turnIdx === res.lastUserTurnIdx || b.completedTurnIdx === res.lastUserTurnIdx))
+    .slice(-MAX_VISIBLE_BG_TASKS)
+    .map(b => finalizeBgTask(b, false));
+  return { blocks: res.blocks, todos: res.todos, subagents: kept, bgTasks };
 }
 
 export function parseStreamBlocks(agent: AgentKind, raw: string, keyPrefix = 's'): StreamBlock[] {
@@ -1502,6 +2155,7 @@ interface ParsedParentCache {
   blocks: StreamBlock[];
   todos: StreamTodoItem[];
   rawSubagents: RawSubagent[];
+  rawBgTasks: RawBgTask[];
   lastUserTurnIdx: number;
   truncated?: boolean;
 }
@@ -1615,6 +2269,28 @@ function appendPendingUserBlocks(
   }
 }
 
+interface WatchedBgOutput {
+  filePath: string;
+  taskId: string;
+  nativeSessionId: string | null;
+}
+
+interface MissingBgOutput {
+  rawPath: string;
+  taskId: string;
+  nativeSessionId: string | null;
+}
+
+interface BuiltStreamData extends ParsedTranscriptStream {
+  subagentFiles: string[];
+  observedSubagentFileSigs: string[];
+  missingSubagents: Array<{ id: string; logPath?: string }>;
+  bgOutputFiles: WatchedBgOutput[];
+  observedBgOutputFileSigs: string[];
+  missingBgOutputFiles: MissingBgOutput[];
+  truncated?: boolean;
+}
+
 function buildStreamDataFromParsed(opts: {
   task: Task;
   session: SessionInfo | undefined;
@@ -1622,7 +2298,7 @@ function buildStreamDataFromParsed(opts: {
   parsed: ParsedParentCache;
   subagentHooks?: ReadonlyMap<string, SubagentHookState>;
   pendingInputs?: PendingUserInput[];
-}): ParsedTranscriptStream & { subagentFiles: string[]; observedSubagentFileSigs: string[]; missingSubagents: Array<{ id: string; logPath?: string }>; truncated?: boolean } {
+}): BuiltStreamData {
   const { task, session, parsed, subagentHooks, pendingInputs } = opts;
   const taskCards = opts.cards.filter(c => c.taskId === task.id).sort((a, b) => a.createdAt - b.createdAt);
   const agent = session?.agent ?? task.agent;
@@ -1806,13 +2482,79 @@ function buildStreamDataFromParsed(opts: {
   // historical subagents disappear cleanly instead of lingering in later turns.
   const visibleRaw = boundedRaw.filter(s => s.status === 'running' || s.turnIdx === parsed.lastUserTurnIdx);
   const subagents = visibleRaw.map(s => finalizeSubagent(s, working));
+
+  // Background scripts/shells outlive individual turns (can stay running while CLI is idle/needs_you),
+  // but processes launched by a previous CLI instance before `--resume` cannot still be alive in this session.
+  // For >4MB truncated logs, drop historical HEAD items while preserving a running task started in THIS session.
+  const sessionExited = session?.status === 'exited';
+  const sessionStartedAt = session && session.startedAt > 0 ? session.startedAt : 0;
+  // Tight 1s tolerance strictly for whole-second ISO timestamp truncation so fast resumes (<10s) never leak old processes.
+  const isFromPriorProcess = (bg: RawBgTask) =>
+    Boolean(sessionStartedAt > 0 && bg.startedAt !== undefined && bg.startedAt < sessionStartedAt - 1_000);
+  const boundedBg = parsed.rawBgTasks
+    .filter(bg => {
+      if (bg.inTruncatedHead) {
+        // Keep a HEAD task if it JUST completed in the latest TAIL turn (preserving done state + `.output` watcher),
+        // or if it is still `running` and verifiably started by this live CLI process.
+        if (bg.completedTurnIdx === parsed.lastUserTurnIdx) return true;
+        if (bg.status !== 'running' || sessionStartedAt <= 0 || bg.startedAt === undefined || isFromPriorProcess(bg)) {
+          return false;
+        }
+        return true;
+      }
+      if (bg.status === 'running' && isFromPriorProcess(bg)) return false;
+      return bg.status === 'running' || bg.turnIdx === parsed.lastUserTurnIdx || bg.completedTurnIdx === parsed.lastUserTurnIdx;
+    })
+    .slice(-MAX_VISIBLE_BG_TASKS)
+    .map(bg => ({ ...bg }));
+
+  const bgSessionScopeId = sessionBgIdOf(session);
+  const bgOutputFiles: WatchedBgOutput[] = [];
+  const observedBgOutputFileSigs: string[] = [];
+  const missingBgOutputFiles: MissingBgOutput[] = [];
+  for (const bg of boundedBg) {
+    if (!bg.rawOutputFile) continue;
+    const scope: BgOutputScope = { nativeSessionId: bgSessionScopeId, taskId: bg.id };
+    const tail = readBgOutputTail(bg.rawOutputFile, scope);
+    if (!tail) {
+      // Keep watching both running AND recently-completed visible tasks while the session is alive so late
+      // `.output` creation after `<task-notification>` is still captured on the next watcher poll.
+      if (!sessionExited) {
+        missingBgOutputFiles.push({ rawPath: bg.rawOutputFile, taskId: bg.id, nativeSessionId: bgSessionScopeId });
+      }
+      continue;
+    }
+    bg.outputFile = tail.filePath;
+    if (tail.outputTail) bg.outputTail = tail.outputTail;
+    if (tail.lastLine) bg.summary = tail.lastLine;
+    bg.outputBytes = tail.bytes;
+    if (tail.updatedAt) bg.updatedAt = Math.max(bg.updatedAt ?? 0, tail.updatedAt);
+    // If a current-session HEAD task's `<task-notification>` fell into the dropped >4MB middle, its `.output`
+    // trailing `[exited with code N]` marker settles it cleanly without stranding it in `running`.
+    if (bg.inTruncatedHead && bg.status === 'running' && tail.exitedCode !== undefined) {
+      bg.status = tail.exitedCode === 0 ? 'done' : 'error';
+      bg.exitCode = tail.exitedCode;
+    }
+    if (!sessionExited) {
+      bgOutputFiles.push({ filePath: tail.filePath, taskId: bg.id, nativeSessionId: bgSessionScopeId });
+      observedBgOutputFileSigs.push(tail.fileSig);
+    }
+  }
+  const bgTasks = boundedBg
+    .filter(bg => !(bg.inTruncatedHead && bg.status !== 'running' && bg.turnIdx !== parsed.lastUserTurnIdx && bg.completedTurnIdx !== parsed.lastUserTurnIdx))
+    .map(bg => finalizeBgTask(bg, sessionExited));
+
   return {
     blocks,
     todos: parsed.todos,
     subagents,
+    bgTasks,
     subagentFiles,
     observedSubagentFileSigs,
     missingSubagents,
+    bgOutputFiles,
+    observedBgOutputFileSigs,
+    missingBgOutputFiles,
     ...(parsed.truncated && { truncated: true }),
   };
 }
@@ -1823,13 +2565,13 @@ export function buildStreamData(opts: {
   cards: Card[];
   subagentHooks?: ReadonlyMap<string, SubagentHookState>;
   pendingInputs?: PendingUserInput[];
-}): ParsedTranscriptStream & { subagentFiles: string[]; observedSubagentFileSigs: string[]; missingSubagents: Array<{ id: string; logPath?: string }>; truncated?: boolean } {
+}): BuiltStreamData {
   const { task, session } = opts;
   const tp = session ? resolveLiveTranscript(session, { preferFull: true }) : undefined;
   const raw = tp ? readTranscriptRaw(tp) : null;
   const parsed: ParsedParentCache = raw
     ? { ...parseStreamDataInternal(session?.agent ?? task.agent, raw.truncated ? raw.complete : raw.raw, session?.id ?? 's', raw.tail), truncated: raw.truncated }
-    : { blocks: [], todos: [], rawSubagents: [], lastUserTurnIdx: 0 };
+    : { blocks: [], todos: [], rawSubagents: [], rawBgTasks: [], lastUserTurnIdx: 0 };
   return buildStreamDataFromParsed({ ...opts, parsed });
 }
 
@@ -1862,8 +2604,11 @@ interface WatchedSession {
   cachedBlocks: StreamBlock[];
   cachedTodos: StreamTodoItem[];
   cachedSubagents: StreamSubagent[];
+  cachedBgTasks: StreamBgTask[];
   subagentFiles: string[];
   missingSubagents: Array<{ id: string; logPath?: string }>;
+  bgOutputFiles: WatchedBgOutput[];
+  missingBgOutputFiles: MissingBgOutput[];
   prompt: PromptView | null;
   promptSeq: number;
   lastPromptKey: string;
@@ -1888,7 +2633,7 @@ export function createStreamWatcher(deps: StreamWatcherDeps) {
   const watched = new Map<string, WatchedSession>();
   const clientSessions = new Map<StreamWatcherClient, Set<string>>();
   const subagentHooks = new Map<string, Map<string, SubagentHookState>>();
-  const emptyParent = (): ParsedParentCache => ({ blocks: [], todos: [], rawSubagents: [], lastUserTurnIdx: 0 });
+  const emptyParent = (): ParsedParentCache => ({ blocks: [], todos: [], rawSubagents: [], rawBgTasks: [], lastUserTurnIdx: 0 });
 
   const fileSig = (f: string | undefined): string => {
     if (!f) return '';
@@ -1911,6 +2656,14 @@ export function createStreamWatcher(deps: StreamWatcherDeps) {
     const hooks = subagentHooks.get(w.sessionId);
     if (hooks) {
       for (const [k, v] of hooks) parts.push(`${k}:${v.status}:${v.updatedAt}`);
+    }
+    for (const item of w.bgOutputFiles) {
+      const hit = checkedBgOutputPathWithStat(item.filePath, { nativeSessionId: item.nativeSessionId, taskId: item.taskId });
+      parts.push(hit ? bgStatSig(hit.filePath, hit.stat) : '');
+    }
+    for (const item of w.missingBgOutputFiles) {
+      const hit = checkedBgOutputPathWithStat(item.rawPath, { nativeSessionId: item.nativeSessionId, taskId: item.taskId });
+      parts.push(hit ? bgStatSig(hit.filePath, hit.stat) : `missing-bg:${item.taskId}:${item.rawPath}`);
     }
     return parts.join(',');
   };
@@ -1968,9 +2721,12 @@ export function createStreamWatcher(deps: StreamWatcherDeps) {
     w.cachedBlocks = built.blocks;
     w.cachedTodos = built.todos;
     w.cachedSubagents = built.subagents;
+    w.cachedBgTasks = built.bgTasks;
     w.subagentFiles = built.subagentFiles;
     w.missingSubagents = built.missingSubagents;
-    // Save the exact subagent file signatures observed DURING `buildStreamDataFromParsed` instead of
+    w.bgOutputFiles = built.bgOutputFiles;
+    w.missingBgOutputFiles = built.missingBgOutputFiles;
+    // Save the exact subagent & bg-output file signatures observed DURING `buildStreamDataFromParsed` instead of
     // re-statting disk afterward, eliminating the TOCTOU window where a child file appearing mid-build
     // would be cached alongside the stale `running` snapshot and skipped by subsequent polls.
     const hookSigParts: string[] = [];
@@ -1981,6 +2737,8 @@ export function createStreamWatcher(deps: StreamWatcherDeps) {
       ...built.observedSubagentFileSigs,
       ...built.missingSubagents.map(m => `missing:${m.id}`),
       ...hookSigParts,
+      ...built.observedBgOutputFileSigs,
+      ...built.missingBgOutputFiles.map(m => `missing-bg:${m.taskId}:${m.rawPath}`),
     ].join(',');
     w.lastTranscriptSig = `${prefix}|${observedSubSig}`;
     return true;
@@ -2042,6 +2800,7 @@ export function createStreamWatcher(deps: StreamWatcherDeps) {
       ...(w.cachedParentParsed.truncated && { truncated: true }),
       ...(w.cachedTodos.length > 0 ? { todos: w.cachedTodos } : {}),
       ...(w.cachedSubagents.length > 0 ? { subagents: w.cachedSubagents } : {}),
+      ...(w.cachedBgTasks.length > 0 ? { bgTasks: w.cachedBgTasks } : {}),
       live,
       prompt: session.blocked ? w.prompt : null,
     };
@@ -2130,12 +2889,15 @@ export function createStreamWatcher(deps: StreamWatcherDeps) {
           lastTranscriptSig: '',
           lastParentFileSig: '__init__',
           lastSessionSig: '',
-          cachedParentParsed: { blocks: [], todos: [], rawSubagents: [], lastUserTurnIdx: 0 },
+          cachedParentParsed: { blocks: [], todos: [], rawSubagents: [], rawBgTasks: [], lastUserTurnIdx: 0 },
           cachedBlocks: [],
           cachedTodos: [],
           cachedSubagents: [],
+          cachedBgTasks: [],
           subagentFiles: [],
           missingSubagents: [],
+          bgOutputFiles: [],
+          missingBgOutputFiles: [],
           prompt: null,
           promptSeq: 0,
           lastPromptKey: '',
@@ -2280,6 +3042,32 @@ export function createStreamWatcher(deps: StreamWatcherDeps) {
       return !!w?.cachedSubagents.some(s => s.id.toLowerCase() === key);
     },
 
+    resolveBgOutputFile(sessionId: string, bgTaskId: string): string | undefined {
+      const session = deps.getSession(sessionId);
+      const task = session ? deps.getTask(session.taskId) : undefined;
+      if (!session || !task || !bgTaskId.trim()) return undefined;
+      const scope: BgOutputScope = { nativeSessionId: sessionBgIdOf(session), taskId: bgTaskId.trim() };
+      const w = watched.get(sessionId);
+      const list = w && !w.disposed
+        ? w.cachedBgTasks
+        : buildStreamData({
+            task,
+            session,
+            cards: deps.getCards(),
+            subagentHooks: subagentHooks.get(session.id),
+            pendingInputs: deps.getPendingInputs?.(session.id),
+          }).bgTasks;
+      const hit = list.find(t => t.id === bgTaskId.trim());
+      if (!hit?.outputFile) return undefined;
+      try {
+        const opened = openCheckedBgOutput(hit.outputFile, scope);
+        fs.closeSync(opened.fd);
+        return opened.filePath;
+      } catch {
+        return undefined;
+      }
+    },
+
     onActivity(sessionId: string) {
       const w = watched.get(sessionId);
       if (!w || w.disposed) return;
@@ -2303,7 +3091,7 @@ export function createStreamWatcher(deps: StreamWatcherDeps) {
     },
 
     async snapshotFor(task: Task, session: SessionInfo | undefined): Promise<SessionStreamState> {
-      const { blocks, todos, subagents, truncated } = buildStreamData({
+      const { blocks, todos, subagents, bgTasks, truncated } = buildStreamData({
         task,
         session,
         cards: deps.getCards(),
@@ -2335,6 +3123,7 @@ export function createStreamWatcher(deps: StreamWatcherDeps) {
         ...(truncated && { truncated: true }),
         ...(todos.length > 0 ? { todos } : {}),
         ...(subagents.length > 0 ? { subagents } : {}),
+        ...(bgTasks.length > 0 ? { bgTasks } : {}),
         live,
         prompt,
       };
