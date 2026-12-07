@@ -65,7 +65,7 @@ function runCli(
   });
 }
 
-async function setupHarness() {
+async function setupHarness(opts?: { siblingCoalesceMs?: number }) {
   const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-collab-'));
   const stateDir = path.join(rootDir, 'state');
   const projDir = path.join(rootDir, 'proj');
@@ -118,7 +118,15 @@ async function setupHarness() {
   const store = createFileStore(path.join(stateDir, 'state.json'));
   const sessions = new SessionManager({ port: freePort, token, stateDir });
   const usage = createUsage({ stateDir, source: store });
-  const app = createApp({ port: freePort, token, store, sessions, stateDir, usage });
+  const app = createApp({
+    port: freePort,
+    token,
+    store,
+    sessions,
+    stateDir,
+    usage,
+    ...(opts?.siblingCoalesceMs !== undefined ? { siblingCoalesceMs: opts.siblingCoalesceMs } : {}),
+  });
   await new Promise<void>(resolve => app.server.listen(freePort, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${freePort}`;
 
@@ -1343,6 +1351,412 @@ describe('cross-CLI delegation', () => {
       expect(autoReplies[0].targetTaskId).toBe(taskC.id);
     } finally {
       fs.rmSync(rootDir, { recursive: true, force: true });
+    }
+  });
+
+  it('prunes stale queued delegation notices on done/rework/delete/unblock/active/supersede so closed or superseded children never paste delayed replies', { timeout: 30_000 }, async () => {
+    process.env.WORKBENCH_FAKE_AGENT = '1';
+    const h = await setupHarness({ siblingCoalesceMs: 0 });
+    try {
+      const p = (await h.api('POST', '/api/projects', { name: 'PruneProj', path: h.projDir })).json;
+      const main = await startMain(h, p.id, 'Main Prune');
+
+      // Keep main busy (working) throughout child completions & settlements, reproducing the long-turn scenario.
+      await h.hook(main.sid, 'fake', 'UserPromptSubmit', { prompt: 'long running growth turn' });
+      const mainQueued = () => h.sessions.list().find(s => s.id === main.sid)?.queued ?? 0;
+
+      const d1 = (await delegate(h, main, { title: 'Rev 1', note: 'check 1', review: true })).json.task;
+      const d2 = (await delegate(h, main, { title: 'Rev 2', note: 'check 2', review: true })).json.task;
+      const d3 = (await delegate(h, main, { title: 'Rev 3', note: 'check 3', review: true })).json.task;
+      const d4 = (await delegate(h, main, { title: 'Rev 4', note: 'check 4', review: true })).json.task;
+      const c1 = childOf(h, d1.id);
+      const c2 = childOf(h, d2.id);
+      const c3 = childOf(h, d3.id);
+      const c4 = childOf(h, d4.id);
+
+      // 1. C1 & C2 finish R1 while main is busy -> both queued on main.
+      await h.hook(c1.sid, 'fake', 'Stop', { last_assistant_message: 'C1-R1-RESULT' });
+      await h.hook(c2.sid, 'fake', 'Stop', { last_assistant_message: 'C2-R1-RESULT' });
+      expect(mainQueued()).toBe(2);
+
+      // Main settles C1 (`shoal done`) and reworks C2 (`shoal rework`) while still busy -> BOTH stale queued notices drop immediately.
+      const done1 = await h.peer('POST', '/api/peer/done', main.rec.peerToken, { body: { target: d1.handle } });
+      expect(done1.status).toBe(200);
+      expect(mainQueued()).toBe(1);
+
+      const rw2 = await h.peer('POST', '/api/peer/rework', main.rec.peerToken, { body: { target: d2.handle, note: 'round 2' } });
+      expect(rw2.status).toBe(200);
+      expect(mainQueued()).toBe(0);
+
+      // 2. C3 hits blocked while main is busy -> queued, then user unblocks C3 -> stale blocked notice pruned & blockNotified reset!
+      await h.hook(c3.sid, 'fake', 'UserPromptSubmit', { prompt: 'start c3' });
+      await h.hook(c3.sid, 'fake', 'PermissionRequest', {});
+      expect(mainQueued()).toBe(1);
+
+      await h.hook(c3.sid, 'fake', 'UserPromptSubmit', { prompt: 'unblocked c3' });
+      expect(mainQueued()).toBe(0);
+
+      // Because the first blocked notice was pruned before delivery, a second PermissionRequest in the same round MUST still notify.
+      await h.hook(c3.sid, 'fake', 'PermissionRequest', {});
+      expect(mainQueued()).toBe(1);
+
+      // Then C3 finishes (Stop) -> supersedes the queued blocked notice, leaving only 1 item (result).
+      await h.hook(c3.sid, 'fake', 'Stop', { last_assistant_message: 'C3-R1-RESULT' });
+      expect(mainQueued()).toBe(1);
+
+      // Deleting C3 via API immediately prunes its queued result too.
+      const del3 = await h.api('DELETE', `/api/tasks/${c3.task.id}`);
+      expect(del3.status).toBe(200);
+      expect(mainQueued()).toBe(0);
+
+      // 3. C4 hits StopFailure while main is busy -> user retries C4 -> stale failed notice pruned & failNotified reset -> hits StopFailure again -> cancel prunes it.
+      await h.hook(c4.sid, 'fake', 'StopFailure', { error: 'rate_limit', last_assistant_message: 'C4-FAIL-1' });
+      expect(mainQueued()).toBe(1);
+      await h.hook(c4.sid, 'fake', 'UserPromptSubmit', { prompt: 'retry c4' });
+      expect(mainQueued()).toBe(0);
+      await h.hook(c4.sid, 'fake', 'StopFailure', { error: 'rate_limit', last_assistant_message: 'C4-FAIL-2' });
+      expect(mainQueued()).toBe(1);
+      const cancel4 = await h.peer('POST', '/api/peer/cancel', main.rec.peerToken, { body: { target: d4.handle } });
+      expect(cancel4.status).toBe(200);
+      expect(mainQueued()).toBe(0);
+
+      // Main finally stops -> wait past SETTLE_MS and verify ZERO stale/delayed replies are ever pasted!
+      const writesBeforeStop = main.rec.written.length;
+      await h.hook(main.sid, 'fake', 'Stop', { last_assistant_message: 'all done for today' });
+      await new Promise(r => setTimeout(r, 2200));
+      expect(main.rec.written.length).toBe(writesBeforeStop);
+      expect(main.rec.written.join('')).not.toContain('C1-R1-RESULT');
+      expect(main.rec.written.join('')).not.toContain('C2-R1-RESULT');
+      expect(main.rec.written.join('')).not.toContain('C3-R1-RESULT');
+      expect(main.rec.written.join('')).not.toContain('C4-FAIL');
+      expect(main.rec.written.join('')).not.toContain('权限确认');
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('coalesces multiple queued delegation results into one paste and batches near-simultaneous siblings without holding single children or urgent alerts', { timeout: 30_000 }, async () => {
+    process.env.WORKBENCH_FAKE_AGENT = '1';
+    const h = await setupHarness({ siblingCoalesceMs: 1200 });
+    try {
+      const p = (await h.api('POST', '/api/projects', { name: 'CoalesceProj', path: h.projDir })).json;
+      const main = await startMain(h, p.id, 'Main Coalesce');
+
+      // Part A: Main is busy while TWO children finish -> both coalesce into ONE single paste when main stops.
+      await h.hook(main.sid, 'fake', 'UserPromptSubmit', { prompt: 'working while children run' });
+      const d1 = (await delegate(h, main, { title: 'W1 Codex', note: 'r1', review: true })).json.task;
+      const d2 = (await delegate(h, main, { title: 'W1 Claude', note: 'r2', review: true })).json.task;
+      const c1 = childOf(h, d1.id);
+      const c2 = childOf(h, d2.id);
+
+      await h.hook(c1.sid, 'fake', 'Stop', { last_assistant_message: 'BATCH-A-CODEX' });
+      await h.hook(c2.sid, 'fake', 'Stop', { last_assistant_message: 'BATCH-A-CLAUDE' });
+
+      const writtenBeforeA = main.rec.written.length;
+      await h.hook(main.sid, 'fake', 'Stop', { last_assistant_message: 'ready for reviews' });
+      await waitDelivered(main.rec, 'BATCH-A-CLAUDE');
+
+      const pastedA = main.rec.written.slice(writtenBeforeA);
+      // Exactly one payload write + one '\r' (single coalesced delivery, NOT two turns).
+      expect(pastedA.filter(x => x === '\r')).toHaveLength(1);
+      const joinedA = pastedA.join('');
+      expect(joinedA).toContain('以下 2 个委派任务有新进展');
+      expect(joinedA).toContain('BATCH-A-CODEX');
+      expect(joinedA).toContain('BATCH-A-CLAUDE');
+      expect(joinedA).toContain(`shoal done ${d1.handle}`);
+      expect(joinedA).toContain(`shoal done ${d2.handle}`);
+
+      // Settle C1 & C2, then test Part B: idle main with two working siblings finishing 250ms apart -> coalesced!
+      await h.hook(main.sid, 'fake', 'UserPromptSubmit', { prompt: 'processing batch A' });
+      await h.peer('POST', '/api/peer/done', main.rec.peerToken, { body: { target: d1.handle } });
+      await h.peer('POST', '/api/peer/done', main.rec.peerToken, { body: { target: d2.handle } });
+
+      const d3 = (await delegate(h, main, { title: 'W2 Codex', note: 'r3', review: true })).json.task;
+      const d4 = (await delegate(h, main, { title: 'W2 Claude', note: 'r4', review: true })).json.task;
+      const c3 = childOf(h, d3.id);
+      const c4 = childOf(h, d4.id);
+      await h.hook(c3.sid, 'fake', 'UserPromptSubmit', { prompt: 'run c3' });
+      await h.hook(c4.sid, 'fake', 'UserPromptSubmit', { prompt: 'run c4' });
+      await h.hook(main.sid, 'fake', 'Stop', { last_assistant_message: 'waiting for W2' });
+      await new Promise(r => setTimeout(r, 1700)); // let main pass SETTLE_MS while both siblings are working
+
+      const writtenBeforeB = main.rec.written.length;
+      await h.hook(c3.sid, 'fake', 'Stop', { last_assistant_message: 'NEAR-SIMUL-CODEX' });
+      await new Promise(r => setTimeout(r, 300));
+      // Still held because c4 is working!
+      expect(main.rec.written.length).toBe(writtenBeforeB);
+
+      // c4 finishes -> 0 working siblings remain -> short-circuits immediately and coalesces BOTH into one paste!
+      await h.hook(c4.sid, 'fake', 'Stop', { last_assistant_message: 'NEAR-SIMUL-CLAUDE' });
+      await waitDelivered(main.rec, 'NEAR-SIMUL-CLAUDE');
+
+      const pastedB = main.rec.written.slice(writtenBeforeB);
+      expect(pastedB.filter(x => x === '\r')).toHaveLength(1);
+      expect(pastedB.join('')).toContain('NEAR-SIMUL-CODEX');
+      expect(pastedB.join('')).toContain('NEAR-SIMUL-CLAUDE');
+
+      // Part C: single child delivers immediately without coalescing header.
+      await h.hook(main.sid, 'fake', 'UserPromptSubmit', { prompt: 'closing W2' });
+      await h.peer('POST', '/api/peer/done', main.rec.peerToken, { body: { target: d3.handle } });
+      await h.peer('POST', '/api/peer/done', main.rec.peerToken, { body: { target: d4.handle } });
+      const d5 = (await delegate(h, main, { title: 'Solo Rev', note: 'r5', review: true })).json.task;
+      const c5 = childOf(h, d5.id);
+      await h.hook(main.sid, 'fake', 'Stop', { last_assistant_message: 'waiting for solo' });
+      await new Promise(r => setTimeout(r, 1700));
+
+      const writtenBeforeC = main.rec.written.length;
+      const t0 = Date.now();
+      await h.hook(c5.sid, 'fake', 'Stop', { last_assistant_message: 'SOLO-RESULT' });
+      await waitDelivered(main.rec, 'SOLO-RESULT');
+      expect(Date.now() - t0).toBeLessThan(1100); // NOT delayed by siblingCoalesceMs (1200ms)
+      expect(main.rec.written.slice(writtenBeforeC).join('')).not.toContain('已合并为一次送达');
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('onSystemDelivered preserves max hop across a shared batchSeq and rolls back cleanly', () => {
+    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-hop-batch-'));
+    try {
+      const store = createFileStore(path.join(rootDir, 'state.json'));
+      const proj = { id: 'p1', name: 'P1', path: rootDir, createdAt: Date.now() };
+      store.addProject(proj);
+      const now = Date.now();
+      const parent = {
+        id: 'parent-1', projectId: proj.id, agent: 'claude' as const, title: 'Parent', titleAuto: false,
+        prompt: '', color: '#000', phase: 'active' as const, phaseSince: now, createdAt: now, lastActiveAt: now, sessionId: 'sess-p',
+      };
+      store.addTask(parent);
+      const sessP = {
+        id: 'sess-p', taskId: parent.id, projectId: proj.id, agent: 'claude' as const, status: 'needs_you' as const,
+        statusSince: now, startedAt: now, exitCode: null, cols: 120, rows: 36, nativeSessionId: null, resumable: false, queued: 0,
+      };
+      const fakeSessions = { list: () => [sessP] } as unknown as SessionManager;
+      const collab = createCollabManager({
+        stateDir: rootDir,
+        store,
+        sessions: fakeSessions,
+        availableAgents: () => ['claude'],
+        createPeerTask: () => { throw new Error('unused'); },
+        closeDelegation: () => { throw new Error('unused'); },
+        deliverToTask: () => { throw new Error('unused'); },
+      });
+
+      // Coalesced batch: higher hop (12) delivered first, lower hop (2) delivered second with SAME batchSeq -> MUST keep max hop (12)!
+      const tok1 = collab.onSystemDelivered(sessP.id, 12, undefined, 7);
+      const tok2 = collab.onSystemDelivered(sessP.id, 2, undefined, 7);
+      collab.onPromptStart(sessP.id, true);
+      expect(() => collab.delegate(sessP.id, { agent: 'claude', note: 'must hit MAX_DELEGATION_HOPS=12' })).toThrow(/自动委派链过长/);
+
+      // Rollback on a failed coalesced batch clears deliveredHops so next turn does not inherit stale hop.
+      const tok3 = collab.onSystemDelivered(sessP.id, 12, undefined, 8);
+      const tok4 = collab.onSystemDelivered(sessP.id, 2, undefined, 8);
+      collab.onSystemDeliveryFailed(sessP.id, tok3);
+      collab.onSystemDeliveryFailed(sessP.id, tok4);
+      collab.onPromptStart(sessP.id, true); // fallback hop = 1 (not 12!)
+      expect(() => collab.delegate(sessP.id, { agent: 'claude', note: 'unused' })).toThrow(/unused/);
+      void tok1; void tok2;
+    } finally {
+      fs.rmSync(rootDir, { recursive: true, force: true });
+    }
+  });
+
+  it('guards late Stop after close, resumed starting child, failed rework, unarchive dedupe, and phase-relay migration of already-queued delegation notices', { timeout: 30_000 }, async () => {
+    process.env.WORKBENCH_FAKE_AGENT = '1';
+    const h = await setupHarness({ siblingCoalesceMs: 0 });
+    try {
+      const p = (await h.api('POST', '/api/projects', { name: 'EdgeProj', path: h.projDir })).json;
+      const main = await startMain(h, p.id, 'Main Edge');
+      const mainQueued = () => h.sessions.list().find(s => s.id === main.sid)?.queued ?? 0;
+
+      // B2: Late Stop from an already-closed child must NOT resurrect archived -> review or re-enqueue result.
+      await h.hook(main.sid, 'fake', 'UserPromptSubmit', { prompt: 'busy' });
+      const dLate = (await delegate(h, main, { title: 'LateStop', note: 'work', review: true })).json.task;
+      const cLate = childOf(h, dLate.id);
+      const cancelRes = await h.peer('POST', '/api/peer/cancel', main.rec.peerToken, { body: { target: dLate.handle } });
+      expect(cancelRes.status).toBe(200);
+      await h.hook(cLate.sid, 'fake', 'Stop', { last_assistant_message: 'LATE-ZOMBIE-STOP' });
+      expect(h.store.getTask(dLate.id)!.phase).toBe('archived');
+      expect(h.store.getTask(dLate.id)!.delegation!.outcome).toBe('canceled');
+      expect(mainQueued()).toBe(0);
+
+      // B3: Resuming an exited/failed child (`starting` new session) prunes & invalidates old failed notice.
+      const dResume = (await delegate(h, main, { title: 'ResumeChild', note: 'work' })).json.task;
+      const cResume = childOf(h, dResume.id);
+      await h.hook(cResume.sid, 'fake', 'UserPromptSubmit', { prompt: 'go', session_id: 'native-res-1' });
+      cResume.rec.emitExit(1);
+      expect(mainQueued()).toBe(1);
+      const resumed = await h.api('POST', `/api/tasks/${dResume.id}/resume`, {});
+      expect(resumed.status).toBe(200);
+      expect(resumed.json.session.status).toBe('starting');
+      expect(mainQueued()).toBe(0);
+      await h.peer('POST', '/api/peer/cancel', main.rec.peerToken, { body: { target: dResume.handle } });
+
+      // B4: Failed `shoal rework` (non-resumable exited child) must NOT drop the still-valid round-1 queued result.
+      const dFailRw = (await delegate(h, main, { title: 'FailRework', note: 'work' })).json.task;
+      const cFailRw = childOf(h, dFailRw.id);
+      await h.hook(cFailRw.sid, 'fake', 'Stop', { last_assistant_message: 'VALID-R1-AFTER-FAILED-RW' });
+      expect(mainQueued()).toBe(1);
+      cFailRw.rec.emitExit(0); // exited with no nativeSessionId -> non-resumable
+      const badRw = await h.peer('POST', '/api/peer/rework', main.rec.peerToken, { body: { target: dFailRw.handle, note: 'try again' } });
+      expect(badRw.status).toBe(400);
+      expect(h.store.getTask(dFailRw.id)!.delegation!.round).toBe(1);
+      expect(mainQueued()).toBe(1);
+
+      // B6: Phase relay on main migrates already-queued valid delegation notices (VALID-R1-AFTER-FAILED-RW) to the new session!
+      const rel = await h.api('POST', `/api/tasks/${main.id}/relay`, { note: 'relay with queued child result' });
+      expect(rel.status).toBe(200);
+      expect(rel.json.migratedBuffered).toBe(1);
+      const newMainSid = rel.json.session.id as string;
+      const newMainRec = h.spawnBySession.get(newMainSid)!;
+      await h.hook(newMainSid, 'fake', 'Stop', { last_assistant_message: 'relayed main ready' });
+      await waitDelivered(newMainRec, 'VALID-R1-AFTER-FAILED-RW');
+      await h.peer('POST', '/api/peer/done', newMainRec.peerToken, { body: { target: dFailRw.handle } });
+
+      // B5: Archiving then unarchiving a child whose round-1 blocked notice WAS already delivered keeps same-round dedupe.
+      const dUnarch = (await delegate(h, { rec: newMainRec }, { title: 'UnarchChild', note: 'work' })).json.task;
+      const cUnarch = childOf(h, dUnarch.id);
+      const blockedCards = () => h.store.cards().filter(c => c.taskId === main.id && c.meta?.sourceTaskId === dUnarch.id && c.meta?.delegation === 'blocked');
+      await h.hook(cUnarch.sid, 'fake', 'UserPromptSubmit', { prompt: 'run', session_id: 'native-unarch-1' });
+      await h.hook(cUnarch.sid, 'fake', 'PermissionRequest', {});
+      expect(blockedCards()).toHaveLength(1);
+      await waitDelivered(newMainRec, 'UnarchChild');
+
+      // Archive then unarchive + resume in same round 1 -> a second PermissionRequest must NOT duplicate the round-1 blocked notice.
+      expect((await h.api('POST', `/api/tasks/${dUnarch.id}/archive`, {})).status).toBe(200);
+      cUnarch.rec.emitExit(0);
+      expect((await h.api('POST', `/api/tasks/${dUnarch.id}/unarchive`, {})).status).toBe(200);
+      const resUnarch = await h.api('POST', `/api/tasks/${dUnarch.id}/resume`, {});
+      expect(resUnarch.status).toBe(200);
+      await h.hook(resUnarch.json.session.id, 'fake', 'PermissionRequest', {});
+      expect(blockedCards()).toHaveLength(1);
+    } finally {
+      await h.close();
+    }
+  });
+
+  it('preserves FIFO on failed relay, enforces MAX_AUTO_HOPS on relayed ask reply, prunes blocked notice on exit after prior failure, and restores blockNotified on failed rework', { timeout: 30_000 }, async () => {
+    process.env.WORKBENCH_FAKE_AGENT = '1';
+    const h = await setupHarness({ siblingCoalesceMs: 0 });
+    try {
+      const p = (await h.api('POST', '/api/projects', { name: 'R2EdgeProj', path: h.projDir })).json;
+      const main = await startMain(h, p.id, 'Main R2');
+      const mainQueued = () => h.sessions.list().find(s => s.id === main.sid)?.queued ?? 0;
+
+      // R2-B1: Failed relay must leave [Delegation A, Human input, Delegation B] in exact FIFO order without coalescing past human input.
+      await h.hook(main.sid, 'fake', 'UserPromptSubmit', { prompt: 'busy for fifo' });
+      const dA = (await delegate(h, main, { title: 'FifoA', note: 'a' })).json.task;
+      const dB = (await delegate(h, main, { title: 'FifoB', note: 'b' })).json.task;
+      const cA = childOf(h, dA.id);
+      const cB = childOf(h, dB.id);
+      await h.hook(cA.sid, 'fake', 'Stop', { last_assistant_message: 'FIFO-DELEG-A' });
+      const fb = await h.api('POST', `/api/tasks/${main.id}/feedback`, { mode: 'same', text: 'FIFO-HUMAN-MID' });
+      expect(fb.status).toBe(200);
+      await h.hook(cB.sid, 'fake', 'Stop', { last_assistant_message: 'FIFO-DELEG-B' });
+      expect(mainQueued()).toBe(3);
+
+      const spawnSpy = vi.spyOn(h.sessions, 'spawn').mockImplementationOnce(() => {
+        throw new Error('synthetic spawn failure');
+      });
+      const failedRelay = await h.api('POST', `/api/tasks/${main.id}/relay`, { note: 'should rollback cleanly' });
+      spawnSpy.mockRestore();
+      expect(failedRelay.status).toBe(500);
+      expect(mainQueued()).toBe(3);
+
+      const mark0 = main.rec.written.length;
+      await h.hook(main.sid, 'fake', 'Stop', { last_assistant_message: 'turn 0' });
+      await waitDelivered(main.rec, 'FIFO-DELEG-A');
+      const after1 = main.rec.written.slice(mark0).join('');
+      expect(after1).toContain('FIFO-DELEG-A');
+      expect(after1).not.toContain('FIFO-HUMAN-MID');
+      expect(after1).not.toContain('FIFO-DELEG-B');
+
+      await h.hook(main.sid, 'fake', 'UserPromptSubmit', { prompt: 'turn 1' });
+      await h.hook(main.sid, 'fake', 'Stop', { last_assistant_message: 'turn 1' });
+      await waitDelivered(main.rec, 'FIFO-HUMAN-MID');
+      const after2 = main.rec.written.slice(mark0).join('');
+      expect(after2.indexOf('FIFO-DELEG-A')).toBeLessThan(after2.indexOf('FIFO-HUMAN-MID'));
+      expect(after2).not.toContain('FIFO-DELEG-B');
+
+      await h.hook(main.sid, 'fake', 'UserPromptSubmit', { prompt: 'turn 2' });
+      await h.hook(main.sid, 'fake', 'Stop', { last_assistant_message: 'turn 2' });
+      await waitDelivered(main.rec, 'FIFO-DELEG-B');
+      const after3 = main.rec.written.slice(mark0).join('');
+      expect(after3.indexOf('FIFO-HUMAN-MID')).toBeLessThan(after3.indexOf('FIFO-DELEG-B'));
+      await h.peer('POST', '/api/peer/done', main.rec.peerToken, { body: { target: dA.handle } });
+      await h.peer('POST', '/api/peer/done', main.rec.peerToken, { body: { target: dB.handle } });
+
+      // R2-B3: Child fails once in round 1 (delivered), retries in same session, hits PermissionRequest while main is busy, then exits.
+      // Stale blocked notice MUST be pruned immediately on exit even though failNotified deduplicates the second exit failure.
+      await h.hook(main.sid, 'fake', 'UserPromptSubmit', { prompt: 'busy for R2-B3' });
+      const dBlkExit = (await delegate(h, main, { title: 'BlkExitChild', note: 'work' })).json.task;
+      const cBlkExit = childOf(h, dBlkExit.id);
+      await h.hook(cBlkExit.sid, 'fake', 'StopFailure', { error: 'transient round-1 error' });
+      await h.hook(main.sid, 'fake', 'Stop', { last_assistant_message: 'receive round-1 failure' });
+      await waitDelivered(main.rec, 'BlkExitChild');
+
+      const markB3 = main.rec.written.length;
+      await h.hook(main.sid, 'fake', 'UserPromptSubmit', { prompt: 'busy again' });
+      await h.hook(cBlkExit.sid, 'fake', 'UserPromptSubmit', { prompt: 'user retries in same session' });
+      await h.hook(cBlkExit.sid, 'fake', 'PermissionRequest', {});
+      expect(mainQueued()).toBe(1);
+      cBlkExit.rec.emitExit(1);
+      expect(mainQueued()).toBe(0);
+      await h.hook(main.sid, 'fake', 'Stop', { last_assistant_message: 'done busy' });
+      await new Promise(r => setTimeout(r, 1400));
+      expect(main.rec.written.slice(markB3).join('')).not.toContain('BlkExitChild');
+      await h.peer('POST', '/api/peer/cancel', main.rec.peerToken, { body: { target: dBlkExit.handle } });
+
+      // R2-B4: Failed shoal rework on an exited child must NOT wipe an already-delivered round-1 blockNotified dedupe slot.
+      const dRwBlk = (await delegate(h, main, { title: 'RwBlkChild', note: 'work' })).json.task;
+      const cRwBlk = childOf(h, dRwBlk.id);
+      const rwBlkCards = () => h.store.cards().filter(c => c.taskId === main.id && c.meta?.sourceTaskId === dRwBlk.id && c.meta?.delegation === 'blocked');
+      await h.hook(cRwBlk.sid, 'fake', 'PermissionRequest', {});
+      expect(rwBlkCards()).toHaveLength(1);
+      await waitDelivered(main.rec, 'RwBlkChild');
+      cRwBlk.rec.emitExit(1); // non-resumable (no nativeSessionId)
+      const failRw = await h.peer('POST', '/api/peer/rework', main.rec.peerToken, { body: { target: dRwBlk.handle, note: 'rework attempt' } });
+      expect(failRw.status).toBe(400);
+      const freshRes = await h.api('POST', `/api/tasks/${dRwBlk.id}/resume`, { fresh: true });
+      expect(freshRes.status).toBe(200);
+      await h.hook(freshRes.json.session.id, 'fake', 'PermissionRequest', {});
+      expect(rwBlkCards()).toHaveLength(1);
+      await h.peer('POST', '/api/peer/cancel', main.rec.peerToken, { body: { target: dRwBlk.handle } });
+
+      // R2-B2: Migrating a queued shoal ask auto-reply across phase relay must carry nextHop onto the new session and enforce MAX_AUTO_HOPS (4).
+      const peerA = await startMain(h, p.id, 'PeerAskA');
+      const peerB = await startMain(h, p.id, 'PeerAskB');
+      await h.hook(peerA.sid, 'fake', 'Stop', { last_assistant_message: 'A ready' });
+      await h.hook(peerB.sid, 'fake', 'Stop', { last_assistant_message: 'B ready' });
+      // Hop 1: A asks B -> B delivers reply (hop 2) back to A.
+      await h.hook(peerA.sid, 'fake', 'UserPromptSubmit', { prompt: 'human start on A' });
+      expect((await h.peer('POST', '/api/peer/send', peerA.rec.peerToken, { body: { target: peerB.id, note: 'q1', replyBack: true } })).status).toBe(200);
+      await waitDelivered(peerB.rec, 'q1');
+      await h.hook(peerB.sid, 'fake', 'UserPromptSubmit', { prompt: 'q1' });
+      await h.hook(peerA.sid, 'fake', 'Stop', { last_assistant_message: 'A idle for reply 1' });
+      await h.hook(peerB.sid, 'fake', 'Stop', { last_assistant_message: 'ANS-HOP-2' });
+      await waitDelivered(peerA.rec, 'ANS-HOP-2');
+      // Hop 2 -> Hop 3: A handles hop-2 reply and asks B again; B replies (hop 4) while A is STILL busy, then A relays!
+      await h.hook(peerA.sid, 'fake', 'UserPromptSubmit', { prompt: 'ANS-HOP-2' });
+      expect((await h.peer('POST', '/api/peer/send', peerA.rec.peerToken, { body: { target: peerB.id, note: 'q3', replyBack: true } })).status).toBe(200);
+      await waitDelivered(peerB.rec, 'q3');
+      await h.hook(peerB.sid, 'fake', 'UserPromptSubmit', { prompt: 'q3' });
+      await h.hook(peerB.sid, 'fake', 'Stop', { last_assistant_message: 'ANS-HOP-4-RELAYED' });
+      expect(h.sessions.list().find(s => s.id === peerA.sid)?.queued).toBe(1);
+
+      const relA = await h.api('POST', `/api/tasks/${peerA.id}/relay`, { note: 'relay with queued ask reply' });
+      expect(relA.status).toBe(200);
+      expect(relA.json.migratedBuffered).toBe(1);
+      const newASid = relA.json.session.id as string;
+      const newARec = h.spawnBySession.get(newASid)!;
+      await h.hook(newASid, 'fake', 'Stop', { last_assistant_message: 'new A ready' });
+      await waitDelivered(newARec, 'ANS-HOP-4-RELAYED');
+      await h.hook(newASid, 'fake', 'UserPromptSubmit', { prompt: 'ANS-HOP-4-RELAYED' });
+      // A's new session MUST now be at hop 4 -> next peer send MUST be rejected with 429 (MAX_AUTO_HOPS)!
+      const overHop = await h.peer('POST', '/api/peer/send', newARec.peerToken, { body: { target: peerB.id, note: 'should-block-hop-5' } });
+      expect(overHop.status).toBe(429);
+    } finally {
+      await h.close();
     }
   });
 });

@@ -12,7 +12,7 @@ import {
 } from '../shared/protocol.ts';
 import { capBody } from './cards.ts';
 import { delegationTitle } from './titles.ts';
-import type { EnqueueOptions, SessionManager } from './sessions.ts';
+import type { DeliveryCallbackContext, EnqueueOptions, SessionManager } from './sessions.ts';
 import type { Store } from './store.ts';
 
 export const MAX_AUTO_HOPS = 4;
@@ -21,6 +21,7 @@ export const MAX_SENDS_PER_TURN = 2;
 export const MAX_DELEGATION_HOPS = 12;
 export { MAX_DELEGATION_ROUNDS }; // defined in shared/protocol.ts so the relayed next steps can tell the last round
 export const MAX_OPEN_DELEGATIONS = 6;
+export const DEFAULT_SIBLING_COALESCE_MS = 4000;
 const MAX_PEER_FILE_BYTES = 512 * 1024;
 const VALID_AGENTS = new Set<AgentKind>(['claude', 'codex', 'agy', 'fake']);
 
@@ -54,6 +55,10 @@ export interface CollabDeps {
   getActivityModel?: (sessionId: string) => string | undefined;
   // Optional lightweight real telemetry for a delegated child task when a round completes.
   getDelegationMetrics?: (task: Task, session: SessionInfo) => DelegationTurnMetrics | undefined;
+  // Optional short coalesce window when a sibling delegation is still actively running (defaults to DEFAULT_SIBLING_COALESCE_MS).
+  siblingCoalesceMs?: number;
+  // Prunes matching queued/buffered system deliveries targeting a task (used to drop stale delegation notices immediately).
+  pruneDeliveries?: (targetTaskId: string, match: (tag: string | undefined) => boolean) => number;
   // Ends the child's process and archives it with the outcome written into its delegation.
   closeDelegation: (task: Task, outcome: 'accepted' | 'canceled') => Task;
   deliverToTask: (opts: {
@@ -61,7 +66,11 @@ export interface CollabDeps {
     project: Project;
     text: string;
     system: boolean;
-    onDelivered?: () => void;
+    tag?: string;
+    coalesceGroup?: string;
+    shouldDeliver?: () => boolean;
+    coalesceWaitMs?: (now: number, queuedAt: number) => number;
+    onDelivered?: (ctx?: DeliveryCallbackContext) => void;
     onDeliveryFailed?: () => void;
     cardMeta: NonNullable<Card['meta']>;
   }) => { task: Task; session: SessionInfo; card: Card };
@@ -107,14 +116,15 @@ function firstLinePreview(text: string | undefined, max = 100): string {
 export function createCollabManager(deps: CollabDeps) {
   const { stateDir, store, sessions } = deps;
   const obligations = new Map<string, ReplyObligation>(); // id -> obligation
-  const deliveredHops = new Map<string, { hop: number; token: number }>(); // targetSessionId -> hop of just-delivered injected prompt
+  const deliveredHops = new Map<string, { hop: number; token: number; batchSeq?: number }>(); // targetSessionId -> hop of just-delivered injected prompt
   let deliveryTokenSeq = 0;
   const sessionHops = new Map<string, number>(); // sessionId -> active turn's hop depth (0 = human turn)
   const seededInitialHop = new Set<string>(); // sessions whose first CLI-arg prompt should keep its seeded hop
   const turnSentCounts = new Map<string, Map<string, number>>(); // sessionId -> (targetKey -> send count in current turn)
   const latestPreviews = new Map<string, string>(); // taskId -> one-line reply summary
-  const blockNotified = new Map<string, number>(); // delegated task id -> round whose blocked notice was already sent
-  const failNotified = new Map<string, number>(); // delegated task id -> round whose failure/limit notice was already sent
+  const blockNotified = new Map<string, { round: number; token: number }>(); // delegated task id -> round whose blocked notice was sent
+  const failNotified = new Map<string, { round: number; token: number }>(); // delegated task id -> round whose failure/limit notice was sent
+  const siblingCoalesceMs = Math.max(0, deps.siblingCoalesceMs ?? DEFAULT_SIBLING_COALESCE_MS);
 
   const collabDirOf = (projectId: string) => path.join(stateDir, 'collab', projectId);
   const peersFileOf = (projectId: string) => path.join(collabDirOf(projectId), 'PEERS.md');
@@ -322,9 +332,11 @@ export function createCollabManager(deps: CollabDeps) {
     seededInitialHop.add(sessionId);
   }
 
-  function onSystemDelivered(targetSessionId: string, hop: number, obligationId?: string): number {
+  function onSystemDelivered(targetSessionId: string, hop: number, obligationId?: string, batchSeq?: number): number {
     const token = ++deliveryTokenSeq;
-    deliveredHops.set(targetSessionId, { hop, token });
+    const prev = deliveredHops.get(targetSessionId);
+    const effectiveHop = batchSeq !== undefined && prev?.batchSeq === batchSeq ? Math.max(prev.hop, hop) : hop;
+    deliveredHops.set(targetSessionId, { hop: effectiveHop, token, ...(batchSeq !== undefined ? { batchSeq } : {}) });
     if (obligationId) {
       const o = obligations.get(obligationId);
       if (o && o.targetSessionId === targetSessionId && o.stage === 'queued') {
@@ -393,36 +405,109 @@ export function createCollabManager(deps: CollabDeps) {
     return obs || undefined;
   }
 
+  function delegationTag(childId: string, kind: 'result' | 'blocked' | 'failed', round: number): string {
+    return `delegation:${childId}:${kind}:r${round}`;
+  }
+
+  function pruneChildDeliveries(
+    child: Pick<Task, 'id' | 'delegation'>,
+    scope: 'all' | 'blocked' | 'blocked-or-failed',
+  ): number {
+    const parentId = child.delegation?.parentTaskId;
+    if (!parentId || !deps.pruneDeliveries) return 0;
+    const prefixAll = `delegation:${child.id}:`;
+    const prefixBlocked = `delegation:${child.id}:blocked:`;
+    const prefixFailed = `delegation:${child.id}:failed:`;
+    return deps.pruneDeliveries(parentId, tag => {
+      if (!tag) return false;
+      if (scope === 'all') return tag.startsWith(prefixAll);
+      if (scope === 'blocked') return tag.startsWith(prefixBlocked);
+      return tag.startsWith(prefixBlocked) || tag.startsWith(prefixFailed);
+    });
+  }
+
+  function hasWorkingSibling(parentId: string, excludeChildId: string): boolean {
+    const byId = new Map(sessions.list().map(s => [s.id, s]));
+    for (const t of store.tasks()) {
+      if (t.id === excludeChildId || t.delegation?.parentTaskId !== parentId || t.phase === 'archived') continue;
+      const st = delegationState(t, t.sessionId ? byId.get(t.sessionId) : undefined);
+      if (st === 'working' || st === 'rework') return true;
+    }
+    return false;
+  }
+
+  function isDelegationDeliveryStillValid(
+    childId: string,
+    round: number,
+    kind: 'result' | 'blocked' | 'failed',
+    originSessionId: string,
+  ): boolean {
+    const cur = store.getTask(childId);
+    if (!cur || !cur.delegation || cur.phase === 'archived' || cur.delegation.outcome !== undefined) return false;
+    if (cur.delegation.round !== round) return false;
+    const curSess = sessionOf(cur);
+    if (kind === 'result') return cur.phase === 'review' || cur.phase === 'approved';
+    if (cur.sessionId !== originSessionId) return false;
+    if (kind === 'blocked') return cur.phase === 'active' && curSess?.status !== 'exited' && Boolean(curSess?.blocked);
+    return cur.phase === 'active' && curSess?.status !== 'working' && curSess?.status !== 'starting';
+  }
+
   // Pastes a delegated task's result, blocked notice, or failure notice into its main task. Skipped when the main task is gone or archived.
   function relayToParent(
-    child: Task, session: SessionInfo, kind: 'result' | 'blocked' | 'failed', makeText: (hopLimitReached: boolean) => string, resultCardId?: string,
+    child: Task,
+    session: SessionInfo,
+    kind: 'result' | 'blocked' | 'failed',
+    makeText: (hopLimitReached: boolean) => string,
+    resultCardId?: string,
+    onUndelivered?: () => void,
   ): void {
     const d = child.delegation;
     if (!d) return;
     const parent = store.getTask(d.parentTaskId);
-    if (!parent || parent.phase === 'archived' || parent.id === child.id) return;
+    if (!parent || parent.phase === 'archived' || parent.id === child.id) {
+      onUndelivered?.();
+      return;
+    }
     const parentProject = store.getProject(parent.projectId);
-    if (!parentProject) return;
+    if (!parentProject) {
+      onUndelivered?.();
+      return;
+    }
     const hop = sessionHops.get(session.id) ?? 1;
     if (hop > MAX_DELEGATION_HOPS) {
       console.warn(`[collab] 委派链超出硬上限 (hop ${hop})，不再自动送回主任务`);
+      onUndelivered?.();
       return;
     }
     const nextHop = Math.min(hop + 1, MAX_DELEGATION_HOPS);
     const hopLimitReached = nextHop >= MAX_DELEGATION_HOPS;
+    const round = d.round;
+    // Supersede any older undelivered queued notices for this child so stale alerts/results never pile up.
+    pruneChildDeliveries(child, kind === 'result' ? 'all' : kind === 'failed' ? 'blocked-or-failed' : 'blocked');
     try {
-      let deliveredSessionId = '';
+      let deliveredSessionId = parent.sessionId ?? '';
       let deliveryToken = 0;
       const delivered = deps.deliverToTask({
         targetTask: parent,
         project: parentProject,
         text: makeText(hopLimitReached),
         system: true,
-        onDelivered: () => {
-          if (deliveredSessionId) deliveryToken = onSystemDelivered(deliveredSessionId, nextHop);
+        tag: delegationTag(child.id, kind, round),
+        coalesceGroup: 'delegation',
+        shouldDeliver: () => isDelegationDeliveryStillValid(child.id, round, kind, session.id),
+        ...(kind === 'result' && siblingCoalesceMs > 0 ? {
+          coalesceWaitMs: (now: number, queuedAt: number) => (
+            hasWorkingSibling(parent.id, child.id) ? Math.max(0, siblingCoalesceMs - Math.max(0, now - queuedAt)) : 0
+          ),
+        } : {}),
+        onDelivered: ctx => {
+          const sid = store.getTask(parent.id)?.sessionId ?? deliveredSessionId;
+          if (sid) deliveryToken = onSystemDelivered(sid, nextHop, undefined, ctx?.batchSeq);
         },
         onDeliveryFailed: () => {
-          if (deliveredSessionId && deliveryToken) onSystemDeliveryFailed(deliveredSessionId, deliveryToken);
+          const sid = store.getTask(parent.id)?.sessionId ?? deliveredSessionId;
+          if (sid && deliveryToken) onSystemDeliveryFailed(sid, deliveryToken);
+          onUndelivered?.();
         },
         cardMeta: {
           sourceTaskId: child.id,
@@ -435,30 +520,75 @@ export function createCollabManager(deps: CollabDeps) {
       deliveredSessionId = delivered.session.id;
       syncProjectPeers(parentProject.id);
     } catch (e) {
+      onUndelivered?.();
       console.warn('[collab] 委派自动回传失败:', (e as Error).message);
     }
   }
 
   function onChildBlocked(task: Task, session: SessionInfo): void {
     const d = task.delegation;
-    if (!d || task.phase === 'archived' || !session.blocked) return;
-    if (blockNotified.get(task.id) === d.round) return;
-    blockNotified.set(task.id, d.round);
+    if (!d || task.phase === 'archived' || !session.blocked || session.status === 'exited') return;
+    if (blockNotified.get(task.id)?.round === d.round) return;
+    const noticeToken = ++deliveryTokenSeq;
+    blockNotified.set(task.id, { round: d.round, token: noticeToken });
     const blocked = session.blocked;
-    relayToParent(task, session, 'blocked', () => delegationBlockedText(
-      { title: task.title, agent: session.agent, model: task.model, actualModel: actualModelOf(session) }, blocked,
-    ));
+    relayToParent(
+      task,
+      session,
+      'blocked',
+      () => delegationBlockedText(
+        { title: task.title, agent: session.agent, model: task.model, actualModel: actualModelOf(session) }, blocked,
+      ),
+      undefined,
+      () => {
+        if (blockNotified.get(task.id)?.token === noticeToken) blockNotified.delete(task.id);
+      },
+    );
+  }
+
+  function onChildUnblocked(task: Task): void {
+    if (!task.delegation) return;
+    pruneChildDeliveries(task, 'blocked');
+  }
+
+  function onChildActive(task: Task): void {
+    if (!task.delegation) return;
+    pruneChildDeliveries(task, 'all');
+  }
+
+  function onChildSessionReplaced(task: Task): void {
+    if (!task.delegation) return;
+    // Replacing an active/failed child's session invalidates all prior queued notices (including failed/blocked from old PTY);
+    // reopening a `review` child's terminal without starting a new turn only clears old blocked/failed notices.
+    pruneChildDeliveries(task, task.phase === 'active' ? 'all' : 'blocked-or-failed');
+  }
+
+  function onChildSettled(task: Task): void {
+    if (!task.delegation) return;
+    // Only prune undelivered queued notices (their onDeliveryFailed clears any un-sent dedupe tokens);
+    // preserve already-delivered per-round dedupe records in case the task is later unarchived in the same round.
+    pruneChildDeliveries(task, 'all');
   }
 
   function onChildFailed(task: Task, session: SessionInfo, failure: { kind: 'limit' | 'error' | 'exited'; message?: string }): void {
     const d = task.delegation;
     if (!d || task.phase === 'archived') return;
-    if (failNotified.get(task.id) === d.round) return;
-    failNotified.set(task.id, d.round);
-    relayToParent(task, session, 'failed', () => delegationFailedText(
-      { id: task.id, title: task.title, agent: session.agent, round: d.round, mode: d.mode, model: task.model, actualModel: actualModelOf(session) },
-      failure,
-    ));
+    if (failNotified.get(task.id)?.round === d.round) return;
+    const noticeToken = ++deliveryTokenSeq;
+    failNotified.set(task.id, { round: d.round, token: noticeToken });
+    relayToParent(
+      task,
+      session,
+      'failed',
+      () => delegationFailedText(
+        { id: task.id, title: task.title, agent: session.agent, round: d.round, mode: d.mode, model: task.model, actualModel: actualModelOf(session) },
+        failure,
+      ),
+      undefined,
+      () => {
+        if (failNotified.get(task.id)?.token === noticeToken) failNotified.delete(task.id);
+      },
+    );
   }
 
   function onPrimaryStop(opts: {
@@ -519,18 +649,20 @@ export function createCollabManager(deps: CollabDeps) {
       const note = `这是「${task.title}」对你上一轮请求的自动回传结果：`;
       const text = forwardText({ title: task.title, agent: session.agent }, replyText, note, { replyBack: false });
       try {
-      let deliveredSessionId = '';
+      let deliveredSessionId = source.sessionId ?? '';
       let deliveryToken = 0;
       const delivered = deps.deliverToTask({
         targetTask: source,
         project: sourceProject,
         text,
         system: true,
-        onDelivered: () => {
-          if (deliveredSessionId) deliveryToken = onSystemDelivered(deliveredSessionId, nextHop);
+        onDelivered: ctx => {
+          const sid = store.getTask(source.id)?.sessionId ?? deliveredSessionId;
+          if (sid) deliveryToken = onSystemDelivered(sid, nextHop, undefined, ctx?.batchSeq);
         },
         onDeliveryFailed: () => {
-          if (deliveredSessionId && deliveryToken) onSystemDeliveryFailed(deliveredSessionId, deliveryToken);
+          const sid = store.getTask(source.id)?.sessionId ?? deliveredSessionId;
+          if (sid && deliveryToken) onSystemDeliveryFailed(sid, deliveryToken);
         },
         cardMeta: {
           sourceTaskId: task.id,
@@ -1110,17 +1242,20 @@ export function createCollabManager(deps: CollabDeps) {
     let deliveryToken = 0;
     // Queueing the note re-emits the child's session synchronously. A dialog still open from the previous round was
     // already reported, so that emit must not count as the new round's notice: hold the slot while delivering.
-    blockNotified.set(child.id, nextRound);
+    const holdToken = ++deliveryTokenSeq;
+    const prevBlockNotified = blockNotified.get(child.id);
+    blockNotified.set(child.id, { round: nextRound, token: holdToken });
     let result: ReturnType<CollabDeps['deliverToTask']>;
+    let deliveredOk = false;
     try {
       result = deps.deliverToTask({
         targetTask: updated,
         project,
         text: delegationReworkText({ title: caller.title }, nextRound, feedback, d.mode),
         system: true,
-        onDelivered: () => {
+        onDelivered: ctx => {
           const sid = store.getTask(child.id)?.sessionId ?? boundSessionId;
-          if (sid) deliveryToken = onSystemDelivered(sid, hop);
+          if (sid) deliveryToken = onSystemDelivered(sid, hop, undefined, ctx?.batchSeq);
         },
         onDeliveryFailed: () => {
           const sid = store.getTask(child.id)?.sessionId ?? boundSessionId;
@@ -1128,9 +1263,16 @@ export function createCollabManager(deps: CollabDeps) {
         },
         cardMeta: { sourceTaskId: caller.id, peerHop: hop, delegation: 'rework' },
       });
+      deliveredOk = true;
     } finally {
-      blockNotified.delete(child.id);
+      if (blockNotified.get(child.id)?.token === holdToken) {
+        if (!deliveredOk && prevBlockNotified) blockNotified.set(child.id, prevBlockNotified);
+        else blockNotified.delete(child.id);
+      }
     }
+    // Prune earlier-round queued notices ONLY after rework delivery/state-advance succeeds so a failed rework
+    // (e.g. non-resumable exited child) never drops a still-valid prior-round result from the parent's queue.
+    pruneChildDeliveries(child, 'all');
     const { task: delivered, session } = result;
     boundSessionId = session.id;
     failNotified.delete(child.id);
@@ -1194,6 +1336,10 @@ export function createCollabManager(deps: CollabDeps) {
     settle,
     listDelegations,
     onChildBlocked,
+    onChildUnblocked,
+    onChildActive,
+    onChildSessionReplaced,
+    onChildSettled,
     onChildFailed,
   };
 }

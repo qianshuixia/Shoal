@@ -7,7 +7,7 @@ import xtermHeadless from '@xterm/headless';
 import type { AgentKind, HookBody, InteractiveInputReason, InteractiveKey, PendingInputReason, PendingInputState, PermissionMode, ReasoningEffort, ServerMsg, SessionInfo } from '../shared/protocol.ts';
 
 const { Terminal: HeadlessTerminal } = xtermHeadless;
-import { isDeepAgent, isSingleLineSlashCommand, MAX_INTERACTIVE_TEXT } from '../shared/protocol.ts';
+import { formatCoalescedDelegations, isDeepAgent, isSingleLineSlashCommand, MAX_INTERACTIVE_TEXT } from '../shared/protocol.ts';
 import { agyConversationState, agyUserStatusLine, buildLaunch, userStatusLine } from './agents.ts';
 import type { LaunchCliMeta } from './agents.ts';
 import { detectLimit, readResetsAt } from './quota.ts';
@@ -81,6 +81,7 @@ export const CONPTY_WRITE_CHUNK_BYTES = 1024;
 export const CONPTY_MAX_ATOMIC_TOKEN_BYTES = 4096;
 export const CONPTY_WRITE_GAP_MS = 20;
 export const CONPTY_PASTE_END_GAP_MS = 50;
+export const MAX_COALESCE_CHARS = 24_000;
 // Claude Code notes its PID when a fullscreen launch starts and clears it 10 s after the first frame. A process killed
 // before that counts as a crash, and two of them turn fullscreen (and with it mouse clicks on its menus) off for that version.
 const CLAUDE_HEALTHY_MS = 11_000;
@@ -275,13 +276,35 @@ export function prependEnvPath(env: Record<string, string>, dir: string): void {
   env[key] = alreadyFirst ? existing : existing ? `${dir}${path.delimiter}${existing}` : dir;
 }
 
+export interface DeliveryCallbackContext {
+  coalesced: boolean;
+  batchSeq: number;
+}
+
+export interface ExtractedQueuedSystem {
+  text: string;
+  system: true;
+  queuedAt: number;
+  tag?: string;
+  coalesceGroup?: string;
+  shouldDeliver?: () => boolean;
+  coalesceWaitMs?: (now: number, queuedAt: number) => number;
+  onDelivered?: (ctx?: DeliveryCallbackContext) => void;
+  onDeliveryFailed?: () => void;
+}
+
 export interface EnqueueOptions {
   system?: boolean;
   silent?: boolean; // direct slash/control command: never creates optimistic pending bubble or system-injection marker
   immediate?: boolean; // explicit desktop StreamView submit: skip stale terminal TYPING_QUIET_MS wait
   draftAction?: 'guard' | 'ignore'; // 'guard' keeps server hasDraft collision lock active instead of clearing it
   draftSeq?: number; // inputSeq observed when client verified empty / confirmed ignore; mismatch keeps lock intact
-  onDelivered?: () => void;
+  queuedAt?: number; // preserves original enqueue timestamp when migrating queued deliveries across phase relay
+  tag?: string; // optional correlation tag for pruning/superseding stale queued system deliveries
+  coalesceGroup?: string; // consecutive queued system items sharing a group coalesce into one paste
+  shouldDeliver?: () => boolean; // checked before delivery/coalescing; false prunes the stale item without pasting
+  coalesceWaitMs?: (now: number, queuedAt: number) => number; // optional short grace window to batch near-simultaneous siblings
+  onDelivered?: (ctx?: DeliveryCallbackContext) => void;
   onDeliveryFailed?: () => void;
 }
 
@@ -324,7 +347,11 @@ interface QueuedMessage {
   system: boolean;
   silent?: boolean;
   queuedAt: number;
-  onDelivered?: () => void;
+  tag?: string;
+  coalesceGroup?: string;
+  shouldDeliver?: () => boolean;
+  coalesceWaitMs?: (now: number, queuedAt: number) => number;
+  onDelivered?: (ctx?: DeliveryCallbackContext) => void;
   onDeliveryFailed?: () => void;
 }
 
@@ -1002,6 +1029,7 @@ export class SessionManager {
   private listeners = new Set<(m: ServerMsg) => void>();
   private cfg: SessionManagerConfig;
   private queueTimer: NodeJS.Timeout | null = null;
+  private deliveryBatchSeq = 0;
   private lastDesktopActive = 0;
   private scrollTimer: NodeJS.Timeout | null = null;
 
@@ -2227,6 +2255,57 @@ export class SessionManager {
     const dropped = s.queue.splice(0);
     for (const item of dropped) item.onDeliveryFailed?.();
     this.emitQueue(s);
+    this.stopQueueTimerIfIdle();
+  }
+
+  // Prunes matching queued messages (e.g. stale delegation notices whose child already closed, reworked, or unblocked).
+  pruneQueued(id: string, match: (item: { id: string; tag?: string; system: boolean }) => boolean): number {
+    const s = this.live.get(id);
+    if (!s || s.queue.length === 0) return 0;
+    const removed: QueuedMessage[] = [];
+    const kept: QueuedMessage[] = [];
+    for (const item of s.queue) {
+      if (match({ id: item.id, tag: item.tag, system: item.system })) removed.push(item);
+      else kept.push(item);
+    }
+    if (!removed.length) return 0;
+    s.queue = kept;
+    for (const item of removed) item.onDeliveryFailed?.();
+    this.log({ kind: 'inject-pruned', sessionId: s.info.id, count: removed.length, at: Date.now() });
+    this.emitQueue(s);
+    this.stopQueueTimerIfIdle();
+    return removed.length;
+  }
+
+  // Extracts queued non-silent system deliveries without firing onDeliveryFailed (used by lossless phase relay
+  // so valid already-queued delegation notifications migrate intact into the replacement session).
+  extractQueuedSystem(id: string): ExtractedQueuedSystem[] {
+    const s = this.live.get(id);
+    if (!s || s.queue.length === 0) return [];
+    const extracted: ExtractedQueuedSystem[] = [];
+    const kept: QueuedMessage[] = [];
+    for (const item of s.queue) {
+      if (item.system && !item.silent) {
+        extracted.push({
+          text: item.text,
+          system: true,
+          queuedAt: item.queuedAt,
+          ...(item.tag ? { tag: item.tag } : {}),
+          ...(item.coalesceGroup ? { coalesceGroup: item.coalesceGroup } : {}),
+          ...(item.shouldDeliver ? { shouldDeliver: item.shouldDeliver } : {}),
+          ...(item.coalesceWaitMs ? { coalesceWaitMs: item.coalesceWaitMs } : {}),
+          ...(item.onDelivered ? { onDelivered: item.onDelivered } : {}),
+          ...(item.onDeliveryFailed ? { onDeliveryFailed: item.onDeliveryFailed } : {}),
+        });
+      } else {
+        kept.push(item);
+      }
+    }
+    if (!extracted.length) return [];
+    s.queue = kept;
+    this.emitQueue(s);
+    this.stopQueueTimerIfIdle();
+    return extracted;
   }
 
   // Queues text to be pasted into the session once it is idle (see deliverable). False if the session is not running.
@@ -2250,7 +2329,19 @@ export class SessionManager {
       }
     }
     const idSeq = `p-${++s.pendingSeq}`;
-    s.queue.push({ id: idSeq, text, system, silent: opts?.silent === true, queuedAt: Date.now(), onDelivered: opts?.onDelivered, onDeliveryFailed: opts?.onDeliveryFailed });
+    s.queue.push({
+      id: idSeq,
+      text,
+      system,
+      silent: opts?.silent === true,
+      queuedAt: opts?.queuedAt ?? Date.now(),
+      ...(opts?.tag ? { tag: opts.tag } : {}),
+      ...(opts?.coalesceGroup ? { coalesceGroup: opts.coalesceGroup } : {}),
+      ...(opts?.shouldDeliver ? { shouldDeliver: opts.shouldDeliver } : {}),
+      ...(opts?.coalesceWaitMs ? { coalesceWaitMs: opts.coalesceWaitMs } : {}),
+      onDelivered: opts?.onDelivered,
+      onDeliveryFailed: opts?.onDeliveryFailed,
+    });
     s.info.queued = s.queue.length;
     this.emit({ t: 'session', session: s.info });
     this.queueTimer ??= setInterval(() => this.drain(), QUEUE_TICK_MS);
@@ -2314,21 +2405,55 @@ export class SessionManager {
     s.recentDeliveries = s.recentDeliveries.filter(item => item === s.enteringInput || deliveryIsRecent(item, now));
   }
 
+  private stopQueueTimerIfIdle() {
+    if (!this.queueTimer) return;
+    for (const s of this.live.values()) {
+      if (s.queue.length) return;
+    }
+    clearInterval(this.queueTimer);
+    this.queueTimer = null;
+  }
+
+  private pruneStaleQueued(s: Live, now: number): number {
+    if (!s.queue.length) return 0;
+    let removedCount = 0;
+    const removed: QueuedMessage[] = [];
+    const kept: QueuedMessage[] = [];
+    for (const item of s.queue) {
+      if (item.shouldDeliver && !item.shouldDeliver()) {
+        removed.push(item);
+        removedCount++;
+      } else {
+        kept.push(item);
+      }
+    }
+    if (!removedCount) return 0;
+    s.queue = kept;
+    for (const item of removed) item.onDeliveryFailed?.();
+    this.log({ kind: 'inject-pruned', sessionId: s.info.id, count: removedCount, at: now });
+    this.emitQueue(s);
+    return removedCount;
+  }
+
   private drain() {
     const now = Date.now();
-    let pending = false;
     for (const s of this.live.values()) {
       if (s.recentDeliveries.length) this.pruneDeliveries(s, now);
       if (!s.queue.length) continue;
+      this.pruneStaleQueued(s, now);
+      if (!s.queue.length) continue;
       if (deliverable({ ...s, status: s.info.status, statusSince: s.info.statusSince, enterPending: s.enterTimer !== null || s.enterPending || s.pasteWriter !== null, interactivePending: s.interactiveActive !== null || s.interactiveSteps.length > 0 }, now)) {
-        this.deliver(s, now);
+        // Only apply sibling-coalescing grace when EVERY queued item is a deferrable system item;
+        // human messages, slash commands, or urgent blocked/failed alerts are never held back.
+        const canHold = s.queue.every(item => item.system && item.coalesceWaitMs !== undefined);
+        const holdMs = canHold ? s.queue[0].coalesceWaitMs!(now, s.queue[0].queuedAt) : 0;
+        if (holdMs <= 0) {
+          this.deliver(s, now);
+        }
       }
-      if (s.queue.length) pending = true;
     }
-    if (!pending && this.queueTimer) {
-      clearInterval(this.queueTimer);
-      this.queueTimer = null;
-    }
+    // Re-check all live queues after callbacks finish so an item re-enqueued onto an earlier session never loses queueTimer.
+    this.stopQueueTimerIfIdle();
   }
 
   private rollbackPostEnterSystem(s: Live) {
@@ -2724,11 +2849,53 @@ export class SessionManager {
     }
   }
 
+  // Committed-on-wire delivery: stale items are synchronously pruned right before this call in drain().
+  // Once paste bytes start writing into the PTY composer, we do not abort the trailing `\r` on a later child-state
+  // change, because leaving pasted text stranded in the TUI composer would set `hasDraft = true` and wedge future sends.
   private deliver(s: Live, now: number) {
     this.clearPostEnter(s, 'rollback');
     this.abortInteractiveSteps(s, 'aborted');
     const item = s.queue.shift()!;
-    const { text, system, silent, onDelivered, onDeliveryFailed } = item;
+    const batch: QueuedMessage[] = [item];
+    const formatBatch = (group: string, texts: readonly string[]): string =>
+      group === 'delegation'
+        ? formatCoalescedDelegations(texts)
+        : texts.map(t => t.trim()).filter(Boolean).join('\n\n---\n\n');
+    let text = item.text;
+    if (item.system && !item.silent && item.coalesceGroup) {
+      let extraPruned = 0;
+      while (s.queue.length > 0) {
+        const next = s.queue[0];
+        if (!next.system || next.silent || next.coalesceGroup !== item.coalesceGroup) break;
+        if (next.shouldDeliver && !next.shouldDeliver()) {
+          s.queue.shift();
+          next.onDeliveryFailed?.();
+          extraPruned++;
+          continue;
+        }
+        const candidateText = formatBatch(item.coalesceGroup, [...batch.map(b => b.text), next.text]);
+        if (candidateText.length > MAX_COALESCE_CHARS) break;
+        s.queue.shift();
+        batch.push(next);
+        text = candidateText;
+      }
+      if (extraPruned > 0) {
+        this.log({ kind: 'inject-pruned', sessionId: s.info.id, count: extraPruned, at: now });
+      }
+    }
+    const { system, silent } = item;
+    const onDelivered = batch.some(b => b.onDelivered)
+      ? () => {
+          const batchSeq = ++this.deliveryBatchSeq;
+          const ctx: DeliveryCallbackContext = { coalesced: batch.length > 1, batchSeq };
+          for (const b of batch) b.onDelivered?.(ctx);
+        }
+      : undefined;
+    const onDeliveryFailed = batch.some(b => b.onDeliveryFailed)
+      ? () => {
+          for (const b of batch) b.onDeliveryFailed?.();
+        }
+      : undefined;
     const rawSlash = isSingleLineSlashCommand(text);
     const cleanText = rawSlash ? sanitizePaste(text.trim()) : sanitizePaste(text);
     const cleanChars = cleanText.length;
@@ -2931,7 +3098,15 @@ export class SessionManager {
     });
     if (!ok) return;
     this.emitQueue(s);
-    this.log({ kind: 'inject', sessionId: s.info.id, chars: text.length, system, ...(chunks.length > 1 ? { chunks: chunks.length } : {}), at: now });
+    this.log({
+      kind: 'inject',
+      sessionId: s.info.id,
+      chars: text.length,
+      system,
+      ...(chunks.length > 1 ? { chunks: chunks.length } : {}),
+      ...(batch.length > 1 ? { coalesced: batch.length } : {}),
+      at: now,
+    });
   }
 
   private dropQueue(s: Live) {

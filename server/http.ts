@@ -35,7 +35,7 @@ import { openLocalMedia } from './localMedia.ts';
 import { findEditor, OpenError, openAction, resolveOpenTarget, runOpen } from './open.ts';
 import { sendRawPreview } from './raw-stream.ts';
 import { readTranscript } from './transcript.ts';
-import type { EnqueueOptions, SessionManager } from './sessions.ts';
+import type { DeliveryCallbackContext, EnqueueOptions, SessionManager } from './sessions.ts';
 import { pickColor } from './store.ts';
 import type { Store } from './store.ts';
 import type { Usage } from './usage.ts';
@@ -98,6 +98,7 @@ export interface AppConfig {
   store: Store;
   sessions: SessionManager;
   stateDir: string; // handoff generators write their output files here
+  siblingCoalesceMs?: number; // optional override for delegation sibling-coalescing grace window (tests)
   usage: Usage;
   onShutdown?: () => void; // POST /api/shutdown: the desktop shell quitting, same as Ctrl+C on the server
   codexDiskQuota?: boolean; // override disk rollout scan gate in tests (default: enabled outside VITEST / WORKBENCH_FAKE_AGENT)
@@ -522,7 +523,12 @@ export function createApp(cfg: AppConfig) {
     id: string;
     text: string;
     system: boolean;
-    onDelivered?: () => void;
+    queuedAt: number;
+    tag?: string;
+    coalesceGroup?: string;
+    shouldDeliver?: () => boolean;
+    coalesceWaitMs?: (now: number, queuedAt: number) => number;
+    onDelivered?: (ctx?: DeliveryCallbackContext) => void;
     onDeliveryFailed?: () => void;
   }
   const relayBuffers = new Map<string, RelayBufferedDelivery[]>();
@@ -569,13 +575,32 @@ export function createApp(cfg: AppConfig) {
         return undefined;
       }
     },
+    ...(cfg.siblingCoalesceMs !== undefined ? { siblingCoalesceMs: cfg.siblingCoalesceMs } : {}),
+    pruneDeliveries: (targetTaskId, match) => {
+      let pruned = 0;
+      const buf = relayBuffers.get(targetTaskId);
+      if (buf && buf.length > 0) {
+        for (let i = buf.length - 1; i >= 0; i--) {
+          if (match(buf[i].tag)) {
+            const [removed] = buf.splice(i, 1);
+            removed.onDeliveryFailed?.();
+            pruned++;
+          }
+        }
+      }
+      const target = store.getTask(targetTaskId);
+      if (target?.sessionId) {
+        pruned += sessions.pruneQueued(target.sessionId, item => item.system && match(item.tag));
+      }
+      return pruned;
+    },
     closeDelegation,
-    deliverToTask: ({ targetTask, project, text, system, onDelivered, onDeliveryFailed, cardMeta }) => {
+    deliverToTask: ({ targetTask, project, text, system, tag, coalesceGroup, shouldDeliver, coalesceWaitMs, onDelivered, onDeliveryFailed, cardMeta }) => {
       const prev = targetTask.sessionId ? sessions.list().find(s => s.id === targetTask.sessionId) : undefined;
       const buf = relayBuffers.get(targetTask.id);
       if (buf && prev) {
         // Task is mid-relay: buffer by message ID so delegation callbacks are NEVER dropped into a dying queue.
-        buf.push({ id: crypto.randomUUID(), text, system, onDelivered, onDeliveryFailed });
+        buf.push({ id: crypto.randomUUID(), text, system, queuedAt: Date.now(), tag, coalesceGroup, shouldDeliver, coalesceWaitMs, onDelivered, onDeliveryFailed });
         const card = addCard(targetTask, prev.id, 'forward', text, cardMeta);
         return { task: targetTask, session: prev, card };
       }
@@ -584,7 +609,7 @@ export function createApp(cfg: AppConfig) {
         targetTask, project, prev, text, {},
         { phase: 'active', phaseSince: Date.now() },
         { noSession: msg, noConversation: msg },
-        { system, onDelivered, onDeliveryFailed },
+        { system, tag, coalesceGroup, shouldDeliver, coalesceWaitMs, onDelivered, onDeliveryFailed },
       );
       const card = addCard(next, session.id, 'forward', text, cardMeta);
       return { task: next, session, card };
@@ -624,12 +649,18 @@ export function createApp(cfg: AppConfig) {
       // Typing a follow-up in the terminal takes the task out of 待验收 / 已通过 / 已归档.
       const task = store.getTask(m.session.taskId);
       if (task && task.sessionId === m.session.id) {
-        if (m.session.status === 'working' && task.phase !== 'active') setPhase(task, 'active');
+        if (m.session.status === 'working' && task.phase !== 'active' && !(task.delegation && task.phase === 'archived')) setPhase(task, 'active');
         else if (saved?.status !== m.session.status) collab.syncProjectPeers(task.projectId);
         if (!task.roomId && saved?.status !== m.session.status && (saved?.status === 'working' || m.session.status === 'working')) {
           rooms.onExternalSessionChange(task.projectId);
         }
-        if (task.delegation && m.session.blocked) collab.onChildBlocked(task, m.session);
+        if (task.delegation && m.session.blocked && m.session.status !== 'exited') collab.onChildBlocked(task, m.session);
+        else if (task.delegation && ((saved?.status !== 'exited' && m.session.status === 'exited') || (saved?.blocked && !m.session.blocked))) {
+          collab.onChildUnblocked(task);
+        }
+        if (task.delegation && saved?.status !== 'working' && m.session.status === 'working') {
+          collab.onChildActive(task);
+        }
         if (
           saved?.status !== 'exited'
           && m.session.status === 'exited'
@@ -878,6 +909,7 @@ export function createApp(cfg: AppConfig) {
     const now = Date.now();
     const next: Task = { ...task, phase: 'archived', phaseSince: now, ...(task.delegation && { delegation: { ...task.delegation, outcome, settledAt: now } }) };
     store.updateTask(next);
+    collab.onChildSettled(next);
     collab.syncProjectPeers(next.projectId);
     broadcast({ t: 'task', task: next });
     return next;
@@ -956,8 +988,8 @@ export function createApp(cfg: AppConfig) {
   // Spawns a session for the task and makes it the current one; the old session is killed and forgotten so a task never piles up dead ones.
   function replaceSession(
     task: Task, project: Project, prev: SessionInfo | undefined,
-    o: { prompt: string; resume?: string; cols?: number; rows?: number; migrateCollab?: boolean }, patch: Partial<Task> = {},
-  ): { task: Task; session: SessionInfo } {
+    o: { prompt: string; resume?: string; cols?: number; rows?: number; migrateCollab?: boolean; extractSystemQueue?: boolean }, patch: Partial<Task> = {},
+  ): { task: Task; session: SessionInfo; extractedSystem: ReturnType<SessionManager['extractQueuedSystem']> } {
     const merged = { ...task, ...patch };
     const settings = store.settings();
     const switchedAgent = Boolean(patch.agent && patch.agent !== task.agent);
@@ -978,6 +1010,9 @@ export function createApp(cfg: AppConfig) {
     } catch (e) {
       throw new HttpError(500, `启动失败：${(e as Error).message}`);
     }
+    // Extract queued non-silent system items ONLY after the replacement PTY has spawned successfully,
+    // so a failed spawn leaves the old session's FIFO order and queuedAt timestamps completely untouched.
+    const extractedSystem = prev && o.extractSystemQueue ? sessions.extractQueuedSystem(prev.id) : [];
     if (prev) {
       if (o.migrateCollab) collab.migrateSessionState(prev.id, session.id);
       else collab.clearSessionState(prev.id);
@@ -990,10 +1025,11 @@ export function createApp(cfg: AppConfig) {
     if (!model) delete next.model;
     store.updateTask(next);
     store.saveSession(session);
+    if (next.delegation) collab.onChildSessionReplaced(next);
     collab.syncProjectPeers(project.id);
     broadcast({ t: 'task', task: next });
     broadcast({ t: 'session', session });
-    return { task: next, session };
+    return { task: next, session, extractedSystem };
   }
 
   // Native session id to reopen for an exited session, if its conversation still exists.
@@ -1292,32 +1328,62 @@ export function createApp(cfg: AppConfig) {
         ...(body.model !== undefined ? { model: body.model || undefined } : {}),
         ...(nextEffort !== undefined ? { reasoningEffort: nextEffort } : {}),
       };
-      const { task: next, session } = replaceSession(
+      const { task: next, session, extractedSystem } = replaceSession(
         first, project, prev,
         {
           prompt: relayPrompt(first, cardText, { transcriptPath: tp }),
           cols: typeof body.cols === 'number' ? body.cols : undefined,
           rows: typeof body.rows === 'number' ? body.rows : undefined,
           migrateCollab: true,
+          extractSystemQueue: true,
         },
         patch,
       );
       newSessionId = session.id;
       const saved = addCard(next, session.id, 'handoff', cardText, { from: agent, to: agent, generated: true, relay: true });
-      const bufferedCount = buffer.length;
-      if (bufferedCount > 0) {
-        for (const item of buffer.splice(0)) {
-          sessions.enqueue(session.id, item.text, { system: item.system, onDelivered: item.onDelivered, onDeliveryFailed: item.onDeliveryFailed });
+      let migratedBuffered = 0;
+      const toMigrate = [...extractedSystem, ...buffer.splice(0)];
+      if (toMigrate.length > 0) {
+        for (const item of toMigrate) {
+          if (item.shouldDeliver && !item.shouldDeliver()) {
+            item.onDeliveryFailed?.();
+            continue;
+          }
+          sessions.enqueue(session.id, item.text, {
+            system: item.system,
+            queuedAt: item.queuedAt,
+            tag: item.tag,
+            coalesceGroup: item.coalesceGroup,
+            shouldDeliver: item.shouldDeliver,
+            coalesceWaitMs: item.coalesceWaitMs,
+            onDelivered: item.onDelivered,
+            onDeliveryFailed: item.onDeliveryFailed,
+          });
+          migratedBuffered++;
         }
       }
-      return { task: next, session, card: saved, migratedPending: pendingTexts.length, migratedBuffered: bufferedCount };
+      return { task: next, session, card: saved, migratedPending: pendingTexts.length, migratedBuffered };
     } catch (e) {
-      // Spawn failed: old session was untouched; restore queue and drain any buffered callbacks back into prev.
+      // Spawn failed: old session's queue was never mutated (exact FIFO & queuedAt preserved);
+      // flush any callbacks buffered during the failed attempt back into prev before unpausing.
       if (frozenSessionId) {
-        sessions.setQueuePaused(frozenSessionId, false);
         for (const item of buffer.splice(0)) {
-          sessions.enqueue(frozenSessionId, item.text, { system: item.system, onDelivered: item.onDelivered, onDeliveryFailed: item.onDeliveryFailed });
+          if (item.shouldDeliver && !item.shouldDeliver()) {
+            item.onDeliveryFailed?.();
+            continue;
+          }
+          sessions.enqueue(frozenSessionId, item.text, {
+            system: item.system,
+            queuedAt: item.queuedAt,
+            tag: item.tag,
+            coalesceGroup: item.coalesceGroup,
+            shouldDeliver: item.shouldDeliver,
+            coalesceWaitMs: item.coalesceWaitMs,
+            onDelivered: item.onDelivered,
+            onDeliveryFailed: item.onDeliveryFailed,
+          });
         }
+        sessions.setQueuePaused(frozenSessionId, false);
       }
       throw e;
     } finally {
@@ -1427,6 +1493,8 @@ export function createApp(cfg: AppConfig) {
     const session = sessions.list().find(s => s.id === body.sessionId);
     const task = session ? store.getTask(session.taskId) : undefined;
     if (!session || !task || task.sessionId !== session.id) return;
+    // Ignore late Stop hooks emitted by a delegated child whose process is still winding down after closeDelegation().
+    if (task.delegation && task.phase === 'archived') return;
     const p = (body.payload ?? {}) as Record<string, unknown>;
     const lim = detectLimit(session.agent, 'Stop', p);
     const turnErr = lim ? null : extractHookTurnError('Stop', p);
@@ -2117,6 +2185,7 @@ export function createApp(cfg: AppConfig) {
       if (task.roomId) throw new HttpError(409, '群聊大厅成员任务请通过删除或调整群聊成员管理');
       cfg.usage.scan(); // records which task its sessions belonged to before they are dropped
       cancelChildrenOf(new Set([task.id]));
+      if (task.delegation) collab.onChildSettled(task);
       if (task.sessionId) {
         collab.clearSessionState(task.sessionId);
         activity.onRemove(task.sessionId);

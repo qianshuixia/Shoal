@@ -9,7 +9,7 @@ import {
   agyHookDisposition, agyPrimaryWorkspaces, claudePromptMatchesDelivery, claudeTextTriggersImageProbe,
   CODEX_NEWLINE, CONPTY_PASTE_END_GAP_MS, CONPTY_SINGLE_WRITE_MAX_BYTES,
   CONPTY_WRITE_CHUNK_BYTES, CONPTY_WRITE_GAP_MS, deliverable, detectPtyTurnInterrupted, enterReady,
-  hasActiveTurnOutput, inspectClaudePasteScreen, isAgyIntermediateStop, isBareEscInput, isTerminalReportSequence, modePrefix,
+  hasActiveTurnOutput, inspectClaudePasteScreen, isAgyIntermediateStop, isBareEscInput, isTerminalReportSequence, MAX_COALESCE_CHARS, modePrefix,
   nativeIdUpdate, pasteFrame, prependEnvPath, sanitizePaste, SessionManager, splitConptyChunks,
   STARTUP_BLOCK_RE, stripAnsiForLineMatch, stripAnsiForMatch, trackModes,
 } from './sessions.ts';
@@ -2328,6 +2328,248 @@ describe('Claude async image-probe paste gate & post-Enter stuck recovery', () =
     } finally {
       exitCb({ exitCode: 0 });
       await mgr.killAll();
+      vi.restoreAllMocks();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('delegation queue pruning & batch coalescing', () => {
+  it('prunes stale queued items, coalesces consecutive delegation items respecting FIFO/char cap/batchSeq, and handles coalesceWaitMs hold + urgent bypass', async () => {
+    vi.useFakeTimers();
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-queue-coalesce-'));
+    const writes: string[] = [];
+    let dataCb: (d: string) => void = () => {};
+    let exitCb: (e: { exitCode: number }) => void = () => {};
+    vi.spyOn(pty, 'spawn').mockImplementation((() => ({
+      pid: 9206, cols: 120, rows: 36, process: 'agy', handleFlowControl: false,
+      onData: (cb: (d: string) => void) => { dataCb = cb; return { dispose() {} }; },
+      onExit: (cb: (e: { exitCode: number }) => void) => { exitCb = cb; return { dispose() {} }; },
+      write(data: string) { writes.push(data); },
+      resize() {}, kill() { exitCb({ exitCode: 0 }); },
+      pause() {}, resume() {}, clear() {},
+    })) as typeof pty.spawn);
+
+    const mgr = new SessionManager({ port: 47899, token: 't', stateDir: tmp, conptyChunking: false });
+    try {
+      const s = mgr.spawn({ taskId: 'tq1', projectId: 'p1', agent: 'agy', cwd: tmp, prompt: '' });
+      // Enable bracketed paste so multi-line coalesced frames keep newlines intact.
+      dataCb('\x1b[?2004h');
+      // Enter working state so queued messages wait.
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'PreInvocation', at: Date.now(), payload: { conversationId: 'conv-q1', workspacePaths: [tmp, path.join(tmp, 'agy-hooks')] } });
+
+      // 1. Explicit pruneQueued removes only matching tagged system items, fires onDeliveryFailed, and keeps others + human items.
+      const failed: string[] = [];
+      const deliveredCtx: Array<{ name: string; coalesced?: boolean; batchSeq?: number }> = [];
+      let staleGuard = true;
+      mgr.enqueue(s.id, 'child-1 result', {
+        system: true,
+        tag: 'delegation:c1:result:r1',
+        coalesceGroup: 'delegation',
+        onDeliveryFailed: () => failed.push('c1'),
+        onDelivered: ctx => deliveredCtx.push({ name: 'c1', ...ctx }),
+      });
+      mgr.enqueue(s.id, 'child-2 result', {
+        system: true,
+        tag: 'delegation:c2:result:r1',
+        coalesceGroup: 'delegation',
+        shouldDeliver: () => staleGuard,
+        onDeliveryFailed: () => failed.push('c2'),
+        onDelivered: ctx => deliveredCtx.push({ name: 'c2', ...ctx }),
+      });
+      mgr.enqueue(s.id, 'child-3 result', {
+        system: true,
+        tag: 'delegation:c3:result:r1',
+        coalesceGroup: 'delegation',
+        onDeliveryFailed: () => failed.push('c3'),
+        onDelivered: ctx => deliveredCtx.push({ name: 'c3', ...ctx }),
+      });
+      mgr.enqueue(s.id, 'child-4 result', {
+        system: true,
+        tag: 'delegation:c4:result:r1',
+        coalesceGroup: 'delegation',
+        onDeliveryFailed: () => failed.push('c4'),
+        onDelivered: ctx => deliveredCtx.push({ name: 'c4', ...ctx }),
+      });
+      mgr.enqueue(s.id, 'human follow-up', { system: false });
+      expect(mgr.list().find(x => x.id === s.id)?.queued).toBe(5);
+
+      // Explicitly prune c1; mark c2 stale via shouldDeliver guard.
+      expect(mgr.pruneQueued(s.id, item => item.system && item.tag?.startsWith('delegation:c1:') === true)).toBe(1);
+      expect(failed).toEqual(['c1']);
+      expect(mgr.list().find(x => x.id === s.id)?.queued).toBe(4);
+      staleGuard = false;
+
+      // Finish parent turn -> c2 is pruned by shouldDeliver; c3 + c4 coalesce into ONE paste; human follow-up stays separate in FIFO order.
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-q1', fullyIdle: true } });
+      await vi.advanceTimersByTimeAsync(2500);
+
+      expect(failed).toEqual(['c1', 'c2']);
+      expect(writes).toHaveLength(2); // single coalesced payload + '\r'
+      expect(writes[0]).toContain('以下 2 个委派任务有新进展');
+      expect(writes[0]).toContain('### [1/2]\nchild-3 result');
+      expect(writes[0]).toContain('### [2/2]\nchild-4 result');
+      expect(writes[0]).not.toContain('child-1');
+      expect(writes[0]).not.toContain('child-2');
+      expect(writes[0]).not.toContain('human follow-up');
+      expect(writes[1]).toBe('\r');
+      expect(deliveredCtx).toHaveLength(2);
+      expect(deliveredCtx[0].coalesced).toBe(true);
+      expect(deliveredCtx[1].coalesced).toBe(true);
+      expect(deliveredCtx[0].batchSeq).toBe(deliveredCtx[1].batchSeq);
+      expect(mgr.list().find(x => x.id === s.id)?.queued).toBe(1); // human message still queued
+
+      // Parent finishes turn -> human follow-up delivers next cleanly.
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'PreInvocation', at: Date.now(), payload: { conversationId: 'conv-q1' } });
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-q1', fullyIdle: true } });
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(writes[2]).toContain('human follow-up');
+      expect(writes[3]).toBe('\r');
+      expect(mgr.list().find(x => x.id === s.id)?.queued).toBe(0);
+
+      // 2. MAX_COALESCE_CHARS strictly bounds the formatted coalesced text (even at 11,968 + 11,968 where header would push > 24,000).
+      writes.length = 0;
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'PreInvocation', at: Date.now(), payload: { conversationId: 'conv-q1' } });
+      const bigA = 'A'.repeat(11_968);
+      const bigB = 'B'.repeat(11_968);
+      mgr.enqueue(s.id, bigA, { system: true, coalesceGroup: 'delegation' });
+      mgr.enqueue(s.id, bigB, { system: true, coalesceGroup: 'delegation' });
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-q1', fullyIdle: true } });
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(writes).toHaveLength(2);
+      expect(writes[0]).toBe(`\x1b[200~${bigA}\x1b[201~`);
+      expect(writes[0].length - '\x1b[200~\x1b[201~'.length).toBeLessThanOrEqual(MAX_COALESCE_CHARS);
+      expect(mgr.list().find(x => x.id === s.id)?.queued).toBe(1);
+
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'PreInvocation', at: Date.now(), payload: { conversationId: 'conv-q1' } });
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-q1', fullyIdle: true } });
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(writes[2]).toBe(`\x1b[200~${bigB}\x1b[201~`);
+      expect(mgr.list().find(x => x.id === s.id)?.queued).toBe(0);
+
+      // 3. FIFO boundary: delegation -> silent slash / non-delegation peer -> delegation must NEVER coalesce across the middle item.
+      writes.length = 0;
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'PreInvocation', at: Date.now(), payload: { conversationId: 'conv-q1' } });
+      mgr.enqueue(s.id, 'deleg-first', { system: true, coalesceGroup: 'delegation' });
+      mgr.enqueue(s.id, 'peer-middle', { system: true }); // no coalesceGroup (e.g. shoal send/ask)
+      mgr.enqueue(s.id, 'deleg-last', { system: true, coalesceGroup: 'delegation' });
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-q1', fullyIdle: true } });
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(writes).toHaveLength(2);
+      expect(writes[0]).toBe('\x1b[200~deleg-first\x1b[201~');
+      expect(mgr.list().find(x => x.id === s.id)?.queued).toBe(2);
+
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'PreInvocation', at: Date.now(), payload: { conversationId: 'conv-q1' } });
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-q1', fullyIdle: true } });
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(writes[2]).toBe('\x1b[200~peer-middle\x1b[201~');
+      expect(mgr.list().find(x => x.id === s.id)?.queued).toBe(1);
+
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'PreInvocation', at: Date.now(), payload: { conversationId: 'conv-q1' } });
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-q1', fullyIdle: true } });
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(writes[4]).toBe('\x1b[200~deleg-last\x1b[201~');
+      expect(mgr.list().find(x => x.id === s.id)?.queued).toBe(0);
+
+      // 4. Fake-timer verification of coalesceWaitMs: holds while active, short-circuits immediately when hold clears,
+      // and is immediately bypassed when an urgent notice (no coalesceWaitMs) arrives.
+      writes.length = 0;
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'PreInvocation', at: Date.now(), payload: { conversationId: 'conv-q1' } });
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-q1', fullyIdle: true } });
+      await vi.advanceTimersByTimeAsync(2500); // pass SETTLE_MS & DELIVERY_GAP_MS with deliveringUntil cleared
+
+      // 4a. Hold + immediate short-circuit when sibling finishes (holdActive -> false)
+      let holdActive = true;
+      mgr.enqueue(s.id, 'hold-sib-1', {
+        system: true,
+        coalesceGroup: 'delegation',
+        coalesceWaitMs: (now, qAt) => (holdActive ? Math.max(0, 4000 - (now - qAt)) : 0),
+      });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(writes).toHaveLength(0);
+      holdActive = false;
+      mgr.enqueue(s.id, 'hold-sib-2', {
+        system: true,
+        coalesceGroup: 'delegation',
+        coalesceWaitMs: () => 0,
+      });
+      await vi.advanceTimersByTimeAsync(600);
+      expect(writes).toHaveLength(2);
+      expect(writes[0]).toContain('hold-sib-1');
+      expect(writes[0]).toContain('hold-sib-2');
+
+      // 4b. Hold + urgent bypass (no coalesceWaitMs)
+      writes.length = 0;
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'PreInvocation', at: Date.now(), payload: { conversationId: 'conv-q1' } });
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-q1', fullyIdle: true } });
+      await vi.advanceTimersByTimeAsync(2500);
+      holdActive = true;
+      mgr.enqueue(s.id, 'sibling-1 done', {
+        system: true,
+        coalesceGroup: 'delegation',
+        coalesceWaitMs: (now, qAt) => (holdActive ? Math.max(0, 4000 - (now - qAt)) : 0),
+      });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(writes).toHaveLength(0); // still held for sibling
+
+      // Enqueue an urgent blocked/failed item without coalesceWaitMs -> bypasses hold immediately and coalesces both.
+      mgr.enqueue(s.id, 'sibling-2 failed', {
+        system: true,
+        coalesceGroup: 'delegation',
+      });
+      await vi.advanceTimersByTimeAsync(600);
+      expect(writes).toHaveLength(2);
+      expect(writes[0]).toContain('sibling-1 done');
+      expect(writes[0]).toContain('sibling-2 failed');
+      holdActive = false;
+
+      // 5. Re-enqueueing onto an earlier-visited session inside a callback during drain() must keep queueTimer alive.
+      const s2 = mgr.spawn({ taskId: 'tq2', projectId: 'p1', agent: 'agy', cwd: tmp, prompt: '' });
+      mgr.hook({ sessionId: s2.id, agent: 'agy', event: 'PreInvocation', at: Date.now(), payload: { conversationId: 'conv-q2', workspacePaths: [tmp, path.join(tmp, 'agy-hooks')] } });
+      mgr.hook({ sessionId: s2.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-q2', fullyIdle: true } });
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'PreInvocation', at: Date.now(), payload: { conversationId: 'conv-q1' } });
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-q1', fullyIdle: true } });
+      await vi.advanceTimersByTimeAsync(2500);
+      writes.length = 0;
+      mgr.enqueue(s2.id, 'stale-trigger', {
+        system: true,
+        shouldDeliver: () => false,
+        onDeliveryFailed: () => {
+          mgr.enqueue(s.id, 'reenqueued-onto-earlier-session', { system: true });
+        },
+      });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(writes.join('')).toContain('reenqueued-onto-earlier-session');
+
+      // 6. extractQueuedSystem preserves original queuedAt so migrating an already-waiting item does NOT reset coalesceWaitMs.
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'PreInvocation', at: Date.now(), payload: { conversationId: 'conv-q1' } });
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-q1', fullyIdle: true } });
+      await vi.advanceTimersByTimeAsync(2500);
+      writes.length = 0;
+      const tEnqueue = Date.now();
+      mgr.enqueue(s.id, 'migrated-wait-item', {
+        system: true,
+        coalesceGroup: 'delegation',
+        coalesceWaitMs: (now, qAt) => Math.max(0, 4000 - (now - qAt)),
+      });
+      await vi.advanceTimersByTimeAsync(3000); // 3000ms already waited; only 1000ms remaining
+      expect(writes).toHaveLength(0);
+      const extracted = mgr.extractQueuedSystem(s.id);
+      expect(extracted).toHaveLength(1);
+      expect(extracted[0].queuedAt).toBe(tEnqueue);
+      mgr.enqueue(s.id, extracted[0].text, {
+        system: extracted[0].system,
+        queuedAt: extracted[0].queuedAt,
+        coalesceGroup: extracted[0].coalesceGroup,
+        coalesceWaitMs: extracted[0].coalesceWaitMs,
+      });
+      // Advance 1500ms (total 4500ms since original enqueue, only 1500ms since migration) -> MUST deliver now!
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(writes.join('')).toContain('migrated-wait-item');
+    } finally {
+      exitCb({ exitCode: 0 });
+      await mgr.killAll();
+      vi.useRealTimers();
       vi.restoreAllMocks();
       fs.rmSync(tmp, { recursive: true, force: true });
     }

@@ -2093,6 +2093,18 @@ export function delegationFailedText(
   ].join('\n');
 }
 
+// Combines multiple consecutive queued delegation notifications into a single paste so a busy parent
+// processes all ready children in one turn instead of waking up repeatedly for one child at a time.
+export function formatCoalescedDelegations(parts: readonly string[]): string {
+  const cleaned = parts.map((p) => p.trim()).filter(Boolean);
+  if (cleaned.length <= 1) return cleaned[0] ?? '';
+  const header = `以下 ${cleaned.length} 个委派任务有新进展（已合并为一次送达，请一并处理并逐个执行 \`shoal done\` / \`shoal rework\` / \`shoal cancel\`）：`;
+  return [
+    header,
+    ...cleaned.map((body, idx) => `\n---\n\n### [${idx + 1}/${cleaned.length}]\n${body}`),
+  ].join('\n');
+}
+
 export const FORWARD_NOTE = '下面是另一个任务的结果，供你参考。';
 
 export function forwardText(
