@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import pty from 'node-pty';
+import { describe, expect, it, vi } from 'vitest';
 import type {
   AgentKind,
   BotRole,
@@ -27,7 +28,8 @@ import {
 } from './rooms.ts';
 import { createFileStore } from './store.ts';
 import { filterAndSanitizeMobileServerMsg, sanitizeSnapshotForMobile } from './mobile.ts';
-import type { EnqueueOptions, SessionManager, SpawnOptions } from './sessions.ts';
+import { SessionManager } from './sessions.ts';
+import type { EnqueueOptions, SpawnOptions } from './sessions.ts';
 
 function makeHarness(opts?: { availableAgents?: AgentKind[] }) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shoal-rooms-test-'));
@@ -665,5 +667,135 @@ describe('rooms: repo-wide write lock, anti-loop guards, isolation, delta contex
     await new Promise(r => setTimeout(r, 30));
     expect(h.spawned.length).toBe(3);
     expect(h.store.getTask(h.spawned[2].opts.taskId)?.roomRoleId).toBe('backend');
+  });
+
+  it('rolls back cursor, releases repo write lock, resets member to idle, and wakes queued writer when hot-session delivery fails', async () => {
+    const h = makeHarness();
+    const room = h.rooms.createRoom({ projectId: h.project.id, title: '热投递失败回滚测试', roleIds: ['frontend', 'backend'] });
+
+    // Round 1: cold-start frontend and finish cleanly so its session stays warm.
+    h.rooms.sendHumanMessage(room.id, { content: '@前端设计师 第一轮初始化' });
+    await new Promise(r => setTimeout(r, 30));
+    const feSpawn = h.spawned.find(s => h.store.getTask(s.opts.taskId)?.roomRoleId === 'frontend')!;
+    const feTask = h.store.getTask(feSpawn.opts.taskId)!;
+    const feSess = h.liveSessions.get(feSpawn.id)!;
+    feSess.status = 'needs_you';
+    await h.rooms.onMemberStop({ task: feTask, session: feSess, replyText: '第一轮已完成', canceledOrLimit: false });
+    await new Promise(r => setTimeout(r, 30));
+    const seqAfterR1 = h.rooms.getRoom(room.id).members.frontend.lastDeliveredSeq;
+    expect(seqAfterR1).toBeGreaterThan(0);
+
+    // Round 2: dispatch warm frontend + queue backend behind frontend's repo write lock.
+    h.rooms.sendHumanMessage(room.id, { content: '@前端设计师 @后端大师 第二轮协作' });
+    await new Promise(r => setTimeout(r, 30));
+    expect(h.enqueued.length).toBe(1);
+    const hotDispatch = h.enqueued[0];
+    expect(hotDispatch.opts?.onDeliveryFailed).toBeTypeOf('function');
+    expect(h.rooms.getRoom(room.id).members.frontend.lastDeliveredSeq).toBeGreaterThan(seqAfterR1);
+    expect(h.rooms.getRoom(room.id).writeLock?.roleId).toBe('frontend');
+    expect(h.rooms.getRoom(room.id).members.backend.queueReason).toBe('write_lock');
+
+    // Simulate unacked/failed delivery on warm frontend session -> cursor rolls back, write lock releases, backend wakes!
+    hotDispatch.opts!.onDeliveryFailed!();
+    await new Promise(r => setTimeout(r, 30));
+    const roomAfterFail = h.rooms.getRoom(room.id);
+    expect(roomAfterFail.members.frontend.status).toBe('idle');
+    expect(roomAfterFail.members.frontend.lastDeliveredSeq).toBe(seqAfterR1);
+    expect(roomAfterFail.members.frontend.lastError).toContain('自动投递未生效');
+    expect(roomAfterFail.writeLock?.roleId).toBe('backend');
+    expect(h.spawned.some(s => h.store.getTask(s.opts.taskId)?.roomRoleId === 'backend')).toBe(true);
+  });
+
+  it('end-to-end with real SessionManager: human @bot warm agy dispatch unacked on empty prompt rolls back cursor, frees repo write lock, and wakes queued writer', async () => {
+    vi.useFakeTimers();
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shoal-rooms-e2e-unacked-'));
+    const stateDir = path.join(dir, 'state');
+    const repoDir = path.join(dir, 'repo');
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.mkdirSync(repoDir, { recursive: true });
+
+    const dataCbs: Array<(d: string) => void> = [];
+    const exitCbs: Array<(e: { exitCode: number }) => void> = [];
+    const writesByIdx: string[][] = [];
+    vi.spyOn(pty, 'spawn').mockImplementation((() => {
+      const idx = writesByIdx.length;
+      const writes: string[] = [];
+      writesByIdx.push(writes);
+      return {
+        pid: 9400 + idx, cols: 111, rows: 36, process: 'agy', handleFlowControl: false,
+        onData: (cb: (d: string) => void) => { dataCbs[idx] = cb; return { dispose() {} }; },
+        onExit: (cb: (e: { exitCode: number }) => void) => { exitCbs[idx] = cb; return { dispose() {} }; },
+        write: (d: string) => { writes.push(d); },
+        resize() {}, kill() { exitCbs[idx]?.({ exitCode: 0 }); },
+        pause() {}, resume() {}, clear() {},
+      };
+    }) as typeof pty.spawn);
+
+    const store = createFileStore(path.join(stateDir, 'state.json'));
+    const project: Project = { id: 'p1', name: 'DemoRepo', path: repoDir, createdAt: Date.now() };
+    store.addProject(project);
+    const sessions = new SessionManager({ port: 47899, token: 't', stateDir, conptyChunking: false });
+    const rooms = createRoomManager({
+      stateDir,
+      store,
+      sessions,
+      availableAgents: () => ['agy'],
+      broadcast: () => {},
+      getContexts: () => ({}),
+      getQuotas: () => ({}),
+      getUsageDetail: () => null,
+      getStreamSnapshot: async (task, session): Promise<SessionStreamState> => ({
+        taskId: task.id, sessionId: session?.id ?? '', agent: task.agent, rev: 1,
+        blocks: [], live: null, prompt: null, subagents: [], todos: [],
+      }),
+      resolvePermissionMode: (_agent, override) => override ?? 'full',
+      resolveCliMeta: () => undefined,
+      refreshGit: () => {},
+    });
+
+    try {
+      const feRole = rooms.createRole({ name: '前端写手', systemPrompt: 'fe', agent: 'agy', readOnly: false });
+      const beRole = rooms.createRole({ name: '后端写手', systemPrompt: 'be', agent: 'agy', readOnly: false });
+      const room = rooms.createRoom({ projectId: project.id, title: '真实会话回滚测试', roleIds: [feRole.id, beRole.id] });
+
+      // Round 1: cold-start frontend (`agy`), complete cleanly so session stays warm and hookSeen === true.
+      rooms.sendHumanMessage(room.id, { content: '@前端写手 初始化' });
+      await vi.advanceTimersByTimeAsync(50);
+      expect(writesByIdx).toHaveLength(1);
+      const feSid = rooms.getRoom(room.id).members[feRole.id].sessionId!;
+      const feTask = store.getTask(rooms.getRoom(room.id).members[feRole.id].taskId!)!;
+      dataCbs[0]('\x1b[?1049h\x1b[?2004h\x1b[32;1H──────────────────────────────────────────\x1b[33;1H> Auto mode: ask anything\x1b[34;1H──────────────────────────────────────────');
+      sessions.hook({ sessionId: feSid, agent: 'agy', event: 'SessionStart', at: Date.now(), payload: { conversationId: 'conv-rm1', workspacePaths: [repoDir, path.join(stateDir, 'agy-hooks')] } });
+      sessions.hook({ sessionId: feSid, agent: 'agy', event: 'PreInvocation', at: Date.now(), payload: { conversationId: 'conv-rm1' } });
+      sessions.hook({ sessionId: feSid, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-rm1', fullyIdle: true } });
+      await rooms.onMemberStop({ task: feTask, session: sessions.list().find(s => s.id === feSid)!, replyText: '初始化完成', canceledOrLimit: false });
+      await vi.advanceTimersByTimeAsync(2000);
+      const seqAfterR1 = rooms.getRoom(room.id).members[feRole.id].lastDeliveredSeq;
+      expect(seqAfterR1).toBeGreaterThan(0);
+
+      // Round 2: HUMAN `@前端写手 @后端写手` -> dispatches warm frontend (`system: false`!) and queues backend behind write_lock.
+      rooms.sendHumanMessage(room.id, { content: '@前端写手 @后端写手 第二轮修改' });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(writesByIdx[0].at(-1)).toBe('\r'); // warm frontend paste + Enter written!
+      expect(rooms.getRoom(room.id).members[feRole.id].lastDeliveredSeq).toBeGreaterThan(seqAfterR1);
+      expect(rooms.getRoom(room.id).writeLock?.roleId).toBe(feRole.id);
+      expect(rooms.getRoom(room.id).members[beRole.id].queueReason).toBe('write_lock');
+
+      // Frontend agy silently swallows Round 2 on empty prompt (no PreInvocation) ->
+      // at T+6s real SessionManager fires rooms' onDeliveryFailed: rolls back cursor, frees write lock, spawns backend!
+      await vi.advanceTimersByTimeAsync(6500);
+      const roomAfter = rooms.getRoom(room.id);
+      expect(roomAfter.members[feRole.id].status).toBe('idle');
+      expect(roomAfter.members[feRole.id].lastDeliveredSeq).toBe(seqAfterR1);
+      expect(roomAfter.members[feRole.id].lastError).toContain('自动投递未生效');
+      expect(roomAfter.writeLock?.roleId).toBe(beRole.id);
+      expect(writesByIdx).toHaveLength(2); // Backend writer actually spawned once lock released!
+    } finally {
+      for (const cb of exitCbs) cb?.({ exitCode: 0 });
+      await sessions.killAll();
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

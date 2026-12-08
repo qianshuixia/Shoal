@@ -4,12 +4,14 @@ import os from 'node:os';
 import path from 'node:path';
 import pty from 'node-pty';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { delegationResultText, formatCoalescedDelegations } from '../shared/protocol.ts';
 import { createApp } from './http.ts';
 import {
   agyHookDisposition, agyPrimaryWorkspaces, claudePromptMatchesDelivery, claudeTextTriggersImageProbe,
   CODEX_NEWLINE, CONPTY_PASTE_END_GAP_MS, CONPTY_SINGLE_WRITE_MAX_BYTES,
-  CONPTY_WRITE_CHUNK_BYTES, CONPTY_WRITE_GAP_MS, deliverable, detectPtyTurnInterrupted, enterReady,
-  hasActiveTurnOutput, inspectClaudePasteScreen, isAgyIntermediateStop, isBareEscInput, isTerminalReportSequence, MAX_COALESCE_CHARS, modePrefix,
+  CONPTY_WRITE_CHUNK_BYTES, CONPTY_WRITE_GAP_MS, deliverable, deliveryEchoedAbovePrompt, deliveryPromptMatches,
+  detectPtyTurnInterrupted, enterReady, hasActiveTurnOutput, inspectClaudePasteScreen, inspectDeliveryScreen,
+  isAgyIntermediateStop, isBareEscInput, isTerminalReportSequence, MAX_COALESCE_CHARS, modePrefix,
   nativeIdUpdate, pasteFrame, prependEnvPath, sanitizePaste, SessionManager, splitConptyChunks,
   STARTUP_BLOCK_RE, stripAnsiForLineMatch, stripAnsiForMatch, trackModes,
 } from './sessions.ts';
@@ -2568,6 +2570,698 @@ describe('delegation queue pruning & batch coalescing', () => {
       expect(writes.join('')).toContain('migrated-wait-item');
     } finally {
       exitCb({ exitCode: 0 });
+      await mgr.killAll();
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('deep-agent post-Enter verification, menu/marker guards & delivery lifecycle logging', () => {
+  it('inspectDeliveryScreen / deliveryPromptMatches / deliveryEchoedAbovePrompt handle agy & codex screens, real protocol formats, long titles, and strict chip/placeholder guards', () => {
+    // agy empty placeholder inside composer box + trailing blank rows (inline viewport)
+    const agyIdle = [
+      '评审者「codex」（Codex，第 1 轮）给出了评审结论。',
+      '──────────────────────────────────────────',
+      '> Auto mode: ask anything or use /help',
+      '──────────────────────────────────────────',
+      '  Auto · Gemini 4 Neon (High)',
+      '',
+      '',
+      '',
+    ];
+    expect(inspectDeliveryScreen('agy', agyIdle)).toEqual({
+      promptRow: 2,
+      menu: false,
+      pasting: false,
+      busy: false,
+      promptText: '',
+    });
+
+    // agy stuck paste chip (lines or chars); explicit char-count mismatch MUST NOT fall through to charless branch!
+    const agyStuck = [
+      '──────────────────────────────────────────',
+      '> [Pasted text #1 +33 lines]',
+      '──────────────────────────────────────────',
+      '  Auto · Gemini 4 Neon (High)',
+    ];
+    expect(inspectDeliveryScreen('agy', agyStuck)).toEqual({
+      promptRow: 1,
+      menu: false,
+      pasting: false,
+      busy: false,
+      promptText: '[Pasted text #1 +33 lines]',
+    });
+    const text34Lines = Array.from({ length: 34 }, (_, i) => `R2 line ${i + 1}`).join('\n');
+    expect(deliveryPromptMatches('agy', '[Pasted text #1 +33 lines]', text34Lines)).toBe(true);
+    expect(deliveryPromptMatches('agy', '[Pasted text #1 +33 lines]', '单行消息')).toBe(false);
+    expect(deliveryPromptMatches('agy', '[Pasted text #1 4262 chars]', 'a'.repeat(4262))).toBe(true);
+    expect(deliveryPromptMatches('agy', '[Pasted text #19 9000 chars]', 'a'.repeat(100))).toBe(false);
+    expect(deliveryPromptMatches('agy', '[Pasted text #1 4262 chars]', 'short')).toBe(false);
+
+    // agy busy states: queued indicator / spinner / esc to cancel / Generating...
+    expect(inspectDeliveryScreen('agy', [
+      '▸ 评审者「codex」（Codex，第 2 轮）',
+      '──────────────────────────────────────────',
+      '> ',
+      '──────────────────────────────────────────',
+      '  Press up to edit queued messages',
+    ]).busy).toBe(true);
+    expect(inspectDeliveryScreen('agy', [
+      '⠋ Thinking...',
+      '──────────────────────────────────────────',
+      '> ',
+      '──────────────────────────────────────────',
+      '  esc to cancel',
+    ]).busy).toBe(true);
+    expect(inspectDeliveryScreen('agy', [
+      'Generating...',
+      '──────────────────────────────────────────',
+      '> ',
+      '──────────────────────────────────────────',
+    ]).busy).toBe(true);
+
+    // agy survey overlay (even 5 rows above composer!) & interactive menu must set menu=true and promptRow=-1
+    expect(inspectDeliveryScreen('agy', [
+      "How's the CLI experience? 1: Bad  2: Fine  3: Good  0: Dismiss",
+      '  ',
+      '  feedback line 2',
+      '  feedback line 3',
+      '──────────────────────────────────────────',
+      '> ',
+      '──────────────────────────────────────────',
+    ])).toEqual({
+      promptRow: -1,
+      menu: true,
+      pasting: false,
+      busy: false,
+      promptText: null,
+    });
+    expect(inspectDeliveryScreen('agy', [
+      'Allow running command?',
+      '> 1. Allow once',
+      '  2. Deny',
+      'Enter to confirm · Esc to cancel',
+    ]).menu).toBe(true);
+
+    // Multi-line draft inside `─── ... ───` composer box containing "Press Enter to confirm" MUST NOT trigger menu=true!
+    expect(inspectDeliveryScreen('agy', [
+      '──────────────────────────────────────────',
+      '> Draft instructions:',
+      '  Press Enter to confirm',
+      '──────────────────────────────────────────',
+      '  Auto · Gemini 4 Neon (High)',
+    ])).toEqual({
+      promptRow: 1,
+      menu: false,
+      pasting: false,
+      busy: false,
+      promptText: 'Draft instructions:',
+    });
+
+    // agy genuine numbered draft inside composer rules is NOT a menu
+    expect(inspectDeliveryScreen('agy', [
+      '──────────────────────────────────────────',
+      '> 1. first item',
+      '  2. second item',
+      '──────────────────────────────────────────',
+      '  Auto · Gemini 4 Neon (High)',
+    ])).toEqual({
+      promptRow: 1,
+      menu: false,
+      pasting: false,
+      busy: false,
+      promptText: '1. first item',
+    });
+
+    // agy markdown blockquote high above non-prompt output must NOT be mistaken for composer
+    const markdownWithoutComposer = [
+      '> Quoted note in reply',
+      ...Array.from({ length: 10 }, (_, i) => `reply line ${i + 1}`),
+    ];
+    expect(inspectDeliveryScreen('agy', markdownWithoutComposer).promptRow).toBe(-1);
+
+    // codex placeholder vs real draft ("Implement the migration now" MUST NOT be treated as empty placeholder!)
+    expect(inspectDeliveryScreen('codex', [
+      '› Improve documentation in @filename',
+      '  gpt-5.4 high · 95% left',
+      '',
+      '',
+    ])).toEqual({
+      promptRow: 0,
+      menu: false,
+      pasting: false,
+      busy: false,
+      promptText: '',
+    });
+    expect(inspectDeliveryScreen('codex', [
+      '› Implement {feature}',
+      '  gpt-5.4 high · 95% left',
+    ]).promptText).toBe('');
+    expect(inspectDeliveryScreen('codex', [
+      '› Implement the migration now',
+      '  gpt-5.4 high · 95% left',
+    ]).promptText).toBe('Implement the migration now');
+    expect(inspectDeliveryScreen('codex', [
+      '› [Pasted Content 4262 chars]',
+      '  gpt-5.4 high · 95% left',
+    ]).promptText).toBe('[Pasted Content 4262 chars]');
+    expect(deliveryPromptMatches('codex', '[Pasted Content 4262 chars]', 'x'.repeat(4262))).toBe(true);
+    expect(deliveryPromptMatches('codex', '[Pasted Content 4262 chars]', 'short')).toBe(false);
+    expect(inspectDeliveryScreen('codex', [
+      '• Working (3s • esc to interrupt)',
+      '› ',
+    ]).busy).toBe(true);
+
+    // deliveryEchoedAbovePrompt with REAL protocol helpers: 80-char long title R1 vs R2 MUST NOT collide!
+    const longTitle = '这是一个长度达到八十字符边界的真实跨模块代码评审委派任务标题用于验证长标题下第一轮与第二轮的区分能力不会因为前缀截断而误判为已回显的回归测试样本标题一二三';
+    const r1 = delegationResultText({ id: 'child-1', title: longTitle, agent: 'codex', round: 1, mode: 'review' }, 'VERDICT: FAIL');
+    const r2 = delegationResultText({ id: 'child-1', title: longTitle, agent: 'codex', round: 2, mode: 'review' }, 'VERDICT: PASS');
+    const r1Line1 = r1.split('\n')[0];
+    const r2Line1 = r2.split('\n')[0];
+    const screenWithLongR1 = [
+      `> ${r1Line1.slice(0, 60)}`,
+      r1Line1.slice(60),
+      '已处理第一轮评审。',
+      '──────────────────────────────────────────',
+      '> ',
+    ];
+    expect(deliveryEchoedAbovePrompt(screenWithLongR1, 4, r2)).toBe(false);
+    expect(deliveryEchoedAbovePrompt(screenWithLongR1, 4, r1)).toBe(true);
+
+    // Wrapped CJK line 1 for R2 matches accurately.
+    const screenWithWrappedR2 = [
+      `> ${r2Line1.slice(0, 55)}`,
+      r2Line1.slice(55),
+      '──────────────────────────────────────────',
+      '> ',
+    ];
+    expect(deliveryEchoedAbovePrompt(screenWithWrappedR2, 3, r2)).toBe(true);
+
+    // Real formatCoalescedDelegations: same child count (2) with different members MUST NOT false-match!
+    const batchOld = formatCoalescedDelegations([
+      delegationResultText({ id: 'a1', title: '子任务甲', agent: 'codex', round: 1, mode: 'review' }, 'PASS'),
+      delegationResultText({ id: 'a2', title: '子任务乙', agent: 'claude', round: 1, mode: 'review' }, 'PASS'),
+    ]);
+    const batchNew = formatCoalescedDelegations([
+      delegationResultText({ id: 'b1', title: '子任务丙', agent: 'codex', round: 2, mode: 'review' }, 'FAIL'),
+      delegationResultText({ id: 'b2', title: '子任务丁', agent: 'claude', round: 2, mode: 'review' }, 'PASS'),
+    ]);
+    const screenWithOldBatchFull = [
+      ...batchOld.split('\n'),
+      '──────────────────────────────────────────',
+      '> ',
+    ];
+    expect(deliveryEchoedAbovePrompt(screenWithOldBatchFull, screenWithOldBatchFull.length - 1, batchNew)).toBe(false);
+    expect(deliveryEchoedAbovePrompt(screenWithOldBatchFull, screenWithOldBatchFull.length - 1, batchOld)).toBe(true);
+    // Same child 1 (`子任务甲`) + different child 2 (`子任务乙` vs `子任务丁`), rendered with Markdown stripping `### `:
+    // MUST return false for the new batch so an older partial batch can never mask a swallowed new batch!
+    const batchSharedFirst = formatCoalescedDelegations([
+      delegationResultText({ id: 'a1', title: '子任务甲', agent: 'codex', round: 1, mode: 'review' }, 'PASS'),
+      delegationResultText({ id: 'b2', title: '子任务丁', agent: 'claude', round: 2, mode: 'review' }, 'PASS'),
+    ]);
+    const screenMarkdownRenderedOldBatch = [
+      ...batchOld.split('\n').map(l => l.replace(/^###\s+/, '')),
+      '──────────────────────────────────────────',
+      '> ',
+    ];
+    expect(deliveryEchoedAbovePrompt(screenMarkdownRenderedOldBatch, screenMarkdownRenderedOldBatch.length - 1, batchSharedFirst)).toBe(false);
+    expect(deliveryEchoedAbovePrompt(screenMarkdownRenderedOldBatch, screenMarkdownRenderedOldBatch.length - 1, batchOld)).toBe(true);
+  });
+
+  it('recovers agy stuck composer Enter and fails loud without double-executing when multi-chunk system delegation goes unacked (14:57 incident)', async () => {
+    vi.useFakeTimers();
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-agy-verify-'));
+    const writes: string[] = [];
+    let dataCb: (d: string) => void = () => {};
+    let exitCb: (e: { exitCode: number }) => void = () => {};
+    vi.spyOn(pty, 'spawn').mockImplementation((() => ({
+      pid: 9301, cols: 111, rows: 36, process: 'agy', handleFlowControl: false,
+      onData: (cb: (d: string) => void) => { dataCb = cb; return { dispose() {} }; },
+      onExit: (cb: (e: { exitCode: number }) => void) => { exitCb = cb; return { dispose() {} }; },
+      write: (d: string) => { writes.push(d); },
+      resize() {}, kill() { exitCb({ exitCode: 0 }); },
+      pause() {}, resume() {}, clear() {},
+    })) as typeof pty.spawn);
+
+    const drawAgyScreen = (above: string, promptLine: string) => {
+      dataCb(`\x1b[2J\x1b[1;1H${above}\x1b[32;1H──────────────────────────────────────────\x1b[33;1H${promptLine}\x1b[K\x1b[34;1H──────────────────────────────────────────\x1b[35;1H  Auto · Gemini 4 Neon (High)`);
+    };
+
+    const mgr = new SessionManager({ port: 47899, token: 't', stateDir: tmp, conptyChunking: true });
+    try {
+      const s = mgr.spawn({ taskId: 'ta1', projectId: 'p1', agent: 'agy', cwd: tmp, prompt: '', cols: 111, rows: 36 });
+      dataCb('\x1b[?1049h\x1b[?2004h');
+      drawAgyScreen('> 评审者「codex」（Codex，第 1 轮）给出了评审结论。它是只读的，修改由你来做。', '> Auto mode: ask anything');
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'SessionStart', at: Date.now(), payload: { conversationId: 'conv-a1', workspacePaths: [tmp, path.join(tmp, 'agy-hooks')] } });
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-a1', fullyIdle: true } });
+      await vi.advanceTimersByTimeAsync(2000);
+
+      // Case 1: agy paste collapses to `[Pasted text #1 +15 lines]` and first Enter is swallowed -> retries Enter once and succeeds.
+      const stuckMsg = Array.from({ length: 16 }, (_, i) => `agy 卡住草稿第 ${i + 1} 行`).join('\n');
+      mgr.enqueue(s.id, stuckMsg, { system: true });
+      await vi.advanceTimersByTimeAsync(260);
+      drawAgyScreen('', '> [Pasted text #1 +15 lines]');
+      await vi.advanceTimersByTimeAsync(400);
+      expect(writes).toHaveLength(2); // paste + initial \r
+      expect(writes[1]).toBe('\r');
+
+      await vi.advanceTimersByTimeAsync(2100);
+      expect(writes).toHaveLength(3); // single retry \r
+      expect(writes[2]).toBe('\r');
+      expect(mgr.hook({ sessionId: s.id, agent: 'agy', event: 'PreInvocation', at: Date.now(), payload: { conversationId: 'conv-a1' } }))
+        .toEqual({ userTurn: false, systemInjected: true });
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-a1', fullyIdle: true } });
+      drawAgyScreen('> 评审者「codex」（Codex，第 1 轮）给出了评审结论。它是只读的，修改由你来做。', '> Auto mode: ask anything');
+      await vi.advanceTimersByTimeAsync(2200);
+
+      // Case 2: agy stuck even after retry Enter -> sets hasTerminalDraft=true, rolls back onDeliveryFailed & systemInjected, blocks next item.
+      writes.length = 0;
+      let stuckRollback = 0;
+      mgr.enqueue(s.id, stuckMsg, { system: true, onDeliveryFailed: () => { stuckRollback++; } });
+      mgr.enqueue(s.id, 'must-stay-queued-behind-stuck', { system: true });
+      await vi.advanceTimersByTimeAsync(260);
+      drawAgyScreen('', '> [Pasted text #2 +15 lines]');
+      await vi.advanceTimersByTimeAsync(400);
+      expect(writes).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(2100);
+      expect(writes).toHaveLength(3);
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(writes).toHaveLength(3);
+      expect(stuckRollback).toBe(1);
+      expect(mgr.list().find(x => x.id === s.id)?.hasTerminalDraft).toBe(true);
+      expect(mgr.list().find(x => x.id === s.id)?.queued).toBe(1);
+
+      // Reset stuck draft cleanly.
+      mgr.dropQueued(s.id);
+      expect(mgr.clearInput(s.id, '\x15')).toBe(true);
+      mgr.input(s.id, 'manual\r');
+      expect(mgr.hook({ sessionId: s.id, agent: 'agy', event: 'PreInvocation', at: Date.now(), payload: { conversationId: 'conv-a1' } }))
+        .toEqual({ userTurn: true });
+      mgr.hook({ sessionId: s.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-a1', fullyIdle: true } });
+      drawAgyScreen('> 评审者「codex」（Codex，第 1 轮）给出了评审结论。它是只读的，修改由你来做。', '> Auto mode: ask anything');
+      await vi.advanceTimersByTimeAsync(5200);
+
+      // Case 3 (14:57 incident): >4096B multi-chunk R2 delegation paste + Enter goes unacked on empty `> ` prompt while R1 stays above.
+      // MUST NEVER blindly re-paste (zero double-execution!), MUST roll back markers/callbacks, unlock queue, log deliveryId + inject-unacked, and surface turnError!
+      writes.length = 0;
+      let deliveredCount = 0;
+      let failedCount = 0;
+      const r2Payload = delegationResultText(
+        { id: 'c-r2', title: 'codex', agent: 'codex', round: 2, mode: 'review' },
+        'VERDICT: FAIL - 详情说明\n'.repeat(220),
+      );
+      expect(Buffer.byteLength(r2Payload, 'utf8')).toBeGreaterThan(4096);
+      mgr.enqueue(s.id, r2Payload, {
+        system: true,
+        coalesceGroup: 'delegation',
+        onDelivered: () => { deliveredCount++; },
+        onDeliveryFailed: () => { failedCount++; },
+      });
+      await vi.advanceTimersByTimeAsync(260);
+      await vi.advanceTimersByTimeAsync(1000);
+      const firstAttemptWriteCount = writes.length;
+      expect(firstAttemptWriteCount).toBeGreaterThan(3);
+      expect(writes.at(-1)).toBe('\r');
+      expect(deliveredCount).toBe(1);
+      expect(failedCount).toBe(0);
+
+      // At T+3s (< 6s unacked threshold): still waiting, no rollback or turnError yet.
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(writes).toHaveLength(firstAttemptWriteCount);
+      expect(failedCount).toBe(0);
+      expect(mgr.list().find(x => x.id === s.id)?.turnError).toBeUndefined();
+
+      // Cross T+6s -> fails loud WITHOUT re-pasting a second copy!
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(writes).toHaveLength(firstAttemptWriteCount); // ZERO duplicate paste or Enter!
+      expect(deliveredCount).toBe(1);
+      expect(failedCount).toBe(1);
+      const unackedInfo = mgr.list().find(x => x.id === s.id)!;
+      expect(unackedInfo.turnError?.kind).toBe('error');
+      expect(unackedInfo.turnError?.message).toContain('自动回传');
+
+      // Next manual PreInvocation MUST be userTurn: true (no leaked systemInjected!) AND clears turnError!
+      expect(mgr.hook({ sessionId: s.id, agent: 'agy', event: 'PreInvocation', at: Date.now(), payload: { conversationId: 'conv-a1' } }))
+        .toEqual({ userTurn: true });
+      expect(mgr.list().find(x => x.id === s.id)?.turnError).toBeUndefined();
+
+      // Verify correlated lifecycle events exist with deliveryId and NEVER leak raw prompt text.
+      const evLines = fs.readFileSync(path.join(tmp, 'events.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l) as Record<string, unknown>);
+      const unackedEv = evLines.find(e => e.kind === 'inject-unacked' && e.reason === 'no-turn-hook');
+      expect(unackedEv).toBeDefined();
+      expect(typeof unackedEv?.deliveryId).toBe('number');
+      expect(evLines.some(e => e.kind === 'inject' && e.deliveryId === unackedEv?.deliveryId)).toBe(true);
+      expect(evLines.some(e => e.kind === 'inject-enter' && e.deliveryId === unackedEv?.deliveryId && e.agent === 'agy')).toBe(true);
+      expect(evLines.some(e => e.kind === 'inject-enter-retry' && e.agent === 'agy')).toBe(true);
+      for (const e of evLines) {
+        expect(JSON.stringify(e)).not.toContain('VERDICT: FAIL');
+        expect(JSON.stringify(e)).not.toContain('agy 卡住草稿');
+      }
+    } finally {
+      exitCb({ exitCode: 0 });
+      await mgr.killAll();
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces menu/survey blocking, missing-start-hook marker cleanup, screenTerm resync, inject-aborted logs, and codex recovery', async () => {
+    vi.useFakeTimers();
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-postenter-guards-'));
+    const writesByAgent = new Map<string, string[]>();
+    const dataCbs = new Map<string, (d: string) => void>();
+    const exitCbs = new Map<string, (e: { exitCode: number }) => void>();
+    vi.spyOn(pty, 'spawn').mockImplementation(((file: string) => {
+      const key = writesByAgent.has(file) ? `${file}#2` : file;
+      const writes: string[] = [];
+      writesByAgent.set(key, writes);
+      return {
+        pid: 9310 + writesByAgent.size, cols: 111, rows: 36, process: file, handleFlowControl: false,
+        onData: (cb: (d: string) => void) => { dataCbs.set(key, cb); return { dispose() {} }; },
+        onExit: (cb: (e: { exitCode: number }) => void) => { exitCbs.set(key, cb); return { dispose() {} }; },
+        write: (d: string) => { writes.push(d); },
+        resize() {}, kill() { exitCbs.get(key)?.({ exitCode: 0 }); },
+        pause() {}, resume() {}, clear() {},
+      };
+    }) as typeof pty.spawn);
+
+    const mgr = new SessionManager({ port: 47899, token: 't', stateDir: tmp, conptyChunking: true });
+    try {
+      // --- Session A: agy with NO hooks ever seen (`hookSeen === false`) -> must NOT flag unacked turnError ---
+      const sNoHook = mgr.spawn({ taskId: 'tg0', projectId: 'p1', agent: 'agy', cwd: tmp, prompt: '', cols: 111, rows: 36 });
+      const key0 = [...writesByAgent.keys()][0];
+      const w0 = writesByAgent.get(key0)!;
+      const d0 = dataCbs.get(key0)!;
+      d0('\x1b[?1049h\x1b[?2004h\x1b[32;1H──────────────────────────────────────────\x1b[33;1H> \x1b[34;1H──────────────────────────────────────────');
+      await vi.advanceTimersByTimeAsync(6000);
+      mgr.enqueue(sNoHook.id, 'no-hook-system-msg', { system: true });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(w0).toEqual(['\x1b[200~no-hook-system-msg\x1b[201~', '\r']);
+      expect(mgr.list().find(x => x.id === sNoHook.id)?.turnError).toBeUndefined();
+
+      // --- Session B: agy with hooks live ---
+      const sAgy = mgr.spawn({ taskId: 'tg1', projectId: 'p1', agent: 'agy', cwd: tmp, prompt: '', cols: 111, rows: 36 });
+      const key1 = [...writesByAgent.keys()][1];
+      const w1 = writesByAgent.get(key1)!;
+      const d1 = dataCbs.get(key1)!;
+      const drawAgy = (above: string, prompt = '> Auto mode: ask anything') => {
+        d1(`\x1b[2J\x1b[1;1H${above}\x1b[32;1H──────────────────────────────────────────\x1b[33;1H${prompt}\x1b[K\x1b[34;1H──────────────────────────────────────────`);
+      };
+      d1('\x1b[?1049h\x1b[?2004h');
+      drawAgy('');
+      mgr.hook({ sessionId: sAgy.id, agent: 'agy', event: 'SessionStart', at: Date.now(), payload: { conversationId: 'conv-g1', workspacePaths: [tmp, path.join(tmp, 'agy-hooks')] } });
+      mgr.hook({ sessionId: sAgy.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-g1', fullyIdle: true } });
+      await vi.advanceTimersByTimeAsync(2000);
+
+      // Guard 1 (BLOCKING #4): Fast turn emits spinner then returns to empty prompt WITHOUT PreInvocation or Stop ->
+      // MUST roll back systemInjectedPending + onDeliveryFailed so next manual PreInvocation is userTurn: true (NEVER systemInjected!), and NO turnError!
+      let missingHookRollback = 0;
+      mgr.enqueue(sAgy.id, 'fast-turn-missing-hook', { system: true, onDeliveryFailed: () => { missingHookRollback++; } });
+      await vi.advanceTimersByTimeAsync(700);
+      expect(w1).toHaveLength(2);
+      d1('\x1b[2J\x1b[31;1H⠋ Thinking...\x1b[35;1Hesc to cancel');
+      await vi.advanceTimersByTimeAsync(200);
+      drawAgy('Done fast.');
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(w1).toHaveLength(2);
+      expect(missingHookRollback).toBe(1);
+      expect(mgr.list().find(x => x.id === sAgy.id)?.turnError).toBeUndefined();
+      // Next manual turn arriving within 15s MUST be attributed as userTurn: true!
+      expect(mgr.hook({ sessionId: sAgy.id, agent: 'agy', event: 'PreInvocation', at: Date.now(), payload: { conversationId: 'conv-g1' } }))
+        .toEqual({ userTurn: true });
+      mgr.hook({ sessionId: sAgy.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-g1', fullyIdle: true } });
+      await vi.advanceTimersByTimeAsync(2200);
+
+      // Guard 1b (BLOCKING #4 busy-watch): Turn stays busy at T+2s then returns to idle at T+3s without hooks -> rolls back cleanly!
+      w1.length = 0;
+      let busyWatchRollback = 0;
+      mgr.enqueue(sAgy.id, 'busy-then-idle-no-hook', { system: true, onDeliveryFailed: () => { busyWatchRollback++; } });
+      await vi.advanceTimersByTimeAsync(700);
+      d1('\x1b[2J\x1b[31;1H⠋ Working...\x1b[32;1H──────────────────────────────────────────\x1b[33;1H> \x1b[34;1H──────────────────────────────────────────\x1b[35;1Hesc to cancel');
+      await vi.advanceTimersByTimeAsync(2200); // T+2s sees busy, keeps watching
+      expect(busyWatchRollback).toBe(0);
+      drawAgy('Finished silently.');
+      await vi.advanceTimersByTimeAsync(1200); // T+3s sees idle return -> rolls back!
+      expect(busyWatchRollback).toBe(1);
+      expect(mgr.hook({ sessionId: sAgy.id, agent: 'agy', event: 'PreInvocation', at: Date.now(), payload: { conversationId: 'conv-g1' } }))
+        .toEqual({ userTurn: true });
+      mgr.hook({ sessionId: sAgy.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-g1', fullyIdle: true } });
+      await vi.advanceTimersByTimeAsync(2200);
+
+      // Guard 1c (BLOCKING #4 Stop without start hook): Stop arrives with no prior PreInvocation -> releases leaked systemInjectedPending!
+      w1.length = 0;
+      mgr.enqueue(sAgy.id, 'stop-without-start-hook', { system: true });
+      await vi.advanceTimersByTimeAsync(700);
+      mgr.hook({ sessionId: sAgy.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-g1', fullyIdle: true } });
+      expect(mgr.hook({ sessionId: sAgy.id, agent: 'agy', event: 'PreInvocation', at: Date.now(), payload: { conversationId: 'conv-g1' } }))
+        .toEqual({ userTurn: true });
+      mgr.hook({ sessionId: sAgy.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-g1', fullyIdle: true } });
+      drawAgy('');
+      await vi.advanceTimersByTimeAsync(2200);
+
+      // Guard 1d (R2 BLOCKING #3a): Manual typed submit (`hello\r`) or bare `\r` on empty prompt during post-Enter wait MUST roll back systemInjected!
+      w1.length = 0;
+      let manualSubmitRollback = 0;
+      mgr.enqueue(sAgy.id, 'unacked-before-manual-submit', { system: true, onDeliveryFailed: () => { manualSubmitRollback++; } });
+      await vi.advanceTimersByTimeAsync(700);
+      await vi.advanceTimersByTimeAsync(2200); // T+2s confirms empty prompt, enters 6s wait
+      mgr.input(sAgy.id, 'my manual prompt\r');
+      expect(manualSubmitRollback).toBe(1);
+      expect(mgr.hook({ sessionId: sAgy.id, agent: 'agy', event: 'PreInvocation', at: Date.now(), payload: { conversationId: 'conv-g1' } }))
+        .toEqual({ userTurn: true });
+      mgr.hook({ sessionId: sAgy.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-g1', fullyIdle: true } });
+      drawAgy('');
+      await vi.advanceTimersByTimeAsync(5200);
+
+      // Guard 1e (R2 BLOCKING #3b): Unrelated non-empty draft at prompt during post-Enter verify MUST roll back systemInjected & callbacks!
+      w1.length = 0;
+      let mismatchRollback = 0;
+      mgr.enqueue(sAgy.id, 'system-msg-mismatched', { system: true, onDeliveryFailed: () => { mismatchRollback++; } });
+      await vi.advanceTimersByTimeAsync(700);
+      drawAgy('', '> completely different user draft');
+      await vi.advanceTimersByTimeAsync(2200);
+      expect(mismatchRollback).toBe(1);
+      expect(mgr.hook({ sessionId: sAgy.id, agent: 'agy', event: 'PreInvocation', at: Date.now(), payload: { conversationId: 'conv-g1' } }))
+        .toEqual({ userTurn: true });
+      mgr.hook({ sessionId: sAgy.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-g1', fullyIdle: true } });
+      drawAgy('');
+      await vi.advanceTimersByTimeAsync(2200);
+
+      // Guard 1f (R2 BLOCKING #4): Active busy turn without start hook past 8s AND 15s MUST hold queued item 2 AND MUST NOT fire onDeliveryFailed!
+      w1.length = 0;
+      let longBusyFailed = 0;
+      mgr.enqueue(sAgy.id, 'long-busy-turn-1', { system: true, onDeliveryFailed: () => { longBusyFailed++; } });
+      await vi.advanceTimersByTimeAsync(700);
+      d1('\x1b[2J\x1b[31;1H⠋ Working...\x1b[32;1H──────────────────────────────────────────\x1b[33;1H> \x1b[34;1H──────────────────────────────────────────\x1b[35;1Hesc to cancel');
+      mgr.enqueue(sAgy.id, 'queued-behind-long-busy-turn-2', { system: true });
+      await vi.advanceTimersByTimeAsync(18_000); // past BOTH 8s DELIVERY_INFLIGHT_MS and 15s SYSTEM_INJECT_TTL_MS!
+      expect(w1).toHaveLength(2); // Turn 2 NEVER interleaved into live Turn 1!
+      expect(longBusyFailed).toBe(0); // Turn 1 NEVER falsely rolled back while still running!
+      expect(mgr.list().find(x => x.id === sAgy.id)?.queued).toBe(1);
+      // Once Turn 1 finishes (Stop + idle screen), Turn 2 drains cleanly!
+      mgr.hook({ sessionId: sAgy.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-g1', fullyIdle: true } });
+      drawAgy('Turn 1 complete.');
+      await vi.advanceTimersByTimeAsync(2200);
+      expect(w1.join('')).toContain('queued-behind-long-busy-turn-2');
+      mgr.hook({ sessionId: sAgy.id, agent: 'agy', event: 'PreInvocation', at: Date.now(), payload: { conversationId: 'conv-g1' } });
+      mgr.hook({ sessionId: sAgy.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-g1', fullyIdle: true } });
+      drawAgy('');
+      await vi.advanceTimersByTimeAsync(2200);
+
+      // Guard 2: Delivered text echoed above empty prompt without hook -> rolls back marker, NO turnError!
+      w1.length = 0;
+      const echoedMsg = delegationResultText({ id: 'echo-1', title: 'echo-guard', agent: 'codex', round: 2, mode: 'review' }, 'PASS');
+      mgr.enqueue(sAgy.id, echoedMsg, { system: true });
+      await vi.advanceTimersByTimeAsync(700);
+      expect(w1).toHaveLength(2);
+      drawAgy(`> ${echoedMsg.split('\n')[0]}`);
+      await vi.advanceTimersByTimeAsync(7000);
+      expect(w1).toHaveLength(2);
+      expect(mgr.list().find(x => x.id === sAgy.id)?.turnError).toBeUndefined();
+      expect(mgr.hook({ sessionId: sAgy.id, agent: 'agy', event: 'PreInvocation', at: Date.now(), payload: { conversationId: 'conv-g1' } }))
+        .toEqual({ userTurn: true });
+      mgr.hook({ sessionId: sAgy.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-g1', fullyIdle: true } });
+      drawAgy('');
+      await vi.advanceTimersByTimeAsync(2200);
+
+      // Guard 3 (BLOCKING #3): Survey overlay during post-Enter MUST block queued item 2 until overlay clears!
+      w1.length = 0;
+      let surveyRollback = 0;
+      mgr.enqueue(sAgy.id, 'survey-blocked-1', { system: true, onDeliveryFailed: () => { surveyRollback++; } });
+      await vi.advanceTimersByTimeAsync(700);
+      expect(w1).toHaveLength(2);
+      d1("\x1b[2J\x1b[31;1HHow's the CLI experience? 1: Bad  2: Fine  3: Good  0: Dismiss\x1b[32;1H──────────────────────────────────────────\x1b[33;1H> survey-blocked-1\x1b[34;1H──────────────────────────────────────────");
+      mgr.enqueue(sAgy.id, 'survey-queued-2', { system: true });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(w1).toHaveLength(2); // Item 2 NEVER pasted into open survey!
+      expect(surveyRollback).toBe(1);
+      expect(mgr.list().find(x => x.id === sAgy.id)?.queued).toBe(1);
+
+      // Once survey dismisses and clean idle prompt returns -> item 2 delivers automatically!
+      drawAgy('');
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(w1.join('')).toContain('survey-queued-2');
+      expect(w1.at(-1)).toBe('\r');
+      mgr.hook({ sessionId: sAgy.id, agent: 'agy', event: 'PreInvocation', at: Date.now(), payload: { conversationId: 'conv-g1' } });
+      mgr.hook({ sessionId: sAgy.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-g1', fullyIdle: true } });
+      drawAgy('');
+      await vi.advanceTimersByTimeAsync(2200);
+
+      // Guard 3b (BLOCKING #3 pre-Enter): Survey pops up mid-paste before Enter -> aborts with `menu-open` and NEVER writes `\r`!
+      w1.length = 0;
+      let preEnterMenuRollback = 0;
+      mgr.enqueue(sAgy.id, 'mid-paste-menu-msg', { system: true, onDeliveryFailed: () => { preEnterMenuRollback++; } });
+      await vi.advanceTimersByTimeAsync(260); // paste written, waiting 300ms for Enter
+      expect(w1).toHaveLength(1);
+      d1("\x1b[2J\x1b[31;1HHow's the CLI experience? 1: Bad  2: Fine  3: Good  0: Dismiss\x1b[32;1H──────────────────────────────────────────\x1b[33;1H> \x1b[34;1H──────────────────────────────────────────");
+      await vi.advanceTimersByTimeAsync(600);
+      expect(w1).toHaveLength(1); // NO `\r` written into survey!
+      expect(preEnterMenuRollback).toBe(1);
+      // Clear draft & survey
+      drawAgy('');
+      mgr.input(sAgy.id, '\x03');
+      mgr.hook({ sessionId: sAgy.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-g1', fullyIdle: true } });
+      await vi.advanceTimersByTimeAsync(5200);
+
+      // Guard 3c (R2 BLOCKING #2 + NON-BLOCKING #1): pre-deliver menu overlay holds queued item and correlates queueItemId when menu clears!
+      w1.length = 0;
+      d1("\x1b[2J\x1b[28;1HHow's the CLI experience? 1: Bad  2: Fine  3: Good  0: Dismiss\x1b[32;1H──────────────────────────────────────────\x1b[33;1H> \x1b[34;1H──────────────────────────────────────────");
+      mgr.enqueue(sAgy.id, 'pre-deliver-menu-held', { system: true });
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(w1).toHaveLength(0); // Held cleanly before pasting!
+      drawAgy('');
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(w1.join('')).toContain('pre-deliver-menu-held');
+      expect(w1.at(-1)).toBe('\r');
+      mgr.hook({ sessionId: sAgy.id, agent: 'agy', event: 'PreInvocation', at: Date.now(), payload: { conversationId: 'conv-g1' } });
+      mgr.hook({ sessionId: sAgy.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-g1', fullyIdle: true } });
+      drawAgy('');
+      await vi.advanceTimersByTimeAsync(2200);
+
+      // Guard 3d (R2 BLOCKING #2c): Multi-line draft inside composer rules containing "Press Enter to confirm" MUST submit cleanly (NOT aborted as menu-open)!
+      w1.length = 0;
+      mgr.enqueue(sAgy.id, 'Please follow:\nPress Enter to confirm', { system: true });
+      await vi.advanceTimersByTimeAsync(260);
+      d1('\x1b[2J\x1b[32;1H──────────────────────────────────────────\x1b[33;1H> Please follow:\x1b[34;1H  Press Enter to confirm\x1b[35;1H──────────────────────────────────────────\x1b[36;1H  Auto · Gemini 4 Neon');
+      await vi.advanceTimersByTimeAsync(500);
+      expect(w1.at(-1)).toBe('\r'); // Enter submitted cleanly!
+      mgr.hook({ sessionId: sAgy.id, agent: 'agy', event: 'PreInvocation', at: Date.now(), payload: { conversationId: 'conv-g1' } });
+      mgr.hook({ sessionId: sAgy.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-g1', fullyIdle: true } });
+      drawAgy('');
+      await vi.advanceTimersByTimeAsync(2200);
+
+      // Guard 4: shouldDeliver() flips false before T+6s -> rolls back without setting turnError!
+      w1.length = 0;
+      let stillValid = true;
+      let staleFailed = 0;
+      mgr.enqueue(sAgy.id, 'stale-before-unacked', {
+        system: true,
+        shouldDeliver: () => stillValid,
+        onDeliveryFailed: () => { staleFailed++; },
+      });
+      await vi.advanceTimersByTimeAsync(700);
+      expect(w1).toHaveLength(2);
+      stillValid = false;
+      await vi.advanceTimersByTimeAsync(7000);
+      expect(w1).toHaveLength(2);
+      expect(staleFailed).toBe(1);
+      expect(mgr.list().find(x => x.id === sAgy.id)?.turnError).toBeUndefined();
+
+      // Guard 5: Human message (`system: false`) unacked on empty prompt -> NEVER flags system turnError and NEVER re-pastes!
+      await vi.advanceTimersByTimeAsync(2200);
+      w1.length = 0;
+      mgr.enqueue(sAgy.id, 'human-typed-msg', { immediate: true });
+      await vi.advanceTimersByTimeAsync(700);
+      expect(w1).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(7000);
+      expect(w1).toHaveLength(2);
+      expect(mgr.list().find(x => x.id === sAgy.id)?.turnError).toBeUndefined();
+
+      // Guard 6: Mid-paste user typing & Enter-wait PermissionRequest both emit deliveryId-correlated `inject-aborted` logs!
+      await vi.advanceTimersByTimeAsync(2200);
+      w1.length = 0;
+      mgr.enqueue(sAgy.id, 'z'.repeat(4100), { system: true });
+      await vi.advanceTimersByTimeAsync(260);
+      mgr.input(sAgy.id, 'a');
+      mgr.input(sAgy.id, '\r');
+      mgr.hook({ sessionId: sAgy.id, agent: 'agy', event: 'PreInvocation', at: Date.now(), payload: { conversationId: 'conv-g1' } });
+      mgr.hook({ sessionId: sAgy.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-g1', fullyIdle: true } });
+      await vi.advanceTimersByTimeAsync(5200);
+      mgr.enqueue(sAgy.id, 'perm-abort-msg', { system: true });
+      await vi.advanceTimersByTimeAsync(260);
+      mgr.hook({ sessionId: sAgy.id, agent: 'agy', event: 'PermissionRequest', at: Date.now(), payload: { conversationId: 'conv-g1', tool_name: 'Bash' } });
+
+      // Guard 7 (NON-BLOCKING #2): agy >2MB synchronous burst triggers screenTerm resync without throwing and avoids false unacked error!
+      mgr.input(sAgy.id, '\x03'); // clear partial draft left by Guard 6 PermissionRequest abort
+      mgr.hook({ sessionId: sAgy.id, agent: 'agy', event: 'Stop', at: Date.now(), payload: { conversationId: 'conv-g1', fullyIdle: true } });
+      drawAgy('');
+      await vi.advanceTimersByTimeAsync(5200);
+      w1.length = 0;
+      mgr.enqueue(sAgy.id, 'post-resync-delivery', { system: true });
+      await vi.advanceTimersByTimeAsync(700);
+      d1('x'.repeat(2_200_000) + '\x1b[2J\x1b[32;1H──────────────────────────────────────────\x1b[33;1H> \x1b[34;1H──────────────────────────────────────────');
+      await vi.advanceTimersByTimeAsync(7000);
+      expect(mgr.list().find(x => x.id === sAgy.id)?.turnError).toBeUndefined();
+
+      // --- Session C: codex stuck `[Pasted Content ...]` retry + unacked fail-loud + resync ---
+      const sCodex = mgr.spawn({ taskId: 'tg2', projectId: 'p1', agent: 'codex', cwd: tmp, prompt: '', cols: 111, rows: 36 });
+      const key2 = [...writesByAgent.keys()][2];
+      const w2 = writesByAgent.get(key2)!;
+      const d2 = dataCbs.get(key2)!;
+      d2('\x1b[?2004h\x1b[2J\x1b[1;1H› Improve documentation in @filename\r\n  gpt-5.4 high · 95% left');
+      mgr.hook({ sessionId: sCodex.id, agent: 'codex', event: 'SessionStart', at: Date.now(), payload: { session_id: 'cx-g1', source: 'startup' } });
+      mgr.hook({ sessionId: sCodex.id, agent: 'codex', event: 'Stop', at: Date.now(), payload: { session_id: 'cx-g1' } });
+      await vi.advanceTimersByTimeAsync(2000);
+
+      // Codex stuck `[Pasted Content N chars]` -> single retry Enter -> succeeds!
+      const codexPayload = 'Codex 委派正文 ' + 'k'.repeat(250);
+      mgr.enqueue(sCodex.id, codexPayload, { system: true });
+      await vi.advanceTimersByTimeAsync(260);
+      d2(`\x1b[2J\x1b[1;1H› [Pasted Content ${codexPayload.length} chars]\r\n  gpt-5.4 high · 95% left`);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(w2).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(2100);
+      expect(w2).toHaveLength(3);
+      expect(w2[2]).toBe('\r');
+      expect(mgr.hook({ sessionId: sCodex.id, agent: 'codex', event: 'UserPromptSubmit', at: Date.now(), payload: { session_id: 'cx-g1' } }))
+        .toEqual({ userTurn: false, systemInjected: true });
+
+      // Codex unacked on empty prompt -> NO duplicate paste, rolls back & surfaces turnError!
+      mgr.hook({ sessionId: sCodex.id, agent: 'codex', event: 'Stop', at: Date.now(), payload: { session_id: 'cx-g1' } });
+      d2('\x1b[2J\x1b[1;1H› Improve documentation in @filename\r\n  gpt-5.4 high · 95% left');
+      await vi.advanceTimersByTimeAsync(2200);
+      w2.length = 0;
+      let codexFailed = 0;
+      mgr.enqueue(sCodex.id, 'codex-swallowed-system', { system: true, onDeliveryFailed: () => { codexFailed++; } });
+      await vi.advanceTimersByTimeAsync(800);
+      expect(w2).toEqual(['\x1b[200~codex-swallowed-system\x1b[201~', '\r']);
+      await vi.advanceTimersByTimeAsync(7000);
+      expect(w2).toEqual(['\x1b[200~codex-swallowed-system\x1b[201~', '\r']); // ZERO duplicate paste!
+      expect(codexFailed).toBe(1);
+      expect(mgr.list().find(x => x.id === sCodex.id)?.turnError?.kind).toBe('error');
+
+      // Codex >2MB burst resync & clean exit disposal
+      d2('y'.repeat(2_200_000) + '\x1b[2J\x1b[1;1H› ');
+      await vi.advanceTimersByTimeAsync(100);
+
+      const evLines = fs.readFileSync(path.join(tmp, 'events.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l) as Record<string, unknown>);
+      expect(evLines.some(e => e.kind === 'inject-aborted' && e.stage === 'paste' && e.reason === 'user-input' && typeof e.deliveryId === 'number')).toBe(true);
+      expect(evLines.some(e => e.kind === 'inject-aborted' && e.stage === 'enter' && e.reason === 'permission-request')).toBe(true);
+      expect(evLines.some(e => e.kind === 'inject-aborted' && e.stage === 'enter' && e.reason === 'menu-open')).toBe(true);
+      expect(evLines.some(e => e.kind === 'inject-menu-blocked' && e.stage === 'post-enter')).toBe(true);
+      const preDeliverMenuEv = evLines.find(e => e.kind === 'inject-menu-blocked' && e.stage === 'pre-deliver');
+      expect(preDeliverMenuEv?.queueItemId).toBeTruthy();
+      expect(evLines.some(e => e.kind === 'inject' && e.queueItemId === preDeliverMenuEv?.queueItemId)).toBe(true);
+      expect(evLines.some(e => e.kind === 'inject-unacked' && e.reason === 'prompt-mismatch')).toBe(true);
+      expect(evLines.some(e => e.kind === 'inject-unacked' && e.reason === 'missing-start-hook')).toBe(true);
+      expect(evLines.some(e => e.kind === 'inject-unacked' && e.reason === 'screen-resynced')).toBe(true);
+      expect(evLines.some(e => e.kind === 'inject-enter' && e.agent === 'codex')).toBe(true);
+      expect(evLines.some(e => e.kind === 'inject-unacked' && e.agent === 'codex' && e.reason === 'no-turn-hook')).toBe(true);
+    } finally {
+      for (const cb of exitCbs.values()) cb({ exitCode: 0 });
       await mgr.killAll();
       vi.useRealTimers();
       vi.restoreAllMocks();

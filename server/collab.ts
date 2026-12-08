@@ -392,8 +392,9 @@ export function createCollabManager(deps: CollabDeps) {
   }
 
   function disarmOnFailureOrCancel(sessionId: string): void {
+    deliveredHops.delete(sessionId);
     for (const [id, o] of obligations) {
-      if (o.targetSessionId === sessionId && o.stage === 'armed') {
+      if (o.targetSessionId === sessionId && (o.stage === 'armed' || o.stage === 'delivered')) {
         obligations.delete(id);
       }
     }
@@ -630,10 +631,15 @@ export function createCollabManager(deps: CollabDeps) {
     }
 
     const ready: ReplyObligation[] = [];
+    deliveredHops.delete(session.id);
     for (const [id, o] of obligations) {
-      if (o.targetTaskId === task.id && o.targetSessionId === session.id && o.stage === 'armed') {
-        ready.push(o);
-        obligations.delete(id);
+      if (o.targetTaskId === task.id && o.targetSessionId === session.id) {
+        if (o.stage === 'armed') {
+          ready.push(o);
+          obligations.delete(id);
+        } else if (o.stage === 'delivered') {
+          obligations.delete(id);
+        }
       }
     }
     if (!ready.length) return;

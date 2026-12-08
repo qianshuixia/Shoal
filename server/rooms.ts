@@ -1744,6 +1744,33 @@ export function createRoomManager(deps: RoomManagerDeps) {
             });
           }
         },
+        onDeliveryFailed: () => {
+          if (armedBySession.get(existingSession.id) !== active) return;
+          armedBySession.delete(existingSession.id);
+          if (active.holdsWriteLock) {
+            releaseRepoLockIfOwned(repoKey, roomId, freshRole.id);
+          }
+          const rFail = store.getRoom(roomId);
+          if (rFail && rFail.members[freshRole.id]) {
+            const mFail = rFail.members[freshRole.id];
+            const rolledBackSeq = mFail.lastDeliveredSeq === deliveredSeq ? active.prevDeliveredSeq : mFail.lastDeliveredSeq;
+            persistAndEmitRoom({
+              ...rFail,
+              members: {
+                ...rFail.members,
+                [freshRole.id]: {
+                  ...mFail,
+                  lastDeliveredSeq: rolledBackSeq,
+                  status: 'idle',
+                  queueReason: undefined,
+                  lastError: '自动投递未生效，已释放写锁并回滚未读游标，请检查终端或重新 @',
+                },
+              },
+              updatedAt: Date.now(),
+            });
+          }
+          void pumpQueues(roomId);
+        },
       });
 
       if (!ok) {

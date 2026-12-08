@@ -1349,6 +1349,19 @@ describe('cross-CLI delegation', () => {
       const autoReplies = deliveries.filter(d => d.isAutoReply);
       expect(autoReplies).toHaveLength(1);
       expect(autoReplies[0].targetTaskId).toBe(taskC.id);
+
+      // 4. Turn finishes (Stop) without ever firing UserPromptSubmit/PreInvocation:
+      // stale `delivered` obligation & deliveredHops MUST be cleared on Stop so a later unrelated system turn never hijacks it!
+      collab.onPromptStart(sessA.id, false);
+      collab.sendPeer(sessA.id, { target: taskB.id, note: 'missing-start-hook request', replyBack: true });
+      const reqMissingHook = deliveries.at(-1)!;
+      reqMissingHook.onDelivered?.();
+      // B finishes turn without calling onPromptStart(sessB2.id, true)
+      collab.onPrimaryStop({ task: { ...taskB, sessionId: sessB2.id }, session: sessB2, replyText: 'finished without start hook' });
+      // Later unrelated system turn on B completes -> MUST NOT auto-reply to A!
+      collab.onPromptStart(sessB2.id, true);
+      collab.onPrimaryStop({ task: { ...taskB, sessionId: sessB2.id }, session: sessB2, replyText: 'unrelated future system turn' });
+      expect(deliveries.filter(d => d.isAutoReply)).toHaveLength(1);
     } finally {
       fs.rmSync(rootDir, { recursive: true, force: true });
     }
