@@ -41,8 +41,8 @@ export const BACKDROP_PRESETS: readonly BackdropPresetMeta[] = [
     id: 'snow',
     label: '静夜落雪',
     shortLabel: '落雪',
-    desc: '柳絮绒雪与多变碎玉随阵风涡流翻飞，暖黄街灯柔光穿雪，窗檐披白纱偶有雪团扑簌跌落，支持可选冬夜听雪',
-    uiTrait: '暖灯穿雪、窗檐白纱、雪团扑簌与轻拂微融',
+    desc: '多形态六角雪花与羽状冰晶随阵风涡流轻旋飘落，暖黄街灯柔光映雪，窗檐披白纱偶有雪团扑簌跌落',
+    uiTrait: '六角晶雪、暖灯映雪、窗檐白纱与轻拂微融',
     mood: '童话冬夜',
   },
   {

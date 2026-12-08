@@ -6935,6 +6935,18 @@ button.sv-msg-chip:hover { background: rgba(255, 255, 255, .09); border-color: v
   background: rgba(164, 212, 250, .14);
   border-color: rgba(186, 224, 255, .32);
 }
+[data-audio-effect="embers"] .bp-audio-toggle.on {
+  background: rgba(255, 166, 78, .16);
+  border-color: rgba(255, 186, 108, .36);
+}
+[data-audio-effect="abyss"] .bp-audio-toggle.on {
+  background: rgba(88, 198, 206, .15);
+  border-color: rgba(112, 214, 222, .34);
+}
+[data-audio-effect="meteors"] .bp-audio-toggle.on {
+  background: rgba(154, 148, 250, .16);
+  border-color: rgba(176, 174, 255, .34);
+}
 .bp-audio-ico {
   width: 0.875rem;
   height: 0.875rem;
@@ -6948,6 +6960,15 @@ button.sv-msg-chip:hover { background: rgba(255, 255, 255, .09); border-color: v
   width: 6.5rem;
   accent-color: #9ed0ff;
   cursor: pointer;
+}
+[data-audio-effect="embers"] .bp-audio-slider {
+  accent-color: #ffb066;
+}
+[data-audio-effect="abyss"] .bp-audio-slider {
+  accent-color: #6fd3d8;
+}
+[data-audio-effect="meteors"] .bp-audio-slider {
+  accent-color: #b4b2ff;
 }
 .bp-audio-slider:disabled {
   opacity: 0.38;

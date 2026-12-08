@@ -18,12 +18,24 @@ import {
   setBackdropIntensity,
   setBackdropPreview,
 } from './backdrop.ts';
-import { BackdropEngine, collectUiLedges, focalAttenuation, quantizeFpsToRefresh, remainingFrameDelayMs, type SnowSoundEvent } from './backdropEngine.ts';
 import {
+  BackdropEngine,
+  collectUiLedges,
+  focalAttenuation,
+  quantizeFpsToRefresh,
+  remainingFrameDelayMs,
+  type BackdropSoundEvent,
+  type SnowSoundEvent,
+} from './backdropEngine.ts';
+import {
+  AmbientSoundscape,
+  audioMetaOf,
+  BACKDROP_AUDIO_META,
   DEFAULT_BACKDROP_AUDIO_ENABLED,
   DEFAULT_BACKDROP_AUDIO_VOLUME,
   getBackdropAudioEnabled,
   getBackdropAudioVolume,
+  parseBackdropAudioVolume,
   setBackdropAudioEnabled,
   setBackdropAudioVolume,
   SnowSoundscape,
@@ -442,9 +454,15 @@ describe('backdropEngine', () => {
     }
   });
 
-  it('keeps winter snow soundscape muted by default and safely syncs audio state', () => {
+  it('keeps ambient soundscape muted by default and supports all five active ambience presets with clean lifecycle', () => {
     expect(DEFAULT_BACKDROP_AUDIO_ENABLED).toBe(false);
     expect(DEFAULT_BACKDROP_AUDIO_VOLUME).toBeGreaterThan(0.1);
+    expect(audioMetaOf('none')).toBeNull();
+    for (const eff of ['rain', 'snow', 'embers', 'abyss', 'meteors'] as const) {
+      expect(BACKDROP_AUDIO_META[eff].label.length).toBeGreaterThan(0);
+      expect(audioMetaOf(eff)?.label).toBe(BACKDROP_AUDIO_META[eff].label);
+    }
+
     setBackdropAudioEnabled(false);
     expect(getBackdropAudioEnabled()).toBe(false);
     setBackdropAudioEnabled(true);
@@ -455,13 +473,373 @@ describe('backdropEngine', () => {
     expect(getBackdropAudioVolume()).toBeCloseTo(0.65, 2);
     setBackdropAudioVolume(DEFAULT_BACKDROP_AUDIO_VOLUME);
 
-    // Soundscape stays inert safely in non-browser/no-AudioContext environments
-    const scape = new SnowSoundscape();
-    scape.sync('snow', 'vivid', true, true);
-    scape.handleSnowEvent({ type: 'clump', intensity: 0.7, xRatio: 0.5 });
-    scape.sync('rain', 'vivid', true, true);
-    expect(scape.isRunning()).toBe(false);
-    scape.dispose();
+    // Soundscape stays inert safely in non-browser/no-AudioContext environments, and SnowSoundscape remains both a type and value export.
+    const inert: SnowSoundscape = new SnowSoundscape();
+    inert.sync('snow', 'vivid', true, true);
+    inert.handleSnowEvent({ type: 'clump', intensity: 0.7, xRatio: 0.5 });
+    inert.sync('rain', 'vivid', true, true);
+    expect(inert.isRunning()).toBe(false);
+    inert.dispose();
+
+    // Empty localStorage must resolve to DEFAULT_BACKDROP_AUDIO_VOLUME (not Number(null) === 0 -> 0.05).
+    expect(parseBackdropAudioVolume(null)).toBe(DEFAULT_BACKDROP_AUDIO_VOLUME);
+    expect(parseBackdropAudioVolume('')).toBe(DEFAULT_BACKDROP_AUDIO_VOLUME);
+    expect(parseBackdropAudioVolume('0.75')).toBe(0.75);
+    expect(parseBackdropAudioVolume('0.01')).toBe(0.05);
+
+    // With a mocked Web Audio API context, every active preset starts, switches, processes physics events, and tears down cleanly.
+    const prevWin = globalThis.window;
+    const startedSources: Array<{ stop: ReturnType<typeof vi.fn> }> = [];
+    const closeSpy = vi.fn(async () => {});
+    const suspendSpy = vi.fn(async () => {});
+    const resumeSpy = vi.fn(async () => {});
+
+    const makeParam = (initial = 0) => ({
+      value: initial,
+      setValueAtTime: vi.fn(),
+      linearRampToValueAtTime: vi.fn(),
+      exponentialRampToValueAtTime: vi.fn(),
+      cancelScheduledValues: vi.fn(),
+    });
+    const makeNode = () => ({ connect: vi.fn(), disconnect: vi.fn() });
+
+    class FakeAudioContext {
+      sampleRate = 44100;
+      currentTime = 1.0;
+      state: AudioContextState = 'running';
+      destination = makeNode();
+      createBuffer(_ch: number, len: number) {
+        const data = new Float32Array(len);
+        return { getChannelData: () => data };
+      }
+      createBufferSource() {
+        const src = { ...makeNode(), buffer: null as unknown, loop: false, start: vi.fn(), stop: vi.fn() };
+        startedSources.push(src);
+        return src;
+      }
+      createOscillator() {
+        const osc = { ...makeNode(), type: 'sine', frequency: makeParam(220), start: vi.fn(), stop: vi.fn() };
+        startedSources.push(osc);
+        return osc;
+      }
+      createBiquadFilter() {
+        return { ...makeNode(), type: 'lowpass', frequency: makeParam(400), Q: makeParam(1) };
+      }
+      createGain() {
+        return { ...makeNode(), gain: makeParam(0.1) };
+      }
+      createStereoPanner() {
+        return { ...makeNode(), pan: makeParam(0) };
+      }
+      resume = resumeSpy;
+      suspend = suspendSpy;
+      close = closeSpy;
+    }
+
+    (globalThis as { window?: unknown }).window = {
+      AudioContext: FakeAudioContext,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    vi.useFakeTimers();
+    try {
+      const scape = new AmbientSoundscape();
+      const presets = ['rain', 'snow', 'embers', 'abyss', 'meteors'] as const;
+      for (const eff of presets) {
+        const beforeCount = startedSources.length;
+        scape.sync(eff, 'vivid', true, true);
+        expect(scape.isRunning()).toBe(true);
+        expect(scape.getActiveEffect()).toBe(eff);
+        expect(startedSources.length).toBeGreaterThan(beforeCount);
+
+        if (eff === 'rain') {
+          scape.handleEvent({ effect: 'rain', type: 'splash', intensity: 0.8, xRatio: 0.3 });
+          scape.handleEvent({ effect: 'rain', type: 'lightning', intensity: 0.9, xRatio: 0.7 });
+          vi.advanceTimersByTime(1100);
+        } else if (eff === 'snow') {
+          scape.handleEvent({ effect: 'snow', type: 'gust', intensity: 0.75, xRatio: 0.4 });
+          scape.handleEvent({ effect: 'snow', type: 'clump', intensity: 0.8, xRatio: 0.6 });
+        } else if (eff === 'embers') {
+          scape.handleEvent({ effect: 'embers', type: 'crackle', intensity: 0.85, xRatio: 0.5 });
+        } else if (eff === 'abyss') {
+          scape.handleEvent({ effect: 'abyss', type: 'bubble', intensity: 0.7, xRatio: 0.25 });
+        } else if (eff === 'meteors') {
+          scape.handleEvent({ effect: 'meteors', type: 'meteor', intensity: 0.9, xRatio: 0.8 });
+        }
+      }
+
+      // Switching to "none" stops playback and suspends AudioContext after fade-out.
+      scape.sync('none', 'vivid', true, true);
+      expect(scape.isRunning()).toBe(false);
+      expect(scape.getActiveEffect()).toBeNull();
+      vi.advanceTimersByTime(500);
+      expect(suspendSpy).toHaveBeenCalled();
+
+      scape.dispose();
+      expect(closeSpy).toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      if (prevWin === undefined) delete (globalThis as { window?: unknown }).window;
+      else (globalThis as { window?: unknown }).window = prevWin;
+    }
+  });
+
+  it('cancels delayed thunder timers on preset switch, preserves unlock listeners across touch pointerdown/pointerup, and suspends if stop races async resume', async () => {
+    const prevWin = globalThis.window;
+    const listeners = new Map<string, Set<() => void>>();
+    const startedByKind: string[] = [];
+    const harness: {
+      ctx: FakeAsyncAudioContext | null;
+      resolveResume: (() => void) | null;
+      resolveSuspend: (() => void) | null;
+      resumeBlocks: boolean;
+      suspendBlocks: boolean;
+      flushResume(): void;
+      flushSuspend(): void;
+    } = {
+      ctx: null,
+      resolveResume: null,
+      resolveSuspend: null,
+      resumeBlocks: true,
+      suspendBlocks: false,
+      flushResume() {
+        this.resolveResume?.();
+      },
+      flushSuspend() {
+        this.resolveSuspend?.();
+      },
+    };
+    const suspendSpy = vi.fn(() => new Promise<void>((res) => {
+      if (!harness.suspendBlocks) {
+        if (harness.ctx) harness.ctx.state = 'suspended';
+        res();
+      } else {
+        harness.resolveSuspend = () => {
+          if (harness.ctx) harness.ctx.state = 'suspended';
+          res();
+        };
+      }
+    }));
+    const closeSpy = vi.fn(async () => {});
+
+    const makeParam = (initial = 0) => ({
+      value: initial,
+      setValueAtTime: vi.fn(),
+      linearRampToValueAtTime: vi.fn(),
+      exponentialRampToValueAtTime: vi.fn(),
+      cancelScheduledValues: vi.fn(),
+    });
+    const makeNode = () => ({ connect: vi.fn(), disconnect: vi.fn() });
+
+    class FakeAsyncAudioContext {
+      sampleRate = 44100;
+      currentTime = 1.0;
+      state: AudioContextState = 'suspended';
+      destination = makeNode();
+      constructor() {
+        harness.ctx = this;
+      }
+      createBuffer(_ch: number, len: number) {
+        const data = new Float32Array(len);
+        return { length: len, getChannelData: () => data };
+      }
+      createBufferSource() {
+        const node = {
+          ...makeNode(),
+          buffer: null as { length?: number } | null,
+          loop: false,
+          start: vi.fn(() => startedByKind.push(node.loop ? 'loop-buf' : 'oneshot-buf')),
+          stop: vi.fn(),
+        };
+        return node;
+      }
+      createOscillator() {
+        return {
+          ...makeNode(),
+          type: 'sine',
+          frequency: makeParam(220),
+          start: vi.fn(() => startedByKind.push('osc')),
+          stop: vi.fn(),
+        };
+      }
+      createBiquadFilter() {
+        return { ...makeNode(), type: 'lowpass', frequency: makeParam(400), Q: makeParam(1) };
+      }
+      createGain() {
+        return { ...makeNode(), gain: makeParam(0.1) };
+      }
+      createStereoPanner() {
+        return { ...makeNode(), pan: makeParam(0) };
+      }
+      resume = vi.fn(() => new Promise<void>((res) => {
+        if (!harness.resumeBlocks) {
+          this.state = 'running';
+          res();
+        } else {
+          harness.resolveResume = () => {
+            this.state = 'running';
+            res();
+          };
+        }
+      }));
+      suspend = suspendSpy;
+      close = closeSpy;
+    }
+
+    (globalThis as { window?: unknown }).window = {
+      AudioContext: FakeAsyncAudioContext,
+      addEventListener: (type: string, fn: () => void) => {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type)!.add(fn);
+      },
+      removeEventListener: (type: string, fn: () => void) => {
+        listeners.get(type)?.delete(fn);
+      },
+    };
+    vi.useFakeTimers();
+    try {
+      const scape = new AmbientSoundscape();
+
+      // 1. Touch gesture: pointerdown does NOT immediately remove pointerup/keydown listeners while resume is still blocked
+      scape.sync('rain', 'vivid', true, true);
+      expect(listeners.get('pointerdown')?.size).toBe(1);
+      expect(listeners.get('pointerup')?.size).toBe(1);
+      expect(listeners.get('keydown')?.size).toBe(1);
+
+      // Simulate pointerdown failing to unlock yet (still suspended)
+      for (const fn of Array.from(listeners.get('pointerdown') ?? [])) fn();
+      expect(listeners.get('pointerup')?.size).toBe(1);
+      expect(listeners.get('keydown')?.size).toBe(1);
+
+      // Now touch pointerup succeeds in unlocking AudioContext
+      harness.resumeBlocks = false;
+      for (const fn of Array.from(listeners.get('pointerup') ?? [])) fn();
+      await Promise.resolve();
+      expect(harness.ctx?.state).toBe('running');
+      expect(listeners.get('pointerup')?.size ?? 0).toBe(0);
+
+      // 2. Repeated sync with same effect does NOT recreate sources (prevents double bed from click + React effect)
+      const countBeforeResync = startedByKind.length;
+      scape.sync('rain', 'vivid', true, true);
+      expect(startedByKind.length).toBe(countBeforeResync);
+
+      // 3. Stale lightning thunder timer MUST be cancelled on preset switch so switching back to rain never fires old thunder
+      scape.handleEvent({ effect: 'rain', type: 'lightning', intensity: 0.9, xRatio: 0.6 });
+      scape.sync('snow', 'vivid', true, true);
+      vi.advanceTimersByTime(150);
+      scape.sync('rain', 'vivid', true, true);
+      const loopBufsAfterReenter = startedByKind.filter((k) => k === 'loop-buf').length;
+      // Advance 1100ms past the old 460..980ms lightning thunder delay; thunder uses a looping brown-noise source so count must stay unchanged.
+      vi.advanceTimersByTime(1100);
+      expect(startedByKind.filter((k) => k === 'loop-buf').length).toBe(loopBufsAfterReenter);
+
+      // Switching to 'none' right after lightning cancels thunder immediately so zero timers remain after 420ms fade-out.
+      scape.handleEvent({ effect: 'rain', type: 'lightning', intensity: 0.9, xRatio: 0.6 });
+      scape.sync('none', 'vivid', true, true);
+      vi.advanceTimersByTime(500);
+      expect(vi.getTimerCount()).toBe(0);
+
+      // 4. Async resume() resolving AFTER stop() must immediately re-suspend AudioContext instead of leaking a running context
+      harness.resumeBlocks = true;
+      harness.resolveResume = null;
+      suspendSpy.mockClear();
+      scape.sync('snow', 'vivid', true, true);
+      expect(harness.ctx?.state).toBe('suspended');
+      scape.sync('none', 'vivid', true, true);
+      vi.advanceTimersByTime(500);
+      expect(suspendSpy).not.toHaveBeenCalled();
+      // Now the delayed resume() promise finally resolves after stop()
+      harness.flushResume();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(scape.isRunning()).toBe(false);
+      expect(suspendSpy).toHaveBeenCalledTimes(1);
+      expect(harness.ctx?.state).toBe('suspended');
+
+      // 5. Reverse race: async suspend() resolving AFTER start() must immediately re-resume AudioContext instead of staying muted
+      harness.resumeBlocks = false;
+      harness.suspendBlocks = true;
+      harness.resolveSuspend = null;
+      scape.sync('rain', 'vivid', true, true);
+      await Promise.resolve();
+      expect(harness.ctx?.state).toBe('running');
+      const resumeCallsBeforeRace = harness.ctx!.resume.mock.calls.length;
+      scape.sync('none', 'vivid', true, true);
+      // 420ms timer triggers async suspend(), state is still 'running' while suspend is in flight
+      vi.advanceTimersByTime(450);
+      expect(harness.ctx?.state).toBe('running');
+      // User re-enables audio before suspend() finishes
+      scape.sync('rain', 'vivid', true, true);
+      expect(scape.isRunning()).toBe(true);
+      // Now the in-flight suspend() finally resolves and transitions state to 'suspended'
+      harness.flushSuspend();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(harness.ctx!.resume.mock.calls.length).toBeGreaterThan(resumeCallsBeforeRace);
+      expect(harness.ctx?.state).toBe('running');
+
+      scape.dispose();
+      expect(closeSpy).toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      if (prevWin === undefined) delete (globalThis as { window?: unknown }).window;
+      else (globalThis as { window?: unknown }).window = prevWin;
+    }
+  });
+
+  it('emits physics-linked sound events across rain, embers, abyss, and meteors presets', () => {
+    const saw = new Set<string>();
+    const cases: Array<{ effect: 'rain' | 'embers' | 'abyss' | 'meteors'; steps: number }> = [
+      { effect: 'rain', steps: 420 },
+      { effect: 'embers', steps: 320 },
+      { effect: 'abyss', steps: 380 },
+      { effect: 'meteors', steps: 140 },
+    ];
+    for (const c of cases) {
+      const eng = new BackdropEngine({ effect: c.effect, intensity: 'vivid', theme: 'midnight', variant: 'fullscreen' });
+      eng.setSoundEventListener((ev: BackdropSoundEvent) => {
+        saw.add(`${ev.effect}:${ev.type}`);
+      });
+      eng.resize(1440, 900);
+      for (let i = 0; i < c.steps; i++) eng.step(1 / 25);
+    }
+    expect(saw.has('rain:lightning')).toBe(true);
+    expect(saw.has('rain:splash')).toBe(true);
+    expect(saw.has('embers:crackle')).toBe(true);
+    expect(saw.has('abyss:bubble')).toBe(true);
+    expect(saw.has('meteors:meteor')).toBe(true);
+  });
+
+  it('renders multi-variant crystalline snowflake sprites (64px/72px) instead of round bokeh blobs', () => {
+    const prevDoc = globalThis.document;
+    (globalThis as { document?: unknown }).document = {
+      createElement: () => ({
+        width: 0,
+        height: 0,
+        getContext: () => ({
+          ...mockCtx(),
+          translate: vi.fn(),
+          rotate: vi.fn(),
+          globalCompositeOperation: 'source-over',
+        }),
+      }),
+    };
+    try {
+      const snow = new BackdropEngine({ effect: 'snow', intensity: 'vivid', theme: 'midnight', variant: 'fullscreen' });
+      snow.resize(1440, 900);
+      const ctx = { ...mockCtx(), translate: vi.fn(), rotate: vi.fn() } as unknown as CanvasRenderingContext2D;
+      snow.render(ctx);
+      const drawnImgs = (ctx.drawImage as ReturnType<typeof vi.fn>).mock.calls.map((args) => args[0] as { width?: number; height?: number });
+      const standardCrystals = drawnImgs.filter((img) => img?.width === 64 && img?.height === 64);
+      const nearHeroCrystals = drawnImgs.filter((img) => img?.width === 72 && img?.height === 72);
+      const legacyBokehOrFluffy = drawnImgs.filter((img) => img?.width === 52 || img?.width === 36);
+      expect(standardCrystals.length).toBeGreaterThan(50);
+      expect(nearHeroCrystals.length).toBeGreaterThan(5);
+      expect(legacyBokehOrFluffy.length).toBe(0);
+    } finally {
+      if (prevDoc === undefined) delete (globalThis as { document?: unknown }).document;
+      else (globalThis as { document?: unknown }).document = prevDoc;
+    }
   });
 
   it('prunes settled snow and ledge caps when ledges move or disappear and reports ledge changes accurately', () => {

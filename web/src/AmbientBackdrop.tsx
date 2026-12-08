@@ -23,9 +23,10 @@ import {
   type BackdropVariant,
 } from './backdropEngine.ts';
 import {
+  ambientSoundscape,
+  audioMetaOf,
   setBackdropAudioEnabled,
   setBackdropAudioVolume,
-  snowSoundscape,
   useBackdropAudioEnabled,
   useBackdropAudioVolume,
 } from './ambientAudio.ts';
@@ -509,10 +510,10 @@ export function BackdropCanvas({
       engine.setPointer(0, 0, 0, 0, false);
     };
 
-    if (variant === 'fullscreen' && effect === 'snow') {
-      engine.setSnowEventListener((ev) => snowSoundscape.handleSnowEvent(ev));
+    if (variant === 'fullscreen') {
+      engine.setSoundEventListener((ev) => ambientSoundscape.handleEvent(ev));
     } else {
-      engine.setSnowEventListener(null);
+      engine.setSoundEventListener(null);
     }
 
     if (variant === 'preview' && typeof ResizeObserver !== 'undefined') {
@@ -558,7 +559,7 @@ export function BackdropCanvas({
       stopped = true;
       stop();
       releaseHzProbe?.();
-      engine.setSnowEventListener(null);
+      engine.setSoundEventListener(null);
       engine.setPointer(0, 0, 0, 0, false);
       if (ledgeRaf) cancelAnimationFrame(ledgeRaf);
       if (interactResumeTimer) clearTimeout(interactResumeTimer);
@@ -603,19 +604,24 @@ export const AmbientBackdrop = memo(function AmbientBackdrop() {
   const overlayOpen = useBackdropOverlayOpen();
   const theme = useUiTheme();
 
-  // Keep optional procedural winter snow soundscape synced with committed effect, intensity, and tab visibility.
+  // Keep optional procedural ambient soundscape synced with committed effect, intensity, and tab visibility.
+  // Do NOT stop on dependency updates (which would tear down a bed already started synchronously inside a click handler);
+  // switching to 'none' or muting stops via sync(), and unmount stops cleanly via the dedicated unmount effect below.
   useEffect(() => {
     const syncAudio = () => {
       const visible = typeof document === 'undefined' ? true : document.visibilityState !== 'hidden';
-      snowSoundscape.sync(savedEffect, intensity, audioEnabled, visible);
+      ambientSoundscape.sync(savedEffect, intensity, audioEnabled, visible);
     };
     syncAudio();
     document.addEventListener('visibilitychange', syncAudio);
     return () => {
       document.removeEventListener('visibilitychange', syncAudio);
-      snowSoundscape.stop();
     };
   }, [savedEffect, intensity, audioEnabled]);
+
+  useEffect(() => () => {
+    ambientSoundscape.stop();
+  }, []);
 
   // Debounce hover preview dwell (~180ms) before switching the fullscreen canvas so rapid pointer sweeps never churn textures.
   const [debouncedPreview, setDebouncedPreview] = useState<BackdropEffect | null>(preview);
@@ -829,6 +835,7 @@ export function BackdropPopover({
   const preview = useBackdropPreview();
   const theme = useUiTheme();
   const shownEffect = preview ?? savedEffect;
+  const audioMeta = audioMetaOf(savedEffect);
 
   useEffect(() => acquireBackdropOverlay(true), []);
 
@@ -900,7 +907,12 @@ export function BackdropPopover({
               title={preset.desc}
               onMouseEnter={() => setBackdropPreview(preset.id)}
               onFocus={() => setBackdropPreview(preset.id)}
-              onClick={() => setBackdropEffect(preset.id)}
+              onClick={() => {
+                setBackdropEffect(preset.id);
+                if (audioEnabled) {
+                  ambientSoundscape.sync(preset.id, intensity, true, document.visibilityState !== 'hidden');
+                }
+              }}
             >
               <BackdropIcon effect={preset.id} className="bp-tile-ico" />
               <span className="bp-tile-name">{preset.shortLabel}</span>
@@ -909,15 +921,19 @@ export function BackdropPopover({
         })}
       </div>
 
-      {savedEffect === 'snow' && (
-        <div className="bp-audio-row" data-testid="backdrop-quick-audio">
+      {audioMeta && (
+        <div className="bp-audio-row" data-testid="backdrop-quick-audio" data-audio-effect={savedEffect}>
           <button
             type="button"
             className={`ghost bp-audio-toggle ${audioEnabled ? 'on' : ''}`}
             aria-pressed={audioEnabled}
             data-testid="backdrop-quick-audio-toggle"
-            title="开启/关闭冬夜落雪白噪与雪团跌落轻响（纯本地合成）"
-            onClick={() => setBackdropAudioEnabled(!audioEnabled)}
+            title={audioMeta.tooltip}
+            onClick={() => {
+              const next = !audioEnabled;
+              setBackdropAudioEnabled(next);
+              ambientSoundscape.sync(savedEffect, intensity, next, document.visibilityState !== 'hidden');
+            }}
           >
             <svg className="bp-audio-ico" viewBox="0 0 16 16" aria-hidden="true">
               <path d="M2.5 6.2h2.6l3.4-2.8v9.2L5.1 9.8H2.5z" />
@@ -930,7 +946,7 @@ export function BackdropPopover({
                 <path d="M10.6 5.6 14 10.4M14 5.6 10.6 10.4" />
               )}
             </svg>
-            <span>冬夜听雪</span>
+            <span>{audioMeta.label}</span>
           </button>
           <input
             type="range"
@@ -940,7 +956,7 @@ export function BackdropPopover({
             step={0.05}
             value={audioVolume}
             disabled={!audioEnabled}
-            aria-label="冬夜听雪音量"
+            aria-label={`${audioMeta.label}音量`}
             data-testid="backdrop-quick-audio-volume"
             onChange={(e) => setBackdropAudioVolume(Number(e.target.value))}
           />
@@ -1006,6 +1022,7 @@ export function AppearanceSettingsSection({ visible }: { visible: boolean }) {
 
   const shownEffect = preview ?? savedEffect;
   const isPreviewing = preview !== null && preview !== savedEffect;
+  const audioMeta = audioMetaOf(savedEffect);
 
   return (
     <div className="settings-group" id="sec-appearance" data-testid="appearance-settings-section">
@@ -1103,7 +1120,12 @@ export function AppearanceSettingsSection({ visible }: { visible: boolean }) {
                 onMouseEnter={() => setBackdropPreview(preset.id)}
                 onFocus={() => setBackdropPreview(preset.id)}
                 onBlur={() => setBackdropPreview(null)}
-                onClick={() => setBackdropEffect(preset.id)}
+                onClick={() => {
+                setBackdropEffect(preset.id);
+                if (audioEnabled) {
+                  ambientSoundscape.sync(preset.id, intensity, true, document.visibilityState !== 'hidden');
+                }
+              }}
               >
                 <div className="ap-preset-top">
                   <span className="ap-preset-ico-wrap">
@@ -1146,19 +1168,27 @@ export function AppearanceSettingsSection({ visible }: { visible: boolean }) {
 
         <div className="settings-item ap-intensity-item">
           <div className="settings-item-info">
-            <div className="settings-item-title">冬夜听雪声景（仅落雪主题）</div>
+            <div className="settings-item-title">
+              {audioMeta ? `氛围声景（${audioMeta.label}）` : '背景氛围声景'}
+            </div>
             <span className="settings-item-desc">
-              纯本地 Web Audio 程序化合成：落雪簌簌、极静低频远风，并与窗檐雪团跌落实时联动（默认静音，窗口切至后台自动淡出）
+              {audioMeta
+                ? `纯本地 Web Audio 程序化合成：${audioMeta.desc}（默认静音，窗口切至后台自动淡出）`
+                : '纯本地 Web Audio 程序化合成，为细雨、落雪、余烬、深海、流星提供专属环境白噪与动态事件联动（选择任意氛围后可开启，窗口切至后台自动淡出）'}
             </span>
           </div>
-          <div className="ap-audio-controls" data-testid="setting-backdrop-audio">
+          <div className="ap-audio-controls" data-testid="setting-backdrop-audio" data-audio-effect={savedEffect}>
             <button
               type="button"
               className={`cli-perm-btn ${audioEnabled ? 'on is-full' : ''}`}
               aria-pressed={audioEnabled}
-              disabled={savedEffect !== 'snow'}
+              disabled={savedEffect === 'none'}
               data-testid="setting-backdrop-audio-toggle"
-              onClick={() => setBackdropAudioEnabled(!audioEnabled)}
+              onClick={() => {
+              const next = !audioEnabled;
+              setBackdropAudioEnabled(next);
+              ambientSoundscape.sync(savedEffect, intensity, next, document.visibilityState !== 'hidden');
+            }}
             >
               {audioEnabled ? '已开启' : '已静音'}
             </button>
@@ -1169,8 +1199,8 @@ export function AppearanceSettingsSection({ visible }: { visible: boolean }) {
               max={1}
               step={0.05}
               value={audioVolume}
-              disabled={savedEffect !== 'snow' || !audioEnabled}
-              aria-label="冬夜听雪音量"
+              disabled={savedEffect === 'none' || !audioEnabled}
+              aria-label={audioMeta ? `${audioMeta.label}音量` : '背景氛围声景音量'}
               data-testid="setting-backdrop-audio-volume"
               onChange={(e) => setBackdropAudioVolume(Number(e.target.value))}
             />
