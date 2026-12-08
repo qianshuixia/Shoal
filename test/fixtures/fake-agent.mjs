@@ -442,6 +442,77 @@ function submit() {
     };
     mode = 'question';
     renderQuestion();
+  } else if (cmd === 'question-claude-fullscreen') {
+    // Simulates real Claude Code v2.1.326 `"tui": "fullscreen"` AskUserQuestion in alternate screen (\x1b[?1049h):
+    // - Fires PermissionRequest(tool_name: 'AskUserQuestion') so status moves to needs_you with questionWaiting=true
+    // - Cursor-addresses rows > 24 and pads every row to full width (triggering Windows ConPTY `isWrapped = true`)
+    // - Q1 (with inline `4. Type something.` + divider + `5. Chat about this`) -> Q2 (`☒` tab) -> no-hint `Review your answers`
+    const t0 = Date.now();
+    fs.appendFileSync(transcript, JSON.stringify({
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: new Date(t0).toISOString(),
+      model: 'claude-opus-5-5',
+      content: '我看了视频，问题主要来自品质整件换色，请你确认以下两项方向。',
+      tool_calls: [{
+        name: 'AskUserQuestion',
+        args: {
+          questions: [
+            { header: '品质表现', question: '接下来走哪个方向？', options: [{ label: '取消世界里的换色（推荐）' }, { label: '收敛换色，先出样张' }, { label: '先关默认，等粒子一起看' }] },
+            { header: '光武光晕', question: '枪头那圈柔边的光武光晕，要不要另开一个包改成像素硬边？', options: [{ label: '开包改硬边（推荐）' }, { label: '先不动' }] },
+          ],
+        },
+      }],
+    }) + '\n');
+    hook('PermissionRequest', { tool_name: 'AskUserQuestion' });
+    qState = {
+      claudeFullscreen: true,
+      idx: 0,
+      cursor: 0,
+      review: false,
+      reviewCursor: 0,
+      writeIn: false,
+      writeInBuf: '',
+      answers: [null, null],
+      questions: [
+        {
+          header: '品质表现',
+          title: '虾哥，视频里难看的主要原因是「品质整件换色」。接下来走哪个方向？',
+          multi: false,
+          options: [
+            '取消世界里的换色（推荐）',
+            '收敛换色，先出样张',
+            '先关默认，等粒子一起看',
+            'Type something.',
+            'Chat about this',
+          ],
+          descriptions: [
+            '骑士和武器身上不再换色，扫光和描边也关掉。品质只在 UI 上显示。',
+            '保留换色，但只给金属件最亮的那一层加一点品质色。',
+            '现在只把发行版默认改回关（止血），等 L-2 粒子样张一起比。',
+          ],
+        },
+        {
+          header: '光武光晕',
+          title: '枪头那圈柔边的光武光晕，要不要另开一个包改成像素硬边？',
+          multi: false,
+          options: [
+            '开包改硬边（推荐）',
+            '先不动',
+            'Type something.',
+            'Chat about this',
+          ],
+          descriptions: [
+            '光晕改成按像素格量化的硬边亮环，色系和强度档不变。',
+            '光武光晕保持现状，以后再说。',
+          ],
+        },
+      ],
+    };
+    mode = 'question';
+    out('\x1b[?1049h\x1b[?1000;1006h');
+    renderQuestion();
   } else if (cmd === 'stream' || (cmd !== 'shoal' && marker?.[1] === 'stream')) {
     // Simulates an agy-style multi-stage streaming turn: live thinking + todolist -> tool step -> live PTY answer -> lossless Markdown.
     const fileArg = cmd === 'stream' ? [arg, ...rest].filter(Boolean).join(' ').trim() : '';
@@ -948,8 +1019,63 @@ let askText = '';
 let qState = null;
 let escNoStop = false;
 
+function renderClaudeFullscreenQuestion() {
+  if (!qState) return;
+  const cols = process.stdout.columns || 120;
+  const rows = process.stdout.rows || 36;
+  const cjkLen = (s) => [...s].reduce((n, ch) => n + (/[\u3000-\u303f\u3400-\u9fff\uf900-\ufaff\uff00-\uffef]/.test(ch) ? 2 : 1), 0);
+  const fullRow = (s) => s + ' '.repeat(Math.max(0, cols - cjkLen(s)));
+  const rule = '─'.repeat(cols);
+  const tabs = qState.questions
+    .map((q, i) => `${qState.answers[i] ? '☒' : '☐'} ${q.header}`)
+    .join('  ');
+  const tabLine = `←  ${tabs}  ✔ Submit  →`;
+  const body = [];
+  body.push(fullRow('● 我看了视频，问题主要来自品质整件换色。 · summary'));
+  body.push(rule);
+  body.push(fullRow(tabLine));
+  body.push(' '.repeat(cols));
+  if (qState.review) {
+    body.push(fullRow('Review your answers'));
+    body.push(' '.repeat(cols));
+    qState.questions.forEach((q, idx) => {
+      const prefix = idx === 0 ? ' │ ● ' : ' ● ';
+      body.push(fullRow(`${prefix}${q.title}`));
+      body.push(fullRow(`   → ${qState.answers[idx] ?? '(unanswered)'}`));
+    });
+    body.push(' '.repeat(cols));
+    body.push(fullRow('Ready to submit your answers?'));
+    body.push(' '.repeat(cols));
+    body.push(fullRow(`${qState.reviewCursor === 0 ? '❯ ' : '  '}1. Submit answers`));
+    body.push(fullRow(`${qState.reviewCursor === 1 ? '❯ ' : '  '}2. Cancel`));
+  } else {
+    const q = qState.questions[qState.idx];
+    body.push(fullRow(`│ ${q.title}`));
+    body.push(' '.repeat(cols));
+    q.options.forEach((opt, i) => {
+      const isChat = /^chat about this$/i.test(opt);
+      if (isChat) body.push(rule);
+      const prefix = i === qState.cursor ? '❯ ' : '  ';
+      const isType = /^type something\.?$/i.test(opt);
+      const label = isType && qState.cursor === i && qState.writeInBuf ? qState.writeInBuf : opt;
+      body.push(fullRow(`${prefix}${i + 1}. ${label}`));
+      const desc = q.descriptions?.[i];
+      if (desc) body.push(`\x1b[38;2;153;153;153m${fullRow(`     ${desc}`)}\x1b[m`);
+    });
+    body.push(' '.repeat(cols));
+    body.push(`\x1b[38;2;153;153;153m${fullRow('Enter to select · Tab/Arrow keys to navigate · Esc to cancel')}\x1b[m`);
+  }
+  // Anchor strictly near the bottom of the full `rows` screen (> 24 rows) without `\r\n` so ConPTY-style wrapping applies.
+  const startRow = Math.max(1, rows - body.length + 1);
+  out(`\x1b[2J\x1b[${startRow};1H${body.join('')}`);
+}
+
 function renderQuestion() {
   if (!qState) return;
+  if (qState.claudeFullscreen) {
+    renderClaudeFullscreenQuestion();
+    return;
+  }
   const lines = ['\x1b[2J\x1b[H', '────────────────────────────────────────────────────────────────────────────────', ''];
   if (qState.review) {
     lines.push('Review Answers', '');
@@ -1025,6 +1151,23 @@ function finishQuestion(cancelled = false) {
     content: summary,
   }) + '\n');
   const finalReply = cancelled ? '已收到取消指令。' : `已收到全部 ${qs.questions.length} 项选择：\n\n${summary}`;
+  if (qs.claudeFullscreen) {
+    const cols = process.stdout.columns || 120;
+    const rule = '─'.repeat(cols);
+    fs.appendFileSync(transcript, JSON.stringify({
+      step_index: 3,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: new Date(tDone + 50).toISOString(),
+      model: 'claude-opus-5-5',
+      content: finalReply,
+    }) + '\n');
+    out(
+      `\x1b[2J\x1b[1;1H● Answered Claude's questions:\r\n  ⎿  ${summary.replaceAll('\n', '\r\n     ')}\r\n\r\n${rule}\r\n❯ \r\n${rule}\r\n  ⏵⏵ bypass permissions on (shift+tab to cycle)`,
+    );
+    hook('Stop', { last_assistant_message: finalReply });
+    return;
+  }
   fs.appendFileSync(transcript, JSON.stringify({
     step_index: 3,
     type: 'PLANNER_RESPONSE',
@@ -1039,28 +1182,91 @@ function finishQuestion(cancelled = false) {
 
 function handleQuestionCsi(seq) {
   if (!qState) return;
-  if (qState.writeIn) return;
+  if (qState.writeIn && !qState.claudeFullscreen) return;
   if (qState.review) {
     if (seq === '\x1b[A' || seq === '\x1bOA') qState.reviewCursor = Math.max(0, qState.reviewCursor - 1);
     else if (seq === '\x1b[B' || seq === '\x1bOB') qState.reviewCursor = Math.min(1, qState.reviewCursor + 1);
+    else if ((seq === '\x1b[D' || seq === '\x1bOD') && qState.claudeFullscreen) {
+      qState.review = false;
+      qState.idx = qState.questions.length - 1;
+      qState.cursor = 0;
+    }
     renderQuestion();
     return;
   }
   const q = qState.questions[qState.idx];
-  if (seq === '\x1b[A' || seq === '\x1bOA') qState.cursor = Math.max(0, qState.cursor - 1);
-  else if (seq === '\x1b[B' || seq === '\x1bOB') qState.cursor = Math.min(q.options.length - 1, qState.cursor + 1);
-  else if ((seq === '\x1b[D' || seq === '\x1bOD') && qState.idx > 0) {
+  if (seq === '\x1b[A' || seq === '\x1bOA') {
+    qState.cursor = Math.max(0, qState.cursor - 1);
+    if (qState.claudeFullscreen) qState.writeInBuf = '';
+  } else if (seq === '\x1b[B' || seq === '\x1bOB') {
+    qState.cursor = Math.min(q.options.length - 1, qState.cursor + 1);
+    if (qState.claudeFullscreen) qState.writeInBuf = '';
+  } else if ((seq === '\x1b[D' || seq === '\x1bOD') && qState.idx > 0) {
     qState.idx--;
     qState.cursor = 0;
+    qState.writeInBuf = '';
   } else if ((seq === '\x1b[C' || seq === '\x1bOC') && qState.idx + 1 < qState.questions.length) {
     qState.idx++;
     qState.cursor = 0;
+    qState.writeInBuf = '';
   }
   renderQuestion();
 }
 
 function handleQuestionKey(ch) {
   if (!qState) return;
+  if (qState.claudeFullscreen) {
+    if (ch === '\x1b') {
+      finishQuestion(true);
+      return;
+    }
+    if (qState.review) {
+      if (ch === '\r' || ch === '\n') {
+        if (qState.reviewCursor === 0) finishQuestion(false);
+        else finishQuestion(true);
+      }
+      return;
+    }
+    const q = qState.questions[qState.idx];
+    const picked = q.options[qState.cursor];
+    const onTypeSomething = /^type something\.?$/i.test(picked);
+    if (onTypeSomething) {
+      if (ch === '\r' || ch === '\n') {
+        if (!qState.writeInBuf.trim()) return;
+        qState.answers[qState.idx] = qState.writeInBuf.trim();
+        qState.writeInBuf = '';
+        if (qState.idx + 1 < qState.questions.length) {
+          qState.idx++;
+          qState.cursor = 0;
+        } else {
+          qState.review = true;
+          qState.reviewCursor = 0;
+        }
+        renderQuestion();
+      } else if (ch === '\x7f' || ch === '\b') {
+        const chars = Array.from(qState.writeInBuf);
+        chars.pop();
+        qState.writeInBuf = chars.join('');
+        renderQuestion();
+      } else if (ch >= ' ') {
+        qState.writeInBuf += ch;
+        renderQuestion();
+      }
+      return;
+    }
+    if (ch === '\r' || ch === '\n') {
+      qState.answers[qState.idx] = picked;
+      if (qState.idx + 1 < qState.questions.length) {
+        qState.idx++;
+        qState.cursor = 0;
+      } else {
+        qState.review = true;
+        qState.reviewCursor = 0;
+      }
+      renderQuestion();
+    }
+    return;
+  }
   if (ch === '\x1b') {
     if (qState.writeIn) {
       qState.writeIn = false;

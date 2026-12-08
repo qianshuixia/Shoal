@@ -1037,6 +1037,86 @@ test('StreamView wrapped bare-number options & single-select back checkmark: ren
   await expect(sv).toContainText('已收到全部 2 项选择');
 });
 
+test('StreamView Claude fullscreen AskUserQuestion (alt-screen + ConPTY wraps + rows>24 without opening terminal + inline Type something. + no-hint Review + reload)', async ({ page, request }) => {
+  await page.setViewportSize({ width: 1360, height: 920 });
+  const projName = token('claudefs');
+  const project = await createProject(request, projName);
+  // Pre-select Dialog mode BEFORE creating the session so it NEVER mounts in Terminal mode and relies strictly on `syncServerSize(120, 38)`.
+  await page.goto('/');
+  await page.evaluate(() => localStorage.setItem('wb.paneViewMode', 'stream'));
+  await page.reload();
+
+  const res = await request.post('/api/tasks', {
+    data: { projectId: project.id, title: 'Claude 全屏提问验收', agent: 'fake', prompt: 'question-claude-fullscreen', cols: 120, rows: 38 },
+  });
+  expect(res.ok(), await res.text()).toBeTruthy();
+  const { session } = await res.json();
+  const sid = session.id;
+
+  const p0 = pane(page, 0);
+  await row(page, sid).click();
+  await expect(p0).toHaveAttribute('data-session-id', sid);
+
+  // Never opened Terminal mode yet -> Dialog mode MUST render Q1 directly from the 120×38 alternate-screen buffer!
+  const sv = p0.getByTestId('stream-view');
+  await expect(sv).toBeVisible({ timeout: 5_000 });
+  const qCard = sv.getByTestId('sv-question-card');
+  await expect(qCard).toBeVisible({ timeout: 10_000 });
+  await expect(qCard).toHaveAttribute('data-mode', 'select');
+  await expect(qCard.getByTestId('sv-question-title')).toContainText('品质整件换色');
+  await expect(qCard.getByTestId('sv-question-sub')).toContainText('品质表现');
+  await expect(qCard.getByTestId('sv-question-opt')).toHaveCount(5);
+  await expect(qCard.getByTestId('sv-question-opt').first()).toContainText('推荐');
+  await expect(sv.getByTestId('sv-prompt-banner')).toHaveCount(0);
+  await page.screenshot({ path: path.join(OUT, '18-claude-fullscreen-q1.png') });
+
+  // Click inline `4. Type something.` -> enters write-in mode -> click `返回选项` (must send `up`, NOT `esc` cancel!).
+  await qCard.locator('[data-testid="sv-question-opt"][data-write-in="true"]').click();
+  await expect(qCard).toHaveAttribute('data-mode', 'write-in', { timeout: 5_000 });
+  await expect(qCard.getByTestId('sv-question-writein-input')).toBeFocused();
+  await expect(qCard.getByTestId('sv-question-writein-back')).toHaveText('返回选项');
+  await qCard.getByTestId('sv-question-writein-back').click();
+  await expect(qCard).toHaveAttribute('data-mode', 'select', { timeout: 5_000 });
+
+  // Re-enter inline `Type something.` and press Escape in the textarea -> must also send `up` (back to select, never cancel dialog!).
+  await qCard.locator('[data-testid="sv-question-opt"][data-write-in="true"]').click();
+  await expect(qCard).toHaveAttribute('data-mode', 'write-in', { timeout: 5_000 });
+  await expect(qCard.getByTestId('sv-question-writein-input')).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(qCard).toHaveAttribute('data-mode', 'select', { timeout: 5_000 });
+
+  // Pick Option 1 on Q1 -> advances to Q2 (`☒` tab bar stays in subtitle, actual Q2 text in title).
+  await qCard.getByTestId('sv-question-opt').nth(0).click();
+  await expect(qCard.getByTestId('sv-question-title')).toContainText('光武光晕', { timeout: 5_000 });
+  await expect(qCard.getByTestId('sv-question-sub')).toContainText('☒ 品质表现');
+
+  // Use inline `Type something.` on Q2 to submit a custom Chinese answer -> advances to no-hint `Review your answers`.
+  await qCard.locator('[data-testid="sv-question-opt"][data-write-in="true"]').click();
+  await expect(qCard).toHaveAttribute('data-mode', 'write-in', { timeout: 5_000 });
+  await qCard.getByTestId('sv-question-writein-input').fill('像素硬边 + 金属微亮');
+  await qCard.getByTestId('sv-question-writein-submit').click();
+
+  await expect(qCard).toHaveAttribute('data-mode', 'review', { timeout: 5_000 });
+  await expect(qCard.getByTestId('sv-question-title')).toContainText('Review your answers');
+  await expect(qCard.getByTestId('sv-question-sub')).toContainText('取消世界里的换色');
+  await expect(qCard.getByTestId('sv-question-sub')).toContainText('像素硬边 + 金属微亮');
+  await expect(qCard.getByTestId('sv-question-opt').first()).toContainText('提交全部回答');
+  await page.screenshot({ path: path.join(OUT, '19-claude-fullscreen-review.png') });
+
+  // Reload directly into Dialog mode -> snapshot `syncServerSize` + replay MUST restore the fullscreen Review card!
+  await page.reload();
+  await row(page, sid).click();
+  await expect(qCard).toHaveAttribute('data-mode', 'review', { timeout: 10_000 });
+  await expect(qCard.getByTestId('sv-question-sub')).toContainText('像素硬边 + 金属微亮');
+
+  // Click `提交全部回答` -> QuestionCard closes cleanly, idle fullscreen Claude does not re-trigger it, final reply renders!
+  await qCard.getByTestId('sv-question-opt').first().click();
+  await expect(qCard).toHaveCount(0, { timeout: 5_000 });
+  await expectStatus(page, sid, 'needs_you', 10_000);
+  await expect(sv).toContainText('已收到全部 2 项选择');
+  await expect(sv).toContainText('像素硬边 + 金属微亮');
+});
+
 test('StreamView 125% DPI stability: zero flicker on reload, line wrap/shrink typing, and completed subagent dismiss', async ({ browser, request }) => {
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 }, deviceScaleFactor: 1.25 });
   const page = await ctx.newPage();

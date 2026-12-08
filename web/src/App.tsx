@@ -6,7 +6,7 @@ import type {
 } from '../../shared/protocol.ts';
 import { agentLabel, awaitingDelegation, cleanPreviewText, DEFAULT_SETTINGS, DELEGATION_LABEL, DELEGATION_MODE_LABEL, DELEGATION_MODE_SHORT, canResume, delegationDisplayTitle, delegationState, isActionableReview, isDeepAgent, quotaVendorOf } from '../../shared/protocol.ts';
 import { connect, send } from './ws.ts';
-import { disposeExcept, dispose, fitEntry, focusOnly, forgetSentSizes, isInspectKey, isJumpKey, isModeKey, isNewTaskKey, isPaneKey, isSearchKey, pasteToTerminal, replay, resendWantedReplays, zoomKey, setTermFileLinkHandler, setTermNotice, setTermScale, sizeOf, termFontSize, termGlDebug, termText, writeOut } from './terms.ts';
+import { disposeExcept, dispose, fitEntry, focusOnly, forgetSentSizes, isInspectKey, isJumpKey, isModeKey, isNewTaskKey, isPaneKey, isSearchKey, pasteToTerminal, replay, resendWantedReplays, zoomKey, setTermFileLinkHandler, setTermNotice, setTermScale, sizeOf, syncServerSize, termFontSize, termGlDebug, termText, writeOut } from './terms.ts';
 import type { TermGlDebug } from './terms.ts';
 import { ACTIVITY_STALL_MS, Pane, SESSION_DRAG_TYPE } from './Pane.tsx';
 import { Inspector, type InspectOpenRequest, type InspectorTab } from './Inspector.tsx';
@@ -405,6 +405,7 @@ export function App() {
       case 'snapshot': {
         const ids = new Set(msg.state.sessions.map((s) => s.id));
         disposeExcept(ids);
+        for (const s of msg.state.sessions) syncServerSize(s.id, s.cols, s.rows);
         setStreamStates((prev) => {
           const next: Record<string, SessionStreamState> = {};
           for (const [sid, st] of Object.entries(prev)) if (ids.has(sid)) next[sid] = st;
@@ -526,6 +527,7 @@ export function App() {
         });
         break;
       case 'session':
+        syncServerSize(msg.session.id, msg.session.cols, msg.session.rows);
         setData((d) => {
           const sessions = upsert(d.sessions, msg.session);
           if (msg.session.status !== 'working' && d.activity?.[msg.session.id]) {

@@ -8,6 +8,138 @@ export interface TermLineSample {
   promptTextMuted?: boolean;
 }
 
+export interface XtermCellLike {
+  getChars(): string;
+  isDim(): number | boolean;
+  isItalic(): number | boolean;
+  isInverse(): number | boolean;
+  isFgRGB(): boolean;
+  getFgColor(): number;
+}
+
+export interface XtermBufferLineLike {
+  isWrapped: boolean;
+  length: number;
+  translateToString(trimRight?: boolean): string;
+  getCell(x: number, cell?: XtermCellLike): XtermCellLike | undefined;
+}
+
+export interface XtermBufferLike {
+  type: string;
+  baseY: number;
+  length: number;
+  getLine(y: number): XtermBufferLineLike | undefined;
+  getNullCell(): XtermCellLike;
+}
+
+// Reads ONLY the clean active viewport (`baseY..baseY+rows`) from an xterm.js / @xterm/headless buffer.
+// Supports alternate screen buffers (e.g. Claude Code fullscreen mode `\x1b[?1049h`) so interactive TUI pickers
+// remain visible while downstream extractors decide individually whether to consume alternate-screen frames.
+// Guards against Windows ConPTY full-width space-padded rows and horizontal rules that falsely mark subsequent
+// rows as `isWrapped = true`.
+export function readTermBufferSnapshot(
+  b: XtermBufferLike,
+  rows: number,
+): { lines: TermLineSample[]; isAlternate: boolean } {
+  const isAlternate = b.type === 'alternate';
+  const start = Math.max(0, b.baseY);
+  const end = Math.min(b.length, start + rows);
+  const lines: TermLineSample[] = [];
+  const probe = b.getNullCell();
+
+  const isCellMuted = (cell: XtermCellLike): boolean => {
+    if (cell.isDim() || cell.isItalic()) return true;
+    if (cell.isFgRGB()) {
+      const c = cell.getFgColor();
+      const r = (c >> 16) & 0xff;
+      const g = (c >> 8) & 0xff;
+      const bl = c & 0xff;
+      const sat = Math.max(r, g, bl) - Math.min(r, g, bl);
+      const lum = 0.299 * r + 0.587 * g + 0.114 * bl;
+      // Classify low-saturation gray (dark #9aa0a6 or Tokyo Night #565f89/#7e86ad) as muted,
+      // without misclassifying colored Tokyo Night headings (#bb9af7) or code (#7aa2f7).
+      if (sat < 48 && lum < 172) return true;
+    }
+    return false;
+  };
+
+  let prevContinues = false;
+  for (let i = start; i < end; i++) {
+    const line = b.getLine(i);
+    if (!line) {
+      prevContinues = false;
+      continue;
+    }
+    const next = i + 1 < end ? b.getLine(i + 1) : undefined;
+    const trimmed = line.translateToString(true);
+    const trimmedRight = trimmed.trimEnd();
+    const raw = !isAlternate && next?.isWrapped ? line.translateToString(false) : '';
+    const trimmedNonEmpty = trimmedRight.trim();
+    const continuesNext =
+      !isAlternate &&
+      !!next?.isWrapped &&
+      trimmedNonEmpty.length > 0 &&
+      !RULE_RE.test(trimmedNonEmpty) &&
+      raw.length - trimmedRight.length <= 1;
+    const text = continuesNext ? raw : trimmedRight;
+    if (prevContinues && lines.length > 0) {
+      lines[lines.length - 1].text += text;
+      prevContinues = continuesNext;
+      continue;
+    }
+    prevContinues = continuesNext;
+
+    let muted = false;
+    let promptTextMuted: boolean | undefined;
+    const len = Math.min(line.length, 64);
+    let firstX = -1;
+    let firstCh = '';
+    for (let x = 0; x < len; x++) {
+      const cell = line.getCell(x, probe);
+      if (!cell) continue;
+      const ch = cell.getChars();
+      if (!ch || ch === ' ' || ch === '\u00a0') continue;
+      firstX = x;
+      firstCh = ch;
+      muted = isCellMuted(cell);
+      break;
+    }
+    // For CLI prompt rows (`>`, `❯`, `›`), inspect text cells AFTER the prompt glyph (skipping any single
+    // inverse-video cursor cell when followed by further text) so bright glyphs + dim placeholders are detected accurately.
+    if (firstX >= 0 && (firstCh === '>' || firstCh === '❯' || firstCh === '›')) {
+      let seenFirstAfter = false;
+      let firstAfterMuted = false;
+      let firstAfterInverse = false;
+      for (let x = firstX + 1; x < len; x++) {
+        const cell = line.getCell(x, probe);
+        if (!cell) continue;
+        const ch = cell.getChars();
+        if (!ch || ch === ' ' || ch === '\u00a0') continue;
+        const cellMuted = isCellMuted(cell);
+        if (!seenFirstAfter) {
+          seenFirstAfter = true;
+          firstAfterMuted = cellMuted;
+          firstAfterInverse = Boolean(cell.isInverse());
+          if (!firstAfterInverse) {
+            promptTextMuted = firstAfterMuted;
+            break;
+          }
+        } else {
+          // Second non-space char after an inverse cursor cell reveals whether the placeholder text is dim.
+          promptTextMuted = cellMuted;
+          break;
+        }
+      }
+      if (seenFirstAfter && promptTextMuted === undefined) {
+        promptTextMuted = firstAfterMuted;
+      }
+    }
+    lines.push({ startRow: i, text, muted, ...(promptTextMuted !== undefined ? { promptTextMuted } : {}) });
+  }
+  while (lines.length > 0 && !lines[lines.length - 1].text.trim()) lines.pop();
+  return { lines, isAlternate };
+}
+
 export interface PtyLiveSubagent {
   kind: 'subagent' | 'swarm';
   name: string;
@@ -39,6 +171,8 @@ export interface PtyQuestionOption {
   checked?: boolean;
   answered?: boolean;
   isWriteIn?: boolean;
+  /** True when focusing this option directly activates an inline text input without Enter (e.g. Claude `Type something.`). */
+  inlineWriteIn?: boolean;
   isSubmit?: boolean;
   isBack?: boolean;
 }
@@ -58,6 +192,8 @@ export interface PtyInteractivePrompt {
   options: PtyQuestionOption[];
   selectedIndex: number;
   writeInText?: string;
+  /** Key to return from write-in mode to the option list without cancelling the dialog (`'up'` for Claude inline write-in). */
+  writeInBackKey?: 'esc' | 'up';
   actions: PtyQuestionAction[];
   rawHint: string;
   rawLines: string[];
@@ -917,18 +1053,21 @@ const PANEL_FRAME_TOP_RE = /^\s*[╭┌][─━═]+[╮┐]\s*$/;
 const PANEL_FRAME_BOTTOM_RE = /^\s*[╰└][─━═]+[╯┘]\s*$/;
 const QUESTION_HEADER_RE = /^Question\s+(\d+)\s*\/\s*(\d+)(?:\s*\([^)]*\))?\s*(?:[:：]\s*(.*))?$/i;
 const PICKER_CURSOR_RE = /^(\s*)([>❯›▸▶])(?:\s+(.*)|)$/;
-const NUMBERED_OPT_RE = /^(\d+)[.)](?:\s+(?:(?:\[([ xX✓✔])\]|([☐☑])|([✓✔]))(?:\s+(.*?))?|(.*?)))?\s*$/;
-const CHECKBOX_OPT_RE = /^(?:\[([ xX✓✔])\]|([☐☑])|([✓✔]))(?:\s+(?:(\d+)[.)](?:\s+(.*?))?|(.*?)))?\s*$/;
-const RECOMMENDED_PREFIX_RE = /^(?:\(Recommended\)|（推荐）|\[Recommended\])\s*/i;
-const RECOMMENDED_SUFFIX_RE = /\s*(?:\(Recommended\)|（推荐）|\[Recommended\])$/i;
+const NUMBERED_OPT_RE = /^(\d+)[.)](?:\s+(?:(?:\[([ xX✓✔])\]|([☐☑☒])|([✓✔]))(?:\s+(.*?))?|(.*?)))?\s*$/;
+const CHECKBOX_OPT_RE = /^(?:\[([ xX✓✔])\]|([☐☑☒])|([✓✔]))(?:\s+(?:(\d+)[.)](?:\s+(.*?))?|(.*?)))?\s*$/;
+const RECOMMENDED_PREFIX_RE = /^(?:\(Recommended\)|[（(]推荐[）)]|\[Recommended\])\s*/i;
+const RECOMMENDED_SUFFIX_RE = /\s*(?:\(Recommended\)|[（(]推荐[）)]|\[Recommended\])$/i;
 const WRITE_IN_LABEL_RE = /^(?:write-in\b|other\b|type\s+something\b|type\s+your\s+(?:own\s+)?answer\b|custom\s+answer\b|其他[（(]?自定义|自定义回答)/i;
 const STRUCTURAL_WRITE_IN_LABEL_RE = /^(?:write-in(?:\.{3}|…)?|type\s+your\s+(?:own\s+)?answer|custom\s+answer|自定义回答)\s*[:：]?$/i;
+const CLAUDE_INLINE_WRITE_IN_RE = /^type\s+something\.?$/i;
 const SUBMIT_LABEL_RE = /^(?:submit(?:\s+all|\s+answers)?|confirm\s*&?\s*submit|提交|全部提交)$/i;
 const BACK_LABEL_RE = /^(?:back|go\s+back|return|返回)$/i;
 const UNNUMBERED_ACTION_RE = /^(?:submit(?:\s+all|\s+answers)?|confirm(?:\s+all)?|proceed|back|go\s+back|return\s+to\s+the\s+first\s+unanswered\s+question|cancel|edit|review|skip|yes\b.*|no\b.*)$/i;
 const CONTINUATION_BOUNDARY_ACTION_RE = /^(?:submit(?:\s+all|\s+answers)?|confirm(?:\s+all)?|back|go\s+back|cancel)$/i;
 const REVIEW_TITLE_RE = /^(?:(?:review(?:\s+(?:your\s+)?answers|\s*&\s*submit)?|summary|submit\s+with\s+\d+\s+unanswered)\b|核对|确认提交)/i;
-const TAB_BAR_RE = /^(?:←\s+)?(?:[☐☑✓✔□■]\s+\S+(?: \S+)*(?:\s{2,}[☐☑✓✔□■]\s+\S+(?: \S+)*)+)(?:\s+→)?$/;
+const CLAUDE_READY_SUBMIT_RE = /^ready\s+to\s+submit(?:\s+your\s+answers)?\??$/i;
+const TAB_BAR_RE = /^(?:←\s+)?(?:[☐☑☒✓✔□■]\s+\S+(?: \S+)*(?:\s{2,}[☐☑☒✓✔□■]\s+\S+(?: \S+)*)+)(?:\s+→)?$/;
+const SINGLE_TAB_BADGE_RE = /^[☐☑☒□■]\s+\S+(?: \S+){0,3}$/;
 const WRITE_IN_INPUT_LINE_RE = /^(?:>\s*|›\s*|❯\s*|│\s*)(.*)$/;
 const CLAUDE_CHAT_OPTION_RE = /^(?:[>❯›▸▶]\s+)?(?:\d+[.)]\s+)?chat\s+about\s+this$/i;
 const CODEX_NOTES_PROMPT_RE = /^(?:optionally,\s*add\s+details\s+in\s+notes(?:\s*\(tab\))?|type\s+your\s+answer(?:\s*\(optional\))?|add\s+notes|select\s+an\s+option\s+to\s+add\s+notes)$/i;
@@ -1282,14 +1421,87 @@ function buildQuestionActions(
   return actions;
 }
 
+// Claude Code's `✔ Submit` review tab in fullscreen mode renders `Review your answers` + summary bullets +
+// `Ready to submit your answers?` + `❯ 1. Submit answers` / `  2. Cancel` with NO trailing shortcut hint line.
+// Detect this exact structural screen strictly so Dialog mode stays interactive through final submission while
+// still rejecting ordinary Markdown replies.
+function detectClaudeReviewHint(lines: TermLineSample[], end: number): ParsedHintBar | null {
+  let i = end - 1;
+  while (i >= 0 && !unboxPanelLine(lines[i].text).trim()) i--;
+  if (i < 0) return null;
+
+  const optsRev: ParsedOptionStart[] = [];
+  let firstOptRow = i;
+  while (i >= 0 && optsRev.length < 6) {
+    const t = unboxPanelLine(lines[i].text).trim();
+    if (!t) break;
+    const opt = parseOptionStart(lines[i].text);
+    if (!opt || !opt.numbered || !opt.label) break;
+    optsRev.push(opt);
+    firstOptRow = i;
+    i--;
+  }
+  if (optsRev.length < 2) return null;
+  const opts = optsRev.reverse();
+  let cursorCount = 0;
+  let hasSubmitOpt = false;
+  for (let k = 0; k < opts.length; k++) {
+    if (Number(opts[k].number) !== k + 1) return null;
+    if (opts[k].cursor) cursorCount++;
+    if (SUBMIT_LABEL_RE.test(cleanRecommended(opts[k].label).label)) hasSubmitOpt = true;
+  }
+  if (cursorCount !== 1 || !hasSubmitOpt) return null;
+
+  let hasTabBar = false;
+  let hasReviewTitle = false;
+  let hasReadySubmit = false;
+  const minScan = Math.max(0, firstOptRow - 48);
+  for (let r = firstOptRow - 1; r >= minScan; r--) {
+    const raw = lines[r].text;
+    const t = unboxPanelLine(raw).trim();
+    if (!t) continue;
+    if (RULE_RE.test(t) || EMBEDDED_RULE_RE.test(t) || PANEL_FRAME_TOP_RE.test(raw)) break;
+    if (
+      (AGY_MARKER_RE.test(t) || AGY_STATS_RE.test(t) || AGY_BANNER_RE.test(t) || OUTPUT_STOP_RE.test(t) || CLI_INTERRUPTED_LINE_RE.test(t)) &&
+      !/^\s+(?:[│┃║▏▎]\s*)?●\s/.test(raw)
+    ) {
+      break;
+    }
+    if (TAB_BAR_RE.test(t)) hasTabBar = true;
+    if (REVIEW_TITLE_RE.test(t)) hasReviewTitle = true;
+    if (CLAUDE_READY_SUBMIT_RE.test(t)) hasReadySubmit = true;
+  }
+
+  if (!((hasTabBar && (hasReviewTitle || hasReadySubmit)) || (hasReviewTitle && hasReadySubmit))) {
+    return null;
+  }
+  return {
+    raw: '',
+    hasNavigate: true,
+    ...(hasTabBar ? { prevKey: 'left' as const, nextKey: 'right' as const } : {}),
+    hasToggle: false,
+    hasSelect: true,
+    hasConfirm: false,
+    hasSubmit: true,
+    hasSkip: false,
+    hasBack: false,
+    hasCancel: true,
+    hasReview: false,
+    hasTabNotes: false,
+    count: hasTabBar ? 6 : 4,
+  };
+}
+
 // Extracts an active interactive question/choice TUI picker from the browser's live xterm.js viewport.
-// Returns `null` when the terminal is in alternate screen, sits at a normal CLI prompt, or shows ordinary output.
+// Allows alternate-screen buffers for fullscreen TUIs (`claude` `"tui": "fullscreen"` / `codex` / `fake`) while
+// returning `null` for `agy` alternate screens, normal CLI prompts, or ordinary output.
 export function extractPtyInteractivePrompt(
   agent: AgentKind,
   lines: TermLineSample[],
   isAlternate = false,
 ): PtyInteractivePrompt | null {
-  if (isAlternate || lines.length === 0) return null;
+  const allowsAlternate = agent === 'claude' || agent === 'codex' || agent === 'fake';
+  if ((isAlternate && !allowsAlternate) || lines.length === 0) return null;
 
   // 1. Strip bottom global chrome (blank rows, status/model footers, subagent bars, closing frame/rules)
   //    while preserving any single-line or narrow-wrapped interactive navigation hint bar.
@@ -1362,8 +1574,12 @@ export function extractPtyInteractivePrompt(
     break;
   }
 
-  // A live interactive shortcut hint bar is mandatory: ordinary Markdown replies (e.g. `Question 1/2:` +
-  // blockquote `> 1. JSON` + `  2. YAML`) must NEVER be swallowed as an interactive picker.
+  // A live interactive shortcut hint bar is mandatory (except Claude's structural `Review your answers` /
+  // `Ready to submit your answers?` Submit screen which omits the hint line): ordinary Markdown replies
+  // (e.g. `Question 1/2:` + blockquote `> 1. JSON` + `  2. YAML`) must NEVER be swallowed as an interactive picker.
+  if (end > 0 && !hint && (agent === 'claude' || agent === 'fake')) {
+    hint = detectClaudeReviewHint(lines, end);
+  }
   if (end <= 0 || !hint) return null;
 
   // 2. Locate the top boundary of the interactive panel (bounded by horizontal rule, box top, or CLI output anchor).
@@ -1391,8 +1607,11 @@ export function extractPtyInteractivePrompt(
       break;
     }
     if (AGY_MARKER_RE.test(t) || AGY_STATS_RE.test(t) || AGY_BANNER_RE.test(t) || OUTPUT_STOP_RE.test(t) || CLI_INTERRUPTED_LINE_RE.test(t)) {
-      // Do not truncate indented leading-checkmark options (e.g. `  ✓ 1. Option` / `  ✓ Option`) as tool markers.
-      if (!(/^\s+/.test(unboxed) && parseOptionStart(raw))) {
+      // Do not truncate indented leading-checkmark options (`  ✓ 1. Option` / `  ✓ Option`) or Claude Review
+      // summary bullets (` ● <question>` / ` │ ● <question>`) as column-0 CLI output markers.
+      const isIndentedOption = /^\s+/.test(unboxed) && !!parseOptionStart(raw);
+      const isIndentedReviewBullet = (agent === 'claude' || agent === 'fake') && /^\s+(?:[│┃║▏▎]\s*)?●\s/.test(raw);
+      if (!isIndentedOption && !isIndentedReviewBullet) {
         start = i + 1;
         break;
       }
@@ -1617,14 +1836,26 @@ export function extractPtyInteractivePrompt(
   const subtitleEntries: Array<{ text: string; muted: boolean }> = [];
   let inTitle = false;
 
-  for (const sample of headerSlice) {
+  const hasNonEmptyHeaderAfter = (idx: number): boolean => {
+    for (let j = idx + 1; j < headerSlice.length; j++) {
+      const nt = unboxPanelLine(headerSlice[j].text).trim();
+      if (nt && !RULE_RE.test(nt)) return true;
+    }
+    return false;
+  };
+
+  for (let idx = 0; idx < headerSlice.length; idx++) {
+    const sample = headerSlice[idx];
     const t = unboxPanelLine(sample.text).trim();
     if (!t || RULE_RE.test(t)) {
       if (titleLines.length > 0) inTitle = false;
       continue;
     }
     const muted = isWriteInLineMuted(sample);
-    if (TAB_BAR_RE.test(t)) {
+    if (
+      TAB_BAR_RE.test(t) ||
+      (titleLines.length === 0 && t.length <= 32 && SINGLE_TAB_BADGE_RE.test(t) && hasNonEmptyHeaderAfter(idx))
+    ) {
       subtitleEntries.push({ text: t, muted });
       continue;
     }
@@ -1656,6 +1887,7 @@ export function extractPtyInteractivePrompt(
     .map((opt, index) => {
       const { label, recommended } = cleanRecommended(opt.label);
       const isWriteIn = WRITE_IN_LABEL_RE.test(label);
+      const inlineWriteIn = isWriteIn && (agent === 'claude' || agent === 'fake') && CLAUDE_INLINE_WRITE_IN_RE.test(label);
       const isSubmit = SUBMIT_LABEL_RE.test(label);
       const isBack = BACK_LABEL_RE.test(label);
       let checked: boolean | undefined;
@@ -1677,6 +1909,7 @@ export function extractPtyInteractivePrompt(
         ...(checked !== undefined ? { checked } : {}),
         ...(answered ? { answered: true } : {}),
         ...(isWriteIn ? { isWriteIn: true } : {}),
+        ...(inlineWriteIn ? { inlineWriteIn: true } : {}),
         ...(isSubmit ? { isSubmit: true } : {}),
         ...(isBack ? { isBack: true } : {}),
       };
@@ -1693,8 +1926,10 @@ export function extractPtyInteractivePrompt(
   // 5. Classify mode with strict anti-false-positive guards.
   let mode: PtyInteractivePrompt['mode'] | null = null;
   let writeInText: string | undefined;
+  let writeInBackKey: PtyInteractivePrompt['writeInBackKey'];
 
   const selectedIsWriteIn = selectedIndex >= 0 && options[selectedIndex]?.isWriteIn === true;
+  const selectedIsInlineWriteIn = selectedIndex >= 0 && options[selectedIndex]?.inlineWriteIn === true;
   const hasTrailingInput = trailingText.some(
     (t) => !CODEX_NOTES_PROMPT_RE.test(t) && (WRITE_IN_LABEL_RE.test(t) || WRITE_IN_INPUT_LINE_RE.test(t)),
   );
@@ -1713,6 +1948,10 @@ export function extractPtyInteractivePrompt(
 
   if (isReviewScreen) {
     mode = 'review';
+  } else if (selectedIsInlineWriteIn) {
+    mode = 'write-in';
+    writeInText = '';
+    writeInBackKey = selectedIndex > 0 ? 'up' : 'esc';
   } else if (
     isWriteInHint &&
     (selectedIsWriteIn || hasTrailingInput || hasSubtitleInput || hasStructuralWriteInHeader || (options.length === 0 && !!progress))
@@ -1763,6 +2002,7 @@ export function extractPtyInteractivePrompt(
     selectedIndex,
     options.map((o) => [o.number ?? '', o.label, o.checked ?? null, o.answered ?? null, o.selected]),
     writeInText ?? '',
+    writeInBackKey ?? '',
     hint?.raw ?? '',
   ]);
 
@@ -1774,6 +2014,7 @@ export function extractPtyInteractivePrompt(
     options,
     selectedIndex,
     ...(writeInText !== undefined ? { writeInText } : {}),
+    ...(writeInBackKey ? { writeInBackKey } : {}),
     actions,
     rawHint: hint?.raw ?? '',
     rawLines,

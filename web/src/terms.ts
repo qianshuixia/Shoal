@@ -1,7 +1,7 @@
 import { Terminal, type IDisposable } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebglAddon } from '@xterm/addon-webgl';
-import type { TermLineSample } from '../../shared/ptyLive.ts';
+import { readTermBufferSnapshot, type TermLineSample } from '../../shared/ptyLive.ts';
 import { send } from './ws.ts';
 import { pinIme } from './ime.ts';
 import { clearStreamDraft } from './streamDrafts.ts';
@@ -25,6 +25,18 @@ interface Entry {
 }
 
 const registry = new Map<string, Entry>();
+const serverSizes = new Map<string, { cols: number; rows: number }>();
+
+// Keeps off-screen (not yet opened or currently detached in Dialog mode) xterm buffers aligned with the
+// server PTY grid so cursor-addressed fullscreen TUIs (e.g. Claude Code `\x1b[?1049h`) never clamp onto 80×24.
+export function syncServerSize(id: string, cols: number, rows: number): void {
+  if (!Number.isInteger(cols) || !Number.isInteger(rows) || cols <= 0 || rows <= 0) return;
+  serverSizes.set(id, { cols, rows });
+  const entry = registry.get(id);
+  if (!entry || (entry.opened && entry.el.isConnected)) return;
+  if (entry.term.cols === cols && entry.term.rows === rows) return;
+  entry.term.resize(cols, rows);
+}
 
 // Terminals that hold output, sessions whose saved output was asked for, and sessions the server had none for.
 const filled = new Set<string>();
@@ -64,89 +76,7 @@ export function getTermContentSeq(id: string): number {
 export function readTermLiveSnapshot(id: string): { lines: TermLineSample[]; isAlternate: boolean } | null {
   const entry = registry.get(id);
   if (!entry) return null;
-  const b = entry.term.buffer.active;
-  const isAlternate = b.type === 'alternate';
-  if (isAlternate) return { lines: [], isAlternate: true };
-
-  const start = Math.max(0, b.baseY);
-  const end = Math.min(b.length, start + entry.term.rows);
-  const lines: TermLineSample[] = [];
-  const probe = b.getNullCell();
-
-  const isCellMuted = (cell: NonNullable<ReturnType<typeof b.getNullCell>>): boolean => {
-    if (cell.isDim() || cell.isItalic()) return true;
-    if (cell.isFgRGB()) {
-      const c = cell.getFgColor();
-      const r = (c >> 16) & 0xff;
-      const g = (c >> 8) & 0xff;
-      const bl = c & 0xff;
-      const sat = Math.max(r, g, bl) - Math.min(r, g, bl);
-      const lum = 0.299 * r + 0.587 * g + 0.114 * bl;
-      // Classify low-saturation gray (dark #9aa0a6 or Tokyo Night #565f89/#7e86ad) as muted,
-      // without misclassifying colored Tokyo Night headings (#bb9af7) or code (#7aa2f7).
-      if (sat < 48 && lum < 172) return true;
-    }
-    return false;
-  };
-
-  for (let i = start; i < end; i++) {
-    const line = b.getLine(i);
-    if (!line) continue;
-    const next = i + 1 < end ? b.getLine(i + 1) : undefined;
-    const text = line.translateToString(!next?.isWrapped);
-    if (line.isWrapped && lines.length > 0) {
-      lines[lines.length - 1].text += text;
-      continue;
-    }
-    let muted = false;
-    let promptTextMuted: boolean | undefined;
-    const len = Math.min(line.length, 64);
-    let firstX = -1;
-    let firstCh = '';
-    for (let x = 0; x < len; x++) {
-      const cell = line.getCell(x, probe);
-      if (!cell) continue;
-      const ch = cell.getChars();
-      if (!ch || ch === ' ' || ch === '\u00a0') continue;
-      firstX = x;
-      firstCh = ch;
-      muted = isCellMuted(cell);
-      break;
-    }
-    // For CLI prompt rows (`>`, `❯`, `›`), inspect text cells AFTER the prompt glyph (skipping any single
-    // inverse-video cursor cell when followed by further text) so bright glyphs + dim placeholders are detected accurately.
-    if (firstX >= 0 && (firstCh === '>' || firstCh === '❯' || firstCh === '›')) {
-      let seenFirstAfter = false;
-      let firstAfterMuted = false;
-      let firstAfterInverse = false;
-      for (let x = firstX + 1; x < len; x++) {
-        const cell = line.getCell(x, probe);
-        if (!cell) continue;
-        const ch = cell.getChars();
-        if (!ch || ch === ' ' || ch === '\u00a0') continue;
-        const cellMuted = isCellMuted(cell);
-        if (!seenFirstAfter) {
-          seenFirstAfter = true;
-          firstAfterMuted = cellMuted;
-          firstAfterInverse = cell.isInverse() !== 0;
-          if (!firstAfterInverse) {
-            promptTextMuted = firstAfterMuted;
-            break;
-          }
-        } else {
-          // Second non-space char after an inverse cursor cell reveals whether the placeholder text is dim.
-          promptTextMuted = cellMuted;
-          break;
-        }
-      }
-      if (seenFirstAfter && promptTextMuted === undefined) {
-        promptTextMuted = firstAfterMuted;
-      }
-    }
-    lines.push({ startRow: i, text, muted, ...(promptTextMuted !== undefined ? { promptTextMuted } : {}) });
-  }
-  while (lines.length > 0 && !lines[lines.length - 1].text.trim()) lines.pop();
-  return { lines, isAlternate: false };
+  return readTermBufferSnapshot(entry.term.buffer.active, entry.term.rows);
 }
 
 // An exited session's terminal is empty after a page load or a Shoal restart; ask the server for the saved output.
@@ -330,7 +260,9 @@ function osc52(data: string): void {
 function getEntry(id: string): Entry {
   let entry = registry.get(id);
   if (entry) return entry;
+  const knownSize = serverSizes.get(id);
   const term = new Terminal({
+    ...(knownSize ? { cols: knownSize.cols, rows: knownSize.rows } : {}),
     // Same face as the author's Windows Terminal (Maple Mono NF CN has matching CJK glyphs); the rest are fallbacks.
     fontFamily: '"Maple Mono NF CN", "Cascadia Mono", Consolas, "Microsoft YaHei Mono", monospace',
     fontSize: fontSize(),
@@ -458,6 +390,7 @@ export function replay(id: string, d: string): void {
 
 export function dispose(id: string): void {
   clearStreamDraft(id);
+  serverSizes.delete(id);
   const entry = registry.get(id);
   if (!entry) return;
   clearTimeout(entry.resizeTimer);
@@ -477,6 +410,7 @@ export function dispose(id: string): void {
 
 export function disposeExcept(keep: Set<string>): void {
   for (const id of [...registry.keys()]) if (!keep.has(id)) dispose(id);
+  for (const id of [...serverSizes.keys()]) if (!keep.has(id)) serverSizes.delete(id);
 }
 
 // Sends plain text to a live terminal via xterm's paste channel (uses bracketed paste when supported).

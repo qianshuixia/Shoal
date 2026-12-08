@@ -1,9 +1,13 @@
 import { expect, it } from 'vitest';
+import xtermHeadless from '@xterm/headless';
 import type { StreamBlock } from '../shared/protocol.ts';
 import {
   dedupeLiveAnswer, extractPtyBgTasks, extractPtyInteractivePrompt, extractPtyLiveFromLines, extractPtyPromptState,
+  readTermBufferSnapshot,
   type TermLineSample,
 } from '../shared/ptyLive.ts';
+
+const { Terminal: HeadlessTerminal } = xtermHeadless;
 
 const mkLines = (rows: Array<string | { text: string; muted?: boolean }>): TermLineSample[] =>
   rows.map((r, i) => (typeof r === 'string' ? { startRow: i, text: r } : { startRow: i, text: r.text, muted: r.muted }));
@@ -882,4 +886,255 @@ it('extractPtyBgTasks detects Claude/agy/Codex background script footers while r
   ]);
   expect(extractPtyLiveFromLines('codex', codexWrappedProse, undefined, false).answerText)
     .toBe('Currently there are\n2 background terminals running on port 3000 and 3001.');
+});
+
+it('extracts Claude fullscreen (alternate screen) AskUserQuestion through real xterm buffer with ConPTY padded wraps, ☒ tabs, inline Type something., and no-hint Review screen', async () => {
+  const cols = 120;
+  const rows = 36;
+  const term = new HeadlessTerminal({ cols, rows, scrollback: 200, allowProposedApi: true });
+  const write = (d: string) => new Promise<void>((r) => term.write(d, r));
+  const padRow = (s: string, visualCols: number) => s + ' '.repeat(Math.max(0, cols - visualCols));
+  const cjkLen = (s: string) => [...s].reduce((n, ch) => n + (/[\u3000-\u303f\u3400-\u9fff\uf900-\ufaff\uff00-\uffef]/.test(ch) ? 2 : 1), 0);
+  const fullRow = (s: string) => padRow(s, cjkLen(s));
+
+  try {
+    // 1. Enter alternate screen (\x1b[?1049h) and paint Q1 with ConPTY-style full-width padded rows (no \r\n between rows,
+    //    forcing `line.isWrapped === true` on unrelated rows just like real Windows ConPTY + Claude Code fullscreen).
+    const rule = '─'.repeat(cols);
+    const q1Screen =
+      '\x1b[?1049h\x1b[2J\x1b[19;1H'
+      + fullRow('● 我看了视频，这次的难看主要来自早就有的品质整件换色。 · summary')
+      + rule
+      + fullRow('←  ☐ 品质表现  ☐ 光武光晕  ✔ Submit  →')
+      + ' '.repeat(cols)
+      + fullRow('│ 虾哥，视频里难看的主要原因是「品质整件换色」。接下来走哪个方向？')
+      + ' '.repeat(cols)
+      + fullRow('❯ 1. 取消世界里的换色（推荐）')
+      + `\x1b[38;2;153;153;153m${fullRow('     骑士和武器身上不再换色，扫光和描边也关掉。')}\x1b[m`
+      + fullRow('  2. 收敛换色，先出样张')
+      + `\x1b[38;2;153;153;153m${fullRow('     保留换色，只给金属件最亮层加品质色。')}\x1b[m`
+      + fullRow('  3. 先关默认，等粒子一起看')
+      + `\x1b[38;2;153;153;153m${fullRow('  4. Type something.')}\x1b[m`
+      + rule
+      + fullRow('  5. Chat about this')
+      + ' '.repeat(cols)
+      + `\x1b[38;2;153;153;153m${fullRow('Enter to select · Tab/Arrow keys to navigate · Esc to cancel')}\x1b[m`;
+    await write(q1Screen);
+
+    // Confirm xterm genuinely marked the ConPTY-padded rows as `isWrapped === true` inside alternate screen.
+    expect(term.buffer.active.type).toBe('alternate');
+    expect(term.buffer.active.getLine(20)?.isWrapped).toBe(true);
+
+    const snap1 = readTermBufferSnapshot(term.buffer.active, term.rows);
+    expect(snap1.isAlternate).toBe(true);
+    const parsedQ1 = extractPtyInteractivePrompt('claude', snap1.lines, snap1.isAlternate);
+    expect(parsedQ1).not.toBeNull();
+    expect(parsedQ1?.mode).toBe('select');
+    expect(parsedQ1?.title).toBe('虾哥，视频里难看的主要原因是「品质整件换色」。接下来走哪个方向？');
+    expect(parsedQ1?.subtitle).toBe('←  ☐ 品质表现  ☐ 光武光晕  ✔ Submit  →');
+    expect(parsedQ1?.options).toHaveLength(5);
+    expect(parsedQ1?.options[0]).toMatchObject({
+      number: '1',
+      label: '取消世界里的换色',
+      recommended: true,
+      selected: true,
+      description: '骑士和武器身上不再换色，扫光和描边也关掉。',
+    });
+    expect(parsedQ1?.options[3]).toMatchObject({ number: '4', label: 'Type something.', isWriteIn: true, inlineWriteIn: true });
+    expect(parsedQ1?.options[4]).toMatchObject({ number: '5', label: 'Chat about this', selected: false });
+    expect(parsedQ1?.actions.map(a => a.id)).toEqual(['prev', 'next', 'cancel']);
+    // Alternate-screen LiveTail, prompt draft, and bg tasks remain strictly neutral.
+    expect(extractPtyLiveFromLines('claude', snap1.lines, undefined, snap1.isAlternate)).toEqual({});
+    expect(extractPtyPromptState('claude', snap1.lines, snap1.isAlternate)).toEqual({ found: false, draft: null });
+    expect(extractPtyBgTasks('claude', snap1.lines, snap1.isAlternate)).toEqual({ count: 0, footerClear: false });
+
+    // 2. Cursor moves onto `4. Type something.` (inline write-in with navigation hint still present):
+    //    must switch to `write-in` mode with `writeInBackKey: 'up'` so Back never cancels the whole dialog.
+    const inlineWriteInScreen =
+      '\x1b[2J\x1b[21;1H'
+      + rule
+      + fullRow('←  ☐ 品质表现  ☐ 光武光晕  ✔ Submit  →')
+      + ' '.repeat(cols)
+      + fullRow('│ 接下来走哪个方向？')
+      + ' '.repeat(cols)
+      + fullRow('  1. 取消世界里的换色（推荐）')
+      + fullRow('  2. 收敛换色，先出样张')
+      + fullRow('  3. 先关默认，等粒子一起看')
+      + fullRow('❯ 4. Type something.')
+      + rule
+      + fullRow('  5. Chat about this')
+      + ' '.repeat(cols)
+      + fullRow('Enter to select · Tab/Arrow keys to navigate · Esc to cancel');
+    await write(inlineWriteInScreen);
+    const snapWI = readTermBufferSnapshot(term.buffer.active, term.rows);
+    const parsedWI = extractPtyInteractivePrompt('claude', snapWI.lines, snapWI.isAlternate);
+    expect(parsedWI?.mode).toBe('write-in');
+    expect(parsedWI?.writeInText).toBe('');
+    expect(parsedWI?.writeInBackKey).toBe('up');
+    expect(parsedWI?.title).toBe('接下来走哪个方向？');
+
+    // 3. Q2 with answered `☒` tab icon: tab bar MUST stay in `subtitle`, never hijack `title`.
+    const q2Screen =
+      '\x1b[2J\x1b[24;1H'
+      + rule
+      + fullRow('←  ☒ 品质表现  ☐ 光武光晕  ✔ Submit  →')
+      + ' '.repeat(cols)
+      + fullRow('枪头那圈柔边的光武光晕，要不要另开一个包改成像素硬边？')
+      + ' '.repeat(cols)
+      + fullRow('❯ 1. 开包改硬边（推荐）')
+      + `\x1b[38;2;153;153;153m${fullRow('     光晕改成按像素格量化的硬边亮环。')}\x1b[m`
+      + fullRow('  2. 先不动')
+      + fullRow('  3. Type something.')
+      + rule
+      + fullRow('  4. Chat about this')
+      + ' '.repeat(cols)
+      + fullRow('Enter to select · Tab/Arrow keys to navigate · Esc to cancel');
+    await write(q2Screen);
+    const snapQ2 = readTermBufferSnapshot(term.buffer.active, term.rows);
+    const parsedQ2 = extractPtyInteractivePrompt('claude', snapQ2.lines, snapQ2.isAlternate);
+    expect(parsedQ2?.mode).toBe('select');
+    expect(parsedQ2?.title).toBe('枪头那圈柔边的光武光晕，要不要另开一个包改成像素硬边？');
+    expect(parsedQ2?.subtitle).toBe('←  ☒ 品质表现  ☐ 光武光晕  ✔ Submit  →');
+
+    // 4. Claude `✔ Submit` Review screen with indented `│ ●` / ` ●` bullets and NO trailing hint bar!
+    const reviewScreen =
+      '\x1b[2J\x1b[22;1H'
+      + fullRow('● 我看了视频，这次的难看主要来自早就有的品质整件换色。 · summary')
+      + rule
+      + fullRow('←  ☒ 品质表现  ☒ 光武光晕  ✔ Submit  →')
+      + ' '.repeat(cols)
+      + fullRow('Review your answers')
+      + ' '.repeat(cols)
+      + fullRow(' │ ● 虾哥，视频里难看的主要原因是「品质整件换色」。接下来走哪个方向？')
+      + fullRow('   → 取消世界里的换色（推荐）')
+      + fullRow(' ● 枪头那圈柔边的光武光晕，要不要另开一个包改成像素硬边？')
+      + fullRow('   → 开包改硬边（推荐）')
+      + ' '.repeat(cols)
+      + fullRow('Ready to submit your answers?')
+      + ' '.repeat(cols)
+      + fullRow('❯ 1. Submit answers')
+      + fullRow('  2. Cancel');
+    await write(reviewScreen);
+    const snapRev = readTermBufferSnapshot(term.buffer.active, term.rows);
+    const parsedRev = extractPtyInteractivePrompt('claude', snapRev.lines, snapRev.isAlternate);
+    expect(parsedRev?.mode).toBe('review');
+    expect(parsedRev?.title).toBe('Review your answers');
+    expect(parsedRev?.subtitle).toContain('←  ☒ 品质表现  ☒ 光武光晕  ✔ Submit  →');
+    expect(parsedRev?.subtitle).toContain('品质整件换色');
+    expect(parsedRev?.subtitle).toContain('开包改硬边');
+    expect(parsedRev?.subtitle).toContain('Ready to submit your answers?');
+    expect(parsedRev?.options).toMatchObject([
+      { number: '1', label: 'Submit answers', selected: true, isSubmit: true },
+      { number: '2', label: 'Cancel', selected: false },
+    ]);
+    expect(parsedRev?.actions.map(a => a.id)).toEqual(['prev', 'next', 'submit', 'cancel']);
+
+    // 5. Normal fullscreen working/idle screen with statusLine after submit MUST return null.
+    const idleAfterSubmit =
+      '\x1b[2J\x1b[27;1H'
+      + fullRow('● Answered Claude\'s questions:')
+      + fullRow('  ⎿  · 接下来走哪个方向？ → 取消世界里的换色（推荐）')
+      + fullRow('* Polishing… (3m 5s · ↓ 2.6k tokens)')
+      + rule
+      + fullRow('❯ ')
+      + rule
+      + fullRow('  G:\\Workspace\\agent-workbench  main')
+      + fullRow('  5h ━━━━━━━━━━  30% ↻2h41m  │  ctx ━━━━━━━━━━   7% /1.0M')
+      + fullRow('  Opus 5.5 (high) · 8h38m · $18.04')
+      + fullRow('  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt');
+    await write(idleAfterSubmit);
+    const snapIdle = readTermBufferSnapshot(term.buffer.active, term.rows);
+    expect(extractPtyInteractivePrompt('claude', snapIdle.lines, snapIdle.isAlternate)).toBeNull();
+  } finally {
+    term.dispose();
+  }
+});
+
+it('handles Claude single-question tab badges, ASCII (推荐), normal-screen wrap guards, and anti-false-positive review guards', async () => {
+  // Single-question Claude layout with ` ☐ D9–D14` badge and ASCII `(推荐)` suffix.
+  const singleQ = mkLines([
+    '────────────────────────────────────────────────────────────────────────────────',
+    ' ☐ D9–D14',
+    '',
+    '│ D6 和 D15 我按建议记为已定。D9 和 D10–D14',
+    '│ 是不是也按方案里的建议一起定？',
+    '',
+    '❯ 1. 全部按建议定(推荐)',
+    { text: '     D9–D15 全部记为已定', muted: true },
+    '  2. 只定 D6、D15',
+    '  3. Type something.',
+    '────────────────────────────────────────────────────────────────────────────────',
+    '  4. Chat about this',
+    '',
+    'Enter to select · ↑/↓ to navigate · Esc to cancel',
+  ]);
+  const parsedSingle = extractPtyInteractivePrompt('claude', singleQ, true);
+  expect(parsedSingle?.mode).toBe('select');
+  expect(parsedSingle?.title).toBe('D6 和 D15 我按建议记为已定。D9 和 D10–D14是不是也按方案里的建议一起定？');
+  expect(parsedSingle?.subtitle).toBe('☐ D9–D14');
+  expect(parsedSingle?.options[0]).toMatchObject({ label: '全部按建议定', recommended: true, selected: true });
+
+  // Codex fullscreen (alternate screen) request_user_input also extracts cleanly.
+  const codexAlt = extractPtyInteractivePrompt('codex', mkLines([
+    'Question 1/2 (1 unanswered)',
+    'Target runtime environment?',
+    '› 1. Node 22 (Recommended)',
+    '  2. Bun',
+    'tab to add notes | enter to submit answer | esc to interrupt',
+  ]), true);
+  expect(codexAlt?.mode).toBe('select');
+  expect(codexAlt?.progress).toEqual({ current: 1, total: 2 });
+
+  // Anti-false-positive: ordinary Markdown prose mentioning `Review your answers` + numbered list without tab bar or
+  // `Ready to submit your answers?` MUST NOT match `detectClaudeReviewHint`.
+  expect(extractPtyInteractivePrompt('claude', mkLines([
+    'Review your answers',
+    '> 1. Submit answers',
+    '  2. Cancel',
+  ]), false)).toBeNull();
+
+  // Anti-false-positive: Claude fullscreen `/config`, `/resume`, and scrolled-up `Waiting for your answer (ctrl+End) ↓`
+  // overlays MUST NOT falsely open an AskUserQuestion card.
+  expect(extractPtyInteractivePrompt('claude', mkLines([
+    '────────────────────────────────────────────────────────────────────────────────',
+    'Settings:  Config   Status   Usage',
+    '❯ 1. Auto-compact enabled   true',
+    '  2. Verbose output         false',
+    'Enter to change · Tab to cycle · Esc to cancel',
+  ]), true)).toBeNull();
+  expect(extractPtyInteractivePrompt('claude', mkLines([
+    '────────────────────────────────────────────────────────────────────────────────',
+    'Resume Session',
+    '❯ 1. 修复全屏提问卡片 (2m ago)',
+    '  2. 核对数值基线 (1h ago)',
+    'Enter to resume · ↑/↓ to navigate · Esc to cancel',
+  ]), true)).toBeNull();
+  expect(extractPtyInteractivePrompt('claude', mkLines([
+    '────────────────────────────────────────────────────────────────────────────────',
+    '←  ☐ 品质表现  ☐ 光武光晕  ✔ Submit  →',
+    '│ 接下来走哪个方向？',
+    '❯ 1. 取消世界里的换色（推荐）',
+    '  2. Type something.',
+    '──────────────────── Waiting for your answer (ctrl+End) ↓ ────────────────────',
+  ]), true)).toBeNull();
+
+  // Normal-screen `readTermBufferSnapshot`: genuine soft-wrapped long line merges, while ConPTY padded row / rule does not.
+  const term = new HeadlessTerminal({ cols: 40, rows: 12, scrollback: 50, allowProposedApi: true });
+  const write = (d: string) => new Promise<void>((r) => term.write(d, r));
+  try {
+    await write('A'.repeat(40) + 'BBBBB\r\n'); // genuine soft-wrap (0 trailing spaces)
+    await write('short' + ' '.repeat(35) + 'next-after-pad\r\n'); // ConPTY space-padded row (35 trailing spaces)
+    await write('─'.repeat(40) + 'after-rule\r\n'); // full-width horizontal rule
+    const snap = readTermBufferSnapshot(term.buffer.active, term.rows);
+    expect(snap.isAlternate).toBe(false);
+    expect(snap.lines.map((l) => l.text)).toEqual([
+      'A'.repeat(40) + 'BBBBB',
+      'short',
+      'next-after-pad',
+      '─'.repeat(40),
+      'after-rule',
+    ]);
+  } finally {
+    term.dispose();
+  }
 });

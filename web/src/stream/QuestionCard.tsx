@@ -45,10 +45,10 @@ export function QuestionCard({
   const bodyRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (prompt.mode === 'write-in') {
+    if (prompt.mode === 'write-in' && !busy) {
       requestAnimationFrame(() => writeInRef.current?.focus());
     }
-  }, [prompt.mode, prompt.progress?.current, prompt.title]);
+  }, [prompt.mode, busy, prompt.progress?.current, prompt.title]);
 
   useEffect(() => {
     if (bodyRef.current) bodyRef.current.scrollTop = 0;
@@ -64,10 +64,16 @@ export function QuestionCard({
     } else if (delta < 0) {
       for (let i = 0; i < -delta; i++) keys.push('up');
     }
+    if (opt.inlineWriteIn) {
+      if (keys.length > 0) onSendKeys(keys);
+      return;
+    }
     const toggle = prompt.mode === 'multi' && opt.checked !== undefined;
     keys.push(toggle ? 'space' : 'enter');
     onSendKeys(keys);
   };
+
+  const writeInBackKey: InteractiveKey = prompt.writeInBackKey ?? 'esc';
 
   const handleWriteInSubmit = () => {
     const text = writeInDraft.trim();
@@ -84,7 +90,7 @@ export function QuestionCard({
     } else if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
-      if (!busy) onSendKeys(['esc']);
+      if (!busy) onSendKeys([writeInBackKey]);
     }
   };
 
@@ -173,9 +179,9 @@ export function QuestionCard({
                 className="btn"
                 data-testid="sv-question-writein-back"
                 disabled={busy}
-                onClick={() => onSendKeys(['esc'])}
+                onClick={() => onSendKeys([writeInBackKey])}
               >
-                返回选项 (Esc)
+                {writeInBackKey === 'esc' ? '返回选项 (Esc)' : '返回选项'}
               </button>
             </div>
           </div>
