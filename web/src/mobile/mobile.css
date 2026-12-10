@@ -298,6 +298,16 @@
   background: var(--bg); border: 1px solid var(--line); color: var(--text-3); font-size: 0.6875rem;
 }
 .mob-hl { background: rgba(144, 181, 220, .28); color: var(--text); border-radius: 0.1875rem; padding: 0 0.0625rem; }
+.mob-copy-sid {
+  flex: none; width: 1.75rem; height: 1.75rem; padding: 0; border-radius: 0.4375rem;
+  border: 1px solid var(--line); background: var(--bg); color: var(--text-3);
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.mob-copy-sid.compact { width: 1.5rem; height: 1.5rem; border-radius: 0.375rem; }
+.mob-copy-sid.is-copied, .mob-head-copy.is-copied {
+  color: #7cd89f; border-color: rgba(111, 211, 150, .35); background: rgba(111, 211, 150, .14);
+}
+.mob-sid-chip { font-family: var(--mono); font-size: 0.6875rem; color: var(--text-3); }
 
 /* Parent/Subtask navigation strips inside MobileTaskView */
 .mob-rel-strip {

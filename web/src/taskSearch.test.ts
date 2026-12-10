@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import type { Card, Project, SessionInfo, Task, TaskSearchServerHit } from '../../shared/protocol.ts';
-import { searchTasks, splitHighlightSegments } from '../../shared/taskSearch.ts';
+import { resolveCopyableSessionId } from '../../shared/protocol.ts';
+import { parseSearchQuery, searchTasks, splitHighlightSegments } from '../../shared/taskSearch.ts';
+import { formatSessionIdCopyNotice, redactSessionIdNotice } from './util.ts';
 
 function makeProject(id: string, name: string, path = `/repo/${name}`): Project {
   return { id, name, path, createdAt: 1000 };
@@ -183,5 +185,78 @@ describe('shared/taskSearch', () => {
     expect(accent.results.map((r) => r.task.id)).toEqual(['t-nfd']);
     const segs = splitHighlightSegments(accent.results[0].displayTitle, accent.results[0].titleRanges);
     expect(segs.filter((s) => s.hit).map((s) => s.text).join('')).toBe('cafe\u0301');
+  });
+
+  it('matches nativeSessionId with snippet, parses project:/agent:/is: directives safely, filters by kind/project, and toggles recent sort', () => {
+    const tasks: Task[] = [
+      makeTask({ id: 't-old-exact', projectId: 'p1', title: '登录', agent: 'claude', sessionId: 's1', lastActiveAt: 1000 }),
+      makeTask({ id: 't-new-sub', projectId: 'p1', title: '排查登录回调问题', agent: 'codex', sessionId: 's2', lastActiveAt: 9000 }),
+      makeTask({
+        id: 't-deleg',
+        projectId: 'p2',
+        title: '审查登录模块',
+        agent: 'agy',
+        sessionId: 's3',
+        lastActiveAt: 8000,
+        phase: 'archived',
+        delegation: { parentTaskId: 't-new-sub', brief: 'gameId:300002 检查登录态', round: 1, createdAt: 7000, mode: 'review' },
+      }),
+    ];
+    const sessionsById = new Map<string, SessionInfo>([
+      ['s1', makeSession({ id: 's1', taskId: 't-old-exact', agent: 'claude', nativeSessionId: 'ec845184-1ee7-4a3f-8876-f4b73867a38b', status: 'idle' })],
+      ['s2', makeSession({ id: 's2', taskId: 't-new-sub', agent: 'codex', nativeSessionId: '01a25982-844b-70e1-be73-2767b50cf23d', status: 'idle' })],
+      ['s3', makeSession({ id: 's3', taskId: 't-deleg', agent: 'agy', nativeSessionId: null, status: 'exited' })],
+    ]);
+
+    // 1. Native session ID matching shows 'id' source and highlighted snippet
+    const byNative = searchTasks({ tasks, projects, sessionsById, query: 'ec845184-1ee7' });
+    expect(byNative.results.map((r) => r.task.id)).toEqual(['t-old-exact']);
+    expect(byNative.results[0].matchSource).toBe('id');
+    expect(byNative.results[0].snippet).toContain('ec845184-1ee7');
+
+    // 2. Structured directives: project: + agent: + is:archived + non-directive colon tokens (gameId:300002),
+    //    plus Windows drive paths (A:\..., P:\...) and unknown `is:` values stay normal search terms.
+    expect(parseSearchQuery('project:sprite is:sub gameId:300002')).toMatchObject({
+      projectFilters: ['sprite'],
+      kindOverride: 'delegated',
+      terms: ['gameid:300002'],
+    });
+    expect(parseSearchQuery('A:\\Repo\\demo P:\\work\\foo is:ready')).toMatchObject({
+      projectFilters: [],
+      agentFilters: [],
+      terms: ['a:\\repo\\demo', 'p:\\work\\foo', 'is:ready'],
+    });
+    const dirRes = searchTasks({ tasks, projects, sessionsById, query: 'project:sprite is:sub gameId:300002' });
+    expect(dirRes.results.map((r) => r.task.id)).toEqual(['t-deleg']);
+
+    // 3. Explicit projectId / agent / kind filters
+    expect(searchTasks({ tasks, projects, sessionsById, query: '', projectId: 'p1', agent: 'codex' }).results.map((r) => r.task.id)).toEqual(['t-new-sub']);
+    expect(searchTasks({ tasks, projects, sessionsById, query: '登录', kind: 'main' }).results.map((r) => r.task.id)).toEqual(['t-old-exact', 't-new-sub']);
+
+    // 4. Sort mode: relevance puts exact title first; recent puts newest lastActiveAt first
+    const rel = searchTasks({ tasks, projects, sessionsById, query: '登录', kind: 'main', sort: 'relevance' });
+    expect(rel.results.map((r) => r.task.id)).toEqual(['t-old-exact', 't-new-sub']);
+    const rec = searchTasks({ tasks, projects, sessionsById, query: '登录', kind: 'main', sort: 'recent' });
+    expect(rec.results.map((r) => r.task.id)).toEqual(['t-new-sub', 't-old-exact']);
+    expect(rec.totalScoped).toBe(2);
+
+    // 5. Copyable session ID resolution prefers nativeSessionId and falls back to shoal session.id
+    expect(resolveCopyableSessionId(sessionsById.get('s1'))).toEqual({
+      id: 'ec845184-1ee7-4a3f-8876-f4b73867a38b',
+      kind: 'native',
+      nativeId: 'ec845184-1ee7-4a3f-8876-f4b73867a38b',
+      shoalId: 's1',
+    });
+    expect(resolveCopyableSessionId(sessionsById.get('s3'))).toEqual({
+      id: 's3',
+      kind: 'shoal',
+      nativeId: null,
+      shoalId: 's3',
+    });
+    expect(resolveCopyableSessionId(undefined, null)).toBeNull();
+    expect(formatSessionIdCopyNotice(resolveCopyableSessionId(sessionsById.get('s1'))!, true, true)).toBe('已复制会话 ID');
+    expect(redactSessionIdNotice('已复制会话 ID（ec845184）')).toBe('已复制会话 ID');
+    expect(redactSessionIdNotice('已复制 Shoal 内部 ID（5afa53b6）')).toBe('已复制 Shoal 内部 ID');
+    expect(redactSessionIdNotice('暂无原生会话 ID，已复制 Shoal ID（1cf905e0）')).toBe('暂无原生会话 ID，已复制 Shoal ID');
   });
 });

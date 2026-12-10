@@ -51,3 +51,134 @@ export function mergeBgTasks(
 
   return list;
 }
+
+export interface BgTaskClassification {
+  sorted: StreamBgTask[];
+  running: StreamBgTask[];
+  activeErrors: StreamBgTask[];
+  recoveredErrors: StreamBgTask[];
+  done: StreamBgTask[];
+  stopped: StreamBgTask[];
+  primary: StreamBgTask[];
+  collapsed: StreamBgTask[];
+  collapsedKind: 'finished' | 'recovered' | null;
+  autoLingerSignature: string | null;
+  dismissableSignature: string | null;
+  tone: 'is-running' | 'is-error' | 'is-done' | 'is-stopped';
+  shouldAutoOpen: boolean;
+}
+
+export function isRecoveredBgError(bg: StreamBgTask): boolean {
+  return bg.status === 'error' && Boolean(bg.recovered);
+}
+
+function bgSortRank(bg: StreamBgTask): number {
+  if (bg.status === 'running') return 0;
+  if (bg.status === 'error') return bg.recovered ? 4 : 1;
+  if (bg.status === 'done') return 2;
+  return 3;
+}
+
+function bgRecency(bg: StreamBgTask): number {
+  return bg.updatedAt ?? bg.startedAt ?? 0;
+}
+
+export function classifyBgTasks(
+  bgTasks: readonly StreamBgTask[],
+): BgTaskClassification {
+  const sorted = [...bgTasks].sort((a, b) => {
+    const ra = bgSortRank(a);
+    const rb = bgSortRank(b);
+    if (ra !== rb) return ra - rb;
+    // Keep running scripts in launch order; surface the most recent completed/failed runs first.
+    if (ra === 0) return 0;
+    return bgRecency(b) - bgRecency(a);
+  });
+
+  const running: StreamBgTask[] = [];
+  const activeErrors: StreamBgTask[] = [];
+  const recoveredErrors: StreamBgTask[] = [];
+  const done: StreamBgTask[] = [];
+  const stopped: StreamBgTask[] = [];
+  for (const t of sorted) {
+    if (t.status === 'running') running.push(t);
+    else if (t.status === 'error') {
+      if (t.recovered) recoveredErrors.push(t);
+      else activeErrors.push(t);
+    } else if (t.status === 'done') done.push(t);
+    else stopped.push(t);
+  }
+
+  const active = [...running, ...activeErrors];
+  const nonErrorFinished = [...done, ...stopped];
+  let primary: StreamBgTask[];
+  let collapsed: StreamBgTask[];
+  let collapsedKind: 'finished' | 'recovered' | null = null;
+  if (active.length > 0) {
+    primary = active;
+    collapsed = [...nonErrorFinished, ...recoveredErrors];
+    collapsedKind = collapsed.length > 0 ? 'finished' : null;
+  } else if (nonErrorFinished.length > 0) {
+    primary = nonErrorFinished;
+    collapsed = recoveredErrors;
+    collapsedKind = collapsed.length > 0 ? 'recovered' : null;
+  } else {
+    primary = recoveredErrors;
+    collapsed = [];
+  }
+
+  const dismissableSignature = running.length === 0 && sorted.length > 0
+    ? [...bgTasks]
+        .sort((a, b) => a.id.localeCompare(b.id))
+        .map((t) => `${t.id}:${t.status}:${t.updatedAt ?? 0}`)
+        .join('|')
+    : null;
+  const autoLingerSignature = running.length === 0 && activeErrors.length === 0 && sorted.length > 0
+    ? sorted.map((t) => `${t.id}:${t.status}:${t.recovered ? 1 : 0}:${t.updatedAt ?? 0}`).join('|')
+    : null;
+
+  let tone: BgTaskClassification['tone'] = 'is-done';
+  if (running.length > 0) tone = 'is-running';
+  else if (activeErrors.length > 0) tone = 'is-error';
+  else if (done.length > 0) tone = 'is-done';
+  else tone = 'is-stopped';
+
+  return {
+    sorted,
+    running,
+    activeErrors,
+    recoveredErrors,
+    done,
+    stopped,
+    primary,
+    collapsed,
+    collapsedKind,
+    autoLingerSignature,
+    dismissableSignature,
+    tone,
+    shouldAutoOpen: running.length > 0 || activeErrors.length > 0,
+  };
+}
+
+export function formatBgTrayLabel(
+  view: BgTaskClassification,
+  opts: { hasTodos: boolean; hasSubs: boolean },
+): string {
+  const total = view.sorted.length;
+  if (view.running.length > 0) {
+    const lead = view.running[0];
+    return view.running.length === 1 && lead && !opts.hasTodos && !opts.hasSubs
+      ? `后台脚本 · ${lead.name}`
+      : `后台脚本 ${view.running.length} 运行中`;
+  }
+  if (view.activeErrors.length > 0) {
+    return `后台脚本 ${view.activeErrors.length} 失败`;
+  }
+  if (view.done.length > 0) {
+    return `后台脚本 ${view.done.length} ✓`;
+  }
+  if (view.stopped.length > 0 && view.recoveredErrors.length === 0) {
+    return `后台脚本 ${total} 已停止`;
+  }
+  return `后台脚本 ${total} 已结束`;
+}

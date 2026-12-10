@@ -10,6 +10,7 @@ const { Terminal: HeadlessTerminal } = xtermHeadless;
 import { formatCoalescedDelegations, isDeepAgent, isSingleLineSlashCommand, MAX_INTERACTIVE_TEXT } from '../shared/protocol.ts';
 import { agyConversationState, agyUserStatusLine, buildLaunch, userStatusLine } from './agents.ts';
 import type { LaunchCliMeta } from './agents.ts';
+import { getRefreshedWinPathDirs } from './cliRegistry.ts';
 import { detectLimit, readResetsAt } from './quota.ts';
 import { prepareScreenReplay, renderScreen, SCREEN_TAIL_BYTES } from './prompt.ts';
 import { isStatusHook, isWorkingHook, reduceStatus } from './status.ts';
@@ -88,7 +89,7 @@ export const MAX_COALESCE_CHARS = 24_000;
 // before that counts as a crash, and two of them turn fullscreen (and with it mouse clicks on its menus) off for that version.
 const CLAUDE_HEALTHY_MS = 11_000;
 export const ENV_STRIP = /^(CLAUDECODE|CLAUDE_CODE_|CLAUDE_AGENT|CODEX_SANDBOX|CODEX_THREAD|AGY_SESSION)/;
-export const STARTUP_BLOCK_RE = /Hooks need review|Trust all and continue|Do you trust the files in this folder|trust this folder|No,\s*exit/i;
+export const STARTUP_BLOCK_RE = /Hooks need review|Trust all and continue|Do you trust the files in this folder|trust this folder|Trust this project|Trust project\?|No,\s*exit/i;
 const ESC_INTERRUPT_WINDOW_MS = 15_000;
 const ESC_ALT_SETTLE_MS = 750;
 const PTY_INTERRUPT_PREINVOCATION_GRACE_MS = 8_000;
@@ -276,6 +277,32 @@ export function prependEnvPath(env: Record<string, string>, dir: string): void {
   const alreadyFirst = first && (process.platform === 'win32' ? first.toLowerCase() === dir.toLowerCase() : first === dir);
   const key = process.platform === 'win32' ? 'Path' : 'PATH';
   env[key] = alreadyFirst ? existing : existing ? `${dir}${path.delimiter}${existing}` : dir;
+}
+
+function appendMissingWinPathDirs(env: Record<string, string>, dirs: readonly string[]): void {
+  if (process.platform !== 'win32' || !dirs.length) return;
+  let key = 'Path';
+  let existing = '';
+  for (const k of Object.keys(env)) {
+    if (k.toLowerCase() === 'path') {
+      if (!existing && env[k]) {
+        key = k;
+        existing = env[k];
+      }
+      if (k !== key) delete env[k];
+    }
+  }
+  const parts = existing ? existing.split(';').filter(Boolean) : [];
+  const seen = new Set(parts.map((p) => p.toLowerCase()));
+  let added = false;
+  for (const d of dirs) {
+    const clean = d.trim();
+    if (!clean || seen.has(clean.toLowerCase())) continue;
+    seen.add(clean.toLowerCase());
+    parts.push(clean);
+    added = true;
+  }
+  if (added) env[key] = parts.join(';');
 }
 
 export interface DeliveryCallbackContext {
@@ -871,8 +898,11 @@ export interface ClaudePasteScreenState {
   promptText: string | null;
 }
 
+const PI_BUSY_LINE_RE = /^(?:[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+(?:Working|Retrying|Compacting|Auto-compacting|Summarizing)|Retrying\s+\(\d+\/\d+\)|Compacting context\.\.\.|Auto-compacting\.\.\.)/i;
+const PI_RULE_LINE_RE = /^(?:─{6,}|──\s+.*─{4,})$/;
+
 function isRealDeepTui(agent: AgentKind): boolean {
-  return agent === 'claude' || agent === 'codex' || agent === 'agy';
+  return agent === 'claude' || agent === 'codex' || agent === 'agy' || agent === 'pi';
 }
 
 function promptLineReFor(agent: AgentKind): RegExp {
@@ -968,6 +998,53 @@ export function inspectDeliveryScreen(agent: AgentKind, lines: string[]): Claude
   let scanBottom = lines.length - 1;
   while (scanBottom >= 0 && !lines[scanBottom].replace(/\u00a0/g, ' ').trim()) scanBottom--;
   if (scanBottom < 0) return { promptRow: -1, menu: false, pasting: false, busy: false, promptText: null };
+
+  if (agent === 'pi') {
+    let bottomRule = -1;
+    let topRule = -1;
+    const minScan = Math.max(0, scanBottom - 18);
+    for (let i = scanBottom; i >= minScan; i--) {
+      const t = lines[i].replace(/\u00a0/g, ' ').trim();
+      if (!PI_RULE_LINE_RE.test(t) && !CLAUDE_RULE_LINE_RE.test(t)) continue;
+      if (bottomRule < 0) {
+        bottomRule = i;
+      } else if (bottomRule - i <= 14) {
+        topRule = i;
+        break;
+      }
+    }
+    let menu = false;
+    let busy = false;
+    let promptRow = topRule >= 0 && bottomRule > topRule + 1 ? topRule + 1 : -1;
+    const footerStart = bottomRule >= 0 ? bottomRule + 1 : Math.max(0, scanBottom - 6);
+    for (let i = footerStart; i <= scanBottom; i++) {
+      const t = lines[i].replace(/\u00a0/g, ' ').trim();
+      if (CLAUDE_BUSY_SCREEN_RE.test(t) || ACTIVE_TURN_AFTER_LINE_RE.test(t) || PI_BUSY_LINE_RE.test(t)) busy = true;
+      if (isMenuFooterFor(agent, t)) menu = true;
+    }
+    if (topRule >= 0) {
+      for (let i = Math.max(0, topRule - 5); i < topRule; i++) {
+        const t = lines[i].replace(/\u00a0/g, ' ').trim();
+        if (CLAUDE_BUSY_SCREEN_RE.test(t) || ACTIVE_TURN_AFTER_LINE_RE.test(t) || PI_BUSY_LINE_RE.test(t)) busy = true;
+        if (isMenuFooterFor(agent, t)) menu = true;
+      }
+    }
+    if (menu) promptRow = -1;
+    let promptText: string | null = null;
+    if (promptRow >= 0) {
+      let body = '';
+      for (let i = topRule + 1; i < bottomRule; i++) {
+        const cont = lines[i].replace(/\u00a0/g, ' ').trim();
+        if (cont) {
+          promptRow = i;
+          body = cont;
+          break;
+        }
+      }
+      promptText = body;
+    }
+    return { promptRow, menu, pasting: false, busy, promptText };
+  }
 
   const promptRe = promptLineReFor(agent);
   let promptRow = -1;
@@ -1419,6 +1496,7 @@ export class SessionManager {
       TERM: 'xterm-256color',
       COLORTERM: 'truecolor',
     });
+    appendMissingWinPathDirs(env, getRefreshedWinPathDirs());
     if (deep) {
       // Always on PATH: agy resolves its hook and status line commands (`shoal-hook`, `shoal-statusline`) through PATH,
       // so without it room bots never report lifecycle hooks. `shoal` itself still refuses to run without a peer token.

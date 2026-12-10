@@ -120,5 +120,20 @@ describe('reconcileStreamState', () => {
     const mergedUpdated = reconcileStreamState(prev, updatedNext);
     expect(mergedUpdated.bgTasks).not.toBe(prev.bgTasks);
     expect(mergedUpdated.bgTasks?.[0].summary).toBe('step 2');
+
+    // Changing only `recovered` MUST produce a new bgTasks reference so DockTray converges immediately.
+    const errPrev: SessionStreamState = {
+      ...prev,
+      rev: 4,
+      bgTasks: [{ id: 'bg-err', kind: 'shell', name: '脚本', status: 'error', exitCode: 1, updatedAt: 200 }],
+    };
+    const errRecovered: SessionStreamState = {
+      ...errPrev,
+      rev: 5,
+      bgTasks: [{ id: 'bg-err', kind: 'shell', name: '脚本', status: 'error', exitCode: 1, recovered: true, updatedAt: 200 }],
+    };
+    const mergedRecovered = reconcileStreamState(errPrev, errRecovered);
+    expect(mergedRecovered.bgTasks).not.toBe(errPrev.bgTasks);
+    expect(mergedRecovered.bgTasks?.[0].recovered).toBe(true);
   });
 });

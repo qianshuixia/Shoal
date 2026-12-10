@@ -13,7 +13,7 @@ import type {
   Settings,
 } from '../shared/protocol.ts';
 import { isDeepAgent, isValidCustomCliId } from '../shared/protocol.ts';
-import { agyUsable, codexLaunchFor, resolveAgy, resolveClaude, resolveCodex } from './agents.ts';
+import { agyUsable, codexLaunchFor, resolveAgy, resolveClaude, resolveCodex, resolvePi } from './agents.ts';
 import type { CliEnv } from './agents.ts';
 import { findExecutable } from './platform.ts';
 
@@ -33,6 +33,7 @@ export interface BuiltinCliSpec {
 }
 
 const DEEP_CAPS = ['Hooks 状态感知', '待验收卡片', '自动续接', 'Token 与额度统计', '跨 CLI 委派'];
+const DEEP_PI_CAPS = ['Hooks 状态感知', '待验收卡片', '自动续接', 'Token 与上下文统计', '跨 CLI 委派'];
 const GENERIC_CAPS = ['原生终端交互', '任务管理', '权限模式切换'];
 const GENERIC_CODEX_CAPS = [...GENERIC_CAPS, 'Codex 订阅额度'];
 const GENERIC_LIMITS = '未深度适配：不支持自动状态感知（工作中/待验收卡片）、自动对话续接、Token 统计与跨 CLI 自动委派';
@@ -71,6 +72,22 @@ export const BUILTIN_CLI_CATALOG: readonly BuiltinCliSpec[] = [
     promptArg: 'positional',
     fullAccessNote: '正常模式下 Antigravity CLI 暂未暴露独立审批 Hook，授权弹窗在终端中确认',
     capabilities: DEEP_CAPS,
+  },
+  {
+    id: 'pi',
+    label: 'Pi',
+    tier: 'deep',
+    commands: ['pi'],
+    fullAccessArgs: ['--approve'],
+    normalArgs: [],
+    promptArg: 'positional',
+    fullAccessNote: 'Pi 内置工具默认直接执行；全放开模式附加 --approve 自动信任项目本地配置与扩展',
+    capabilities: DEEP_PI_CAPS,
+    extraWinPaths: (_env, home) => [
+      path.win32.join(home, '.pi', 'agent', 'bin', 'pi.cmd'),
+      path.win32.join(home, '.pi', 'agent', 'bin', 'pi-launcher.js'),
+    ],
+    extraPosixPaths: (home) => [path.posix.join(home, '.pi', 'agent', 'bin', 'pi')],
   },
   {
     id: 'gemini',
@@ -208,7 +225,7 @@ const BUILTIN_BY_ID = new Map(BUILTIN_CLI_CATALOG.map((c) => [c.id, c]));
 const WIN_EXEC_EXTS = ['.exe', '.com', '.cmd', '.bat'] as const;
 const WIN_EXT_SET = new Set<string>(WIN_EXEC_EXTS);
 const CMD_METACHAR_RE = /[&|<>^%!\r\n"]/;
-const ENV_STRIP_SCAN = /^(CLAUDECODE|CLAUDE_CODE_|CLAUDE_AGENT|CODEX_SANDBOX|CODEX_THREAD|AGY_SESSION)/;
+const ENV_STRIP_SCAN = /^(CLAUDECODE|CLAUDE_CODE_|CLAUDE_AGENT|CODEX_SANDBOX|CODEX_THREAD|AGY_SESSION|PI_CODING_AGENT_SESSION_DIR)/;
 const VERSION_RE = /\b\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?\b/;
 
 function isRegularFile(p: string): boolean {
@@ -240,6 +257,62 @@ function uniqueDirs(dirs: string[], platform: NodeJS.Platform): string[] {
   return out;
 }
 
+let refreshedWinPathDirs: string[] = [];
+
+function expandWinEnvRefs(raw: string, env: NodeJS.ProcessEnv, home: string): string {
+  return raw.replace(/%([^%]+)%/g, (m, name: string) => {
+    const upper = name.toUpperCase();
+    if (upper === 'USERPROFILE') return env.USERPROFILE ?? home;
+    for (const [k, v] of Object.entries(env)) {
+      if (k.toUpperCase() === upper && typeof v === 'string') return v;
+    }
+    return m;
+  });
+}
+
+function queryRegPath(key: string, env: NodeJS.ProcessEnv, home: string): Promise<string[]> {
+  return new Promise((resolve) => {
+    execFile('reg.exe', ['query', key, '/v', 'Path'], { timeout: 1500, maxBuffer: 64 * 1024, windowsHide: true }, (err, stdout) => {
+      if (err || !stdout) {
+        resolve([]);
+        return;
+      }
+      const line = stdout.split(/\r?\n/).find((l) => /\bPath\s+REG_(?:EXPAND_)?SZ\s+/i.test(l));
+      if (!line) {
+        resolve([]);
+        return;
+      }
+      const raw = line.replace(/^.*?\bPath\s+REG_(?:EXPAND_)?SZ\s+/i, '').trim();
+      if (!raw) {
+        resolve([]);
+        return;
+      }
+      resolve(
+        raw
+          .split(';')
+          .map((s) => expandWinEnvRefs(s.trim(), env, home))
+          .filter(Boolean),
+      );
+    });
+  });
+}
+
+// Reads fresh User + Machine PATH entries from Windows registry so newly installed CLIs are discovered
+// without restarting a running Shoal process.
+export async function refreshWindowsRegistryPath(env: NodeJS.ProcessEnv = process.env, home: string = os.homedir()): Promise<string[]> {
+  if (process.platform !== 'win32') return [];
+  const [userDirs, machineDirs] = await Promise.all([
+    queryRegPath('HKCU\\Environment', env, home),
+    queryRegPath('HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment', env, home),
+  ]);
+  refreshedWinPathDirs = uniqueDirs([...userDirs, ...machineDirs], 'win32');
+  return refreshedWinPathDirs;
+}
+
+export function getRefreshedWinPathDirs(): readonly string[] {
+  return refreshedWinPathDirs;
+}
+
 function windowsSearchDirs(env: NodeJS.ProcessEnv, home: string): string[] {
   const appdata = env.APPDATA ?? '';
   const localAppdata = env.LOCALAPPDATA ?? '';
@@ -248,7 +321,9 @@ function windowsSearchDirs(env: NodeJS.ProcessEnv, home: string): string[] {
   const voltaHome = env.VOLTA_HOME ?? '';
   const nvmSymlink = env.NVM_SYMLINK ?? '';
   const pathDirs = getEnvPath(env).split(';');
+  const regDirs = env === process.env ? refreshedWinPathDirs : [];
   const common = [
+    path.win32.join(home, '.pi', 'agent', 'bin'),
     appdata ? path.win32.join(appdata, 'npm') : '',
     npmPrefix,
     pnpmHome,
@@ -262,13 +337,15 @@ function windowsSearchDirs(env: NodeJS.ProcessEnv, home: string): string[] {
     path.win32.join(home, 'scoop', 'shims'),
     localAppdata ? path.win32.join(localAppdata, 'Microsoft', 'WinGet', 'Links') : '',
     path.win32.join(home, '.claude', 'local'),
+    path.win32.join(home, '.bun', 'bin'),
   ];
-  return uniqueDirs([...pathDirs, ...common], 'win32');
+  return uniqueDirs([...pathDirs, ...regDirs, ...common], 'win32');
 }
 
 function posixSearchDirs(env: NodeJS.ProcessEnv, home: string): string[] {
   const pathDirs = (env.PATH ?? '').split(':');
   const common = [
+    path.posix.join(home, '.pi', 'agent', 'bin'),
     path.posix.join(home, '.local', 'bin'),
     '/opt/homebrew/bin',
     '/usr/local/bin',
@@ -276,6 +353,7 @@ function posixSearchDirs(env: NodeJS.ProcessEnv, home: string): string[] {
     path.posix.join(home, '.npm-global', 'bin'),
     path.posix.join(home, 'bin'),
     path.posix.join(home, '.kimi-code', 'bin'),
+    path.posix.join(home, '.bun', 'bin'),
   ];
   return uniqueDirs([...pathDirs, ...common], 'linux');
 }
@@ -361,6 +439,17 @@ export function unwrapNpmCmdShim(cmdPath: string): string | null {
   }
 
   const baseDir = path.dirname(cmdPath);
+
+  // Official Pi managed-install shim (`~/.pi/agent/bin/pi.cmd`): pure pass-through wrapper around `pi-launcher.js`
+  // with only a Node-missing fallback message. Unwrap directly to `pi-launcher.js` so node-pty and --version probe run
+  // without cmd.exe shell escaping overhead.
+  if (
+    /^@?set\s+"?node=node"?$/im.test(text)
+    && /"%node%"\s+"%~dp0pi-launcher\.js"\s+%\*/i.test(text)
+  ) {
+    const launcher = path.resolve(baseDir, 'pi-launcher.js');
+    if (isRegularFile(launcher)) return launcher;
+  }
   const resolveTarget = (rawTarget: string): string | null => {
     let target: string;
     const relMatch = rawTarget.match(/^(?:%dp0%|%~dp0)[\\/]*(.+)$/i);
@@ -487,6 +576,10 @@ export function resolveBuiltinPath(spec: BuiltinCliSpec, c: CliEnv = {}): string
   }
   if (spec.id === 'agy') {
     const primary = resolveAgy(c);
+    return primary && isRegularFile(primary) ? primary : null;
+  }
+  if (spec.id === 'pi') {
+    const primary = resolvePi(c);
     return primary && isRegularFile(primary) ? primary : null;
   }
 
@@ -1400,11 +1493,12 @@ export function getCachedCliScan(settings: Settings, c: CliEnv = {}): CliScanRes
 export function scanCliTools(settings: Settings, c: CliEnv = {}): Promise<CliScanResult> {
   if (scanInFlight) return scanInFlight;
   const run = (async (): Promise<CliScanResult> => {
+    const platform = c.platform ?? process.platform;
     if (isDefaultEnv(c)) {
+      if (platform === 'win32') await refreshWindowsRegistryPath();
       builtinPathCache.clear();
       customPathCache.clear();
     }
-    const platform = c.platform ?? process.platform;
     const pre = buildCliTools(settings, c);
     await Promise.all(
       pre

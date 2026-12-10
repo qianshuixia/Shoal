@@ -1,13 +1,13 @@
 // Contract shared by server/ and web/. Change it only together with both sides.
 
-export type BuiltinDeepAgent = 'claude' | 'codex' | 'agy' | 'fake';
+export type BuiltinDeepAgent = 'claude' | 'codex' | 'agy' | 'pi' | 'fake';
 export type AgentKind = string;
 export type PermissionMode = 'full' | 'normal';
 export type CliTier = 'deep' | 'generic';
 
-export const DEEP_AGENTS = new Set<string>(['claude', 'codex', 'agy', 'fake']);
+export const DEEP_AGENTS = new Set<string>(['claude', 'codex', 'agy', 'pi', 'fake']);
 export const BUILTIN_CLI_IDS = new Set<string>([
-  'claude', 'codex', 'agy', 'fake',
+  'claude', 'codex', 'agy', 'pi', 'fake',
   'gemini', 'kimi', 'droid', 'qwen', 'opencode', 'copilot', 'cursor-agent', 'aider', 'amp', 'cline', 'goose',
 ]);
 export const RESERVED_CLI_IDS = new Set<string>([
@@ -389,11 +389,18 @@ export interface TaskSearchServerHit {
   snippet: string;
 }
 
+export interface TaskSearchIndexState {
+  indexed: number;
+  total: number;
+  indexing: boolean;
+}
+
 export interface TaskSearchServerResponse {
   query: string;
   hits: TaskSearchServerHit[];
   scanned: number;
   truncated: boolean;
+  indexState?: TaskSearchIndexState;
 }
 
 /** Ctrl+P fuzzy score, shared by the client (tracked files) and the server (gitignored index). -1 means no match. */
@@ -799,6 +806,25 @@ export interface AgyOptimizeStatus {
     optimized: boolean;
     path: string;
     scriptPath?: string;
+  };
+  appliedChanges?: string[];
+  backupsCreated?: string[];
+}
+
+export interface PiOptimizeStatus {
+  optimized: boolean;
+  cliSettings: {
+    optimized: boolean;
+    path: string;
+    cacheWarming?: string;
+    compactionEnabled?: boolean;
+    retryEnabled?: boolean;
+    quietStartup?: boolean;
+  };
+  outputRule: {
+    optimized: boolean;
+    source: 'append_system' | 'agents_md' | 'none';
+    path: string;
   };
   appliedChanges?: string[];
   backupsCreated?: string[];
@@ -1504,7 +1530,7 @@ const VENDORS: [RegExp, string][] = [
   [/minimax|abab/, 'MiniMax'],
   [/grok/, 'xAI'],
 ];
-const AGENT_VENDOR: Partial<Record<string, string>> = { claude: 'Anthropic', codex: 'OpenAI', agy: 'Google', fake: '测试' };
+const AGENT_VENDOR: Partial<Record<string, string>> = { claude: 'Anthropic', codex: 'OpenAI', agy: 'Google', pi: 'Pi', fake: '测试' };
 
 // Vendor from the model name (a CLI can be pointed at another vendor's model), else from the CLI.
 export function vendorOf(model: string, agent: AgentKind): string {
@@ -1585,6 +1611,7 @@ export const AGENT_LABEL: Partial<Record<string, string>> = {
   claude: 'Claude Code',
   codex: 'Codex',
   agy: 'Antigravity',
+  pi: 'Pi',
   fake: 'Fake',
   gemini: 'Gemini CLI',
   kimi: 'Kimi Code',
@@ -1610,6 +1637,23 @@ export function quotaVendorOf(agent: AgentKind, cliTools?: readonly Pick<CliTool
 
 export function quotaKeyOf(agent: AgentKind, cliTools?: readonly Pick<CliToolInfo, 'id' | 'quotaKey'>[]): AgentKind {
   return cliTools?.find((t) => t.id === agent)?.quotaKey ?? agent;
+}
+
+export function piQuotaBucketForModel(model?: string): AgentKind | null {
+  const m = (model ?? '').trim().toLowerCase();
+  if (!m) return null;
+  const slash = m.indexOf('/');
+  const provider = slash >= 0 ? m.slice(0, slash) : '';
+  if (provider === 'anthropic' || provider === 'claude-code' || provider === 'claude') return 'claude';
+  if (provider === 'openai-codex' || provider === 'codex') return 'codex';
+  // Note: `google-ai-ultra` (Google's 30-day third-party pilot) uses a separate monthly allowance
+  // independent from Google Antigravity (`agy`), so only Antigravity/Gemini-CLI providers map to `agy`.
+  if (provider === 'google-antigravity' || provider === 'google-gemini-cli' || provider === 'antigravity') return 'agy';
+  if (provider === 'google-ai-ultra') return null;
+  if (/^claude(?:[-/]|$)|(?:^|\/)(?:claude|opus|sonnet|haiku)/.test(m)) return 'claude';
+  if (/(?:^|\/)gpt-5.*codex|codex/.test(m)) return 'codex';
+  if (/(?:^|\/)gemini/.test(m)) return 'agy';
+  return null;
 }
 
 export interface SwitchAgentBody {
@@ -1807,7 +1851,7 @@ export const DELEGATION_INSTRUCTIONS = [
   '## Shoal delegation',
   'You run inside Shoal, a workbench that hosts the Claude Code, Codex and Antigravity CLIs side by side on the user\'s own subscriptions. The `shoal` command is on PATH.',
   '- Ordinary work needs no shoal command. Work your own CLI\'s subagents can do stays with them.',
-  '- Delegate with `shoal delegate <claude|codex|agy> [--model <slug>]` when the user asks for it, when the user\'s instruction files route that kind of work to another model family, or when an independent implementation or review by a different model family is worth a separate session. `--model <slug>` is supported for `agy` (e.g. `claude-opus-5-5-medium` on the 3p pool). Do not silently switch model family.',
+  '- Delegate with `shoal delegate <claude|codex|agy|pi> [--model <slug>]` when the user asks for it, when the user\'s instruction files route that kind of work to another model family, or when an independent implementation or review by a different model family is worth a separate session. `--model <slug>` is supported for `claude`, `codex`, `agy` (e.g. `claude-opus-5-5-medium` on the 3p pool), and `pi` (e.g. `provider/model`). Do not silently switch model family.',
   '- The child sees only your brief, not this conversation. Write it self-contained: goal, files to read, behavior that must not change, checks to run. Pass it with `--stdin` or `--file <path inside the project>`; `-m` is for a single line.',
   '- `shoal delegate <agent> --review` dispatches a read-only reviewer: it changes no files and returns a PASS/FAIL verdict with BLOCKING / NON-BLOCKING findings. A three-way review means 3 independent model families (Claude, OpenAI/Codex, Gemini) each reviewing independently before you rule on every finding and summarize.',
   '- `shoal delegate <agent> --plan` dispatches a read-only advisor: it changes no files and returns an independent plan (recommendation, trade-offs, risks) or replacement copy.',
@@ -2138,6 +2182,27 @@ export function feedbackPrompt(task: Pick<Task, 'title' | 'prompt'>, result: str
 export const canResume = (s: Pick<SessionInfo, 'nativeSessionId' | 'resumable'>) =>
   s.nativeSessionId !== null && s.resumable !== false;
 
+export interface CopyableSessionId {
+  id: string;
+  kind: 'native' | 'shoal';
+  nativeId: string | null;
+  shoalId: string | null;
+}
+
+// Prefer the CLI's native conversation/session ID (for --resume & transcript lookup), falling back to Shoal's internal session ID.
+export function resolveCopyableSessionId(
+  session?: Pick<SessionInfo, 'id' | 'nativeSessionId'> | null,
+  fallbackSessionId?: string | null,
+): CopyableSessionId | null {
+  const nativeId = typeof session?.nativeSessionId === 'string' ? session.nativeSessionId.trim() || null : null;
+  const shoalId = (typeof session?.id === 'string' ? session.id.trim() : '') || (fallbackSessionId?.trim() ?? '') || null;
+  if (nativeId) return { id: nativeId, kind: 'native', nativeId, shoalId };
+  if (shoalId) return { id: shoalId, kind: 'shoal', nativeId: null, shoalId };
+  return null;
+}
+
+export const shortSessionId = (id: string): string => (id.length > 10 ? id.slice(0, 8) : id);
+
 export interface HookBody {
   sessionId: string;
   agent: string;
@@ -2280,6 +2345,7 @@ export interface StreamBgTask {
   name: string;
   command?: string;
   status: StreamBgTaskStatus;
+  recovered?: boolean;
   startedAt?: number;
   updatedAt?: number;
   exitCode?: number;

@@ -85,6 +85,30 @@ const AGY_BUILTINS: readonly SlashCommandItem[] = [
   { name: 'exit', description: '退出当前 CLI 会话', source: 'builtin', behavior: 'control' },
 ];
 
+const PI_BUILTINS: readonly SlashCommandItem[] = [
+  { name: 'compact', description: '压缩当前对话上下文', source: 'builtin', behavior: 'control', argHint: '[保留重点说明]' },
+  { name: 'model', description: '切换当前模型', source: 'builtin', behavior: 'terminal', argHint: '[provider/model]' },
+  { name: 'thinking', description: '切换推理思考档位', source: 'builtin', behavior: 'terminal', argHint: '[off|minimal|low|medium|high|xhigh|max]' },
+  { name: 'new', description: '开启新的 Pi 会话', source: 'builtin', behavior: 'control' },
+  { name: 'resume', description: '选择并恢复历史会话', source: 'builtin', behavior: 'terminal' },
+  { name: 'session', description: '查看当前会话信息、Token 与费用统计', source: 'builtin', behavior: 'terminal' },
+  { name: 'name', description: '查看或设置会话显示名称', source: 'builtin', behavior: 'terminal', argHint: '[会话名称]' },
+  { name: 'tree', description: '浏览与切换会话分支树', source: 'builtin', behavior: 'terminal' },
+  { name: 'fork', description: '从历史消息分叉出新会话', source: 'builtin', behavior: 'terminal' },
+  { name: 'clone', description: '克隆当前会话分支', source: 'builtin', behavior: 'terminal' },
+  { name: 'copy', description: '复制最后一条助手回复', source: 'builtin', behavior: 'terminal' },
+  { name: 'export', description: '导出会话为 HTML 或 JSONL', source: 'builtin', behavior: 'terminal', argHint: '[输出路径]' },
+  { name: 'mcp', description: '管理 MCP 服务器与工具暴露', source: 'builtin', behavior: 'terminal' },
+  { name: 'trust', description: '保存当前目录的项目信任决策', source: 'builtin', behavior: 'terminal' },
+  { name: 'reload', description: '重新加载扩展、Skills、模板与上下文文件', source: 'builtin', behavior: 'control' },
+  { name: 'settings', description: '打开 Pi 设置菜单', source: 'builtin', behavior: 'terminal' },
+  { name: 'scoped-models', description: '配置 Ctrl+P 快捷切换的模型范围', source: 'builtin', behavior: 'terminal' },
+  { name: 'login', description: '配置模型提供方登录凭据', source: 'builtin', behavior: 'terminal', argHint: '[provider]' },
+  { name: 'logout', description: '移除模型提供方登录凭据', source: 'builtin', behavior: 'terminal', argHint: '[provider]' },
+  { name: 'hotkeys', description: '查看当前快捷键绑定', source: 'builtin', behavior: 'terminal' },
+  { name: 'quit', description: '退出当前 Pi 会话', source: 'builtin', behavior: 'control' },
+];
+
 const FAKE_BUILTINS: readonly SlashCommandItem[] = [
   { name: 'compact', description: '压缩当前对话上下文', source: 'builtin', behavior: 'control' },
   { name: 'clear', description: '清空当前对话历史', source: 'builtin', behavior: 'control' },
@@ -98,6 +122,7 @@ function builtinsFor(agent: AgentKind): readonly SlashCommandItem[] {
     case 'claude': return CLAUDE_BUILTINS;
     case 'codex': return CODEX_BUILTINS;
     case 'agy': return AGY_BUILTINS;
+    case 'pi': return PI_BUILTINS;
     case 'fake': return FAKE_BUILTINS;
     default: return [];
   }
@@ -325,6 +350,16 @@ export function getSlashCommands(
     userItems.push(...scanSkillsDir(path.join(home, '.gemini', 'skills'), 'user'));
     userItems.push(...scanSkillsDir(path.join(home, '.agents', 'skills'), 'user'));
     userItems.push(...scanSkillsDir(path.join(home, '.gemini', 'antigravity-cli', 'builtin', 'skills'), 'user'));
+  } else if (agent === 'pi') {
+    const piDir = process.env.PI_CODING_AGENT_DIR || path.join(home, '.pi', 'agent');
+    if (proj) {
+      projectItems.push(...scanMarkdownCommandsDir(path.join(proj, '.pi', 'prompts'), 'project'));
+      projectItems.push(...scanSkillsDir(path.join(proj, '.pi', 'skills'), 'project'));
+      projectItems.push(...scanSkillsDir(path.join(proj, '.agents', 'skills'), 'project'));
+    }
+    userItems.push(...scanMarkdownCommandsDir(path.join(piDir, 'prompts'), 'user'));
+    userItems.push(...scanSkillsDir(path.join(piDir, 'skills'), 'user'));
+    userItems.push(...scanSkillsDir(path.join(home, '.agents', 'skills'), 'user'));
   }
 
   // Register builtins first so built-in ordering stays intuitive, while allowing project/user commands

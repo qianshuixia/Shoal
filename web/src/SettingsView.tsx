@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   AgentKind,
   AgyOptimizeStatus,
+  PiOptimizeStatus,
   CliScanResult,
   CliToolInfo,
   CustomCliConfig,
@@ -47,7 +48,7 @@ const AI_TITLES_TIP = [
 
 const VIA_LABEL: Record<string, string> = { lan: '同 Wi-Fi', tunnel: 'Cloudflare', local: '本机' };
 
-export type SettingsSectionId = 'general' | 'appearance' | 'clis' | 'agy' | 'mobile' | 'tunnel' | 'notify';
+export type SettingsSectionId = 'general' | 'appearance' | 'clis' | 'agy' | 'pi' | 'mobile' | 'tunnel' | 'notify';
 type SectionId = SettingsSectionId;
 type DotTone = 'ok' | 'work' | 'warn' | 'off';
 
@@ -1231,7 +1232,7 @@ function CliToolsSection({
                             : (tool.fullAccessNote ?? '无额外免确认参数'))
                           : (activeArgs.length > 0
                             ? <>正常模式：<code className="cli-flag-code">{activeArgs.join(' ')}</code></>
-                            : (tool.id === 'agy' && tool.fullAccessNote ? tool.fullAccessNote : '正常模式：按 CLI 默认权限确认'))}
+                            : ((tool.id === 'agy' || tool.id === 'pi') && tool.fullAccessNote ? tool.fullAccessNote : '正常模式：按 CLI 默认权限确认'))}
                       </span>
                     )}
                     {tool.unusableReason && tool.path && <span className="cli-warn-text">{tool.unusableReason}</span>}
@@ -1310,11 +1311,126 @@ function CliToolsSection({
   );
 }
 
+function PiOptimizeSection({
+  visible,
+  onTone,
+}: {
+  visible: boolean;
+  onTone: (tone: DotTone) => void;
+}) {
+  const [status, setStatus] = useState<PiOptimizeStatus | null>(null);
+  const [confirming, setConfirming] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    if (!visible) return;
+    let alive = true;
+    getJson<PiOptimizeStatus>('/api/pi/optimize').then(
+      (s) => {
+        if (!alive) return;
+        setStatus(s);
+        onTone(s.optimized ? 'ok' : 'warn');
+      },
+      (e) => { if (alive) setError((e as Error).message); },
+    );
+    return () => { alive = false; };
+  }, [visible, onTone]);
+
+  const doneCount = status
+    ? [status.cliSettings.optimized, status.outputRule.optimized].filter(Boolean).length
+    : 0;
+  const pillLabel = status?.optimized ? '已优化' : doneCount > 0 ? '部分启用' : '待优化';
+
+  const apply = async () => {
+    if (busy) return;
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const next = await post<PiOptimizeStatus>('/api/pi/optimize', {});
+      setStatus(next);
+      onTone(next.optimized ? 'ok' : 'warn');
+      setConfirming(false);
+      setNotice('已完成一键优化（新开或重连的 pi 会话立即生效）');
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const items = [
+    { ok: status?.cliSettings.optimized ?? false, label: '缓存预热与稳定性优化（cacheWarming: idle + 自动压缩 + 自动重试 + 精简启动）' },
+    { ok: status?.outputRule.optimized ?? false, label: '终端清爽排版与阶段心跳规则（APPEND_SYSTEM.md 防反引号碎块 / 加粗破损 / 链接刷屏）' },
+  ];
+
+  return (
+    <div className="settings-card settings-subcard" data-testid="pi-optimize-card">
+      <div className="settings-subcard-head">
+        <span className="settings-subcard-title">Pi CLI 缓存预热与排版优化</span>
+        <span className={`mobile-admin-pill ${status?.optimized ? 'is-on' : ''}`} data-testid="pi-optimize-status">
+          {pillLabel}
+        </span>
+      </div>
+      <div className="settings-subcard-body">
+        <div className="agy-opt-list">
+          {items.map((item) => (
+            <div key={item.label} className={`agy-opt-item ${item.ok ? 'is-ok' : ''}`}>
+              <span className="agy-opt-mark" aria-hidden="true">{item.ok ? '✓' : '○'}</span>
+              <span>{item.label}</span>
+            </div>
+          ))}
+        </div>
+
+        {!confirming ? (
+          <div className="mobile-admin-row" style={{ marginTop: '0.25rem' }}>
+            <button
+              type="button"
+              className={status?.optimized ? '' : 'primary'}
+              data-testid="pi-optimize-btn"
+              disabled={busy || !status}
+              onClick={() => { setNotice(''); setError(''); setConfirming(true); }}
+            >{status?.optimized ? '重新应用优化' : '一键优化'}</button>
+          </div>
+        ) : (
+          <div className="mobile-claim-box" data-testid="pi-optimize-confirm-box">
+            <div className="mobile-admin-hint">
+              将自动备份原配置并无损写入 ~/.pi/agent 下的 settings.json 与 APPEND_SYSTEM.md（保留已有模型与认证配置；新开或重连会话生效）。
+            </div>
+            <div className="mobile-admin-row" style={{ justifyContent: 'flex-end', marginTop: '0.25rem' }}>
+              <button
+                type="button"
+                className="ghost"
+                data-testid="pi-optimize-cancel"
+                disabled={busy}
+                onClick={() => setConfirming(false)}
+              >取消</button>
+              <button
+                type="button"
+                className="primary"
+                data-testid="pi-optimize-confirm"
+                disabled={busy}
+                onClick={apply}
+              >{busy ? '应用中…' : '确认备份并应用'}</button>
+            </div>
+          </div>
+        )}
+
+        {notice && <div className="mobile-admin-notice" data-testid="pi-optimize-notice">{notice}</div>}
+        {error && <div className="mobile-admin-err">{error}</div>}
+      </div>
+    </div>
+  );
+}
+
 const NAV_ITEMS: { id: SectionId; label: string }[] = [
   { id: 'general', label: '常规与协作' },
   { id: 'appearance', label: '外观与氛围' },
   { id: 'clis', label: 'CLI 工具与权限' },
   { id: 'agy', label: 'Antigravity CLI' },
+  { id: 'pi', label: 'Pi CLI' },
   { id: 'mobile', label: '手机远程连接' },
   { id: 'tunnel', label: '出门公网隧道' },
   { id: 'notify', label: '锁屏提醒' },
@@ -1322,6 +1438,7 @@ const NAV_ITEMS: { id: SectionId; label: string }[] = [
 
 function NavIcon({ id }: { id: SectionId }) {
   if (id === 'agy') return <AgentIcon agent="agy" />;
+  if (id === 'pi') return <AgentIcon agent="pi" />;
   if (id === 'appearance') {
     return (
       <svg className="settings-nav-ico" viewBox="0 0 16 16" aria-hidden="true">
@@ -1391,6 +1508,7 @@ export function SettingsView({
   const [rulesSavedNotice, setRulesSavedNotice] = useState(false);
 
   const [agyTone, setAgyTone] = useState<DotTone>('off');
+  const [piTone, setPiTone] = useState<DotTone>('off');
   const [mobileSummary, setMobileSummary] = useState<MobileNavSummary>({
     gatewayTone: 'off',
     tunnelTone: 'off',
@@ -1501,6 +1619,7 @@ export function SettingsView({
 
   const toneFor = (id: SectionId): DotTone | null => {
     if (id === 'agy') return agyTone;
+    if (id === 'pi') return piTone;
     if (id === 'mobile') return mobileSummary.gatewayTone;
     if (id === 'tunnel') return mobileSummary.tunnelTone;
     if (id === 'notify') return mobileSummary.notifyTone;
@@ -1727,6 +1846,21 @@ export function SettingsView({
             </div>
 
             <AgyOptimizeSection visible={visible} onTone={setAgyTone} />
+          </div>
+
+          {/* Section 4: Pi CLI */}
+          <div className="settings-group" id="sec-pi">
+            <div className="settings-group-head">
+              <div>
+                <h3 className="settings-title-with-icon">
+                  <AgentIcon agent="pi" />
+                  Pi CLI
+                </h3>
+                <p className="settings-group-desc">提示词缓存预热（cacheWarming）、自动压缩/重试及终端清爽排版一键优化</p>
+              </div>
+            </div>
+
+            <PiOptimizeSection visible={visible} onTone={setPiTone} />
           </div>
 
           {/* Sections 3, 4, 5: 手机远程连接 / 出门公网隧道 / 锁屏提醒 */}

@@ -225,7 +225,7 @@ export function UsageAuditPanel({
           onChange={(e) => setAgentFilter(e.target.value)}
         >
           <option value="">全部 CLI</option>
-          {(['agy', 'claude', 'codex'] as AgentKind[]).map(a => (
+          {(['agy', 'claude', 'codex', 'pi'] as AgentKind[]).map(a => (
             <option key={a} value={a}>{agentLabel(a, cliTools)}</option>
           ))}
         </select>

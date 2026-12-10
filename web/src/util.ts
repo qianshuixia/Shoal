@@ -1,5 +1,5 @@
-import type { SessionInfo, SessionStatus, Snapshot, Task, UsageCounts } from '../../shared/protocol.ts';
-import { isActionableReview, usageCacheHitRate } from '../../shared/protocol.ts';
+import type { CopyableSessionId, SessionInfo, SessionStatus, Snapshot, Task, UsageCounts } from '../../shared/protocol.ts';
+import { isActionableReview, shortSessionId, usageCacheHitRate } from '../../shared/protocol.ts';
 
 // 0: live active/review/idle/starting, 1: live approved, 2: exited.
 export function taskBand(task: Pick<Task, 'phase'>, session?: Pick<SessionInfo, 'status'>): 0 | 1 | 2 {
@@ -171,3 +171,55 @@ export function isTitleShimmering(
   if (session.blocked || session.limit) return false;
   return session.status === 'starting' || session.status === 'working';
 }
+
+export function fmtCompactDateTime(ts: number, now = Date.now()): string {
+  if (!Number.isFinite(ts) || ts <= 0) return '';
+  const diff = Math.max(0, now - ts);
+  if (diff < 60_000) return '刚刚';
+  const mins = Math.floor(diff / 60_000);
+  if (mins < 60) return `${mins}分钟前`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}小时前`;
+  const days = Math.floor(hrs / 24);
+  if (days < 7) return `${days}天前`;
+  const d = new Date(ts);
+  const cur = new Date(now);
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  if (d.getFullYear() === cur.getFullYear()) return `${mm}-${dd}`;
+  return `${d.getFullYear()}-${mm}-${dd}`;
+}
+
+export function fmtFullDateTime(ts: number): string {
+  if (!Number.isFinite(ts) || ts <= 0) return '';
+  return new Date(ts).toLocaleString('zh-CN', { hour12: false });
+}
+
+export function formatSessionIdCopyNotice(resolved: CopyableSessionId, ok: boolean, privacy = false): string {
+  if (!ok) return '复制会话 ID 失败';
+  if (privacy) {
+    return resolved.kind === 'native'
+      ? '已复制会话 ID'
+      : '暂无原生会话 ID，已复制 Shoal ID';
+  }
+  const short = shortSessionId(resolved.id);
+  return resolved.kind === 'native'
+    ? `已复制会话 ID（${short}）`
+    : `暂无原生会话 ID，已复制 Shoal ID（${short}）`;
+}
+
+// Reactively strips short session IDs from already-displayed toast/banner notices if privacy mode is toggled on.
+export function redactSessionIdNotice(text: string): string {
+  return text.replace(/(已复制(?:会话| Shoal| Shoal 内部) ID)（[^）]+）/g, '$1');
+}
+
+export function sessionIdTooltip(resolved: CopyableSessionId | null, privacy: boolean): string {
+  if (!resolved) return '暂无会话 ID';
+  if (privacy) {
+    return resolved.kind === 'native' ? '复制会话 ID' : '暂无原生会话 ID，点击复制 Shoal ID';
+  }
+  return resolved.kind === 'native'
+    ? `复制会话 ID：${resolved.id}`
+    : `暂无原生会话 ID，点击复制 Shoal ID：${resolved.id}`;
+}
+

@@ -241,6 +241,8 @@ const GENERIC_SPINNER_RE =
   /^(?:Generating|Loading|Thinking|Working|Running(?:\s+command)?|Editing(?:\s+files)?|Reading|Searching|Waiting|Planning|Processing|Analyzing|Compacting|Executing|Finishing)\b/i;
 const TIP_LINE_RE = /^(?:└\s*)?Tip:\s|^(?:Use\s+\/[a-z0-9_-]+\b|Press\s+(?:ctrl\+|esc|tab|enter)\b)/i;
 const AGY_STATS_RE = /^\d+(?:\.\d+)?[smhk]?\s+in\s*\|/i;
+const PI_FOOTER_STATS_RE = /(?:↑\d[\d.]*[kM]?\s+↓\d[\d.]*[kM]?|\b\d+(?:\.\d+)?%\/\d+[kM]?\b(?:\s+\(auto\))?)/;
+const PI_HINT_RE = /^(?:ctrl\+c to clear|ctrl\+d to exit|alt\+enter|shift\+tab to cycle)/i;
 const AGY_PROMO_RE = /^┃(?:\s|$)/;
 const AGY_PLACEHOLDER_PROMPT_RE = /^>\s+(?:Auto mode:|Plan mode:|Type a message|Ask anything)/i;
 const AGY_TODO_LINE_RE = /^(?:⎿\s+)?[✓✔●○✗✕⊘–-]\s+\S/;
@@ -391,6 +393,7 @@ function isChromeLine(agent: AgentKind, raw: string): boolean {
   if (RULE_RE.test(t) || EMBEDDED_RULE_RE.test(t)) return true;
   if (TIP_LINE_RE.test(t) || FOOTER_NOISE_RE.test(t) || CLI_INTERRUPTED_LINE_RE.test(t)) return true;
   if (agent === 'agy' && (AGY_STATS_RE.test(t) || AGY_MARKER_RE.test(t) || AGY_BANNER_RE.test(t))) return true;
+  if (agent === 'pi' && (PI_FOOTER_STATS_RE.test(t) || PI_HINT_RE.test(t))) return true;
   if ((agent === 'agy' || agent === 'fake') && (AGY_PROMO_RE.test(t) || AGY_PLACEHOLDER_PROMPT_RE.test(t) || AGY_TODO_LINE_RE.test(t))) return true;
   if (BRAILLE_SPINNER_RE.test(t)) return true;
   if (agent === 'claude' && CLAUDE_SPINNER_RE.test(t)) return true;
@@ -439,6 +442,10 @@ export function extractPtyLiveFromLines(
       break;
     }
     if (RULE_RE.test(t) || EMBEDDED_RULE_RE.test(t) || TIP_LINE_RE.test(t) || FOOTER_NOISE_RE.test(t)) {
+      end--;
+      continue;
+    }
+    if (agent === 'pi' && (PI_FOOTER_STATS_RE.test(t) || PI_HINT_RE.test(t))) {
       end--;
       continue;
     }
@@ -662,6 +669,47 @@ export function extractPtyLiveFromLines(
     const answerText = linesOut.join('\n').trim();
     return {
       ...(spinnerThinking ? { thinkingText: spinnerThinking } : {}),
+      ...(answerText ? { answerText: capLive(answerText) } : {}),
+      ...(spinnerText ? { spinnerText } : {}),
+      ...subPatch,
+    };
+  }
+
+  if (agent === 'pi') {
+    let anchor = 0;
+    for (let i = body.length - 1; i >= 0; i--) {
+      const t = body[i].text.trim();
+      if (!t) continue;
+      if (promptFirstLine && normForDedupe(t).includes(promptFirstLine)) {
+        anchor = i + 1;
+        break;
+      }
+      if (RULE_RE.test(t) || EMBEDDED_RULE_RE.test(t)) {
+        anchor = i + 1;
+        break;
+      }
+    }
+    const mutedLines: string[] = [];
+    const answerLines: string[] = [];
+    const piSlice = body.slice(anchor);
+    for (let i = 0; i < piSlice.length; i++) {
+      const intEnd = matchWrappedCliInterrupted(piSlice, i);
+      if (intEnd >= 0) {
+        i = intEnd;
+        continue;
+      }
+      const l = piSlice[i];
+      if (isChromeLine('pi', l.text)) continue;
+      if (l.muted && answerLines.length === 0) {
+        mutedLines.push(l.text.trim());
+      } else {
+        answerLines.push(l.text);
+      }
+    }
+    const thinkingText = mutedLines.join('\n').trim() || spinnerThinking;
+    const answerText = answerLines.join('\n').trim();
+    return {
+      ...(thinkingText ? { thinkingText: capLive(thinkingText) } : {}),
       ...(answerText ? { answerText: capLive(answerText) } : {}),
       ...(spinnerText ? { spinnerText } : {}),
       ...subPatch,

@@ -109,7 +109,8 @@ export function summarizeToolCall(rawName: string, rawArgs: unknown): ParsedTool
 
   switch (shortName) {
     case 'read_file':
-    case 'Read': {
+    case 'Read':
+    case 'read': {
       const p = str(args.Path || args.file_path || args.path);
       addRead(p);
       return { summary: p ? `读取 ${baseOf(p)}` : '读取文件', detail: rawName, subagent: false, filesRead, filesWritten };
@@ -128,6 +129,7 @@ export function summarizeToolCall(rawName: string, rawArgs: unknown): ParsedTool
     case 'replace_file_content':
     case 'multi_replace_file_content':
     case 'Edit':
+    case 'edit':
     case 'MultiEdit': {
       const p = str(args.Path || args.TargetFile || args.file_path || args.path);
       addWrite(p);
@@ -135,30 +137,36 @@ export function summarizeToolCall(rawName: string, rawArgs: unknown): ParsedTool
     }
     case 'write_file':
     case 'write_to_file':
-    case 'Write': {
+    case 'Write':
+    case 'write': {
       const p = str(args.Path || args.TargetFile || args.file_path || args.path);
       addWrite(p);
       return { summary: p ? `写入 ${baseOf(p)}` : '写入文件', detail: rawName, subagent: false, filesRead, filesWritten };
     }
     case 'grep_search':
     case 'fast_search':
-    case 'Grep': {
+    case 'Grep':
+    case 'grep': {
       const q = str(args.Query || args.query || args.pattern);
       return { summary: q ? `搜索「${cut(q, 24)}」` : '搜索代码', detail: rawName, subagent: false, filesRead, filesWritten };
     }
     case 'find_by_name':
     case 'fast_glob':
-    case 'Glob': {
+    case 'Glob':
+    case 'find': {
       const pat = str(args.Pattern || args.pattern);
       return { summary: pat ? `查找文件 ${cut(pat, 24)}` : '查找文件', detail: rawName, subagent: false, filesRead, filesWritten };
     }
     case 'list_dir':
-    case 'fast_tree': {
+    case 'fast_tree':
+    case 'ls': {
       const dir = str(args.DirectoryPath || args.path);
       return { summary: dir ? `浏览目录 ${baseOf(dir)}` : '浏览目录树', detail: rawName, subagent: false, filesRead, filesWritten };
     }
     case 'run_command':
     case 'Bash':
+    case 'bash':
+    case 'powershell':
     case 'exec_command':
     case 'shell': {
       if (explicit) return { summary: cut(explicit, 42), detail: rawName, subagent: false, filesRead, filesWritten };
@@ -591,6 +599,78 @@ export interface ActivityTracker {
   tick(): void;
 }
 
+function applyPiRecord(v: Obj, tracked: TrackedSession, nowMs: number) {
+  const st = tracked.state;
+  if (v.type === 'model_change' && str(v.modelId)) {
+    const prov = str(v.provider);
+    st.model = prov ? `${prov}/${str(v.modelId)}` : str(v.modelId);
+    return;
+  }
+  if (v.type !== 'message' || !isObj(v.message)) return;
+  const msg = v.message;
+  const role = str(msg.role);
+  if (role === 'user') {
+    resetForNewUserTurn(tracked, nowMs);
+    return;
+  }
+  if (role === 'toolResult') {
+    st.lastProgressAt = nowMs;
+    if (tracked.pendingTools > 0) tracked.pendingTools--;
+    const callId = str(msg.toolCallId);
+    const isErr = msg.isError === true;
+    const errText = isErr && Array.isArray(msg.content)
+      ? msg.content.filter(isObj).map(b => str(b.text)).filter(Boolean).join('\n').trim()
+      : undefined;
+    const paired = recordToolOutcome(tracked, callId, isErr, str(msg.toolName) || undefined, errText);
+    const targetStep = (paired && st.recentSteps.find(s => s.kind === 'tool' && s.status === 'running' && s.summary === paired.summary))
+      ?? st.recentSteps.find(s => s.kind === 'tool' && s.status === 'running');
+    if (targetStep) targetStep.status = isErr ? 'error' : 'done';
+    if (tracked.pendingTools === 0 && (st.phase === 'tool' || st.phase === 'subagent')) {
+      for (const s of st.recentSteps) if (s.status === 'running') s.status = 'done';
+      st.phase = 'thinking';
+      st.summary = '工具已返回，正在推理下一步…';
+    }
+    return;
+  }
+  if (role === 'assistant') {
+    st.lastProgressAt = nowMs;
+    const prov = str(msg.provider);
+    const mod = str(msg.model);
+    if (mod) st.model = prov && !mod.includes('/') ? `${prov}/${mod}` : mod;
+    for (const s of st.recentSteps) if (s.status === 'running') s.status = 'done';
+    if (msg.stopReason === 'error' || str(msg.errorMessage)) {
+      st.phase = 'error';
+      const parsed = classifyTurnError(str(msg.errorMessage) || '请求失败');
+      st.summary = parsed.summary;
+      pushStep(st.recentSteps, { at: nowMs, kind: 'error', summary: st.summary, status: 'error' });
+      return;
+    }
+    const content = Array.isArray(msg.content) ? msg.content.filter(isObj) : [];
+    const tools = content.filter(b => b.type === 'toolCall');
+    const texts = content.filter(b => b.type === 'text' && Boolean(str(b.text).trim()));
+    const thinkings = content.filter(b => b.type === 'thinking' && Boolean(str(b.thinking).trim()));
+    if (texts.length) st.thinkingSnippet = cut(str(texts.at(-1)!.text), 140);
+    else if (thinkings.length) st.thinkingSnippet = cut(str(thinkings.at(-1)!.thinking), 140);
+    tracked.pendingTools = tools.length;
+    if (tools.length) {
+      const parsed = tools.map(t => ({ id: str(t.id), name: str(t.name) || 'tool', info: summarizeToolCall(str(t.name), t.arguments) }));
+      for (const item of parsed) {
+        const p = item.info;
+        recordPendingCall(tracked, item.id, item.name, p.summary);
+        addUnique(st.filesRead, p.filesRead, MAX_FILES);
+        addUnique(st.filesWritten, p.filesWritten, MAX_FILES);
+        st.stepCount++;
+        pushStep(st.recentSteps, { at: nowMs, kind: 'tool', summary: p.summary, detail: p.detail, status: 'running' });
+      }
+      st.phase = parsed.some(x => x.info.subagent) ? 'subagent' : 'tool';
+      st.summary = parsed.length === 1 ? parsed[0].info.summary : `并行调用 ${parsed.length} 个工具：${cut(parsed[0].info.summary, 24)} 等`;
+    } else if (texts.length) {
+      st.phase = 'thinking';
+      st.summary = cut(str(texts.at(-1)!.text), 42);
+    }
+  }
+}
+
 export function createActivityTracker(opts: {
   sessions: () => SessionInfo[];
   onUpdate: (sessionId: string, activity: SessionActivity | null) => void;
@@ -684,6 +764,7 @@ export function createActivityTracker(opts: {
       if (session.agent === 'agy' || session.agent === 'fake') applyAgyRecord(obj, t, tNow);
       else if (session.agent === 'claude') applyClaudeRecord(obj, t, tNow);
       else if (session.agent === 'codex') applyCodexRecord(obj, t, tNow);
+      else if (session.agent === 'pi') applyPiRecord(obj, t, tNow);
     }
   };
 

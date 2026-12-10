@@ -19,7 +19,7 @@ import type {
   UsageCounts,
   UsageImpactBreakdown,
 } from '../shared/protocol.ts';
-import { AGENT_LABEL, usageCacheHitRate, usageTotal, usageWeightedCost } from '../shared/protocol.ts';
+import { AGENT_LABEL, piQuotaBucketForModel, usageCacheHitRate, usageTotal, usageWeightedCost } from '../shared/protocol.ts';
 import { summarizeToolCall } from './activity.ts';
 import { inferContextWindowSize } from './quota.ts';
 import { cleanAgyUserInput } from './transcript.ts';
@@ -443,14 +443,15 @@ function summarizeAssistantStep(outputs: TaskUsageContentBlock[]): { thinkingSum
   };
 }
 
-function detectFormat(lines: string[], agent: AgentKind): 'claude' | 'codex' | 'agy' {
-  if (agent === 'claude' || agent === 'codex' || agent === 'agy') return agent;
+function detectFormat(lines: string[], agent: AgentKind): 'claude' | 'codex' | 'agy' | 'pi' {
+  if (agent === 'claude' || agent === 'codex' || agent === 'agy' || agent === 'pi') return agent;
   for (let i = 0; i < Math.min(lines.length, 30); i++) {
     try {
       const v = JSON.parse(lines[i]);
       if (!isObj(v)) continue;
       if (v.type === 'PLANNER_RESPONSE' || v.type === 'USER_INPUT' || v.type === 'GENERIC') return 'agy';
       if (v.type === 'token_usage_record' || v.type === 'turn_context' || v.type === 'session_meta' || v.type === 'response_item') return 'codex';
+      if (v.type === 'session' || v.type === 'model_change' || v.type === 'thinking_level_change') return 'pi';
       if (v.type === 'assistant' || v.type === 'api-request-shape') return 'claude';
     } catch { /* keep sniffing */ }
   }
@@ -1330,7 +1331,7 @@ function parseFileTrack(opts: {
         });
       }
     });
-  } else {
+  } else if (format === 'agy') {
     // Antigravity (agy) transcript_full.jsonl
     const seenStepKeys = new Set<string>();
     forEachFileLine(filePath, (line) => {
@@ -1491,6 +1492,180 @@ function parseFileTrack(opts: {
           toolCallEst,
           assistantEst,
           coarseTime: true,
+        });
+      }
+    });
+  } else if (format === 'pi') {
+    let pendingInputs: DraftBlock[] = [];
+    let curModel = '';
+    const seenIds = new Set<string>();
+    const extractPiText = (content: unknown): string => {
+      if (typeof content === 'string') return content.trim();
+      if (!Array.isArray(content)) return '';
+      return content.filter(isObj).filter(b => b.type === 'text').map(b => str(b.text)).filter(Boolean).join('\n').trim();
+    };
+    forEachFileLine(filePath, (line) => {
+      let v: unknown;
+      try { v = JSON.parse(line); } catch { return; }
+      if (!isObj(v)) return;
+      const type = str(v.type);
+      const at = Date.parse(str(v.timestamp));
+      if (type === 'model_change' && str(v.modelId)) {
+        const prov = str(v.provider);
+        curModel = prov ? `${prov}/${str(v.modelId)}` : str(v.modelId);
+        return;
+      }
+      if (type === 'compaction' || type === 'branch_summary') {
+        const sum = str(v.summary).trim();
+        if (sum) {
+          pendingInputs.push({ kind: 'system_notice', label: type === 'compaction' ? '上下文压缩摘要' : '分支摘要', text: sum });
+        }
+        return;
+      }
+      if (type !== 'message' || !isObj(v.message)) return;
+      const msg = v.message;
+      const role = str(msg.role);
+      if (role === 'system') {
+        if (!hasExplicitSystem && isSystemOwnedAt(at)) {
+          hasExplicitSystem = true;
+          const parts: string[] = [];
+          if (typeof msg.content === 'string' && msg.content.trim()) parts.push(msg.content.trim());
+          if (isObj(msg.sections)) {
+            for (const [k, val] of Object.entries(msg.sections)) {
+              if (typeof val === 'string' && val.trim()) parts.push(`[${k}]\n${val.trim()}`);
+            }
+          }
+          const sysText = parts.join('\n\n').trim();
+          if (sysText) {
+            const est = estimateTokens(sysText);
+            systemChars += sysText.length;
+            systemTokens += est;
+            sysDrafts.push({ kind: 'system', label: 'Pi 系统提示词与规则', text: sysText, estimatedTokens: est });
+          }
+          if (Array.isArray(v.toolsAdded) && v.toolsAdded.length > 0) {
+            hasExplicitTools = true;
+            for (const t of v.toolsAdded) {
+              if (!isObj(t)) continue;
+              const nm = str(t.name) || 'tool';
+              const rawSchema = stringifyCompact(t);
+              const tEst = estimateTokens(rawSchema);
+              toolsChars += rawSchema.length;
+              toolsTokens += tEst;
+              toolSchemas.push({ name: nm, chars: rawSchema.length, estimatedTokens: tEst });
+            }
+          }
+        }
+        return;
+      }
+      if (role === 'user') {
+        if (Number.isFinite(at)) lastPromptAt = at;
+        const text = extractPiText(msg.content);
+        if (text) pendingInputs.push({ kind: 'user', label: '用户输入', text });
+        return;
+      }
+      if (role === 'toolResult') {
+        if (Number.isFinite(at)) lastPromptAt = at;
+        const outText = extractPiText(msg.content) || stringifyCompact(msg.content ?? '');
+        const isErr = msg.isError === true;
+        const tName = str(msg.toolName) || 'tool';
+        pendingInputs.push({
+          kind: 'tool_result',
+          label: `${tName} 返回${isErr ? '（错误）' : ''}`,
+          toolName: tName,
+          toolCallId: str(msg.toolCallId) || undefined,
+          status: isErr ? 'error' : 'ok',
+          text: outText,
+        });
+        return;
+      }
+      if (role === 'assistant' && isObj(msg.usage)) {
+        const id = str(v.id);
+        if (id) {
+          if (seenIds.has(id)) return;
+          seenIds.add(id);
+        }
+        const u = msg.usage as Obj;
+        const counts: UsageCounts = {
+          input: num(u.input),
+          cacheRead: num(u.cacheRead),
+          cacheWrite: num(u.cacheWrite),
+          output: num(u.output),
+          reasoning: num(u.reasoning),
+          requests: 1,
+        };
+        if (usageTotal(counts) === 0) return;
+        const prov = str(msg.provider);
+        const mod = str(msg.model);
+        const model = mod ? (prov && !mod.includes('/') ? `${prov}/${mod}` : mod) : curModel;
+        const stepInputs = pendingInputs;
+        pendingInputs = [];
+        const outputs: DraftBlock[] = [];
+        const toolRefs: TaskUsageStepToolRef[] = [];
+        let thinkingChars = 0;
+        let thinkingEst = 0;
+        let toolCallEst = 0;
+        let assistantEst = 0;
+        const content = Array.isArray(msg.content) ? msg.content.filter(isObj) : [];
+        let callIdx = 0;
+        for (const b of content) {
+          if (b.type === 'thinking') {
+            const th = str(b.thinking).trim();
+            if (th) {
+              thinkingChars += th.length;
+              const est = estimateTokens(th);
+              thinkingEst += est;
+              outputs.push({ kind: 'thinking', label: '模型思考 (Thinking)', text: th, estimatedTokens: est });
+            }
+          } else if (b.type === 'toolCall') {
+            const nm = str(b.name) || 'tool';
+            const cid = str(b.id) || `pi-${steps.length}-${callIdx++}`;
+            const argText = stringifyCompact(b.arguments ?? {});
+            const est = estimateTokens(`${nm}\n${argText}`);
+            toolCallEst += est;
+            const parsed = summarizeToolCall(nm, b.arguments);
+            outputs.push({
+              kind: 'tool_call',
+              label: `调用工具 · ${nm}`,
+              toolName: nm,
+              toolCallId: cid,
+              text: argText,
+              estimatedTokens: est,
+              meta: parsed.summary,
+            });
+            toolRefs.push({
+              id: cid,
+              name: nm,
+              summary: parsed.summary,
+              status: 'pending',
+              argChars: argText.length,
+              argTokens: est,
+              resultChars: 0,
+              resultTokens: 0,
+              amplifiedTokens: 0,
+            });
+          } else if (b.type === 'text') {
+            const ct = str(b.text).trim();
+            if (ct) {
+              const est = estimateTokens(ct);
+              assistantEst += est;
+              outputs.push({ kind: 'assistant', label: '助手输出', text: ct, estimatedTokens: est });
+            }
+          }
+        }
+        const dur = num(msg.durationMs);
+        commitStep({
+          at: Number.isFinite(at) ? at : num(msg.timestamp),
+          model,
+          counts,
+          inputs: stepInputs,
+          outputs,
+          toolRefs,
+          thinkingChars,
+          thinkingEst,
+          toolCallEst,
+          assistantEst,
+          ...(dur > 0 ? { durationMs: dur } : {}),
+          ...(str(msg.stopReason) ? { stopReason: str(msg.stopReason) } : {}),
         });
       }
     });
@@ -1734,9 +1909,20 @@ function isOrchestratorAutoSwitch(a: string, b: string): boolean {
   return Boolean(a && b && a !== b && (ORCHESTRATOR_MODEL_RE.test(a) || ORCHESTRATOR_MODEL_RE.test(b)));
 }
 
-function cliCacheTtlMinutes(agent: AgentKind): number {
-  if (agent === 'claude') return 25; // empirical & official 1h/30m cliff
-  if (agent === 'agy') return 4.5;   // empirical 5m cliff (50% hit drop)
+function effectiveCacheAgent(agent: AgentKind, model?: string): AgentKind {
+  if (agent === 'pi') {
+    const mapped = piQuotaBucketForModel(model);
+    if (mapped) return mapped;
+    if (/gemini|google-ai-ultra/i.test(model ?? '')) return 'agy';
+    return 'pi';
+  }
+  return agent;
+}
+
+function cliCacheTtlMinutes(agent: AgentKind, model?: string): number {
+  const eff = effectiveCacheAgent(agent, model);
+  if (eff === 'claude') return 25; // empirical & official 1h/30m cliff
+  if (eff === 'agy') return 4.5;   // empirical 5m cliff (50% hit drop)
   return 10;
 }
 
@@ -1788,7 +1974,8 @@ function detectAnomalies(
     if (list.length === 0) continue;
 
     // 1. Cache Miss Spike / Prefix Invalidation (CLI-calibrated TTL + per-step reason breakdown)
-    const ttlMin = cliCacheTtlMinutes(track.agent);
+    const trackModel = track.models[0] ?? list[0]?.model;
+    const ttlMin = cliCacheTtlMinutes(track.agent, trackModel);
     const cacheSpikeSteps: Array<{ step: TaskUsageStep; prevHit: number; curHit: number; uncached: number; reasonKey: string; reason: string }> = [];
     for (let i = 1; i < list.length; i++) {
       const prev = list[i - 1];
@@ -1824,7 +2011,8 @@ function detectAnomalies(
         bd.weightedTokens += Math.round(x.step.counts.input + x.step.counts.cacheWrite * 1.25);
       }
       const worst = cacheSpikeSteps.reduce((a, b) => (b.uncached > a.uncached ? b : a));
-      const ttlLabel = track.agent === 'claude' ? '30 分钟' : track.agent === 'agy' ? '5 分钟' : '10 分钟';
+      const effAgent = effectiveCacheAgent(track.agent, worst.step.model ?? trackModel);
+      const ttlLabel = effAgent === 'claude' ? '30 分钟' : effAgent === 'agy' ? '5 分钟' : '10 分钟';
       push({
         code: 'cache_miss_spike',
         severity: bd.weightedTokens >= 60_000 || cacheSpikeSteps.length >= 3 ? 'high' : 'warn',

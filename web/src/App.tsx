@@ -4,7 +4,7 @@ import { createPortal } from 'react-dom';
 import type {
   AgentKind, ArchiveStoppedResult, AwaitingDelegationInfo, BotRole, Card, ChatRoom, CliToolInfo, CreateTaskBody, FeedbackBody, FeedbackResult, FilePayload, ForwardBody, ForwardResult, FsPasteResult, GitInfo, OpenMode, PaneViewMode, Project, ResumeInterruptedResult, ResumeResult, RoomCheckpoint, RoomMessage, ServerMsg, SessionActivity, SessionContext, SessionInfo, SessionStreamState, Settings, Snapshot, SwitchResult, Task, TaskReviewResult,
 } from '../../shared/protocol.ts';
-import { agentLabel, awaitingDelegation, cleanPreviewText, DEFAULT_SETTINGS, DELEGATION_LABEL, DELEGATION_MODE_LABEL, DELEGATION_MODE_SHORT, canResume, delegationDisplayTitle, delegationState, isActionableReview, isDeepAgent, quotaVendorOf } from '../../shared/protocol.ts';
+import { agentLabel, awaitingDelegation, cleanPreviewText, DEFAULT_SETTINGS, DELEGATION_LABEL, DELEGATION_MODE_LABEL, DELEGATION_MODE_SHORT, canResume, delegationDisplayTitle, delegationState, isActionableReview, isDeepAgent, quotaVendorOf, resolveCopyableSessionId, shortSessionId } from '../../shared/protocol.ts';
 import { connect, send } from './ws.ts';
 import { disposeExcept, dispose, fitEntry, focusOnly, forgetSentSizes, isInspectKey, isJumpKey, isModeKey, isNewTaskKey, isPaneKey, isSearchKey, pasteToTerminal, replay, resendWantedReplays, zoomKey, setTermFileLinkHandler, setTermNotice, setTermScale, sizeOf, syncServerSize, termFontSize, termGlDebug, termText, writeOut } from './terms.ts';
 import type { TermGlDebug } from './terms.ts';
@@ -21,7 +21,7 @@ import { toggleUiTheme, useUiTheme } from './theme.ts';
 import { presetMetaOf, useBackdropEffect } from './backdrop.ts';
 import { AmbientBackdrop, BackdropIcon, BackdropPopover } from './AmbientBackdrop.tsx';
 import { FeedbackDialog, ForwardDialog, ProjectDialog, ReviewDialog, SwitchDialog, TaskDialog, post } from './Dialogs.tsx';
-import { EditableTitle, PencilIcon, StatusTag, TelemetryPill } from './bits.tsx';
+import { CheckIcon, CopyIdIcon, EditableTitle, PencilIcon, StatusTag, TelemetryPill } from './bits.tsx';
 import { AgentIcon, agentShortLabel } from './agentIcons.tsx';
 import { QuotaPopover, TopQuotaBar } from './QuotaPanel.tsx';
 import { compactQuotaHint, fmtRelativeAge, loadQuotaMode, saveQuotaMode, type QuotaDisplayMode } from './quota.ts';
@@ -36,7 +36,7 @@ import { emitDraftActionResult } from './stream/draftActions.ts';
 import { emitInteractiveInputResult } from './stream/interactiveActions.ts';
 import { sameDelegates } from './stream/delegates.ts';
 import { reconcileStreamState } from './stream/reconcile.ts';
-import { activeFilterTasks, needsList, nestDelegated, reviewList, sortProjectTasks, taskActivityAt, taskBand } from './util.ts';
+import { activeFilterTasks, formatSessionIdCopyNotice, needsList, nestDelegated, redactSessionIdNotice, reviewList, sessionIdTooltip, sortProjectTasks, taskActivityAt, taskBand } from './util.ts';
 
 // File kinds the Inspector Files panel can show; anything else (binary, too large, missing) opens externally.
 const INSPECTABLE_KINDS: ReadonlySet<FilePayload['kind']> = new Set(['text', 'image', 'video', 'audio', 'pdf']);
@@ -247,9 +247,9 @@ export function App() {
   const live = useRef({ data, panes, focusedPane, layout, dialog, view, pinnedInspectProjectId, order, pinned, paneViewMode });
   live.current = { data, panes, focusedPane, layout, dialog, view, pinnedInspectProjectId, order, pinned, paneViewMode };
 
-  const sessionsById = new Map(data.sessions.map((s) => [s.id, s]));
-  const tasksById = new Map(data.tasks.map((t) => [t.id, t]));
-  const projectsById = new Map(data.projects.map((p) => [p.id, p]));
+  const sessionsById = useMemo(() => new Map(data.sessions.map((s) => [s.id, s])), [data.sessions]);
+  const tasksById = useMemo(() => new Map(data.tasks.map((t) => [t.id, t])), [data.tasks]);
+  const projectsById = useMemo(() => new Map(data.projects.map((p) => [p.id, p])), [data.projects]);
 
   useEffect(() => {
     safeStorageSet(COLLAPSED_KEY, JSON.stringify([...collapsed]));
@@ -1416,14 +1416,30 @@ export function App() {
       },
       {
         id: 'task-copy-session',
-        label: '复制 Session ID',
+        label: '复制会话 ID',
         icon: iconSvg('M5.5 5.5h7v8h-7zM3.5 10.5h-1v-8h7v1'),
-        disabled: !session?.id,
+        hint: privacy ? undefined : (() => {
+          const c = resolveCopyableSessionId(session, task.sessionId);
+          return c ? (c.kind === 'native' ? shortSessionId(c.id) : 'Shoal') : undefined;
+        })(),
+        disabled: !resolveCopyableSessionId(session, task.sessionId),
         onSelect: () => {
-          if (!session?.id) return;
-          void copyText(session.id).then((ok) => setNotice(ok ? '已复制 Session ID' : '复制 Session ID 失败'));
+          const c = resolveCopyableSessionId(session, task.sessionId);
+          if (!c) return;
+          void copyText(c.id).then((ok) => setNotice(formatSessionIdCopyNotice(c, ok, privacy)));
         },
       },
+      ...(session?.id && session.nativeSessionId && session.nativeSessionId !== session.id ? [{
+        id: 'task-copy-shoal-session',
+        label: '复制 Shoal 内部 ID',
+        icon: iconSvg('M5.5 5.5h7v8h-7zM3.5 10.5h-1v-8h7v1'),
+        hint: privacy ? undefined : shortSessionId(session.id),
+        onSelect: () => {
+          void copyText(session.id).then((ok) =>
+            setNotice(ok ? (privacy ? '已复制 Shoal 内部 ID' : `已复制 Shoal 内部 ID（${shortSessionId(session.id)}）`) : '复制 Shoal 内部 ID 失败'),
+          );
+        },
+      } as ContextMenuEntry] : []),
       { kind: 'sep' },
       ...(canReview ? [{
         id: 'task-review',
@@ -1496,7 +1512,7 @@ export function App() {
   const runningSessionsCount = data.sessions.filter((s) => s.status === 'working').length;
   const liveSessionsCount = data.sessions.filter((s) => s.status !== 'exited').length;
   const visibleIds = panes.slice(0, paneCount(layout));
-  const sortedProjects = sortProjects(data.projects, order, pinned);
+  const sortedProjects = useMemo(() => sortProjects(data.projects, order, pinned), [data.projects, order, pinned]);
   // A closed delegated task stays listed under its main task while that task is listed, instead of in 已归档.
   const listedTaskIds = new Set(data.tasks.filter((t) => !t.roomId && t.phase !== 'archived').map((t) => t.id));
   const closedKid = (t: Task) => !t.roomId && t.phase === 'archived' && !!t.delegation && listedTaskIds.has(t.delegation.parentTaskId);
@@ -1572,7 +1588,7 @@ export function App() {
       {!connected && <div className="banner" data-testid="conn-banner">连接断开，正在重连…</div>}
       {connected && notice && (
         <div className="banner" data-testid="notice" onClick={() => setNotice('')}>
-          {privacy ? redactLocalPaths(notice) : notice}
+          {privacy ? redactLocalPaths(redactSessionIdNotice(notice)) : notice}
         </div>
       )}
       {connected && !notice && interruptedCount > 0 && (
@@ -1893,6 +1909,7 @@ export function App() {
               onRemoveProject={() => void removeProject(project)}
               onRename={renameTask}
               onResume={(task) => void resumeTask(task)}
+              onNotice={setNotice}
             />
           ))}
           {filter === 'all' && (
@@ -1912,6 +1929,7 @@ export function App() {
               onUnarchive={(task) => void setPhase(task, 'unarchive')}
               onTaskContextMenu={openTaskMenu}
               onOpenTaskContextMenuAt={openTaskMenuAt}
+              onNotice={setNotice}
             />
           )}
         </div>
@@ -2199,6 +2217,7 @@ export function App() {
           activityById={data.activity}
           cliTools={data.cliTools}
           onPick={(t) => void openFound(t)}
+          onNotify={setNotice}
           onClose={() => {
             setDialog(null);
             setFocusTick((n) => n + 1);
@@ -2298,7 +2317,7 @@ function BranchChip({ git, onInspect }: { git: GitInfo; onInspect?: () => void }
   );
 }
 
-function ProjectGroup({ project, tasks, sessionsById, activityById, contextById, visibleIds, focusedId, now, filter, historyExpanded, onToggleHistory, onArchiveStopped, collapsed, pinned, onTogglePin, agents, cliTools, defaultAgent, git, onInspectChanges, onInspectFiles, ctxActive, activeTaskCtxId, onContextMenu, onOpenContextMenuAt, onTaskContextMenu, onOpenTaskContextMenuAt, onToggle, onReorder, onQuick, onOpen, onOpenChild, onRemove, onRemoveProject, onRename, onResume }: {
+function ProjectGroup({ project, tasks, sessionsById, activityById, contextById, visibleIds, focusedId, now, filter, historyExpanded, onToggleHistory, onArchiveStopped, collapsed, pinned, onTogglePin, agents, cliTools, defaultAgent, git, onInspectChanges, onInspectFiles, ctxActive, activeTaskCtxId, onContextMenu, onOpenContextMenuAt, onTaskContextMenu, onOpenTaskContextMenuAt, onToggle, onReorder, onQuick, onOpen, onOpenChild, onRemove, onRemoveProject, onRename, onResume, onNotice }: {
   project: Project;
   tasks: Task[];
   sessionsById: Map<string, SessionInfo>;
@@ -2335,6 +2354,7 @@ function ProjectGroup({ project, tasks, sessionsById, activityById, contextById,
   onRemoveProject(): void;
   onRename(task: Task, title: string): void;
   onResume(task: Task): void;
+  onNotice(message: string): void;
 }) {
   const privacy = usePrivacy();
   const [dragging, setDragging] = useState(false);
@@ -2404,6 +2424,7 @@ function ProjectGroup({ project, tasks, sessionsById, activityById, contextById,
       ctxActive={activeTaskCtxId === task.id}
       onContextMenu={(e) => onTaskContextMenu(e, task)}
       onOpenContextMenuAt={(x, y) => onOpenTaskContextMenuAt(x, y, task)}
+      onNotice={onNotice}
     />
     );
   };
@@ -2636,7 +2657,7 @@ function ProjectGroup({ project, tasks, sessionsById, activityById, contextById,
 }
 
 // All archived tasks in one folded section at the bottom of the sidebar, grouped by project in sidebar order.
-function ArchiveSection({ projects, tasks, sessionsById, visibleIds, focusedId, now, open, activeTaskCtxId, onToggle, onOpen, onRemove, onRename, onUnarchive, onTaskContextMenu, onOpenTaskContextMenuAt }: {
+function ArchiveSection({ projects, tasks, sessionsById, visibleIds, focusedId, now, open, activeTaskCtxId, onToggle, onOpen, onRemove, onRename, onUnarchive, onTaskContextMenu, onOpenTaskContextMenuAt, onNotice }: {
   projects: Project[];
   tasks: Task[];
   sessionsById: Map<string, SessionInfo>;
@@ -2652,6 +2673,7 @@ function ArchiveSection({ projects, tasks, sessionsById, visibleIds, focusedId, 
   onUnarchive(task: Task): void;
   onTaskContextMenu(e: React.MouseEvent, task: Task): void;
   onOpenTaskContextMenuAt(x: number, y: number, task: Task): void;
+  onNotice(message: string): void;
 }) {
   if (!tasks.length) return null;
   return (
@@ -2685,6 +2707,7 @@ function ArchiveSection({ projects, tasks, sessionsById, visibleIds, focusedId, 
                 ctxActive={activeTaskCtxId === task.id}
                 onContextMenu={(e) => onTaskContextMenu(e, task)}
                 onOpenContextMenuAt={(x, y) => onOpenTaskContextMenuAt(x, y, task)}
+                onNotice={onNotice}
               />
             ))}
           </div>
@@ -2809,7 +2832,7 @@ function QuickMenu({ anchor, agents, cliTools, defaultAgent, onPick, onClose }: 
   );
 }
 
-function TaskRow({ task, nested, session, awaitingDeleg, activity, context, cliTools, inPane, paneFocused, paneMark, draggable, now, activeKidsCount, kidsCollapsed, ctxActive, onToggleKids, onOpenNeedsYouChild, onOpen, onRemove, onRename, onResume, onUnarchive, onContextMenu, onOpenContextMenuAt }: {
+function TaskRow({ task, nested, session, awaitingDeleg, activity, context, cliTools, inPane, paneFocused, paneMark, draggable, now, activeKidsCount, kidsCollapsed, ctxActive, onToggleKids, onOpenNeedsYouChild, onOpen, onRemove, onRename, onResume, onUnarchive, onContextMenu, onOpenContextMenuAt, onNotice }: {
   task: Task;
   nested?: boolean; // shown under its main task (delegated tasks only)
   session?: SessionInfo;
@@ -2834,8 +2857,27 @@ function TaskRow({ task, nested, session, awaitingDeleg, activity, context, cliT
   onUnarchive(): void;
   onContextMenu?(e: React.MouseEvent): void;
   onOpenContextMenuAt?(x: number, y: number): void;
+  onNotice?(message: string): void;
 }) {
   const privacy = usePrivacy();
+  const [copiedId, setCopiedId] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => {
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+  }, []);
+  const copyableId = resolveCopyableSessionId(session, task.sessionId);
+  const handleCopyId = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (!copyableId) return;
+    void copyText(copyableId.id).then((ok) => {
+      onNotice?.(formatSessionIdCopyNotice(copyableId, ok, privacy));
+      if (ok) {
+        setCopiedId(true);
+        if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = setTimeout(() => setCopiedId(false), 1500);
+      }
+    });
+  };
   const status = session?.status ?? 'exited';
   const glyph = rowGlyph(task, session, awaitingDeleg);
   const delegState = delegationState(task, session);
@@ -3008,6 +3050,20 @@ function TaskRow({ task, nested, session, awaitingDeleg, activity, context, cliT
           {statusNode}
           {!editing && (
             <span className="row-actions">
+              {copyableId && (
+                <button
+                  type="button"
+                  className={`icon-btn ${copiedId ? 'is-copied' : ''}`}
+                  data-testid="task-copy-id"
+                  data-session-id-value={copyableId.id}
+                  data-session-id-kind={copyableId.kind}
+                  aria-label={copiedId ? '已复制会话 ID' : '复制会话 ID'}
+                  title={sessionIdTooltip(copyableId, privacy)}
+                  onClick={handleCopyId}
+                >
+                  {copiedId ? <CheckIcon /> : <CopyIdIcon />}
+                </button>
+              )}
               <button
                 className="icon-btn"
                 data-testid="task-rename"
@@ -3069,6 +3125,20 @@ function TaskRow({ task, nested, session, awaitingDeleg, activity, context, cliT
               )}
               {!editing && (
                 <span className="row-actions">
+                  {copyableId && (
+                    <button
+                      type="button"
+                      className={`icon-btn ${copiedId ? 'is-copied' : ''}`}
+                      data-testid="task-copy-id"
+                      data-session-id-value={copyableId.id}
+                      data-session-id-kind={copyableId.kind}
+                      aria-label={copiedId ? '已复制会话 ID' : '复制会话 ID'}
+                      title={sessionIdTooltip(copyableId, privacy)}
+                      onClick={handleCopyId}
+                    >
+                      {copiedId ? <CheckIcon /> : <CopyIdIcon />}
+                    </button>
+                  )}
                   <button
                     className="icon-btn"
                     data-testid="task-rename"

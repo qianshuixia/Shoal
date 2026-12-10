@@ -3,6 +3,7 @@ import type { ClientMsg, MobileRouteVia, ServerMsg, SessionActivity, Snapshot, T
 import { delegationDisplayTitle } from '../../../shared/protocol.ts';
 import type { TaskSearchScope } from '../../../shared/taskSearch.ts';
 import { usePrivacy } from '../privacy.ts';
+import { redactSessionIdNotice } from '../util.ts';
 import { connect, send } from '../ws.ts';
 import { isTransientError, mobileGet, mobilePost, setMobileUnauthorizedHandler } from './api.ts';
 import type { TermStreamEvent } from './EmergencyTerminalDrawer.tsx';
@@ -465,7 +466,7 @@ export function MobileApp() {
 
   const toastNode = toast ? (
     <div className="mob-toast" role="status" data-testid="mobile-toast">
-      <span className="mob-toast-text" data-private="">{toast.text}</span>
+      <span className="mob-toast-text" data-private="">{privacy ? redactSessionIdNotice(toast.text) : toast.text}</span>
       {toast.action && (
         <button
           type="button"

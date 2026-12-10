@@ -4,6 +4,20 @@
 
 ---
 
+## [0.1.75] - 2026-12-10
+
+### 新增与交互改进
+
+- **Pi CLI 深度适配与全链路优化**：
+  - **内置深度注册与跨平台启动**：将 `pi` 纳入内置深度 CLI（`isDeepAgent('pi')`），支持 `~/.pi/agent/bin` 自动探测、Windows `pi.cmd` → `pi-launcher.js` 零黑框解包、原生 `--continue` / `--session` 续接、思考深度（`thinking`）与 `pi --list-models` 实时模型目录发现。
+  - **零依赖扩展与实时状态/额度采集（`hooks/pi-extension.mjs`）**：自动注入 Pi 扩展，实时上报会话启停、工具调用（`tool_execution_start` / `tool_execution_end`）、上下文占用、压缩刷新（`session_compact`）及 HTTP 响应头中的 Anthropic / OpenAI Codex 实时限流窗口（`after_provider_response`）。
+  - **供应商额度映射与限流识别**：Inspector 订阅配额卡片按 Pi 当前模型供应商自动关联显示对应实时配额（`anthropic/*` → Claude、`openai-codex/*` → Codex、`google-antigravity/*` → Antigravity；`google-ai-ultra/*` 按官方试点规则保持独立不混用），并新增 `detectLimit('pi', ...)` 识别 `429` / 配额耗尽与重置时间。
+  - **缓存审计校准与用量解析**：打通 Pi 会话 JSONL 的 Token 统计、工具调用详情与上下文审计，并按当前模型供应商动态校准缓存悬崖 TTL（Anthropic 25 分钟 / Gemini 4.5 分钟 / 其他 10 分钟）。
+  - **PTY 实时提取与投递防丢保护**：在 `shared/ptyLive.ts` 与 `server/sessions.ts` 中适配 Pi 双横线 `────` 编辑器框、底部状态栏过滤、忙碌 Spinner 与交互菜单识别，完整支持就绪等待、粘贴回显核验与 Enter 重试。
+  - **Pi CLI 一键优化**：设置页新增「Pi CLI」卡片及 `/api/pi/optimize` 接口，自动备份（`.shoal.bak`）后无损开启 `~/.pi/agent/settings.json` 的 `cacheWarming: "idle"`（提示词缓存预热）、自动压缩/重试与精简启动，并在 `APPEND_SYSTEM.md` 注入终端清爽排版与阶段心跳规范。
+
+---
+
 ## [0.1.17] - 2026-11-16
 
 ### 新增与交互改进

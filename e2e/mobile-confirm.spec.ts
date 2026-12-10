@@ -617,12 +617,18 @@ test.describe('mobile P0 batch 2: confirm banner, dangerous actions, idempotent 
 
     await searchInput.fill('Cloudflare 脱敏');
     await expect(page.getByTestId('mobile-search-item').first()).toHaveAttribute('data-task-id', childTask.id);
+    // Copy session ID button exists on mobile search results and does not navigate away on click
+    const mobSearchCopy = page.getByTestId('mobile-search-item').first().getByTestId('mobile-copy-session-id');
+    await expect(mobSearchCopy).toBeVisible();
+    await mobSearchCopy.click();
+    await expect(page.getByTestId('mobile-home')).toBeVisible();
     await page.getByTestId('mobile-search-clear').click();
     await expect(searchInput).toHaveValue('');
 
     // 4. Parent <-> Subtask navigation right inside MobileTaskView
     await page.getByTestId(`mobile-task-card-${hotParent.task.id}`).click();
     await expect(page.getByTestId('mobile-task-view')).toBeVisible();
+    await expect(page.getByTestId('mobile-header-copy-id')).toBeVisible();
     await expect(page.getByTestId('mobile-subtasks-strip')).toBeVisible();
     await page.screenshot({ path: path.join(visualDir, '03-mobile-parent-view.png') });
     await page.getByTestId(`mobile-child-chip-${childTask.id}`).click();

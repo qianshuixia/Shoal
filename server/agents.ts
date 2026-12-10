@@ -51,6 +51,8 @@ const localAppdata = (env: NodeJS.ProcessEnv = process.env) => env.LOCALAPPDATA 
 const claudeExe = (env: NodeJS.ProcessEnv = process.env) => path.join(appdata(env), 'npm', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe');
 const codexJs = (env: NodeJS.ProcessEnv = process.env) => path.join(appdata(env), 'npm', 'node_modules', '@openai', 'codex', 'bin', 'codex.js');
 const agyExe = (env: NodeJS.ProcessEnv = process.env) => path.join(localAppdata(env), 'agy', 'bin', 'agy.exe');
+const piLauncherJs = (home: string) => path.join(home, '.pi', 'agent', 'bin', 'pi-launcher.js');
+const piCmd = (home: string) => path.join(home, '.pi', 'agent', 'bin', 'pi.cmd');
 
 // CLI lookup: on Windows check the default npm / agy install paths first, then fall back to PATH & common dirs;
 // on POSIX check PATH first, then usual install locations (a GUI launch may not have the user's PATH).
@@ -101,6 +103,25 @@ export function resolveCodex(c: CliEnv = {}): string | null {
     '/opt/homebrew/bin/codex',
     '/usr/local/bin/codex',
     path.posix.join(home, '.local', 'bin', 'codex'),
+  ]);
+}
+
+// Pi coding agent CLI: on Windows prefer the official managed-install launcher (~/.pi/agent/bin/pi-launcher.js or pi.cmd),
+// then PATH / npm shims; on POSIX check PATH first, then ~/.pi/agent/bin/pi and standard bin dirs.
+export function resolvePi(c: CliEnv = {}): string | null {
+  const { platform, env, home, delimiter } = ctx(c);
+  if (platform === 'win32') {
+    const managedCmd = piCmd(home);
+    if (fs.existsSync(managedCmd)) return managedCmd;
+    const managedJs = piLauncherJs(home);
+    if (fs.existsSync(managedJs)) return managedJs;
+    return findExecutableWin('pi', env, home);
+  }
+  return findExecutable('pi', env, platform, delimiter) ?? firstExisting([
+    path.posix.join(home, '.pi', 'agent', 'bin', 'pi'),
+    path.posix.join(home, '.local', 'bin', 'pi'),
+    '/opt/homebrew/bin/pi',
+    '/usr/local/bin/pi',
   ]);
 }
 
@@ -367,12 +388,49 @@ export function claudeResumeId(native: string | null, transcriptPath: string | u
   return UUID_RE.test(id) && fs.existsSync(file) ? id : undefined;
 }
 
+// Pi saves sessions under <PI_CODING_AGENT_SESSION_DIR | PI_CODING_AGENT_DIR/sessions | ~/.pi/agent/sessions>/<cwd-slug>/*_<uuid>.jsonl.
+function piSessionsRoot(): string {
+  if (process.env.PI_CODING_AGENT_SESSION_DIR) return process.env.PI_CODING_AGENT_SESSION_DIR;
+  const agentDir = process.env.PI_CODING_AGENT_DIR || path.join(os.homedir(), '.pi', 'agent');
+  return path.join(agentDir, 'sessions');
+}
+
+export function piConversationExists(id: string): boolean {
+  const root = piSessionsRoot();
+  const needle = `_${id}.jsonl`;
+  let dirs: string[];
+  try {
+    dirs = fs.readdirSync(root);
+  } catch {
+    return false;
+  }
+  for (const d of dirs) {
+    const fullDir = path.join(root, d);
+    try {
+      const files = fs.readdirSync(fullDir);
+      if (files.some((f) => f === `${id}.jsonl` || f.endsWith(needle))) return true;
+    } catch { /* ignore non-dir */ }
+  }
+  return false;
+}
+
+// Target to pass to `pi --session`: prefers an existing transcript file path, falling back to the recorded session UUID.
+export function piResumeId(native: string | null, transcriptPath: string | undefined): string | undefined {
+  if (typeof transcriptPath === 'string' && transcriptPath) {
+    const clean = transcriptPath.replace(/^\\\\\?\\/, '');
+    if (fs.existsSync(clean)) return clean;
+  }
+  if (native && piConversationExists(native)) return native;
+  return undefined;
+}
+
 export function availableAgents(): AgentKind[] {
   const out: AgentKind[] = [];
-  const claude = resolveClaude(), codex = resolveCodex(), agy = resolveAgy();
+  const claude = resolveClaude(), codex = resolveCodex(), agy = resolveAgy(), pi = resolvePi();
   if (claude && fs.existsSync(claude)) out.push('claude');
   if (codex && fs.existsSync(codex)) out.push('codex');
   if (agy && fs.existsSync(agy) && agyUsable()) out.push('agy');
+  if (pi && fs.existsSync(pi)) out.push('pi');
   if (process.env.WORKBENCH_FAKE_AGENT === '1') out.push('fake');
   return out;
 }
@@ -421,7 +479,7 @@ export function writeHookFiles(stateDir: string): void {
   fs.mkdirSync(binDir, { recursive: true });
   fs.mkdirSync(collabDir, { recursive: true });
 
-  for (const script of ['shoal-cli.mjs', 'notify.mjs', 'statusline.mjs']) {
+  for (const script of ['shoal-cli.mjs', 'notify.mjs', 'statusline.mjs', 'pi-extension.mjs']) {
     const src = path.join(ROOT, 'hooks', script);
     if (fs.existsSync(src)) fs.copyFileSync(src, path.join(binDir, script));
   }
@@ -477,11 +535,12 @@ export interface Launch {
 }
 
 // Default full-permission flags for deep-adapted CLIs (omitted when permissionMode === 'normal').
-// Flags checked against local --help: claude 2.1.310, codex 0.167.0 (top level and `resume`), agy 1.5.3.
+// Flags checked against local --help: claude 2.1.310, codex 0.167.0 (top level and `resume`), agy 1.5.3, pi 1.9.0.
 export const FULL_ACCESS = {
   claude: '--dangerously-skip-permissions',
   codex: '--dangerously-bypass-approvals-and-sandbox',
   agy: '--dangerously-skip-permissions',
+  pi: '--approve',
 } as const;
 
 // True when the user's Codex config.toml sets developer_instructions itself.
@@ -498,12 +557,18 @@ export type LaunchCliMeta = Pick<CliToolInfo, 'path' | 'command' | 'normalArgs' 
 
 const CLAUDE_VALID_EFFORTS = new Set<ReasoningEffort>(['low', 'medium', 'high', 'xhigh', 'max']);
 const AGY_VALID_EFFORTS = new Set<ReasoningEffort>(['low', 'medium', 'high', 'xhigh', 'max']);
+const PI_VALID_EFFORTS = new Set<ReasoningEffort>(['none', 'low', 'medium', 'high', 'xhigh', 'max']);
 
 export function isValidEffortForAgent(agent: AgentKind, effort: unknown): effort is ReasoningEffort {
   if (!isValidReasoningEffort(effort) || effort === '') return false;
   if (agent === 'claude') return CLAUDE_VALID_EFFORTS.has(effort);
   if (agent === 'agy') return AGY_VALID_EFFORTS.has(effort);
+  if (agent === 'pi') return PI_VALID_EFFORTS.has(effort);
   return true;
+}
+
+function toPiThinkingLevel(effort: ReasoningEffort): string {
+  return effort === 'none' ? 'off' : effort;
 }
 
 // resume: native session id of a saved conversation to reopen (resume commands verified in M0); the prompt is ignored then.
@@ -611,6 +676,37 @@ export function buildLaunch(opts: {
         ? { file: safe.file, args: [], verbatimArgs: safe.args, nativeSessionId: resume ?? null }
         : { file: safe.file, args: safe.args, nativeSessionId: resume ?? null };
     }
+    case 'pi': {
+      const args: string[] = [];
+      if (resume) {
+        args.push('--session', resume);
+      }
+      const extPath = path.join(stateDir, 'bin', 'pi-extension.mjs');
+      const fallbackExt = path.join(ROOT, 'hooks', 'pi-extension.mjs');
+      args.push('-e', fs.existsSync(extPath) ? extPath : fallbackExt);
+      if (readOnly) {
+        args.push('--tools', 'read,grep,find,ls', '--no-approve');
+      } else if (fullAccess) {
+        args.push(FULL_ACCESS.pi);
+      }
+      if (model && isValidModelForAgent('pi', model)) args.push('--model', model);
+      if (reasoningEffort && isValidReasoningEffort(reasoningEffort) && PI_VALID_EFFORTS.has(reasoningEffort)) {
+        args.push('--thinking', toPiThinkingLevel(reasoningEffort));
+      }
+      if (instructions) {
+        const dir = instructionsDir ?? path.join(stateDir, 'pi-instructions');
+        fs.mkdirSync(dir, { recursive: true });
+        const file = path.join(dir, `${sessionId}.md`);
+        fs.writeFileSync(file, `${instructions}\n`, 'utf8');
+        args.push('--append-system-prompt', file);
+      }
+      if (prompt) args.push('--', prompt);
+      const resolved = cliMeta?.path ?? resolvePi() ?? 'pi';
+      const safe = buildSafeProcessLaunch(resolved, args);
+      return typeof safe.args === 'string'
+        ? { file: safe.file, args: [], verbatimArgs: safe.args, nativeSessionId: resume ?? null }
+        : { file: safe.file, args: safe.args, nativeSessionId: resume ?? null };
+    }
     case 'fake': {
       const args = [FAKE_AGENT];
       if (resume) args.push('--resume', resume);
@@ -666,6 +762,16 @@ export function buildGenerator(agent: AgentKind, prompt: string, outFile: string
     }
     case 'agy':
       return null;
+    case 'pi': {
+      const baseArgs = [
+        '-p', '--no-session', '--no-tools', '--no-extensions', '--no-skills',
+        '--no-prompt-templates', '--no-context-files', '--no-mcp', '--thinking', 'off',
+      ];
+      const resolved = resolvePi() ?? 'pi';
+      const safe = buildSafeProcessLaunch(resolved, baseArgs);
+      if (typeof safe.args === 'string') return null;
+      return { file: safe.file, args: safe.args, stdin: prompt, outFile: null };
+    }
     case 'fake':
       return { file: process.execPath, args: [path.join(ROOT, 'test', 'fixtures', 'fake-handoff.mjs')], stdin: prompt, outFile: null };
     default:

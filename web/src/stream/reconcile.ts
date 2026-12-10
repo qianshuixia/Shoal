@@ -126,6 +126,7 @@ function sameBgTask(a: StreamBgTask, b: StreamBgTask): boolean {
     a.name === b.name &&
     a.command === b.command &&
     a.status === b.status &&
+    a.recovered === b.recovered &&
     a.startedAt === b.startedAt &&
     a.updatedAt === b.updatedAt &&
     a.exitCode === b.exitCode &&

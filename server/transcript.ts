@@ -114,12 +114,43 @@ function agyTurns(v: Obj, out: Turn[]) {
   }
 }
 
+function piTurns(v: Obj, out: Turn[]) {
+  if (v.type === 'compaction') {
+    const summary = str(v.summary).trim();
+    out.push({ role: 'compact', text: summary || '上下文已压缩' });
+    return;
+  }
+  if (v.type !== 'message' || !isObj(v.message)) return;
+  const msg = v.message;
+  const role = str(msg.role);
+  const content = msg.content;
+  if (role === 'user') {
+    const parts = typeof content === 'string'
+      ? [content]
+      : Array.isArray(content)
+        ? content.filter((b): b is Obj => isObj(b) && b.type === 'text').map(b => str(b.text))
+        : [];
+    const text = parts.join('\n').trim();
+    if (text) out.push({ role: 'user', text });
+  } else if (role === 'assistant') {
+    if (typeof content === 'string' && content.trim()) {
+      out.push({ role: 'assistant', text: content.trim() });
+    } else if (Array.isArray(content)) {
+      for (const b of content) {
+        if (!isObj(b)) continue;
+        if (b.type === 'text' && str(b.text).trim()) out.push({ role: 'assistant', text: str(b.text).trim() });
+        else if (b.type === 'toolCall') out.push({ role: 'tool', text: `${str(b.name)} ${JSON.stringify(b.arguments ?? {})}` });
+      }
+    }
+  }
+}
+
 function fakeTurns(v: Obj, out: Turn[]) {
   if ((v.role === 'user' || v.role === 'assistant') && str(v.text)) out.push({ role: v.role, text: str(v.text) });
 }
 
 export function parseTranscript(agent: AgentKind, raw: string): Turn[] {
-  const each = agent === 'claude' ? claudeTurns : agent === 'codex' ? codexTurns : agent === 'agy' ? agyTurns : agent === 'fake' ? fakeTurns : null;
+  const each = agent === 'claude' ? claudeTurns : agent === 'codex' ? codexTurns : agent === 'agy' ? agyTurns : agent === 'pi' ? piTurns : agent === 'fake' ? fakeTurns : null;
   if (!each) return [];
   const out: Turn[] = [];
   for (const line of raw.split('\n')) {

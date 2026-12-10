@@ -218,14 +218,23 @@ describe('server/taskSearch', () => {
 
       const searcher = createTaskSearcher({ store, sessions: { list: () => sessions } as unknown as SessionManager });
 
-      // Both earliest and latest markers remain searchable past the head/tail budget.
+      // Full-stream SQLite indexer now covers early, middle, AND late markers without dropping mid-conversation turns.
       expect((await searcher.search('EARLY_MARKER_001')).hits.map((h) => h.taskId)).toEqual(['long-task']);
+      expect((await searcher.search('MIDDLE_OMITTED_777')).hits.map((h) => h.taskId)).toEqual(['long-task']);
       expect((await searcher.search('LATE_MARKER_999')).hits.map((h) => h.taskId)).toEqual(['long-task']);
 
-      // Omitted middle keyword reports truncated: true instead of pretending zero results are complete.
-      const missedMiddle = await searcher.search('MIDDLE_OMITTED_777');
+      // When a transcript genuinely exceeds the extracted text cap, missing middle turns still honestly report truncated: true.
+      const cappedSearcher = createTaskSearcher({
+        store,
+        sessions: { list: () => sessions } as unknown as SessionManager,
+        maxExtractedChars: 96_000,
+      });
+      expect((await cappedSearcher.search('EARLY_MARKER_001')).hits.map((h) => h.taskId)).toEqual(['long-task']);
+      expect((await cappedSearcher.search('LATE_MARKER_999')).hits.map((h) => h.taskId)).toEqual(['long-task']);
+      const missedMiddle = await cappedSearcher.search('MIDDLE_OMITTED_777');
       expect(missedMiddle.hits).toHaveLength(0);
       expect(missedMiddle.truncated).toBe(true);
+      cappedSearcher.close();
 
       // Stale agy transcriptPath falls back cleanly to nativeSessionId transcript.
       const agyRes = await searcher.search('AGY_FALLBACK_TOKEN');
@@ -247,9 +256,112 @@ describe('server/taskSearch', () => {
       const aborted = await searcher.search('SHARED_TOKEN', { signal: ac.signal });
       expect(aborted.hits).toHaveLength(0);
       expect(aborted.truncated).toBe(true);
+
+      searcher.close();
     } finally {
       if (prevAgyDir === undefined) delete process.env.AGY_CONFIG_DIR;
       else process.env.AGY_CONFIG_DIR = prevAgyDir;
     }
+  });
+
+  it('persists SQLite FTS5 index across restarts, updates incrementally on file edits, and honors project/agent/nativeId filters', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shoal-tsearch-persist-'));
+    tempDirs.push(dir);
+    const stateDir = path.join(dir, 'state');
+    const tpA = path.join(dir, 'a.jsonl');
+    const tpB = path.join(dir, 'b.jsonl');
+    fs.writeFileSync(tpA, JSON.stringify({ role: 'assistant', text: '首次索引内容 PERSIST_ALPHA_KEY 与登录校验' }));
+    fs.writeFileSync(tpB, JSON.stringify({ role: 'assistant', text: '第二个项目的 PERSIST_ALPHA_KEY 讨论' }));
+
+    const store = createMemoryStore();
+    store.addProject({ id: 'pa', name: 'BoBoXiaoDui', path: path.join(dir, 'bobo'), createdAt: 1000 });
+    store.addProject({ id: 'pb', name: 'OtherGame', path: path.join(dir, 'other'), createdAt: 1000 });
+    store.addTask({
+      id: 'ta', projectId: 'pa', title: '任务A', prompt: '', titleAuto: false, color: '#6ea8fe',
+      agent: 'claude', sessionId: 'sa', createdAt: 1000, phase: 'archived', phaseSince: 1000, lastActiveAt: 2000,
+    });
+    store.addTask({
+      id: 'tb', projectId: 'pb', title: '任务B', prompt: '', titleAuto: false, color: '#6ea8fe',
+      agent: 'codex', sessionId: 'sb', createdAt: 1000, phase: 'archived', phaseSince: 1000, lastActiveAt: 3000,
+    });
+    const sessions: SessionInfo[] = [
+      {
+        id: 'sa', taskId: 'ta', agent: 'fake', status: 'exited', statusSince: 2000, startedAt: 1000,
+        exitCode: 0, nativeSessionId: 'native-uuid-aaaa-1111', transcriptPath: tpA, cols: 120, rows: 36,
+      },
+      {
+        id: 'sb', taskId: 'tb', agent: 'fake', status: 'exited', statusSince: 3000, startedAt: 1000,
+        exitCode: 0, nativeSessionId: 'native-uuid-bbbb-2222', transcriptPath: tpB, cols: 120, rows: 36,
+      },
+    ];
+    const fakeMgr = { list: () => sessions } as unknown as SessionManager;
+
+    // 1. Cold build writes search-index.sqlite on disk.
+    const s1 = createTaskSearcher({ store, sessions: fakeMgr, stateDir });
+    const r1 = await s1.search('PERSIST_ALPHA_KEY');
+    expect(r1.hits.map((h) => h.taskId)).toEqual(['tb', 'ta']);
+    expect(r1.truncated).toBe(false);
+    expect(fs.existsSync(path.join(stateDir, 'search-index.sqlite'))).toBe(true);
+    s1.close();
+
+    // 2. Restart with fresh searcher reads persisted SQLite index (even for 2-char CJK query "登录" and project: filter).
+    const s2 = createTaskSearcher({ store, sessions: fakeMgr, stateDir });
+    const r2 = await s2.search('project:boboxiao PERSIST_ALPHA_KEY');
+    expect(r2.hits.map((h) => h.taskId)).toEqual(['ta']);
+    expect(r2.truncated).toBe(false);
+
+    const rShort = await s2.search('登录');
+    expect(rShort.hits.map((h) => h.taskId)).toEqual(['ta']);
+
+    // Native session ID counts as metadata match, so combining nativeSessionId + transcript term finds the task cleanly.
+    const rNative = await s2.search('native-uuid-aaaa-1111 校验');
+    expect(rNative.hits.map((h) => h.taskId)).toEqual(['ta']);
+
+    // 3. Updating a live session transcript incrementally refreshes SQLite.
+    sessions[0].status = 'working';
+    fs.writeFileSync(tpA, JSON.stringify({ role: 'assistant', text: '增量更新后的 NEW_TURN_TOKEN_888 与表情 😀a 标记' }));
+    const rUpdated = await s2.search('NEW_TURN_TOKEN_888');
+    expect(rUpdated.hits.map((h) => h.taskId)).toEqual(['ta']);
+
+    // 4. Surrogate-pair query (`😀a` has UTF-16 length 3 but only 2 Unicode code points) falls back cleanly to instr().
+    const rEmoji = await s2.search('😀a');
+    expect(rEmoji.hits.map((h) => h.taskId)).toEqual(['ta']);
+
+    // 5. Archived + exited session file edits & deletions refresh cleanly via background sync (no stale ghost hits).
+    sessions[0].status = 'exited';
+    fs.writeFileSync(tpA, JSON.stringify({ role: 'assistant', text: '归档后刷新 ARCHIVED_FRESH_999' }));
+    await s2.syncNow();
+    expect((await s2.search('ARCHIVED_FRESH_999')).hits.map((h) => h.taskId)).toEqual(['ta']);
+    expect((await s2.search('NEW_TURN_TOKEN_888')).hits).toHaveLength(0);
+
+    fs.rmSync(tpA, { force: true });
+    await s2.syncNow();
+    expect((await s2.search('ARCHIVED_FRESH_999')).hits).toHaveLength(0);
+
+    // 6. Mobile searching `[本机路径]` post-sanitization still finds scrubbed transcripts,
+    //    AND unquoted spaced filenames (e.g. `C:\Example\my draft.txt`) never leak tail tokens into match or snippet.
+    const secretPath = process.platform === 'win32' ? 'C:\\PrivateSecret\\nested\\config.yaml' : '/Users/bob/PrivateSecret/nested/config.yaml';
+    const spacedFile = process.platform === 'win32' ? 'C:\\Example\\my draft.txt' : '/Users/bob/Example/my draft.txt';
+    fs.writeFileSync(tpB, JSON.stringify({ role: 'assistant', text: `检查 ${secretPath} 和 ${spacedFile} 的校验逻辑` }));
+    await s2.syncNow();
+    const mobScrubber = createMobileScrubber(dir, [], { includeGenericAbsPaths: true });
+    const rPlaceholder = await s2.search('[本机路径]', { includeLocalPaths: false, sanitize: mobScrubber });
+    expect(rPlaceholder.hits.map((h) => h.taskId)).toEqual(['tb']);
+    expect((await s2.search('draft.txt', { includeLocalPaths: false, sanitize: mobScrubber })).hits).toHaveLength(0);
+    const rNeighbor = await s2.search('校验逻辑', { includeLocalPaths: false, sanitize: mobScrubber });
+    expect(rNeighbor.hits.map((h) => h.taskId)).toEqual(['tb']);
+    expect(rNeighbor.hits[0].snippet).not.toContain('draft.txt');
+
+    // 7. A slow/timed-out live-session refresh never drops already-indexed hits in other sessions.
+    sessions[0].status = 'working';
+    fs.writeFileSync(tpA, JSON.stringify({ role: 'assistant', text: '活跃大文件更新 ' + '填充内容 '.repeat(25_000) }));
+    const rBudget = await s2.search('校验逻辑', { timeBudgetMs: 1 });
+    expect(rBudget.hits.map((h) => h.taskId)).toEqual(['tb']);
+
+    // 8. Closed searcher never throws on subsequent searches.
+    s2.close();
+    const rClosed = await s2.search('PERSIST_ALPHA_KEY');
+    expect(rClosed.hits).toHaveLength(0);
+    expect(rClosed.truncated).toBe(true);
   });
 });

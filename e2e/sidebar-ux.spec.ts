@@ -274,6 +274,119 @@ test('Alt+K task search matches prompt content, multi-term cross-field, Chinese 
   await page.keyboard.press('Escape');
 });
 
+test('Alt+K search filters/sort, nativeSessionId search, and copy session ID across search, sidebar, context menu, and pane header', async ({ page, request }) => {
+  const visualDir = path.resolve('.tmp/search-session-id-e2e');
+  fs.mkdirSync(visualDir, { recursive: true });
+
+  // Intercept navigator.clipboard.writeText to assert exact copied values deterministically in headless Chromium.
+  await page.addInitScript(() => {
+    (window as unknown as { __copiedTexts: string[] }).__copiedTexts = [];
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          (window as unknown as { __copiedTexts: string[] }).__copiedTexts.push(text);
+        },
+      },
+    });
+  });
+
+  const projA = await createProject(request, token('bobo'));
+  const projB = await createProject(request, token('other'));
+  const mainA = await createFakeTask(request, projA.id, '排查实名认证回调问题', 'hello from project A');
+  const mainB = await createFakeTask(request, projB.id, '修复支付回调超时', 'hello from project B');
+
+  await expect.poll(async () => (await state(request)).sessions.find((s) => s.id === mainA.session.id)?.nativeSessionId, { timeout: 15_000 }).toBeTruthy();
+  await expect.poll(async () => (await state(request)).sessions.find((s) => s.id === mainB.session.id)?.nativeSessionId, { timeout: 15_000 }).toBeTruthy();
+  const snap = await state(request);
+  const nativeA = snap.sessions.find((s) => s.id === mainA.session.id)!.nativeSessionId!;
+  const nativeB = snap.sessions.find((s) => s.id === mainB.session.id)!.nativeSessionId!;
+
+  // Create a delegated review child under mainA so kind filter can distinguish main vs delegated tasks.
+  const revRes = await request.post(`/api/tasks/${mainA.task.id}/review`, { data: { agent: 'fake', note: '审查回调幂等性' } });
+  expect(revRes.ok()).toBeTruthy();
+  const child = (await revRes.json()) as { task: { id: string }; session: { id: string } };
+
+  await page.goto('/');
+  await expect(row(page, mainA.session.id)).toBeVisible({ timeout: 15_000 });
+  await row(page, mainA.session.id).click();
+  await expect(pane(page, 0)).toHaveAttribute('data-session-id', mainA.session.id);
+
+  const readCopied = () => page.evaluate(() => (window as unknown as { __copiedTexts: string[] }).__copiedTexts);
+
+  // 1. Pane header one-click copy session ID (prefers nativeSessionId)
+  const paneCopy = page.getByTestId('pane-copy-session-id');
+  await expect(paneCopy).toBeVisible();
+  await expect(paneCopy).toHaveAttribute('data-session-id-value', nativeA);
+  await paneCopy.click();
+  await expect.poll(readCopied).toEqual([nativeA]);
+  await expect(page.getByTestId('notice')).toContainText('已复制会话 ID');
+  await page.screenshot({ path: path.join(visualDir, '01-pane-header-copy-id.png') });
+
+  // 2. Sidebar hover copy button & right-click menu (both native ID and Shoal internal ID)
+  const rowA = row(page, mainA.session.id);
+  await rowA.hover();
+  const rowCopy = rowA.getByTestId('task-copy-id');
+  await expect(rowCopy).toBeVisible();
+  await rowCopy.click();
+  await expect.poll(async () => (await readCopied()).at(-1)).toBe(nativeA);
+
+  await rowA.click({ button: 'right' });
+  const ctx = page.getByTestId('context-menu');
+  await expect(ctx.getByTestId('ctx-task-copy-session')).toBeVisible();
+  await expect(ctx.getByTestId('ctx-task-copy-shoal-session')).toBeVisible();
+  await ctx.getByTestId('ctx-task-copy-shoal-session').click();
+  await expect.poll(async () => (await readCopied()).at(-1)).toBe(mainA.session.id);
+  await expect(page.getByTestId('notice')).toContainText('Shoal 内部 ID');
+
+  // 3. Alt+K search modal: filters, sort toggle, nativeSessionId search, inline copy button, and Ctrl+Shift+C
+  await page.keyboard.press('Alt+KeyK');
+  const input = page.getByTestId('task-search-input');
+  await expect(input).toBeFocused();
+  await page.screenshot({ path: path.join(visualDir, '02-search-modal-all.png') });
+
+  // Project filter dropdown narrows to projA (mainA + child)
+  await page.getByTestId('task-search-project-filter').selectOption(projA.id);
+  await expect(page.getByTestId('task-search-item')).toHaveCount(2);
+
+  // Kind filter narrows to main tasks only
+  await page.getByTestId('task-search-kind-filter').selectOption('main');
+  await expect(page.getByTestId('task-search-item')).toHaveCount(1);
+  await expect(page.getByTestId('task-search-item').first()).toHaveAttribute('data-task-id', mainA.task.id);
+
+  // Reset filters and verify `project:` directive + sort toggle
+  await page.getByTestId('task-search-filter-reset').click();
+  await page.getByTestId('task-search-sort-toggle').click();
+  await expect(page.getByTestId('task-search-sort-toggle')).toContainText('最近活跃');
+  await input.fill(`project:${projB.name}`);
+  await expect(page.getByTestId('task-search-item')).toHaveCount(1);
+  await expect(page.getByTestId('task-search-item').first()).toHaveAttribute('data-task-id', mainB.task.id);
+
+  // Search directly by nativeSessionId -> shows 会话 ID snippet & inline copy works without closing modal
+  await input.fill(nativeB);
+  await expect(page.getByTestId('task-search-item')).toHaveCount(1);
+  await expect(page.getByTestId('task-search-item').first()).toContainText('会话 ID');
+  await page.screenshot({ path: path.join(visualDir, '03-search-native-id-match.png') });
+
+  const searchCopyBtn = page.getByTestId('task-search-item').first().getByTestId('task-search-copy-id');
+  await searchCopyBtn.click();
+  await expect.poll(async () => (await readCopied()).at(-1)).toBe(nativeB);
+  // Modal stays open and displays confirmation in footer
+  await expect(input).toBeVisible();
+  await expect(page.getByTestId('task-search-footer-status')).toContainText('已复制会话 ID');
+  await page.screenshot({ path: path.join(visualDir, '04-search-copied-feedback.png') });
+
+  // Switch back to relevance sort and verify Ctrl+Shift+C copies currently selected result's session ID
+  await page.getByTestId('task-search-sort-toggle').click();
+  await expect(page.getByTestId('task-search-sort-toggle')).toContainText('相关度');
+  await input.fill(mainA.task.title);
+  await expect(page.getByTestId('task-search-item').first()).toHaveAttribute('data-task-id', mainA.task.id);
+  await page.keyboard.press('Control+Shift+KeyC');
+  await expect.poll(async () => (await readCopied()).at(-1)).toBe(nativeA);
+  expect(child.task.id).toBeTruthy();
+  await page.keyboard.press('Escape');
+});
+
 test('Alt+2 / Alt+1 move the focused pane in dual layout', async ({ page, request }) => {
   const project = await createProject(request, token('dual'));
   const a = await createFakeTask(request, project.id, 'left', '');

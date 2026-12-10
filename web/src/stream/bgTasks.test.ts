@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { mergeBgTasks } from './bgTasks.ts';
+import { classifyBgTasks, formatBgTrayLabel, mergeBgTasks } from './bgTasks.ts';
 
 describe('mergeBgTasks', () => {
   it('synthesizes a PTY fallback item when terminal footer reports running shells missing from transcript', () => {
@@ -71,5 +71,72 @@ describe('mergeBgTasks', () => {
     );
     expect(merged).toHaveLength(1);
     expect(merged[0].status).toBe('stopped');
+  });
+});
+
+describe('classifyBgTasks & formatBgTrayLabel', () => {
+  it('converges recovered retry failures into collapsed history and keeps pill green/auto-lingering', () => {
+    const view = classifyBgTasks([
+      { id: 't1', kind: 'shell', name: '探针1', status: 'error', exitCode: 1, recovered: true, updatedAt: 1000 },
+      { id: 't2', kind: 'shell', name: '探针2', status: 'error', exitCode: 1, recovered: true, updatedAt: 2000 },
+      { id: 't3', kind: 'shell', name: '首次灌入', status: 'done', exitCode: 0, updatedAt: 3000 },
+      { id: 't4', kind: 'shell', name: '纯净重灌', status: 'done', exitCode: 0, updatedAt: 5000 },
+    ]);
+
+    expect(view.tone).toBe('is-done');
+    expect(view.shouldAutoOpen).toBe(false);
+    expect(view.activeErrors).toHaveLength(0);
+    expect(view.recoveredErrors.map(t => t.id)).toEqual(['t2', 't1']);
+    expect(view.primary.map(t => t.id)).toEqual(['t4', 't3']);
+    expect(view.collapsed.map(t => t.id)).toEqual(['t2', 't1']);
+    expect(view.collapsedKind).toBe('recovered');
+    expect(view.autoLingerSignature).not.toBeNull();
+    expect(view.dismissableSignature).not.toBeNull();
+    expect(formatBgTrayLabel(view, { hasTodos: true, hasSubs: false })).toBe('后台脚本 2 ✓');
+  });
+
+  it('keeps running scripts prioritized over unrecovered errors and blocks dismiss while running', () => {
+    const view = classifyBgTasks([
+      { id: 'e1', kind: 'shell', name: '失败脚本', status: 'error', exitCode: 1, updatedAt: 1000 },
+      { id: 'r1', kind: 'shell', name: '重试脚本', status: 'running', startedAt: 2000 },
+    ]);
+
+    expect(view.tone).toBe('is-running');
+    expect(view.shouldAutoOpen).toBe(true);
+    expect(view.dismissableSignature).toBeNull();
+    expect(view.autoLingerSignature).toBeNull();
+    expect(view.primary.map(t => t.id)).toEqual(['r1', 'e1']);
+    expect(formatBgTrayLabel(view, { hasTodos: false, hasSubs: false })).toBe('后台脚本 · 重试脚本');
+  });
+
+  it('surfaces unrecovered errors with stable dismiss button when idle and converges server-recovered failures cleanly', () => {
+    const idleErr = classifyBgTasks([
+      { id: 'e1', kind: 'shell', name: '失败测试', status: 'error', exitCode: 1, updatedAt: 1000 },
+    ]);
+    expect(idleErr.tone).toBe('is-error');
+    expect(idleErr.shouldAutoOpen).toBe(true);
+    expect(idleErr.autoLingerSignature).toBeNull();
+    expect(idleErr.dismissableSignature).not.toBeNull();
+    expect(formatBgTrayLabel(idleErr, { hasTodos: false, hasSubs: false })).toBe('后台脚本 1 失败');
+
+    const recoveredOnly = classifyBgTasks([
+      { id: 'e1', kind: 'shell', name: '中间试错', status: 'error', exitCode: 1, recovered: true, updatedAt: 1000 },
+    ]);
+    expect(recoveredOnly.tone).toBe('is-stopped');
+    expect(recoveredOnly.shouldAutoOpen).toBe(false);
+    expect(recoveredOnly.activeErrors).toHaveLength(0);
+    expect(recoveredOnly.autoLingerSignature).not.toBeNull();
+    // Server transitioning `recovered` MUST NOT mutate dismissableSignature so a manually dismissed failure stays hidden.
+    expect(recoveredOnly.dismissableSignature).toBe(idleErr.dismissableSignature);
+    expect(formatBgTrayLabel(recoveredOnly, { hasTodos: true, hasSubs: false })).toBe('后台脚本 1 已结束');
+
+    const daemonCrash = classifyBgTasks([
+      { id: 'd1', kind: 'daemon', name: 'dev server', status: 'error', exitCode: 1, updatedAt: 1000 },
+    ]);
+    expect(daemonCrash.tone).toBe('is-error');
+    expect(daemonCrash.shouldAutoOpen).toBe(true);
+    expect(daemonCrash.activeErrors).toHaveLength(1);
+    expect(daemonCrash.autoLingerSignature).toBeNull();
+    expect(daemonCrash.dismissableSignature).not.toBeNull();
   });
 });

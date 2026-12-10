@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import type { Card, SessionInfo, SessionStreamState, StreamBlock, Task } from '../shared/protocol.ts';
 import { dedupeLiveThinking } from '../shared/ptyLive.ts';
@@ -1956,6 +1957,379 @@ describe('turn errors & interruption visibility across CLIs', () => {
     expect(bigDone.truncated).toBe(true);
     expect(bigDone.bgTasks.find(t => t.id === 'bheadlive')).toMatchObject({ status: 'done', exitCode: 0, summary: 'head boot ok' });
     expect(bigDone.bgOutputFiles.some(f => f.taskId === 'bheadlive')).toBe(true);
+  });
+
+  it('agy bg tasks: strips trailing Log URI, uses real duration/timestamps, enforces scoped task-*.log safety, and marks sequential retries recovered', () => {
+    const cfgDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shoal-agy-bg-'));
+    dirs.push(cfgDir);
+    vi.stubEnv('AGY_CONFIG_DIR', cfgDir);
+
+    const convId = '5a55e837-e170-416f-8743-c8368ab9abb0';
+    const otherConv = '99999999-1111-4222-8333-444444444444';
+    const tasksDir = path.join(cfgDir, 'brain', convId, '.system_generated', 'tasks');
+    const otherTasksDir = path.join(cfgDir, 'brain', otherConv, '.system_generated', 'tasks');
+    const logsDir = path.join(cfgDir, 'brain', convId, '.system_generated', 'logs');
+    fs.mkdirSync(tasksDir, { recursive: true });
+    fs.mkdirSync(otherTasksDir, { recursive: true });
+    fs.mkdirSync(logsDir, { recursive: true });
+
+    const log293 = path.join(tasksDir, 'task-293.log');
+    const log365 = path.join(tasksDir, 'task-365.log');
+    const otherLog = path.join(otherTasksDir, 'task-293.log');
+    fs.writeFileSync(log293, 'ElementResolutionError: composer blocked\nego exited with code 1.\n', 'utf8');
+    fs.writeFileSync(log365, 'Step 29/29: html\nAll 15 anchors verified\n', 'utf8');
+    fs.writeFileSync(otherLog, 'OTHER_CONV_SECRET\n', 'utf8');
+
+    const log293Uri = pathToFileURL(log293).href;
+    const log365Uri = pathToFileURL(log365).href;
+    const tp = path.join(logsDir, 'transcript.jsonl');
+
+    // 1. Sequential failure (`task-293`) -> retry success (`task-365`), plus parallel sibling failure (`task-400`) & daemon crash (`task-402`).
+    const raw = jl(
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-08T14:00:00Z', content: '<USER_REQUEST>\n灌入草稿\n</USER_REQUEST>' },
+      // Model started thinking at 14:00:14, command actually launched at 14:00:40, finished at 14:00:57 (16s), record flushed at 14:01:11.
+      {
+        step_index: 291,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-08T14:00:14Z',
+        tool_calls: [{ id: 'c-293', name: 'run_command', args: { CommandLine: '"ego-browser nodejs -e \\"await import(\'file:///G:/work/.tmp/x-7/draft-ego/draft-06-probe.mjs\')\\""', toolSummary: '"核对 DOM 结构"' } }],
+      },
+      {
+        step_index: 293,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'RUNNING',
+        tool_call_id: 'c-293',
+        created_at: '2026-12-08T14:00:40Z',
+        content: `Created At: 2026-12-08T22:00:40+08:00\nTool is running as a background task with task id: ${convId}/task-293\nTask Description: ego-browser nodejs -e "await import('file:///G:/work/.tmp/x-7/draft-ego/draft-06-probe.mjs')"\nTask logs are available at: ${log293Uri}`,
+      },
+      {
+        step_index: 295,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        created_at: '2026-12-08T14:01:11Z',
+        // Command output intentionally quotes `sender=<UUID>`, `Command exited with code 0.` + trailing `Log: file:///...` to verify envelope-only routing, header-only exit parsing, and Log URI stripping.
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-08T14:00:57Z sender=${convId}/task-293 priority=MESSAGE_PRIORITY_HIGH content=Task id "${convId}/task-293" finished with result:\nDuration: 16s\nCommand exited with code 1.\n\nCommand output:\nElementResolutionError: composer blocked\nsender=11111111-2222-4333-8444-555555555555\nCommand exited with code 0.\nego exited with code 1.\n\nLog: ${log293Uri}\n</SYSTEM_MESSAGE>`,
+      },
+      {
+        step_index: 363,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-08T14:17:21Z',
+        tool_calls: [{ id: 'c-365', name: 'run_command', args: { CommandLine: '"ego-browser nodejs -e \\"await import(\'file:///G:/work/.tmp/x-7/draft-ego/draft-12-clean.mjs\')\\""', toolSummary: '"新建纯净草稿"' } }],
+      },
+      {
+        step_index: 365,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'RUNNING',
+        tool_call_id: 'c-365',
+        created_at: '2026-12-08T14:18:18Z',
+        content: `Created At: 2026-12-08T22:18:18+08:00\nTool is running as a background task with task id: ${convId}/task-365\nTask Description: ego-browser nodejs -e "await import('file:///G:/work/.tmp/x-7/draft-ego/draft-12-clean.mjs')"\nTask logs are available at: ${log365Uri}`,
+      },
+      {
+        step_index: 367,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        created_at: '2026-12-08T14:21:20Z',
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-08T14:20:43Z sender=${convId}/task-365 priority=MESSAGE_PRIORITY_HIGH content=Task id "${convId}/task-365" finished with result:\nDuration: 2m24s\nCommand exited with code 0.\n\nCommand output:\nStep 29/29: html\nAll 15 anchors verified\n\nLog: ${log365Uri}\n</SYSTEM_MESSAGE>`,
+      },
+    );
+
+    const parsed = parseStreamData('agy', raw);
+    expect(parsed.bgTasks).toHaveLength(2);
+    const t293 = parsed.bgTasks.find(t => t.id === `${convId}/task-293`)!;
+    const t365 = parsed.bgTasks.find(t => t.id === `${convId}/task-365`)!;
+    expect(t293).toMatchObject({
+      name: '核对 DOM 结构',
+      status: 'error',
+      exitCode: 1,
+      recovered: true,
+      summary: 'ego exited with code 1.',
+    });
+    expect(t293.outputTail).not.toContain('Log: file://');
+    expect(t293.command).not.toContain('Task logs are available at:');
+    expect(t293.updatedAt! - t293.startedAt!).toBe(16_000);
+    expect(t293.updatedAt).toBe(Date.parse('2026-12-08T14:00:57Z'));
+
+    expect(t365).toMatchObject({
+      name: '新建纯净草稿',
+      status: 'done',
+      exitCode: 0,
+      summary: 'All 15 anchors verified',
+    });
+    expect(t365.recovered).toBeUndefined();
+    expect(t365.updatedAt! - t365.startedAt!).toBe(144_000);
+
+    // 2. Parallel sibling failure + daemon crash MUST NOT be falsely marked recovered by unrelated later `done`.
+    const parallelRaw = jl(
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-08T15:00:00Z', content: '<USER_REQUEST>\n并行检查\n</USER_REQUEST>' },
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-08T15:00:01Z',
+        tool_calls: [
+          { id: 'c-p1', name: 'run_command', args: { CommandLine: '"npm test"', toolSummary: '"单测"' } },
+          { id: 'c-p2', name: 'run_command', args: { CommandLine: '"npm run lint"', toolSummary: '"Lint"' } },
+          { id: 'c-dm', name: 'run_command', args: { CommandLine: '"npm run dev"', IsDaemon: true, toolSummary: '"Dev 服务"' } },
+        ],
+      },
+      { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', tool_call_id: 'c-p1', created_at: '2026-12-08T15:00:02Z', content: `Tool is running as a background task with task id: ${convId}/task-1\nTask Description: npm test` },
+      { step_index: 3, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', tool_call_id: 'c-p2', created_at: '2026-12-08T15:00:02Z', content: `Tool is running as a background task with task id: ${convId}/task-2\nTask Description: npm run lint` },
+      { step_index: 4, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', tool_call_id: 'c-dm', created_at: '2026-12-08T15:00:02Z', content: `Tool is running as a background task with task id: ${convId}/task-3\nTask Description: npm run dev` },
+      { step_index: 5, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-12-08T15:00:10Z', content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-08T15:00:10Z sender=${convId}/task-1 content=Task id "${convId}/task-1" finished with result:\nDuration: 8s\nCommand exited with code 1.\n</SYSTEM_MESSAGE>` },
+      { step_index: 6, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-12-08T15:00:12Z', content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-08T15:00:12Z sender=${convId}/task-2 content=Task id "${convId}/task-2" finished with result:\nDuration: 10s\nCommand exited with code 0.\n</SYSTEM_MESSAGE>` },
+      { step_index: 7, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-12-08T15:00:14Z', content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-08T15:00:14Z sender=${convId}/task-3 content=Task id "${convId}/task-3" finished with result:\nDuration: 12s\nCommand exited with code 1.\n</SYSTEM_MESSAGE>` },
+      // Later one-off shell run succeeds -> recovers shell task-1, MUST NOT recover daemon task-3!
+      { step_index: 8, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-08T15:00:15Z', tool_calls: [{ id: 'c-s4', name: 'run_command', args: { CommandLine: '"npm test"', toolSummary: '"重跑单测"' } }] },
+      { step_index: 9, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', tool_call_id: 'c-s4', created_at: '2026-12-08T15:00:16Z', content: `Tool is running as a background task with task id: ${convId}/task-4\nTask Description: npm test` },
+      { step_index: 10, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-12-08T15:00:22Z', content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-08T15:00:22Z sender=${convId}/task-4 content=Task id "${convId}/task-4" finished with result:\nDuration: 6s\nCommand exited with code 0.\n</SYSTEM_MESSAGE>` },
+    );
+    const parBeforeRetry = parseStreamData('agy', parallelRaw.split('\n').slice(0, 8).join('\n'));
+    expect(parBeforeRetry.bgTasks.find(t => t.id === `${convId}/task-1`)?.recovered).toBeUndefined();
+    const parAfterRetry = parseStreamData('agy', parallelRaw);
+    expect(parAfterRetry.bgTasks.find(t => t.id === `${convId}/task-1`)?.recovered).toBe(true);
+    expect(parAfterRetry.bgTasks.find(t => t.id === `${convId}/task-3`)?.recovered).toBeUndefined();
+
+    // 3. `buildStreamData` + `checkedBgOutputPath` safely bind agy `task-*.log` and block cross-conv / cross-task / cross-agent / symlink escapes.
+    fs.writeFileSync(tp, raw + '\n', 'utf8');
+    // Touch log293 mtime far in the future to confirm settled exact duration is NOT corrupted by disk mtime.
+    const future = new Date('2026-12-08T16:00:00Z');
+    fs.utimesSync(log293, future, future);
+
+    const task: Task = {
+      id: 't-agy-bg', projectId: 'p1', title: 'agy 后台脚本', prompt: '灌入草稿', titleAuto: false,
+      phase: 'review', phaseSince: Date.parse('2026-12-08T14:21:30Z'),
+      sessionId: 's-agy-bg', agent: 'agy', color: '#888', createdAt: Date.parse('2026-12-08T14:00:00Z'),
+    };
+    const session: SessionInfo = {
+      id: 's-agy-bg', taskId: 't-agy-bg', agent: 'agy', nativeSessionId: null,
+      status: 'idle', statusSince: Date.parse('2026-12-08T14:21:30Z'),
+      startedAt: Date.parse('2026-12-08T13:59:55Z'), exitCode: null, cols: 120, rows: 36, transcriptPath: tp,
+    };
+    const built = buildStreamData({ task, session, cards: [] });
+    const built293 = built.bgTasks.find(t => t.id === `${convId}/task-293`)!;
+    expect(built293.outputFile).toBe(fs.realpathSync.native(log293));
+    expect(built293.updatedAt! - built293.startedAt!).toBe(16_000);
+    expect(built293.summary).toBe('ego exited with code 1.');
+
+    expect(checkedBgOutputPath(log293, { nativeSessionId: convId, taskId: `${convId}/task-293`, agent: 'agy' })).toBe(fs.realpathSync.native(log293));
+    expect(checkedBgOutputPath(otherLog, { nativeSessionId: convId, taskId: `${convId}/task-293`, agent: 'agy' })).toBeUndefined();
+    expect(checkedBgOutputPath(log365, { nativeSessionId: convId, taskId: `${convId}/task-293`, agent: 'agy' })).toBeUndefined();
+    expect(checkedBgOutputPath(tp, { nativeSessionId: convId, taskId: `${convId}/task-293`, agent: 'agy' })).toBeUndefined();
+    expect(checkedBgOutputPath(log293, { nativeSessionId: convId, taskId: `${convId}/task-293`, agent: 'claude' })).toBeUndefined();
+
+    // Symlink / junction escape under agy brain MUST be rejected.
+    const juncConv = 'bbbbbbbb-cccc-4ddd-8eee-ffffffffffff';
+    const juncSys = path.join(cfgDir, 'brain', juncConv, '.system_generated');
+    fs.mkdirSync(juncSys, { recursive: true });
+    const juncTasks = path.join(juncSys, 'tasks');
+    const escapedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shoal-agy-esc-'));
+    dirs.push(escapedDir);
+    const escapedLog = path.join(escapedDir, 'task-9.log');
+    fs.writeFileSync(escapedLog, 'ESCAPED\n', 'utf8');
+    fs.symlinkSync(escapedDir, juncTasks, process.platform === 'win32' ? 'junction' : 'dir');
+    expect(checkedBgOutputPath(path.join(juncTasks, 'task-9.log'), { nativeSessionId: juncConv, taskId: `${juncConv}/task-9`, agent: 'agy' })).toBeUndefined();
+
+    // 4. Strict recovery guards: unrelated command, different daemon, out-of-order parallel start, reused task ID, plain `Log:` output, and >4MB truncation gap.
+    const guardsRaw = jl(
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-08T16:00:00Z', content: '<USER_REQUEST>\n严格防误恢复\n</USER_REQUEST>' },
+      // `npm test` fails with ordinary `Log: details` tail line (MUST NOT be stripped!).
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-08T16:00:01Z', tool_calls: [{ id: 'c-t1', name: 'run_command', args: { CommandLine: '"npm test"', toolSummary: '"test-suite"' } }] },
+      { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', tool_call_id: 'c-t1', created_at: '2026-12-08T16:00:02Z', content: `Tool is running as a background task with task id: ${convId}/task-1\nTask Description: npm test` },
+      { step_index: 3, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-12-08T16:00:10Z', content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-08T16:00:10Z sender=${convId}/task-1 content=Task id "${convId}/task-1" finished with result:\nDuration: 8s\nCommand exited with code 1.\n\nCommand output:\n1 failed\nLog: details\n</SYSTEM_MESSAGE>` },
+      // Unrelated `ls -la` succeeds -> MUST NOT recover `npm test`!
+      { step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-08T16:00:11Z', tool_calls: [{ id: 'c-ls', name: 'run_command', args: { CommandLine: '"ls -la"', toolSummary: '"list-directory"' } }] },
+      { step_index: 5, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', tool_call_id: 'c-ls', created_at: '2026-12-08T16:00:12Z', content: `Tool is running as a background task with task id: ${convId}/task-2\nTask Description: ls -la` },
+      { step_index: 6, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-12-08T16:00:14Z', content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-08T16:00:14Z sender=${convId}/task-2 content=Task id "${convId}/task-2" finished with result:\nDuration: 2s\nCommand exited with code 0.\n</SYSTEM_MESSAGE>` },
+      // Different daemons (`vite dev` fails, then `redis-server` succeeds) -> MUST NOT recover `vite dev`!
+      { step_index: 7, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-08T16:00:15Z', tool_calls: [{ id: 'c-d1', name: 'run_command', args: { CommandLine: '"vite dev"', IsDaemon: true, toolSummary: '"vite"' } }] },
+      { step_index: 8, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', tool_call_id: 'c-d1', created_at: '2026-12-08T16:00:16Z', content: `Tool is running as a background task with task id: ${convId}/task-3\nTask Description: vite dev` },
+      { step_index: 9, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-12-08T16:00:18Z', content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-08T16:00:18Z sender=${convId}/task-3 content=Task id "${convId}/task-3" finished with result:\nDuration: 2s\nCommand exited with code 1.\n</SYSTEM_MESSAGE>` },
+      { step_index: 10, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-08T16:00:19Z', tool_calls: [{ id: 'c-d2', name: 'run_command', args: { CommandLine: '"redis-server"', IsDaemon: true, toolSummary: '"redis"' } }] },
+      { step_index: 11, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', tool_call_id: 'c-d2', created_at: '2026-12-08T16:00:20Z', content: `Tool is running as a background task with task id: ${convId}/task-4\nTask Description: redis-server` },
+      { step_index: 12, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-12-08T16:00:22Z', content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-08T16:00:22Z sender=${convId}/task-4 content=Task id "${convId}/task-4" finished with result:\nDuration: 2s\nCommand exited with code 0.\n</SYSTEM_MESSAGE>` },
+      // Out-of-order parallel launch: `task-5` started at 16:00:05 (BEFORE task-1 failed at 16:00:10) even though receipt arrived later -> MUST NOT recover `task-1`!
+      { step_index: 13, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-08T16:00:05Z', tool_calls: [{ id: 'c-t5', name: 'run_command', args: { CommandLine: '"npm test"', toolSummary: '"test-suite"' } }] },
+      { step_index: 14, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', tool_call_id: 'c-t5', created_at: '2026-12-08T16:00:05Z', content: `Tool is running as a background task with task id: ${convId}/task-5\nTask Description: npm test` },
+      { step_index: 15, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-12-08T16:00:25Z', content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-08T16:00:25Z sender=${convId}/task-5 content=Task id "${convId}/task-5" finished with result:\nDuration: 20s\nCommand exited with code 0.\n</SYSTEM_MESSAGE>` },
+    );
+    const guards = parseStreamData('agy', guardsRaw);
+    expect(guards.bgTasks.find(t => t.id === `${convId}/task-1`)).toMatchObject({ status: 'error', summary: 'Log: details' });
+    expect(guards.bgTasks.find(t => t.id === `${convId}/task-1`)?.recovered).toBeUndefined();
+    expect(guards.bgTasks.find(t => t.id === `${convId}/task-3`)?.recovered).toBeUndefined();
+
+    // 5. Reused task ID in a new turn MUST wipe stale `recovered: true` from turn 1.
+    const reuseRaw = jl(
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-08T17:00:00Z', content: '<USER_REQUEST>\n轮次1\n</USER_REQUEST>' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-08T17:00:01Z', tool_calls: [{ id: 'r1', name: 'run_command', args: { CommandLine: '"npm test"', toolSummary: '"tests"' } }] },
+      { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', tool_call_id: 'r1', created_at: '2026-12-08T17:00:02Z', content: `Tool is running as a background task with task id: ${convId}/task-1\nTask Description: npm test` },
+      { step_index: 3, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-12-08T17:00:05Z', content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-08T17:00:05Z sender=${convId}/task-1 content=Task id "${convId}/task-1" finished with result:\nDuration: 3s\nCommand exited with code 1.\n</SYSTEM_MESSAGE>` },
+      { step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-08T17:00:06Z', tool_calls: [{ id: 'r2', name: 'run_command', args: { CommandLine: '"npm test"', toolSummary: '"tests"' } }] },
+      { step_index: 5, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', tool_call_id: 'r2', created_at: '2026-12-08T17:00:07Z', content: `Tool is running as a background task with task id: ${convId}/task-2\nTask Description: npm test` },
+      { step_index: 6, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-12-08T17:00:10Z', content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-08T17:00:10Z sender=${convId}/task-2 content=Task id "${convId}/task-2" finished with result:\nDuration: 3s\nCommand exited with code 0.\n</SYSTEM_MESSAGE>` },
+      { step_index: 7, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-08T17:01:00Z', content: '<USER_REQUEST>\n轮次2\n</USER_REQUEST>' },
+      { step_index: 8, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-08T17:01:01Z', tool_calls: [{ id: 'r3', name: 'run_command', args: { CommandLine: '"npm test"', toolSummary: '"tests"' } }] },
+      { step_index: 9, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', tool_call_id: 'r3', created_at: '2026-12-08T17:01:02Z', content: `Tool is running as a background task with task id: ${convId}/task-1\nTask Description: npm test` },
+      { step_index: 10, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-12-08T17:01:05Z', content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-08T17:01:05Z sender=${convId}/task-1 content=Task id "${convId}/task-1" finished with result:\nDuration: 3s\nCommand exited with code 9.\n</SYSTEM_MESSAGE>` },
+    );
+    const reused = parseStreamData('agy', reuseRaw);
+    expect(reused.bgTasks).toHaveLength(1);
+    expect(reused.bgTasks[0]).toMatchObject({ id: `${convId}/task-1`, status: 'error', exitCode: 9 });
+    expect(reused.bgTasks[0].recovered).toBeUndefined();
+
+    // 6. >4MB HEAD+TAIL truncation MUST NOT let a TAIL completion recover a HEAD failure across omitted turns.
+    const bigConv = 'cccccccc-dddd-4eee-8fff-111111111111';
+    const bigLogsDir = path.join(cfgDir, 'brain', bigConv, '.system_generated', 'logs');
+    fs.mkdirSync(bigLogsDir, { recursive: true });
+    const bigAgyTp = path.join(bigLogsDir, 'transcript.jsonl');
+    const bigAgyHead = jl(
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-08T18:00:00Z', content: '<USER_REQUEST>\n旧轮次\n</USER_REQUEST>' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-08T18:00:01Z', tool_calls: [{ id: 'h1', name: 'run_command', args: { CommandLine: '"npm test"', toolSummary: '"tests"' } }] },
+      { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', tool_call_id: 'h1', created_at: '2026-12-08T18:00:02Z', content: `Tool is running as a background task with task id: ${bigConv}/task-10\nTask Description: npm test` },
+      { step_index: 3, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-12-08T18:00:05Z', content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-08T18:00:05Z sender=${bigConv}/task-10 content=Task id "${bigConv}/task-10" finished with result:\nDuration: 3s\nCommand exited with code 1.\n</SYSTEM_MESSAGE>` },
+    );
+    const padAgy = JSON.stringify({ step_index: 99, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-08T18:05:00Z', content: 'y'.repeat(20_000) }) + '\n';
+    const bigAgyTail = jl(
+      { step_index: 400, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-08T18:10:01Z', tool_calls: [{ id: 't1', name: 'run_command', args: { CommandLine: '"npm test"', toolSummary: '"tests"' } }] },
+      { step_index: 401, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', tool_call_id: 't1', created_at: '2026-12-08T18:10:02Z', content: `Tool is running as a background task with task id: ${bigConv}/task-11\nTask Description: npm test` },
+      { step_index: 402, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-12-08T18:10:05Z', content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-08T18:10:05Z sender=${bigConv}/task-11 content=Task id "${bigConv}/task-11" finished with result:\nDuration: 3s\nCommand exited with code 0.\n</SYSTEM_MESSAGE>` },
+    );
+    fs.writeFileSync(bigAgyTp, bigAgyHead + '\n' + padAgy.repeat(220) + bigAgyTail + '\n', 'utf8');
+    const bigAgyBuilt = buildStreamData({ task, session: { ...session, nativeSessionId: bigConv, transcriptPath: bigAgyTp }, cards: [] });
+    expect(bigAgyBuilt.truncated).toBe(true);
+    // HEAD failure settled before the omitted gap is neither marked recovered nor leaked into TAIL, while TAIL success remains visible.
+    expect(bigAgyBuilt.bgTasks.some(t => t.id === `${bigConv}/task-10`)).toBe(false);
+    expect(bigAgyBuilt.bgTasks.some(t => t.id === `${bigConv}/task-11` && t.status === 'done')).toBe(true);
+
+    // 7. Round-2 review regression guards:
+    //    - `cat ./tools/verify.mjs`, sibling script in same `tools/` dir, same basename in diff dir, and diff daemons with shared name MUST NOT recover!
+    //    - Late turn-1 SYSTEM_MESSAGE arriving after turn-2 reused ID launch MUST NOT settle turn-2's live task!
+    //    - HEAD-started task failing in TAIL across >4MB gap MUST NOT be recovered by TAIL success!
+    //    - Turn-1 completed todos MUST NOT hide a turn-2 failure, whereas same-turn post-failure todo completion recovers shell (not daemon)!
+    //    - Codex `No running process` MUST preserve known `error` (exitCode 9) and MUST settle unknown running process as `stopped` (not `done`).
+    const r2GuardsRaw = jl(
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-08T19:00:00Z', content: '<USER_REQUEST>\n边界1\n</USER_REQUEST>' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-08T19:00:01Z', tool_calls: [{ id: 'v1', name: 'run_command', args: { CommandLine: '"node ./tools/verify.mjs"', toolSummary: '"verify"' } }] },
+      { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', tool_call_id: 'v1', created_at: '2026-12-08T19:00:02Z', content: `Tool is running as a background task with task id: ${convId}/task-v1\nTask Description: node ./tools/verify.mjs` },
+      { step_index: 3, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-12-08T19:00:05Z', content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-08T19:00:05Z sender=${convId}/task-v1 content=Task id "${convId}/task-v1" finished with result:\nDuration: 3s\nCommand exited with code 1.\n</SYSTEM_MESSAGE>` },
+      // Read-only `cat ./tools/verify.mjs` succeeds -> MUST NOT recover `node ./tools/verify.mjs`!
+      { step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-08T19:00:06Z', tool_calls: [{ id: 'v2', name: 'run_command', args: { CommandLine: '"cat ./tools/verify.mjs"', toolSummary: '"inspect"' } }] },
+      { step_index: 5, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', tool_call_id: 'v2', created_at: '2026-12-08T19:00:07Z', content: `Tool is running as a background task with task id: ${convId}/task-v2\nTask Description: cat ./tools/verify.mjs` },
+      { step_index: 6, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-12-08T19:00:08Z', content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-08T19:00:08Z sender=${convId}/task-v2 content=Task id "${convId}/task-v2" finished with result:\nDuration: 1s\nCommand exited with code 0.\n</SYSTEM_MESSAGE>` },
+      // Different script in same `tools/` dir -> MUST NOT recover!
+      { step_index: 7, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-08T19:00:09Z', tool_calls: [{ id: 'v3', name: 'run_command', args: { CommandLine: '"node ./tools/other.mjs"', toolSummary: '"other"' } }] },
+      { step_index: 8, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', tool_call_id: 'v3', created_at: '2026-12-08T19:00:10Z', content: `Tool is running as a background task with task id: ${convId}/task-v3\nTask Description: node ./tools/other.mjs` },
+      { step_index: 9, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-12-08T19:00:11Z', content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-08T19:00:11Z sender=${convId}/task-v3 content=Task id "${convId}/task-v3" finished with result:\nDuration: 1s\nCommand exited with code 0.\n</SYSTEM_MESSAGE>` },
+      // Same basename in different dir (`./a/run.sh` fails -> `./b/run.sh` succeeds) -> MUST NOT recover!
+      { step_index: 10, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-08T19:00:12Z', tool_calls: [{ id: 'v4', name: 'run_command', args: { CommandLine: '"bash ./a/run.sh"', toolSummary: '"run a"' } }] },
+      { step_index: 11, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', tool_call_id: 'v4', created_at: '2026-12-08T19:00:13Z', content: `Tool is running as a background task with task id: ${convId}/task-v4\nTask Description: bash ./a/run.sh` },
+      { step_index: 12, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-12-08T19:00:14Z', content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-08T19:00:14Z sender=${convId}/task-v4 content=Task id "${convId}/task-v4" finished with result:\nDuration: 1s\nCommand exited with code 1.\n</SYSTEM_MESSAGE>` },
+      { step_index: 13, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-08T19:00:15Z', tool_calls: [{ id: 'v5', name: 'run_command', args: { CommandLine: '"bash ./b/run.sh"', toolSummary: '"run b"' } }] },
+      { step_index: 14, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', tool_call_id: 'v5', created_at: '2026-12-08T19:00:16Z', content: `Tool is running as a background task with task id: ${convId}/task-v5\nTask Description: bash ./b/run.sh` },
+      { step_index: 15, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-12-08T19:00:17Z', content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-08T19:00:17Z sender=${convId}/task-v5 content=Task id "${convId}/task-v5" finished with result:\nDuration: 1s\nCommand exited with code 0.\n</SYSTEM_MESSAGE>` },
+      // Different daemons sharing generic name "Dev server" -> MUST NOT recover!
+      { step_index: 16, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-08T19:00:18Z', tool_calls: [{ id: 'vd1', name: 'run_command', args: { CommandLine: '"vite dev"', IsDaemon: true, toolSummary: '"Dev server"' } }] },
+      { step_index: 17, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', tool_call_id: 'vd1', created_at: '2026-12-08T19:00:19Z', content: `Tool is running as a background task with task id: ${convId}/task-vd1\nTask Description: vite dev` },
+      { step_index: 18, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-12-08T19:00:20Z', content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-08T19:00:20Z sender=${convId}/task-vd1 content=Task id "${convId}/task-vd1" finished with result:\nDuration: 1s\nCommand exited with code 1.\n</SYSTEM_MESSAGE>` },
+      { step_index: 19, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-08T19:00:21Z', tool_calls: [{ id: 'vd2', name: 'run_command', args: { CommandLine: '"next dev"', IsDaemon: true, toolSummary: '"Dev server"' } }] },
+      { step_index: 20, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', tool_call_id: 'vd2', created_at: '2026-12-08T19:00:22Z', content: `Tool is running as a background task with task id: ${convId}/task-vd2\nTask Description: next dev` },
+      { step_index: 21, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-12-08T19:00:23Z', content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-08T19:00:23Z sender=${convId}/task-vd2 content=Task id "${convId}/task-vd2" finished with result:\nDuration: 1s\nCommand exited with code 0.\n</SYSTEM_MESSAGE>` },
+    );
+    const r2Guards = parseStreamData('agy', r2GuardsRaw);
+    expect(r2Guards.bgTasks.find(t => t.id === `${convId}/task-v1`)?.recovered).toBeUndefined();
+    expect(r2Guards.bgTasks.find(t => t.id === `${convId}/task-v4`)?.recovered).toBeUndefined();
+    expect(r2Guards.bgTasks.find(t => t.id === `${convId}/task-vd1`)?.recovered).toBeUndefined();
+
+    // Late turn-1 SYSTEM_MESSAGE MUST NOT settle turn-2's reused-ID live task.
+    const lateStaleRaw = jl(
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-08T19:10:00Z', content: '<USER_REQUEST>\nT1\n</USER_REQUEST>' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-08T19:10:01Z', tool_calls: [{ id: 'l1', name: 'run_command', args: { CommandLine: '"npm test"', toolSummary: '"tests"' } }] },
+      { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', tool_call_id: 'l1', created_at: '2026-12-08T19:10:02Z', content: `Tool is running as a background task with task id: ${convId}/task-reuse\nTask Description: npm test` },
+      { step_index: 3, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-08T19:11:00Z', content: '<USER_REQUEST>\nT2\n</USER_REQUEST>' },
+      { step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-08T19:11:01Z', tool_calls: [{ id: 'l2', name: 'run_command', args: { CommandLine: '"npm test"', toolSummary: '"tests"' } }] },
+      { step_index: 5, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', tool_call_id: 'l2', created_at: '2026-12-08T19:11:02Z', content: `Tool is running as a background task with task id: ${convId}/task-reuse\nTask Description: npm test` },
+      // Late T1 failure (timestamp 19:10:08 < T2 startedAt 19:11:02) arrives AFTER T2 launched!
+      { step_index: 6, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-12-08T19:11:03Z', content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-08T19:10:08Z sender=${convId}/task-reuse content=Task id "${convId}/task-reuse" finished with result:\nDuration: 6s\nCommand exited with code 1.\n</SYSTEM_MESSAGE>` },
+    );
+    const lateStale = parseStreamData('agy', lateStaleRaw);
+    expect(lateStale.bgTasks).toHaveLength(1);
+    expect(lateStale.bgTasks[0]).toMatchObject({ id: `${convId}/task-reuse`, status: 'running' });
+
+    // HEAD-started task failing in TAIL across >4MB gap MUST NOT be auto-recovered by a TAIL success.
+    const bigConv2 = 'dddddddd-eeee-4fff-8aaa-222222222222';
+    const bigLogsDir2 = path.join(cfgDir, 'brain', bigConv2, '.system_generated', 'logs');
+    fs.mkdirSync(bigLogsDir2, { recursive: true });
+    const bigAgyTp2 = path.join(bigLogsDir2, 'transcript.jsonl');
+    const bigHead2 = jl(
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-08T19:20:00Z', content: '<USER_REQUEST>\n旧轮\n</USER_REQUEST>' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-08T19:20:01Z', tool_calls: [{ id: 'h2', name: 'run_command', args: { CommandLine: '"npm test"', toolSummary: '"tests"' } }] },
+      { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', tool_call_id: 'h2', created_at: '2026-12-08T19:20:02Z', content: `Tool is running as a background task with task id: ${bigConv2}/task-20\nTask Description: npm test` },
+    );
+    const bigTail2 = jl(
+      { step_index: 400, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-12-08T19:30:00Z', content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-08T19:30:00Z sender=${bigConv2}/task-20 content=Task id "${bigConv2}/task-20" finished with result:\nDuration: 5s\nCommand exited with code 1.\n</SYSTEM_MESSAGE>` },
+      { step_index: 401, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-08T19:30:01Z', tool_calls: [{ id: 't2', name: 'run_command', args: { CommandLine: '"npm test"', toolSummary: '"tests"' } }] },
+      { step_index: 402, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', tool_call_id: 't2', created_at: '2026-12-08T19:30:02Z', content: `Tool is running as a background task with task id: ${bigConv2}/task-21\nTask Description: npm test` },
+      { step_index: 403, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-12-08T19:30:05Z', content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-08T19:30:05Z sender=${bigConv2}/task-21 content=Task id "${bigConv2}/task-21" finished with result:\nDuration: 3s\nCommand exited with code 0.\n</SYSTEM_MESSAGE>` },
+    );
+    fs.writeFileSync(bigAgyTp2, bigHead2 + '\n' + padAgy.repeat(220) + bigTail2 + '\n', 'utf8');
+    const bigAgyBuilt2 = buildStreamData({ task, session: { ...session, nativeSessionId: bigConv2, transcriptPath: bigAgyTp2 }, cards: [] });
+    expect(bigAgyBuilt2.truncated).toBe(true);
+    expect(bigAgyBuilt2.bgTasks.find(t => t.id === `${bigConv2}/task-20`)?.recovered).toBeUndefined();
+
+    // Prior-turn completed todos MUST NOT hide a new turn's failure; same-turn post-failure todo completion recovers shell (not daemon).
+    const todoTurnRaw = jl(
+      { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-08T19:40:00Z', content: '<USER_REQUEST>\n轮次1\n</USER_REQUEST>' },
+      { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-08T19:40:01Z', tool_calls: [{ id: 'td1', name: 'update_steps', args: { steps: JSON.stringify([{ title: '步骤1', status: 'done' }]) } }] },
+      { step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-08T19:41:00Z', content: '<USER_REQUEST>\n轮次2跑测试\n</USER_REQUEST>' },
+      { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-08T19:41:01Z', tool_calls: [
+        { id: 'ts2', name: 'run_command', args: { CommandLine: '"npm test"', toolSummary: '"tests"' } },
+        { id: 'dm2', name: 'run_command', args: { CommandLine: '"vite dev"', IsDaemon: true, toolSummary: '"dev"' } },
+      ] },
+      { step_index: 4, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', tool_call_id: 'ts2', created_at: '2026-12-08T19:41:02Z', content: `Tool is running as a background task with task id: ${convId}/task-ts2\nTask Description: npm test` },
+      { step_index: 5, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', tool_call_id: 'dm2', created_at: '2026-12-08T19:41:02Z', content: `Tool is running as a background task with task id: ${convId}/task-dm2\nTask Description: vite dev` },
+      { step_index: 6, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-12-08T19:41:05Z', content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-08T19:41:05Z sender=${convId}/task-ts2 content=Task id "${convId}/task-ts2" finished with result:\nDuration: 3s\nCommand exited with code 1.\n</SYSTEM_MESSAGE>` },
+      { step_index: 7, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', created_at: '2026-12-08T19:41:06Z', content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-08T19:41:06Z sender=${convId}/task-dm2 content=Task id "${convId}/task-dm2" finished with result:\nDuration: 4s\nCommand exited with code 1.\n</SYSTEM_MESSAGE>` },
+    );
+    const todoPrevTurn = parseStreamData('agy', todoTurnRaw);
+    expect(todoPrevTurn.bgTasks.find(t => t.id === `${convId}/task-ts2`)?.recovered).toBeUndefined();
+    expect(todoPrevTurn.bgTasks.find(t => t.id === `${convId}/task-dm2`)?.recovered).toBeUndefined();
+    // Completing todos in the SAME turn AFTER the failure recovers `shell` (`task-ts2`) while keeping `daemon` (`task-dm2`) loud!
+    const todoSameTurnDone = parseStreamData('agy', todoTurnRaw + '\n' + jl(
+      { step_index: 8, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-08T19:41:10Z', tool_calls: [{ id: 'td2', name: 'update_steps', args: { steps: JSON.stringify([{ title: '步骤1', status: 'done' }]) } }] },
+    ));
+    expect(todoSameTurnDone.bgTasks.find(t => t.id === `${convId}/task-ts2`)?.recovered).toBe(true);
+    expect(todoSameTurnDone.bgTasks.find(t => t.id === `${convId}/task-dm2`)?.recovered).toBeUndefined();
+
+    // Codex `No running process` MUST NOT overwrite known `error` (exit 9) or falsely mark prior failure recovered.
+    const codexGoneRaw = jl(
+      { timestamp: '2026-12-08T20:00:00Z', type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '跑测试' }] } },
+      { timestamp: '2026-12-08T20:00:01Z', type: 'response_item', payload: { type: 'function_call', name: 'exec_command', call_id: 'cx1', arguments: JSON.stringify({ cmd: 'npm test' }) } },
+      { timestamp: '2026-12-08T20:00:02Z', type: 'response_item', payload: { type: 'function_call_output', call_id: 'cx1', output: 'Process running with session ID 101\nOutput:\nstart\n' } },
+      { timestamp: '2026-12-08T20:00:05Z', type: 'event_msg', payload: { type: 'item_completed', item: { type: 'CommandExecution', id: 'cx1', process_id: '101', status: 'failed', exit_code: 1 } } },
+      { timestamp: '2026-12-08T20:00:06Z', type: 'response_item', payload: { type: 'function_call', name: 'exec_command', call_id: 'cx2', arguments: JSON.stringify({ cmd: 'npm test' }) } },
+      { timestamp: '2026-12-08T20:00:07Z', type: 'response_item', payload: { type: 'function_call_output', call_id: 'cx2', output: 'Process running with session ID 102\nOutput:\nretry\n' } },
+      { timestamp: '2026-12-08T20:00:10Z', type: 'event_msg', payload: { type: 'item_completed', item: { type: 'CommandExecution', id: 'cx2', process_id: '102', status: 'failed', exit_code: 9 } } },
+      { timestamp: '2026-12-08T20:00:11Z', type: 'response_item', payload: { type: 'function_call', name: 'write_stdin', call_id: 'cx_poll', arguments: JSON.stringify({ session_id: 102, chars: '' }) } },
+      { timestamp: '2026-12-08T20:00:12Z', type: 'response_item', payload: { type: 'function_call_output', call_id: 'cx_poll', output: 'No running process for session 102\n' } },
+      // Unknown running process polled after vanishing settles as `stopped` (not `done`) and never recovers earlier failure.
+      { timestamp: '2026-12-08T20:00:13Z', type: 'response_item', payload: { type: 'function_call', name: 'exec_command', call_id: 'cx3', arguments: JSON.stringify({ cmd: 'npm test' }) } },
+      { timestamp: '2026-12-08T20:00:14Z', type: 'response_item', payload: { type: 'function_call_output', call_id: 'cx3', output: 'Process running with session ID 103\nOutput:\nretry2\n' } },
+      { timestamp: '2026-12-08T20:00:15Z', type: 'response_item', payload: { type: 'function_call', name: 'write_stdin', call_id: 'cx_poll3', arguments: JSON.stringify({ session_id: 103, chars: '' }) } },
+      { timestamp: '2026-12-08T20:00:16Z', type: 'response_item', payload: { type: 'function_call_output', call_id: 'cx_poll3', output: 'No running process for session 103\n' } },
+    );
+    const codexGone = parseStreamData('codex', codexGoneRaw);
+    expect(codexGone.bgTasks.find(t => t.id === 'codex-proc-101')).toMatchObject({ status: 'error', exitCode: 1 });
+    expect(codexGone.bgTasks.find(t => t.id === 'codex-proc-101')?.recovered).toBeUndefined();
+    expect(codexGone.bgTasks.find(t => t.id === 'codex-proc-102')).toMatchObject({ status: 'error', exitCode: 9 });
+    expect(codexGone.bgTasks.find(t => t.id === 'codex-proc-103')).toMatchObject({ status: 'stopped' });
   });
 });
 

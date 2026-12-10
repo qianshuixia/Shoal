@@ -70,6 +70,23 @@ export function PencilIcon() {
   );
 }
 
+export function CopyIdIcon() {
+  return (
+    <svg style={{ width: '0.8125rem', height: '0.8125rem' }} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <rect x="5.5" y="5.5" width="7.5" height="8" rx="1.25" />
+      <path d="M10.5 5.5V3.75A1.25 1.25 0 0 0 9.25 2.5H4.25A1.25 1.25 0 0 0 3 3.75v6A1.25 1.25 0 0 0 4.25 11H5.5" />
+    </svg>
+  );
+}
+
+export function CheckIcon() {
+  return (
+    <svg style={{ width: '0.8125rem', height: '0.8125rem' }} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M3.25 8.5l3.1 3.1L12.75 4.75" />
+    </svg>
+  );
+}
+
 export function StatusTag({ status, since, now }: { status: SessionStatus; since?: number; now: number }) {
   return (
     <span className={`status st-${status}`} data-testid="status">

@@ -18,11 +18,16 @@ import {
   delegationDisplayTitle,
   delegationState,
   quotaVendorOf,
+  resolveCopyableSessionId,
+  shortSessionId,
 } from '../../../shared/protocol.ts';
 import { AgentIcon } from '../agentIcons.tsx';
 import { useAutoResizeTextarea } from '../autoResizeTextarea.ts';
+import { CheckIcon, CopyIdIcon } from '../bits.tsx';
+import { copyText } from '../ContextMenu.tsx';
 import { MarkdownPreview } from '../MarkdownPreview.tsx';
-import { isTitleShimmering, STATUS_LABEL } from '../util.ts';
+import { usePrivacy } from '../privacy.ts';
+import { formatSessionIdCopyNotice, isTitleShimmering, sessionIdTooltip, STATUS_LABEL } from '../util.ts';
 import { mobileGet, mobilePost, mobileUploadImage, newClientMsgId } from './api.ts';
 import { ConfirmSheet } from './ConfirmSheet.tsx';
 import { ConnBar } from './ConnBar.tsx';
@@ -107,6 +112,23 @@ export function MobileTaskView({
     [state.sessions],
   );
   const session = task.sessionId ? sessionsById.get(task.sessionId) : undefined;
+  const privacy = usePrivacy();
+  const [copiedSid, setCopiedSid] = useState(false);
+  const copySidTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => {
+    if (copySidTimerRef.current) clearTimeout(copySidTimerRef.current);
+  }, []);
+  const copyableSid = resolveCopyableSessionId(session, task.sessionId);
+  const handleCopySessionId = useCallback(async () => {
+    if (!copyableSid) return;
+    const ok = await copyText(copyableSid.id);
+    onNotify(formatSessionIdCopyNotice(copyableSid, ok, privacy));
+    if (ok) {
+      setCopiedSid(true);
+      if (copySidTimerRef.current) clearTimeout(copySidTimerRef.current);
+      copySidTimerRef.current = setTimeout(() => setCopiedSid(false), 1600);
+    }
+  }, [copyableSid, onNotify, privacy]);
   const awaiting = useMemo(
     () => awaitingDelegation(task, state.tasks, sessionsById),
     [task, state.tasks, sessionsById],
@@ -499,6 +521,19 @@ export function MobileTaskView({
             )}
           </span>
         </div>
+        {copyableSid && (
+          <button
+            type="button"
+            className={`mob-btn compact mob-head-ico mob-head-copy ${copiedSid ? 'is-copied' : ''}`}
+            data-testid="mobile-header-copy-id"
+            data-session-id-value={copyableSid.id}
+            aria-label={copiedSid ? '已复制会话 ID' : '复制会话 ID'}
+            title={sessionIdTooltip(copyableSid, privacy)}
+            onClick={() => void handleCopySessionId()}
+          >
+            {copiedSid ? <CheckIcon /> : <CopyIdIcon />}
+          </button>
+        )}
         <button type="button" className="mob-btn compact mob-head-act" data-testid="mobile-open-diff-btn" onClick={() => setDrawer('diff')}>
           变更{git && git.dirty > 0 ? `(${git.dirty})` : ''}
         </button>
@@ -967,6 +1002,35 @@ export function MobileTaskView({
                 disabled={actionBusy}
                 onClick={() => void runTaskAction(`/api/tasks/${encodeURIComponent(task.id)}/approve`, { phaseSince: task.phaseSince }, '已提前验收通过')}
               >提前验收通过</button>
+            )}
+            {copyableSid && (
+              <button
+                type="button"
+                className="mob-btn"
+                data-testid="mobile-copy-session-id-btn"
+                onClick={() => {
+                  void handleCopySessionId();
+                  layer.close();
+                }}
+              >
+                {privacy ? '复制会话 ID' : `复制会话 ID（${shortSessionId(copyableSid.id)}）`}
+              </button>
+            )}
+            {copyableSid?.kind === 'native' && copyableSid.shoalId && copyableSid.shoalId !== copyableSid.id && (
+              <button
+                type="button"
+                className="mob-btn"
+                data-testid="mobile-copy-shoal-id-btn"
+                onClick={() => {
+                  const sid = copyableSid.shoalId!;
+                  void copyText(sid).then((ok) =>
+                    onNotify(ok ? (privacy ? '已复制 Shoal 内部 ID' : `已复制 Shoal 内部 ID（${shortSessionId(sid)}）`) : '复制 Shoal 内部 ID 失败'),
+                  );
+                  layer.close();
+                }}
+              >
+                {privacy ? '复制 Shoal 内部 ID' : `复制 Shoal 内部 ID（${shortSessionId(copyableSid.shoalId)}）`}
+              </button>
             )}
             <button type="button" className="mob-btn" onClick={() => setSheet('rename')}>重命名任务</button>
             {session?.status === 'exited' && canResume(session) && (

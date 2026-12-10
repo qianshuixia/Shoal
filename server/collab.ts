@@ -23,7 +23,7 @@ export { MAX_DELEGATION_ROUNDS }; // defined in shared/protocol.ts so the relaye
 export const MAX_OPEN_DELEGATIONS = 6;
 export const DEFAULT_SIBLING_COALESCE_MS = 4000;
 const MAX_PEER_FILE_BYTES = 512 * 1024;
-const VALID_AGENTS = new Set<AgentKind>(['claude', 'codex', 'agy', 'fake']);
+const VALID_AGENTS = new Set<AgentKind>(['claude', 'codex', 'agy', 'pi', 'fake']);
 
 export class CollabError extends Error {
   status: number;
@@ -1034,7 +1034,7 @@ export function createCollabManager(deps: CollabDeps) {
     }
     const rawModel = typeof body.model === 'string' ? body.model.trim() : '';
     if (rawModel) {
-      if (agent !== 'claude' && agent !== 'codex' && agent !== 'agy') {
+      if (agent !== 'claude' && agent !== 'codex' && agent !== 'agy' && agent !== 'pi') {
         throw new CollabError(400, `目标 ${agent} 不支持 --model 指定模型`);
       }
       if (!isValidModelForAgent(agent, rawModel)) {
@@ -1050,7 +1050,7 @@ export function createCollabManager(deps: CollabDeps) {
       if (agent === 'codex' && rawEffort === 'max') {
         throw new CollabError(400, 'codex 不支持 --effort max（可选：low / medium / high / xhigh）');
       }
-      if (agent !== 'claude' && agent !== 'codex' && agent !== 'agy') {
+      if (agent !== 'claude' && agent !== 'codex' && agent !== 'agy' && agent !== 'pi') {
         throw new CollabError(400, `目标 ${agent} 不支持 --effort 指定推理档位`);
       }
       reasoningEffort = rawEffort;
@@ -1106,7 +1106,7 @@ export function createCollabManager(deps: CollabDeps) {
 
     const rawModel = typeof body.model === 'string' ? body.model.trim() : '';
     if (rawModel) {
-      if (agent !== 'claude' && agent !== 'codex' && agent !== 'agy') {
+      if (agent !== 'claude' && agent !== 'codex' && agent !== 'agy' && agent !== 'pi') {
         throw new CollabError(400, `目标 ${agent} 不支持指定模型`);
       }
       if (!isValidModelForAgent(agent, rawModel)) {
@@ -1122,7 +1122,7 @@ export function createCollabManager(deps: CollabDeps) {
       if (agent === 'codex' && rawEffort === 'max') {
         throw new CollabError(400, 'codex 不支持 max 推理档位');
       }
-      if (agent !== 'claude' && agent !== 'codex' && agent !== 'agy') {
+      if (agent !== 'claude' && agent !== 'codex' && agent !== 'agy' && agent !== 'pi') {
         throw new CollabError(400, `目标 ${agent} 不支持指定推理档位`);
       }
       reasoningEffort = rawEffort;

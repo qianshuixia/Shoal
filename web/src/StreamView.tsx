@@ -32,7 +32,7 @@ import { PromptBanner } from './stream/PromptBanner.tsx';
 import { QuestionCard } from './stream/QuestionCard.tsx';
 import { SlashCommandMenu } from './stream/SlashCommandMenu.tsx';
 import { extractSlashQuery, filterSlashCommands, resolveSlashExecution, shouldAutoFillArgsOnEnter } from './stream/slashCommands.ts';
-import { StepBlockView, StepGroup } from './stream/StepGroup.tsx';
+import { StepBlockView, StepGroup, type StepBgBadgeState } from './stream/StepGroup.tsx';
 import { StreamComposer } from './stream/StreamComposer.tsx';
 import { TermDraftBar, type TermGuard } from './stream/TermDraftBar.tsx';
 import { UserBubble, type UserBlock } from './stream/UserBubble.tsx';
@@ -474,14 +474,19 @@ function StreamViewImpl({
     }),
     [streamState?.bgTasks, ptyBg, exited, ptyBgClearConfirmedAt, bgGraceAt],
   );
-  const runningBgTaskKey = useMemo(
-    () => mergedBgTasks.filter((t) => t.status === 'running').map((t) => t.id).join('\0'),
+  const bgTaskStatusKey = useMemo(
+    () => mergedBgTasks.map((t) => `${t.id}\x01${t.status === 'error' && t.recovered ? 'recovered' : t.status}`).join('\0'),
     [mergedBgTasks],
   );
-  const runningBgTaskIds = useMemo(
-    () => new Set(runningBgTaskKey ? runningBgTaskKey.split('\0') : []),
-    [runningBgTaskKey],
-  );
+  const bgTaskStatuses = useMemo(() => {
+    const map = new Map<string, StepBgBadgeState>();
+    if (!bgTaskStatusKey) return map;
+    for (const pair of bgTaskStatusKey.split('\0')) {
+      const sep = pair.lastIndexOf('\x01');
+      if (sep > 0) map.set(pair.slice(0, sep), pair.slice(sep + 1) as StepBgBadgeState);
+    }
+    return map;
+  }, [bgTaskStatusKey]);
   const runningSubagentCount = useMemo(() => {
     const internalRunning = mergedSubagents.filter((s) => s.status === 'running').length;
     const delegRunning = delegates.filter((d) => d.state === 'working' || d.state === 'rework').length;
@@ -1760,7 +1765,7 @@ function StreamViewImpl({
                   pathMutations={pathMutations}
                   fresh={fresh.isFresh(lastStep.id)}
                   runningSubagentIds={hasSub ? runningSubagentIds : undefined}
-                  runningBgTaskIds={hasBgRef ? runningBgTaskIds : undefined}
+                  bgTaskStatuses={hasBgRef ? bgTaskStatuses : undefined}
                   onFocusBgTasks={hasBgRef ? focusBgTasks : undefined}
                   onInspectFile={onInspectFile}
                   onFileContextMenu={openFileContextMenu}
@@ -1802,7 +1807,7 @@ function StreamViewImpl({
                   pathMutations={pathMutations}
                   fresh={fresh.isFresh(block.id)}
                   runningSubagentIds={block.tools.some((t) => t.subagentId) ? runningSubagentIds : undefined}
-                  runningBgTaskIds={hasBgRef ? runningBgTaskIds : undefined}
+                  bgTaskStatuses={hasBgRef ? bgTaskStatuses : undefined}
                   onFocusBgTasks={hasBgRef ? focusBgTasks : undefined}
                   onInspectFile={onInspectFile}
                   onFileContextMenu={openFileContextMenu}

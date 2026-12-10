@@ -1,4 +1,4 @@
-import { agentLabel, quotaKeyOf, quotaVendorOf } from '../../shared/protocol.ts';
+import { agentLabel, piQuotaBucketForModel, quotaKeyOf, quotaVendorOf } from '../../shared/protocol.ts';
 import type { AgentKind, CliToolInfo, QuotaInfo, QuotaWindow } from '../../shared/protocol.ts';
 
 // Built-in agents in header order.
@@ -27,10 +27,19 @@ export function resolveQuotaForAgent(
   quota: Partial<Record<AgentKind, QuotaInfo>>,
   now: number,
   cliTools?: readonly CliToolInfo[],
+  model?: string,
 ): { key: AgentKind; quota?: QuotaInfo; windows: QuotaWindow[] } {
   const key = quotaKeyOf(agent, cliTools);
   const entry = quota[key];
-  return { key, quota: entry, windows: liveWindows(entry, now) };
+  const directWindows = liveWindows(entry, now);
+  if (agent === 'pi' && directWindows.length === 0) {
+    const mapped = piQuotaBucketForModel(model);
+    if (mapped && quota[mapped]) {
+      const mappedEntry = quota[mapped];
+      return { key: mapped, quota: mappedEntry, windows: liveWindows(mappedEntry, now) };
+    }
+  }
+  return { key, quota: entry, windows: directWindows };
 }
 export const QUOTA_WARN = 80; // usedPercent >= 80 (i.e. remaining <= 20) triggers warning styling
 

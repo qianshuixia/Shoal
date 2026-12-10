@@ -380,6 +380,43 @@ export function parseUsageLine(v: Obj, file: FileState, fileKey: string): UsageH
     const c: UsageCounts = { ...zero(), input: num(v.input_tokens), cacheRead: num(v.cache_read_tokens), output: num(v.output_tokens), requests: 1 };
     return { t: Date.parse(str(v.created_at)), key: `a:${fileKey}:${String(v.step_index)}`, c, coarseTime: true };
   }
+  if (v.type === 'model_change' && str(v.modelId)) {
+    const prov = str(v.provider);
+    file.model = prov ? `${prov}/${str(v.modelId)}` : str(v.modelId);
+    return null;
+  }
+  if (v.type === 'message' && isObj(v.message) && v.message.role === 'assistant' && isObj(v.message.usage)) {
+    const m = v.message;
+    const u = m.usage as Obj;
+    const prov = str(m.provider);
+    const mod = str(m.model);
+    const model = mod ? (prov && !mod.includes('/') ? `${prov}/${mod}` : mod) : file.model;
+    const c: UsageCounts = {
+      input: num(u.input),
+      cacheWrite: num(u.cacheWrite),
+      cacheRead: num(u.cacheRead),
+      output: num(u.output),
+      reasoning: num(u.reasoning),
+      requests: 1,
+    };
+    const ts = Date.parse(str(v.timestamp)) || num(m.timestamp);
+    return { t: ts, key: str(v.id) ? `pi:${fileKey}:${str(v.id)}` : undefined, model: model || undefined, c };
+  }
+  if (v.type === 'usage' && isObj(v.usage)) {
+    const u = v.usage as Obj;
+    const prov = str(v.provider);
+    const mod = str(v.model);
+    const model = mod ? (prov && !mod.includes('/') ? `${prov}/${mod}` : mod) : file.model;
+    const c: UsageCounts = {
+      input: num(u.input),
+      cacheWrite: num(u.cacheWrite),
+      cacheRead: num(u.cacheRead),
+      output: num(u.output),
+      reasoning: num(u.reasoning),
+      requests: 1,
+    };
+    return { t: Date.parse(str(v.timestamp)), key: str(v.id) ? `pi-u:${fileKey}:${str(v.id)}` : undefined, model: model || undefined, c };
+  }
   return null;
 }
 

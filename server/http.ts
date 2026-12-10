@@ -19,7 +19,7 @@ import { createStreamWatcher } from './stream.ts';
 import { clipboardFiles, clipboardImagePng, writeClipboardFiles } from './clipboard.ts';
 import { autoArchiveInactiveMs, autoArchiveMs, staleTasks } from './autoarchive.ts';
 import { capBody, lastReply } from './cards.ts';
-import { agyConversationState, agyResumeId, agyTranscriptFile, claudeResumeId, ROOT } from './agents.ts';
+import { agyConversationState, agyResumeId, agyTranscriptFile, claudeResumeId, piResumeId, ROOT } from './agents.ts';
 import {
   buildCliTools, delegatableAgentsFrom, effectivePermissionMode, enabledAgentsFrom, getCachedCliScan, getCliTool,
   resolveCustomCodexHomes, scanCliTools, validateCliPrefsPatch, validateCustomClis,
@@ -29,7 +29,8 @@ import { buildDeterministicCheckpointCard, fallbackCard, generateCard, generator
 import type { HandoffInput } from './handoff.ts';
 import {
   createQuotaStore, detectLimit, mergeAgyImageQuotaWindow, parseAgyQuota, parseClaudeRateLimits,
-  parseStatusLineContext, readCodexQuotaInfo, readLatestAgyImageQuotaCooldown, readLatestCodexQuotaFromDiskWithMeta,
+  parsePiProviderRateLimits, parseStatusLineContext, readCodexQuotaInfo, readLatestAgyImageQuotaCooldown,
+  readLatestCodexQuotaFromDiskWithMeta,
 } from './quota.ts';
 import { openLocalMedia } from './localMedia.ts';
 import { findEditor, OpenError, openAction, resolveOpenTarget, runOpen } from './open.ts';
@@ -48,6 +49,7 @@ import {
 } from './workspace.ts';
 import { createMobileController } from './mobile.ts';
 import { AgyOptimizeError, applyAgyOptimization, getAgyOptimizeStatus } from './agyOptimize.ts';
+import { PiOptimizeError, applyPiOptimize, getPiOptimizeStatus } from './piOptimize.ts';
 import { discoverCliModels } from './cliModels.ts';
 import { getSlashCommands } from './slashCommands.ts';
 import { createRoomManager, RoomError } from './rooms.ts';
@@ -445,6 +447,16 @@ export function createApp(cfg: AppConfig) {
       } else if (session.agent === 'claude' || session.agent === 'fake') {
         windows = p?.quota ? parseAgyQuota(p.quota, body.at) : parseClaudeRateLimits(p?.rate_limits);
         meta = { source: 'statusline' };
+      } else if (session.agent === 'pi') {
+        const piRl = parsePiProviderRateLimits(p, body.at);
+        if (piRl && piRl.windows.length > 0) {
+          const piMeta: { plan?: string; source?: QuotaInfo['source'] } = {
+            ...(piRl.plan ? { plan: piRl.plan } : {}),
+            source: 'statusline',
+          };
+          const updated = quota.set(piRl.targetAgent, piRl.windows, body.at, piMeta);
+          if (updated) broadcast({ t: 'quota', agent: piRl.targetAgent, quota: updated });
+        }
       }
       const ctx = parseStatusLineContext(session.agent, p, body.at);
       if (ctx) {
@@ -518,7 +530,7 @@ export function createApp(cfg: AppConfig) {
     getPendingInputs: id => sessions.getPendingInputs(id),
   });
   const desktopPromptLocks = new Map<string, Promise<void>>();
-  const taskSearcher = createTaskSearcher({ store, sessions });
+  const taskSearcher = createTaskSearcher({ store, sessions, stateDir: cfg.stateDir });
   interface RelayBufferedDelivery {
     id: string;
     text: string;
@@ -1038,6 +1050,7 @@ export function createApp(cfg: AppConfig) {
     const native = canResume(prev) ? prev.nativeSessionId! : undefined;
     if (native && prev.agent === 'claude') return claudeResumeId(native, prev.transcriptPath);
     if (native && prev.agent === 'agy') return agyResumeId(native, prev.transcriptPath);
+    if (native && prev.agent === 'pi') return piResumeId(native, prev.transcriptPath);
     return native;
   }
 
@@ -1981,6 +1994,15 @@ export function createApp(cfg: AppConfig) {
         throw e;
       }
     }
+    if (method === 'GET' && pathname === '/api/pi/optimize') return send(res, 200, getPiOptimizeStatus());
+    if (method === 'POST' && pathname === '/api/pi/optimize') {
+      try {
+        return send(res, 200, applyPiOptimize());
+      } catch (e) {
+        if (e instanceof PiOptimizeError) throw new HttpError(e.status, e.message);
+        throw e;
+      }
+    }
     if (method === 'POST' && pathname === '/api/projects') return send(res, 200, createProject(body));
     if (method === 'POST' && pathname === '/api/tasks') return send(res, 200, createTask(body));
     // ---- Multi-Agent Group Chat Hall (Roles & Rooms) ----
@@ -2045,11 +2067,22 @@ export function createApp(cfg: AppConfig) {
       const q = sp.get('q') ?? '';
       const rawScope = sp.get('scope');
       const scope = rawScope === 'active' || rawScope === 'archived' ? rawScope : 'all';
+      const projectId = sp.get('projectId')?.trim() || undefined;
+      const agent = sp.get('agent')?.trim() || undefined;
+      const rawKind = sp.get('kind');
+      const kind = rawKind === 'main' || rawKind === 'delegated' ? rawKind : 'all';
       const ac = new AbortController();
       const onAbort = () => ac.abort();
       req.once('close', onAbort);
       try {
-        return send(res, 200, await taskSearcher.search(q, { scope, includeLocalPaths: true, signal: ac.signal }));
+        return send(res, 200, await taskSearcher.search(q, {
+          scope,
+          projectId,
+          agent,
+          kind,
+          includeLocalPaths: true,
+          signal: ac.signal,
+        }));
       } finally {
         req.off('close', onAbort);
       }
@@ -2194,6 +2227,7 @@ export function createApp(cfg: AppConfig) {
       }
       store.removeTask(task.id);
       collab.removeTaskSnapshot(task.projectId, task.id);
+      taskSearcher.notifyTaskChanged();
       broadcast({ t: 'task-removed', id: task.id });
       return send(res, 200, { ok: true });
     }
@@ -2512,7 +2546,10 @@ export function createApp(cfg: AppConfig) {
             }
           }
         }
-        if (hookBody.event === 'Stop' || hookBody.event === 'PostInvocation') needTelemetry = true;
+        if (hookBody.event === 'Stop' || hookBody.event === 'PostInvocation') {
+          needTelemetry = true;
+          taskSearcher.notifyTaskChanged();
+        }
       }
     }
     send(res, 204);
@@ -2767,5 +2804,7 @@ export function createApp(cfg: AppConfig) {
     });
   });
 
-  return { server, wss, mobile };
+  server.once('close', () => taskSearcher.close());
+
+  return { server, wss, mobile, taskSearcher };
 }

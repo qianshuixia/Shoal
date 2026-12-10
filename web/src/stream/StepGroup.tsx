@@ -1,9 +1,11 @@
 import { memo, useMemo, useState } from 'react';
-import type { StreamToolEntry } from '../../../shared/protocol.ts';
+import type { StreamBgTaskStatus, StreamToolEntry } from '../../../shared/protocol.ts';
 import { contextMenuPointForElement, isContextMenuKey } from '../ContextMenu.tsx';
 import { fileBase, fmtSec } from './format.ts';
 import { classifyLocalMedia, resolvePathAtBlock, resolveStreamFilePath, type FileContextMenuRequest, type PathMutationEvent } from './media.ts';
 import { classifyTool, formatStepSummary, summarizeStepGroup, type StepBlock, type ToolClass } from './steps.ts';
+
+export type StepBgBadgeState = StreamBgTaskStatus | 'recovered';
 
 function ToolGlyph({ cls }: { cls: ToolClass }) {
   return (
@@ -24,7 +26,7 @@ function ToolRow({
   blockAt,
   pathMutations,
   runningSubagentIds,
-  runningBgTaskIds,
+  bgTaskStatuses,
   onFocusBgTasks,
   onInspectFile,
   onFileContextMenu,
@@ -36,7 +38,7 @@ function ToolRow({
   blockAt?: number;
   pathMutations?: readonly PathMutationEvent[];
   runningSubagentIds?: ReadonlySet<string>;
-  runningBgTaskIds?: ReadonlySet<string>;
+  bgTaskStatuses?: ReadonlyMap<string, StepBgBadgeState>;
   onFocusBgTasks?: () => void;
   onInspectFile?: (filePath: string) => void;
   onFileContextMenu?: (req: FileContextMenuRequest) => void;
@@ -44,8 +46,19 @@ function ToolRow({
   const [open, setOpen] = useState(false);
   const detailOpen = expanded || open;
   const subRunning = Boolean(tool.subagentId && runningSubagentIds?.has(tool.subagentId));
-  const bgRunning = Boolean(tool.bgTaskId && runningBgTaskIds?.has(tool.bgTaskId));
-  const effectiveStatus = (subRunning || bgRunning) ? 'running' : tool.status;
+  const bgStatus = tool.bgTaskId ? bgTaskStatuses?.get(tool.bgTaskId) : undefined;
+  const bgRunning = bgStatus === 'running';
+  const effectiveStatus = (subRunning || bgRunning) ? 'running' : bgStatus === 'error' ? 'error' : tool.status;
+  const bgBadgeLabel = bgStatus === 'running'
+    ? '后台运行中'
+    : bgStatus === 'error'
+      ? '后台失败'
+      : bgStatus === 'recovered'
+        ? '后台已恢复'
+        : bgStatus
+          ? '后台日志'
+          : '';
+  const bgBadgeTone = bgStatus === 'error' ? 'is-error' : bgStatus && bgStatus !== 'running' ? 'is-muted' : '';
   return (
     <div className={`sv-tool-item is-${effectiveStatus}`} data-testid="sv-tool-item">
       <div className="sv-tool-row" onClick={() => tool.detail && setOpen((v) => !v)}>
@@ -55,21 +68,22 @@ function ToolRow({
         <ToolGlyph cls={classifyTool(tool.name)} />
         <span className="sv-tool-summary" data-private="">{tool.summary}</span>
         {subRunning && <span className="sv-tool-sub-badge">后台运行中</span>}
-        {!subRunning && bgRunning && (
+        {!subRunning && bgBadgeLabel && (
           onFocusBgTasks ? (
             <button
               type="button"
-              className="sv-tool-sub-badge is-clickable"
+              className={`sv-tool-sub-badge is-clickable ${bgBadgeTone}`.trim()}
               data-testid="sv-tool-bg-badge"
+              data-bg-status={bgStatus}
               onClick={(e) => {
                 e.stopPropagation();
                 onFocusBgTasks();
               }}
             >
-              后台运行中
+              {bgBadgeLabel}
             </button>
           ) : (
-            <span className="sv-tool-sub-badge" data-testid="sv-tool-bg-badge">后台运行中</span>
+            <span className={`sv-tool-sub-badge ${bgBadgeTone}`.trim()} data-testid="sv-tool-bg-badge" data-bg-status={bgStatus}>{bgBadgeLabel}</span>
           )
         )}
         {tool.files && tool.files.length > 0 && onInspectFile && (
@@ -123,7 +137,7 @@ export const StepBlockView = memo(function StepBlockView({
   pathMutations,
   fresh = false,
   runningSubagentIds,
-  runningBgTaskIds,
+  bgTaskStatuses,
   onFocusBgTasks,
   onInspectFile,
   onFileContextMenu,
@@ -135,7 +149,7 @@ export const StepBlockView = memo(function StepBlockView({
   pathMutations?: readonly PathMutationEvent[];
   fresh?: boolean; // newly arrived block: glide in and animate the thinking text
   runningSubagentIds?: ReadonlySet<string>;
-  runningBgTaskIds?: ReadonlySet<string>;
+  bgTaskStatuses?: ReadonlyMap<string, StepBgBadgeState>;
   onFocusBgTasks?: () => void;
   onInspectFile?: (filePath: string) => void;
   onFileContextMenu?: (req: FileContextMenuRequest) => void;
@@ -210,7 +224,7 @@ export const StepBlockView = memo(function StepBlockView({
                   blockAt={blockAt}
                   pathMutations={pathMutations}
                   runningSubagentIds={runningSubagentIds}
-                  runningBgTaskIds={runningBgTaskIds}
+                  bgTaskStatuses={bgTaskStatuses}
                   onFocusBgTasks={onFocusBgTasks}
                   onInspectFile={onInspectFile}
                   onFileContextMenu={onFileContextMenu}
@@ -238,7 +252,7 @@ export const StepGroup = memo(
     pathMutations,
     fresh = false,
     runningSubagentIds,
-    runningBgTaskIds,
+    bgTaskStatuses,
     onFocusBgTasks,
     onInspectFile,
     onFileContextMenu,
@@ -250,7 +264,7 @@ export const StepGroup = memo(
     pathMutations?: readonly PathMutationEvent[];
     fresh?: boolean;
     runningSubagentIds?: ReadonlySet<string>;
-    runningBgTaskIds?: ReadonlySet<string>;
+    bgTaskStatuses?: ReadonlyMap<string, StepBgBadgeState>;
     onFocusBgTasks?: () => void;
     onInspectFile?: (filePath: string) => void;
     onFileContextMenu?: (req: FileContextMenuRequest) => void;
@@ -287,7 +301,7 @@ export const StepGroup = memo(
                 projectPath={projectPath}
                 pathMutations={pathMutations}
                 runningSubagentIds={b.tools.some((t) => t.subagentId) ? runningSubagentIds : undefined}
-                runningBgTaskIds={b.tools.some((t) => t.bgTaskId) ? runningBgTaskIds : undefined}
+                bgTaskStatuses={b.tools.some((t) => t.bgTaskId) ? bgTaskStatuses : undefined}
                 onFocusBgTasks={onFocusBgTasks}
                 onInspectFile={onInspectFile}
                 onFileContextMenu={onFileContextMenu}
@@ -306,7 +320,7 @@ export const StepGroup = memo(
     a.pathMutations === b.pathMutations &&
     a.fresh === b.fresh &&
     a.runningSubagentIds === b.runningSubagentIds &&
-    a.runningBgTaskIds === b.runningBgTaskIds &&
+    a.bgTaskStatuses === b.bgTaskStatuses &&
     a.onFocusBgTasks === b.onFocusBgTasks &&
     a.onInspectFile === b.onInspectFile &&
     a.onFileContextMenu === b.onFileContextMenu,

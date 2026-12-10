@@ -1,15 +1,16 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { CSSProperties, DragEvent, RefObject } from 'react';
 import type { ActivityPhase, AgentKind, AwaitingDelegationInfo, Card, CliToolInfo, PaneViewMode, Project, SessionActivity, SessionContext, SessionInfo, SessionStreamState, Task, TaskMetrics } from '../../shared/protocol.ts';
-import { agentLabel, DELEGATION_LABEL, DELEGATION_MODE_LABEL, canResume, delegationState, isDeepAgent, quotaVendorOf } from '../../shared/protocol.ts';
+import { agentLabel, DELEGATION_LABEL, DELEGATION_MODE_LABEL, canResume, delegationState, isDeepAgent, quotaVendorOf, resolveCopyableSessionId, shortSessionId } from '../../shared/protocol.ts';
 import { extractPtyPromptState } from '../../shared/ptyLive.ts';
 import { attach, detach, fitEntry, focusOnly, isAttachedTo, isReplayEmpty, readTermLiveSnapshot, refreshTerminalCanvas, requestReplay, subscribeReplayEmpty, subscribeTermOutput } from './terms.ts';
 import { send, watchStream } from './ws.ts';
-import { EditableTitle, PencilIcon, StatusTag, TelemetryPill } from './bits.tsx';
+import { CheckIcon, CopyIdIcon, EditableTitle, PencilIcon, StatusTag, TelemetryPill } from './bits.tsx';
 import { ContextMiniBar } from './QuotaPanel.tsx';
 import { AgentIcon } from './agentIcons.tsx';
 import { usePrivacy } from './privacy.ts';
-import { fmtClock, isTitleShimmering, splitModelEffort } from './util.ts';
+import { fmtClock, formatSessionIdCopyNotice, isTitleShimmering, sessionIdTooltip, splitModelEffort } from './util.ts';
+import { copyText } from './ContextMenu.tsx';
 import { DelegationHud, hudVisibleBox, type DelegateView } from './DelegationHud.tsx';
 import { StreamView, type StreamSendOpts } from './StreamView.tsx';
 import type { FsClipboardItem, FsMutationEvent } from './ContextMenu.tsx';
@@ -722,6 +723,30 @@ export function Pane({ index, visible = true, sessionId, session, task, project,
   const privacy = usePrivacy();
   const titleShimmer = isTitleShimmering(task, session);
   const [dropOver, setDropOver] = useState(false);
+  const [copiedSid, setCopiedSid] = useState(false);
+  const copySidTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    setCopiedSid(false);
+    if (copySidTimerRef.current) {
+      clearTimeout(copySidTimerRef.current);
+      copySidTimerRef.current = null;
+    }
+  }, [sessionId, session?.nativeSessionId]);
+  useEffect(() => () => {
+    if (copySidTimerRef.current) clearTimeout(copySidTimerRef.current);
+  }, []);
+  const copyableSid = resolveCopyableSessionId(session, sessionId);
+  const handleCopyPaneSessionId = () => {
+    if (!copyableSid) return;
+    void copyText(copyableSid.id).then((ok) => {
+      onNotice?.(formatSessionIdCopyNotice(copyableSid, ok, privacy));
+      if (ok) {
+        setCopiedSid(true);
+        if (copySidTimerRef.current) clearTimeout(copySidTimerRef.current);
+        copySidTimerRef.current = setTimeout(() => setCopiedSid(false), 1600);
+      }
+    });
+  };
   const style = { '--c': task?.color ?? 'var(--text-3)' } as CSSProperties;
   const wantsSession = (e: DragEvent) => !!onDropSession && e.dataTransfer.types.includes(SESSION_DRAG_TYPE);
   const onPaneFocusCapture = (e: { target: EventTarget | null }) => {
@@ -796,6 +821,21 @@ export function Pane({ index, visible = true, sessionId, session, task, project,
             </button>
           )}
           <span className="pane-spacer" aria-hidden="true" />
+          {copyableSid && (
+            <button
+              type="button"
+              className={`pane-copy-sid ${copiedSid ? 'is-copied' : ''}`}
+              data-testid="pane-copy-session-id"
+              data-session-id-value={copyableSid.id}
+              data-session-id-kind={copyableSid.kind}
+              aria-label={copiedSid ? '已复制会话 ID' : '复制会话 ID'}
+              title={sessionIdTooltip(copyableSid, privacy)}
+              onClick={handleCopyPaneSessionId}
+            >
+              {copiedSid ? <CheckIcon /> : <CopyIdIcon />}
+              <span className="pane-sid-text" data-private="">{shortSessionId(copyableSid.id)}</span>
+            </button>
+          )}
           {paneModel.name && (
             <span
               className="pane-model"

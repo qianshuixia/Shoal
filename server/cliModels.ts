@@ -4,11 +4,12 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import type { AgentKind, CliModelCatalog, CliModelOption, ReasoningEffort } from '../shared/protocol.ts';
 import { AGY_MODELS, isValidAgyModel, isValidReasoningEffort } from '../shared/protocol.ts';
-import { resolveAgy } from './agents.ts';
+import { resolveAgy, resolvePi } from './agents.ts';
 import { buildSafeProcessLaunch } from './cliRegistry.ts';
 
 const CLAUDE_EFFORTS: ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
 const AGY_EFFORTS: ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+const PI_EFFORTS: ReasoningEffort[] = ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
 const CODEX_FALLBACK_EFFORTS: ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
 const CACHE_TTL_MS = 60_000;
 
@@ -380,6 +381,101 @@ function discoverClaudeCatalog(opts: DiscoverOptions): CliModelCatalog {
   };
 }
 
+export function parsePiModelsOutput(stdout: string): CliModelOption[] {
+  const seen = new Set<string>();
+  const out: CliModelOption[] = [];
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (/^provider\s+model\b/i.test(line) || /^[-=]+$/.test(line)) continue;
+    const cols = line.split(/\s{2,}/).map((c) => c.trim()).filter(Boolean);
+    if (cols.length < 2) continue;
+    const [provider, modelId, context, maxOut, thinking, images] = cols;
+    if (!provider || !modelId || provider.toLowerCase() === 'provider') continue;
+    const slug = `${provider}/${modelId}`;
+    if (seen.has(slug)) continue;
+    seen.add(slug);
+    const supportsThinking = thinking?.toLowerCase() === 'yes';
+    const descParts: string[] = [];
+    if (context) descParts.push(`上下文 ${context}`);
+    if (maxOut) descParts.push(`输出 ${maxOut}`);
+    if (images?.toLowerCase() === 'yes') descParts.push('支持图片');
+    out.push({
+      slug,
+      label: modelId,
+      ...(descParts.length ? { desc: descParts.join(' · ') } : {}),
+      group: provider,
+      ...(supportsThinking ? { supportedEfforts: PI_EFFORTS } : {}),
+    });
+  }
+  return out;
+}
+
+function runPiListModels(env: Record<string, string | undefined>): Promise<string> {
+  const resolved = resolvePi({ env });
+  if (!resolved) return Promise.resolve('');
+  const safe = buildSafeProcessLaunch(resolved, ['--list-models']);
+  if (typeof safe.args === 'string') return Promise.resolve('');
+  return new Promise((resolve) => {
+    execFile(
+      safe.file,
+      safe.args as string[],
+      { timeout: 6000, maxBuffer: 512 * 1024, windowsHide: true, env: { ...process.env, ...env } },
+      (err, stdout) => {
+        if (err && !stdout) resolve('');
+        else resolve(String(stdout ?? ''));
+      },
+    );
+  });
+}
+
+async function discoverPiCatalog(opts: DiscoverOptions): Promise<CliModelCatalog> {
+  const env = opts.env ?? process.env;
+  const home = env.HOME || env.USERPROFILE || os.homedir();
+  const piDir = env.PI_CODING_AGENT_DIR || path.join(home, '.pi', 'agent');
+  const settings = readJsonSafe(path.join(piDir, 'settings.json'));
+  const defProvider = typeof settings?.defaultProvider === 'string' ? settings.defaultProvider.trim() : '';
+  const defModel = typeof settings?.defaultModel === 'string' ? settings.defaultModel.trim() : '';
+  const currentDefaultModel = defModel
+    ? (defProvider && !defModel.includes('/') ? `${defProvider}/${defModel}` : defModel)
+    : undefined;
+  const rawThinking = typeof settings?.defaultThinkingLevel === 'string' ? settings.defaultThinkingLevel.trim().toLowerCase() : '';
+  const currentDefaultEffort = rawThinking === 'off' ? 'none' : asEffort(rawThinking);
+
+  let liveModels: CliModelOption[] = [];
+  try {
+    const stdout = opts.piRunner ? await opts.piRunner() : await runPiListModels(env);
+    liveModels = parsePiModelsOutput(stdout);
+  } catch { /* fall back to settings */ }
+
+  const models: CliModelOption[] = [...liveModels];
+  if (currentDefaultModel && !models.some((m) => m.slug === currentDefaultModel)) {
+    models.unshift({
+      slug: currentDefaultModel,
+      label: currentDefaultModel,
+      desc: '当前 ~/.pi/agent/settings.json 默认模型',
+      group: '本机已配置模型',
+      supportedEfforts: PI_EFFORTS,
+      ...(currentDefaultEffort ? { defaultEffort: currentDefaultEffort } : {}),
+    });
+  }
+
+  return {
+    agent: 'pi',
+    source: liveModels.length > 0 ? 'live' : (currentDefaultModel ? 'config' : 'curated'),
+    sourceNote: liveModels.length > 0
+      ? `来自 pi --list-models 实时探测（共 ${liveModels.length} 个可用模型）`
+      : '来自 ~/.pi/agent/settings.json（可手动输入 provider/model）',
+    currentDefaultModel,
+    currentDefaultEffort,
+    supportsEffort: true,
+    supportedEfforts: PI_EFFORTS,
+    models,
+    allowCustomModel: true,
+    fetchedAt: Date.now(),
+  };
+}
+
 function discoverOtherCatalog(agent: AgentKind): CliModelCatalog {
   const now = Date.now();
   if (agent === 'fake') {
@@ -428,10 +524,11 @@ export interface DiscoverOptions {
   refresh?: boolean;
   env?: Record<string, string | undefined>;
   agyRunner?: () => Promise<string>;
+  piRunner?: () => Promise<string>;
 }
 
 export async function discoverCliModels(agent: AgentKind, opts: DiscoverOptions = {}): Promise<CliModelCatalog> {
-  const useCache = !opts.refresh && !opts.env && !opts.agyRunner;
+  const useCache = !opts.refresh && !opts.env && !opts.agyRunner && !opts.piRunner;
   if (useCache) {
     const hit = cache.get(agent);
     if (hit && hit.expiresAt > Date.now()) return hit.catalog;
@@ -441,6 +538,7 @@ export async function discoverCliModels(agent: AgentKind, opts: DiscoverOptions 
   if (agent === 'agy') catalog = await discoverAgyCatalog(opts);
   else if (agent === 'codex') catalog = discoverCodexCatalog(opts);
   else if (agent === 'claude') catalog = discoverClaudeCatalog(opts);
+  else if (agent === 'pi') catalog = await discoverPiCatalog(opts);
   else catalog = discoverOtherCatalog(agent);
 
   if (useCache) {

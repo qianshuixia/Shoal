@@ -105,10 +105,11 @@ describe('buildLaunch', () => {
       claude: '--dangerously-skip-permissions',
       codex: '--dangerously-bypass-approvals-and-sandbox',
       agy: '--dangerously-skip-permissions',
+      pi: '--approve',
     });
-    for (const a of ['claude', 'codex', 'agy'] as const) {
-      expect(build(a, 'x').args).toContain(FULL_ACCESS[a]);
-      expect(build(a, '').args).toContain(FULL_ACCESS[a]);
+    for (const a of ['claude', 'codex', 'agy', 'pi'] as const) {
+      expect(buildLaunch({ agent: a, sessionId: 'sid', prompt: 'x', stateDir }).args).toContain(FULL_ACCESS[a]);
+      expect(buildLaunch({ agent: a, sessionId: 'sid', prompt: '', stateDir }).args).toContain(FULL_ACCESS[a]);
       expect(buildLaunch({ agent: a, sessionId: 's', prompt: '', stateDir, resume: 'n-1' }).args).toContain(FULL_ACCESS[a]);
     }
     expect(build('fake', 'x').args.join(' ')).not.toContain('--dangerously');

@@ -284,8 +284,14 @@ const GENERIC_ABS_PATH_RE = new RegExp(
   'g',
 );
 
-// Extends a matched absolute/project path across embedded spaces in directory segments (e.g. `C:\Repo\Private Folder\tail.txt`)
-// or inside matching quotes (`"C:\Repo\Private Folder\my file.txt"`) in strictly linear O(n) time without eating trailing prose.
+const TRAILING_SPACED_FILENAME_RE = new RegExp(
+  `^(?: [A-Za-z0-9_()+-]{1,32}){0,2} [A-Za-z0-9_()+-]{1,48}\\.[A-Za-z0-9]{1,10}(?=$|[${TRAILING_PATH_DELIM}])`,
+);
+const SEGMENT_HAS_EXT_RE = /\.[A-Za-z0-9]{1,10}$/;
+
+// Extends a matched absolute/project path across embedded spaces in directory segments (e.g. `C:\Repo\Private Folder\tail.txt`),
+// trailing spaced filenames with extensions (e.g. `C:\Example\my draft.txt`), or inside matching quotes
+// (`"C:\Repo\Private Folder\my file.txt"`) in strictly linear O(n) time without eating trailing prose.
 function extendPathMatchEnd(text: string, matchStart: number, matchEnd: number): number {
   const maxEnd = Math.min(text.length, matchStart + 512);
   let end = matchEnd;
@@ -298,7 +304,7 @@ function extendPathMatchEnd(text: string, matchStart: number, matchEnd: number):
     if (i < maxEnd && text[i] === openQuote) return i;
   }
 
-  // Unquoted path: advance across space-separated segments ONLY when another `/` or `\` follows before any stop char.
+  // Unquoted path: advance across space-separated directory segments when another `/` or `\` follows before any stop char.
   while (end < maxEnd && text[end] === ' ') {
     let probe = end;
     let sepPos = -1;
@@ -316,6 +322,18 @@ function extendPathMatchEnd(text: string, matchStart: number, matchEnd: number):
     let nextEnd = sepPos + 1;
     while (nextEnd < maxEnd && !TRAILING_DELIM_RE.test(text[nextEnd])) nextEnd++;
     end = nextEnd;
+  }
+
+  // If the trailing path segment has no file extension yet (e.g. `C:\Example\my` before ` draft.txt`),
+  // also consume a short ASCII spaced filename ending with `.ext`.
+  if (end < maxEnd && text[end] === ' ') {
+    const matched = text.slice(matchStart, end);
+    const lastSep = Math.max(matched.lastIndexOf('\\'), matched.lastIndexOf('/'));
+    const lastSeg = lastSep >= 0 ? matched.slice(lastSep + 1) : matched;
+    if (lastSeg && !SEGMENT_HAS_EXT_RE.test(lastSeg)) {
+      const tailMatch = TRAILING_SPACED_FILENAME_RE.exec(text.slice(end, Math.min(maxEnd, end + 128)));
+      if (tailMatch) end += tailMatch[0].length;
+    }
   }
   return end;
 }
@@ -1344,6 +1362,10 @@ export function createMobileController(handlers: MobileHandlers) {
       const q = sp.get('q') ?? '';
       const rawScope = sp.get('scope');
       const scope = rawScope === 'active' || rawScope === 'archived' ? rawScope : 'all';
+      const projectId = sp.get('projectId')?.trim() || undefined;
+      const agent = sp.get('agent')?.trim() || undefined;
+      const rawKind = sp.get('kind');
+      const kind = rawKind === 'main' || rawKind === 'delegated' ? rawKind : 'all';
       const ac = new AbortController();
       const onAbort = () => ac.abort();
       req.once('close', onAbort);
@@ -1351,6 +1373,9 @@ export function createMobileController(handlers: MobileHandlers) {
         const scrubber = createMobileScrubber(handlers.stateDir, extraDirs, { includeGenericAbsPaths: true });
         const result = await runTaskSearch(q, {
           scope,
+          projectId,
+          agent,
+          kind,
           includeLocalPaths: false,
           sanitize: scrubber,
           signal: ac.signal,
@@ -1998,6 +2023,7 @@ export function createMobileController(handlers: MobileHandlers) {
       return err instanceof MobileGatewayError ? { status: err.status, message: err.message, code: err.code } : null;
     },
     async close() {
+      fallbackSearcher?.close();
       notifier.dispose();
       power.dispose();
       await Promise.all([stopGateway(), tunnel.stop()]);

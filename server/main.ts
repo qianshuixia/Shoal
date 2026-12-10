@@ -29,7 +29,7 @@ const sessions = new SessionManager({ port, token, stateDir });
 const store = createFileStore(path.join(stateDir, 'state.json'));
 sessions.restore(store.sessions());
 const usage = createUsage({ stateDir, source: store });
-const { server, mobile } = createApp({ port, token, store, sessions, stateDir, usage, onShutdown: () => shutdown() });
+const { server, mobile, taskSearcher } = createApp({ port, token, store, sessions, stateDir, usage, onShutdown: () => shutdown() });
 
 server.listen(port, '127.0.0.1', () => {
   console.log(`Shoal on http://127.0.0.1:${port}`);
@@ -37,6 +37,8 @@ server.listen(port, '127.0.0.1', () => {
   // Keeps the totals current even if nobody opens the stats tab, before the CLIs clean up old transcripts.
   setTimeout(() => usage.scan(), 1000).unref();
   setInterval(() => usage.scan(), 60_000).unref();
+  // Build/sync persistent SQLite FTS5 transcript search index asynchronously without blocking startup.
+  taskSearcher.startBackgroundIndexing();
 });
 
 // Node still prints the error and exits; this adds when it happened, so server.err.log (kept one restart back as
@@ -49,6 +51,7 @@ const shutdown = () => {
   if (stopping) process.exit(0);
   stopping = true;
   server.close();
+  taskSearcher.close();
   setTimeout(() => process.exit(0), 12_000).unref();
   void Promise.allSettled([mobile.close(), sessions.killAll()]).then(() => process.exit(0));
 };

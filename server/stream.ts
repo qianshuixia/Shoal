@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type {
   AgentKind, Card, PromptView, SessionActivity, SessionInfo, SessionStreamState,
   StreamBgTask, StreamBgTaskKind, StreamBgTaskStatus,
@@ -52,11 +53,15 @@ const SUBAGENT_RECEIPT_START_RE = /(?:^|\r?\n)Created the following subagent:\s*
 const SUBAGENT_RECEIPT_CONV_RE = /"conversationId"\s*:\s*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"/i;
 const SYSTEM_SENDER_RE = /sender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?![/\w-])/i;
 const SYSTEM_BG_TASK_SENDER_RE = /sender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/task-[^\s]+)/i;
+const SYSTEM_TIMESTAMP_RE = /\[Message\]\s+timestamp=([^\s]+)/i;
 const SYSTEM_CONTENT_RE = /\bcontent=([\s\S]+)$/;
 const AGY_BG_TASK_ID_RE = /^(?:Created At:[^\r\n]*\r?\n)?(?:Completed At:[^\r\n]*\r?\n)?Tool is running as a background task with task id:\s*([^\r\n]+)/i;
-const AGY_BG_TASK_DESC_RE = /Task Description:\s*([\s\S]+)$/i;
+const AGY_BG_TASK_DESC_RE = /Task Description:\s*([\s\S]*?)(?:\r?\nTask logs are available at:[^\r\n]*|$)/i;
+const AGY_BG_TASK_LOG_RE = /(?:^|\r?\n)Task logs are available at:\s*([^\r\n]+)/i;
 const AGY_BG_FINISHED_RE = /Task id "([^"]+)" finished with result:/i;
+const AGY_BG_FINISH_LOG_RE = /(?:^|\r?\n)Log:\s*(file:\/\/[^\r\n]+\/task-[a-zA-Z0-9._-]+\.log|(?:[A-Za-z]:[\\/]|\/)[^\r\n]+[\\/]task-[a-zA-Z0-9._-]+\.log)\s*$/i;
 const AGY_EXIT_CODE_RE = /Command exited with code\s+(-?\d+)/i;
+const AGY_DURATION_RE = /(?:^|\r?\n)Duration:\s*([^\r\n]+)/i;
 const CLAUDE_BG_ID_RE = /(?:Command|Monitor|Shell|Task)\s+(?:is\s+)?running in background with ID:\s*([a-zA-Z0-9_-]+)/i;
 const TASK_NOTIFICATION_BLOCK_RE = /<task-notification\b[^>]*>[\s\S]*?<\/task-notification>/gi;
 const CLAUDE_BG_OUTPUT_FILE_RE = /Output is being written to:\s*(.+?\.output)(?=\.(?:\s|$)|\s|$)/i;
@@ -67,6 +72,7 @@ const CODEX_BG_EXITED_RE = /Process exited with code\s+(-?\d+)/i;
 const CODEX_BG_GONE_RE = /(?:Unknown session|No running process|session\s+\d+\s+not found)/i;
 const ANSI_ESC_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
 const BG_OUTPUT_BASENAME_RE = /^[a-zA-Z0-9._-]+\.output$/i;
+const AGY_BG_OUTPUT_BASENAME_RE = /^task-[a-zA-Z0-9._-]+\.log$/i;
 
 // Extracts the spawned subagent conversation UUID from agy's GENERIC receipt content.
 // Real agy wraps the JSON payload with leading `Created At:`/`Completed At:` lines and trailing guidance text,
@@ -162,12 +168,42 @@ function claudeTempRoot(): string {
 export interface BgOutputScope {
   nativeSessionId?: string | null;
   taskId?: string;
+  agent?: AgentKind;
+}
+
+function fileUriToFsPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (/^file:\/\//i.test(trimmed)) {
+    try {
+      return fileURLToPath(trimmed);
+    } catch {
+      return '';
+    }
+  }
+  return path.isAbsolute(trimmed) ? trimmed : '';
+}
+
+function parseAgyDurationMs(raw: string): number | undefined {
+  const s = raw.trim();
+  if (!s) return undefined;
+  const m = /^(?:(\d+(?:\.\d+)?)h)?\s*(?:(\d+(?:\.\d+)?)m(?!s))?\s*(?:(\d+(?:\.\d+)?)s)?\s*(?:(\d+(?:\.\d+)?)ms)?$/i.exec(s);
+  if (!m || (!m[1] && !m[2] && !m[3] && !m[4])) return undefined;
+  const ms = (m[1] ? Number(m[1]) * 3_600_000 : 0)
+    + (m[2] ? Number(m[2]) * 60_000 : 0)
+    + (m[3] ? Number(m[3]) * 1_000 : 0)
+    + (m[4] ? Number(m[4]) : 0);
+  return Number.isFinite(ms) && ms >= 0 ? Math.round(ms) : undefined;
 }
 
 function sessionBgIdOf(session: SessionInfo | undefined): string | null {
   if (!session) return null;
   if (session.nativeSessionId?.trim()) return session.nativeSessionId.trim();
   if (session.transcriptPath) {
+    if (session.agent === 'agy') {
+      const m = /[\\/]brain[\\/]([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})[\\/]\.system_generated[\\/]/i.exec(session.transcriptPath);
+      if (m) return m[1];
+    }
     const base = path.basename(session.transcriptPath, path.extname(session.transcriptPath)).trim();
     if (base) return base;
   }
@@ -179,11 +215,52 @@ interface CheckedBgOutput {
   stat: fs.BigIntStats;
 }
 
+function verifySymlinkFreePath(file: string, root: string, segments: string[]): CheckedBgOutput | undefined {
+  // Walk UP from the original input path `file` to `root` checking `lstatSync` at every component
+  // so neither `file` itself nor any intermediate directory under `root` can be a symlink or junction.
+  let probe = path.resolve(file);
+  let reachedRoot = false;
+  for (let depth = 0; depth <= segments.length; depth++) {
+    const st = fs.lstatSync(probe, { bigint: true });
+    if (st.isSymbolicLink()) return undefined;
+    const probeReal = fs.realpathSync.native(probe);
+    if (segEq(probeReal, root)) {
+      reachedRoot = true;
+      break;
+    }
+    if (!inside(root, probeReal)) return undefined;
+    const parent = path.dirname(probe);
+    if (parent === probe) return undefined;
+    probe = parent;
+  }
+  if (!reachedRoot) return undefined;
+
+  // Also walk DOWN from `root` along canonical segments and capture the leaf `lstatSync`.
+  let cur = root;
+  let leafStat: fs.BigIntStats | undefined;
+  for (let i = 0; i < segments.length; i++) {
+    const next = path.join(cur, segments[i]);
+    const st = fs.lstatSync(next, { bigint: true });
+    if (st.isSymbolicLink()) return undefined;
+    cur = fs.realpathSync.native(next);
+    if (isUnc(cur) || !inside(root, cur)) return undefined;
+    if (i === segments.length - 1) leafStat = st;
+  }
+  if (!leafStat || !leafStat.isFile()) return undefined;
+  return { filePath: cur, stat: leafStat };
+}
+
 function checkedBgOutputPathWithStat(file: string, scope?: BgOutputScope): CheckedBgOutput | undefined {
   if (!file || isUnc(file) || !path.isAbsolute(file)) return undefined;
   const base = path.basename(file);
-  if (!BG_OUTPUT_BASENAME_RE.test(base)) return undefined;
-  const rootDir = claudeTempRoot();
+  const isClaudeOut = BG_OUTPUT_BASENAME_RE.test(base);
+  const isAgyLog = !isClaudeOut && AGY_BG_OUTPUT_BASENAME_RE.test(base);
+  if (!isClaudeOut && !isAgyLog) return undefined;
+  if (scope?.agent === 'claude' && !isClaudeOut) return undefined;
+  if (scope?.agent === 'agy' && !isAgyLog) return undefined;
+  if (scope?.agent && scope.agent !== 'claude' && scope.agent !== 'agy') return undefined;
+
+  const rootDir = isAgyLog ? agyBrainRoot() : claudeTempRoot();
   if (isUnc(rootDir)) return undefined;
   try {
     const root = fs.realpathSync.native(rootDir);
@@ -195,6 +272,36 @@ function checkedBgOutputPathWithStat(file: string, scope?: BgOutputScope): Check
       ? path.win32.relative(root, real)
       : path.relative(root, real);
     const segments = rel.split(path.sep).filter(Boolean);
+
+    if (isAgyLog) {
+      // agy layout: <agyBrainRoot>/<convUuid>/.system_generated/tasks/task-<id>.log
+      if (
+        segments.length !== 4 ||
+        !UUID_RE.test(segments[0]) ||
+        !segEq(segments[1], '.system_generated') ||
+        !segEq(segments[2], 'tasks') ||
+        !AGY_BG_OUTPUT_BASENAME_RE.test(segments[3])
+      ) {
+        return undefined;
+      }
+      if (scope) {
+        const wantSession = scope.nativeSessionId?.trim();
+        const wantTask = scope.taskId?.trim();
+        if (!wantSession || !UUID_RE.test(wantSession) || !segEq(segments[0], wantSession)) return undefined;
+        if (wantTask) {
+          if (wantTask.includes('/')) {
+            const parts = wantTask.split('/');
+            if (parts.length !== 2 || !segEq(parts[0], wantSession) || !segEq(segments[3], `${parts[1]}.log`)) {
+              return undefined;
+            }
+          } else if (!segEq(segments[3], `${wantTask}.log`)) {
+            return undefined;
+          }
+        }
+      }
+      return verifySymlinkFreePath(file, root, segments);
+    }
+
     // Claude layout: <tmpdir>/claude/<project-key>/<nativeSessionId>/tasks/<taskId>.output
     // (or <tmpdir>/claude/<nativeSessionId>/tasks/<taskId>.output)
     if ((segments.length !== 3 && segments.length !== 4) || !segEq(segments[segments.length - 2], 'tasks')) {
@@ -206,38 +313,7 @@ function checkedBgOutputPathWithStat(file: string, scope?: BgOutputScope): Check
       if (!wantSession || !segEq(segments[segments.length - 3], wantSession)) return undefined;
       if (wantTask && !segEq(segments[segments.length - 1], `${wantTask}.output`)) return undefined;
     }
-    // Walk UP from the original input path `file` to `root` checking `lstatSync` at every component
-    // so neither `file` itself nor any intermediate directory under `root` can be a symlink or junction.
-    let probe = path.resolve(file);
-    let reachedRoot = false;
-    for (let depth = 0; depth <= segments.length; depth++) {
-      const st = fs.lstatSync(probe, { bigint: true });
-      if (st.isSymbolicLink()) return undefined;
-      const probeReal = fs.realpathSync.native(probe);
-      if (segEq(probeReal, root)) {
-        reachedRoot = true;
-        break;
-      }
-      if (!inside(root, probeReal)) return undefined;
-      const parent = path.dirname(probe);
-      if (parent === probe) return undefined;
-      probe = parent;
-    }
-    if (!reachedRoot) return undefined;
-
-    // Also walk DOWN from `root` along canonical segments and capture the leaf `lstatSync`.
-    let cur = root;
-    let leafStat: fs.BigIntStats | undefined;
-    for (let i = 0; i < segments.length; i++) {
-      const next = path.join(cur, segments[i]);
-      const st = fs.lstatSync(next, { bigint: true });
-      if (st.isSymbolicLink()) return undefined;
-      cur = fs.realpathSync.native(next);
-      if (isUnc(cur) || !inside(root, cur)) return undefined;
-      if (i === segments.length - 1) leafStat = st;
-    }
-    if (!leafStat || !leafStat.isFile()) return undefined;
-    return { filePath: cur, stat: leafStat };
+    return verifySymlinkFreePath(file, root, segments);
   } catch {
     return undefined;
   }
@@ -792,7 +868,10 @@ interface RawBgTask extends StreamBgTask {
   completionSummary?: string;
   turnIdx: number;
   completedTurnIdx?: number;
+  startedSeq?: number;
+  settledSeq?: number;
   inTruncatedHead?: boolean;
+  completedInTruncatedHead?: boolean;
 }
 
 export interface ParsedTranscriptStream {
@@ -805,12 +884,16 @@ export interface ParsedTranscriptStream {
 function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
   const blocks: StreamBlock[] = [];
   let latestTodos: StreamTodoItem[] = [];
+  let latestTodosTurnIdx: number | undefined;
+  let latestTodosSeq: number | undefined;
+  let latestTodosInTruncatedHead = false;
   const toolIndex = new Map<string, { step: Extract<StreamBlock, { kind: 'step' }>; entry: StreamToolEntry }>();
   const rawSubagents: RawSubagent[] = [];
   const subagentsById = new Map<string, RawSubagent>();
   const rawBgTasks: RawBgTask[] = [];
   const bgTasksById = new Map<string, RawBgTask>();
   const bgTasksByToolUse = new Map<string, RawBgTask>();
+  let bgEventSeq = 0;
   const claudePendingCmds = new Map<string, {
     kind: StreamBgTaskKind;
     name: string;
@@ -875,10 +958,29 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
     const key = bg.id.toLowerCase();
     const existing = bgTasksById.get(key);
     if (existing) {
+      const sameRunningRun = existing.status === 'running' && bg.status === 'running' && existing.turnIdx === bg.turnIdx;
+      const prevStartedSeq = sameRunningRun ? existing.startedSeq : undefined;
+      if (!sameRunningRun) {
+        delete existing.recovered;
+        delete existing.settledSeq;
+        delete existing.exitCode;
+        delete existing.completionSummary;
+        delete existing.completedTurnIdx;
+        delete existing.summary;
+        delete existing.outputTail;
+        delete existing.outputFile;
+        delete existing.rawOutputFile;
+        delete existing.outputBytes;
+        delete existing.inTruncatedHead;
+        delete existing.completedInTruncatedHead;
+        existing.startedSeq = ++bgEventSeq;
+      }
       Object.assign(existing, bg);
+      if (prevStartedSeq !== undefined) existing.startedSeq = prevStartedSeq;
       if (bg.toolUseId) bgTasksByToolUse.set(bg.toolUseId, existing);
       return existing;
     }
+    if (bg.startedSeq === undefined) bg.startedSeq = ++bgEventSeq;
     rawBgTasks.push(bg);
     bgTasksById.set(key, bg);
     if (bg.toolUseId) bgTasksByToolUse.set(bg.toolUseId, bg);
@@ -886,6 +988,116 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
   };
   const lookupBgTask = (id: string): RawBgTask | undefined => bgTasksById.get(id.toLowerCase());
   const lookupBgTaskByToolUse = (toolUseId: string): RawBgTask | undefined => bgTasksByToolUse.get(toolUseId);
+  const recordTodoUpdate = (items: StreamTodoItem[]) => {
+    latestTodos = items;
+    latestTodosTurnIdx = userTurnIdx;
+    latestTodosSeq = ++bgEventSeq;
+    latestTodosInTruncatedHead = appendingTruncatedHead;
+  };
+  const isLongLivedBgKind = (k: StreamBgTaskKind) => k === 'daemon' || k === 'monitor';
+  const normBgText = (s: string | undefined) => (s ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
+  const GENERIC_SHELL_RUNNERS = new Set([
+    'node', 'python', 'python3', 'py', 'pwsh', 'powershell', 'bash', 'sh', 'zsh', 'cmd', 'env', 'tsx', 'ts-node', 'ego-browser',
+  ]);
+  const SUBCOMMAND_RUNNERS = new Set(['npm', 'pnpm', 'yarn', 'bun', 'npx', 'cargo', 'go', 'git', 'docker', 'kubectl', 'wrangler', 'uv']);
+  const READONLY_PROBE_CMDS = new Set([
+    'ls', 'dir', 'pwd', 'echo', 'cat', 'type', 'get-childitem', 'get-content', 'stat', 'find',
+    'rg', 'grep', 'head', 'tail', 'wc', 'which', 'where', 'list-directory', 'printenv', 'whoami', 'id', 'uname', 'date',
+  ]);
+  const bgWorkKeys = (bg: RawBgTask): Set<string> => {
+    const keys = new Set<string>();
+    const cmd = bg.command?.trim() ?? '';
+    if (!cmd) return keys;
+    // 1. Strip leading `Set-Location ...;` / `cd ... &&` wrappers and check main command FIRST so read-only
+    //    inspection commands (e.g. `cat ./tools/verify.mjs`) can NEVER recover an earlier execution failure.
+    const stripped = cmd
+      .replace(/^(?:(?:set-location|sl|cd)\s+[^;&\r\n]+[;&]+\s*)+/i, '')
+      .trim();
+    const tokens = stripped
+      .split(/\s+/)
+      .map(t => t.replace(/^["'`]+|["'`;,&|]+$/g, '').toLowerCase())
+      .filter(Boolean);
+    const t0 = tokens[0] ? path.basename(tokens[0]).replace(/\.exe$/i, '') : '';
+    if (!t0 || READONLY_PROBE_CMDS.has(t0)) return keys;
+
+    // 2. Extract full normalized script paths (never bare basenames or arbitrary project parent dirs).
+    //    Only scripts inside a `.tmp/` task scratch subdir share a same-runner scratch-dir key (iterative temp scripts).
+    const pathRe = /(?:file:\/\/\/|[A-Za-z]:[\\/]|(?:\.\.?|\/)[^\s"'`()]*?[\\/]|[\w.-]+[\\/])[^\s"'`();&|]+\.(?:m?js|cjs|tsx?|py|ps1|sh|bash|rb|go|rs)\b/gi;
+    let pm: RegExpExecArray | null;
+    while ((pm = pathRe.exec(cmd)) !== null) {
+      const clean = pm[0]
+        .replace(/^file:\/\/\//i, '')
+        .replace(/\\/g, '/')
+        .replace(/^\.\//, '')
+        .toLowerCase();
+      if (!clean) continue;
+      keys.add(`path:${clean}`);
+      const slashIdx = clean.lastIndexOf('/');
+      if (slashIdx > 0) {
+        const parentDir = clean.slice(0, slashIdx);
+        if (/(?:^|\/)\.tmp\/.+/.test(parentDir)) {
+          keys.add(`tmpdir:${t0}|${parentDir}`);
+        }
+      }
+    }
+
+    // 3. Derive specific tool+subcommand fingerprint for non-generic runners.
+    if (!GENERIC_SHELL_RUNNERS.has(t0)) {
+      if (SUBCOMMAND_RUNNERS.has(t0)) {
+        const t1 = tokens[1] && !tokens[1].startsWith('-') ? tokens[1] : '';
+        const t2 = (t1 === 'run' || t1 === 'exec') && tokens[2] && !tokens[2].startsWith('-') ? tokens[2] : '';
+        if (t2) keys.add(`cmd:${t0} ${t1} ${t2}`);
+        else if (t1) keys.add(`cmd:${t0} ${t1}`);
+      } else if (!t0.includes('/') && !t0.includes('\\')) {
+        keys.add(`cmd:${t0}`);
+      }
+    }
+    return keys;
+  };
+  const isRelatedBgWork = (prev: RawBgTask, next: RawBgTask): boolean => {
+    const prevCmd = normBgText(prev.command);
+    const nextCmd = normBgText(next.command);
+    const prevName = normBgText(prev.name);
+    const nextName = normBgText(next.name);
+    const bothHaveCmd = Boolean(prevCmd && nextCmd);
+    if (isLongLivedBgKind(prev.kind)) {
+      if (prev.kind !== next.kind) return false;
+      // When both daemons/monitors have explicit commands, require exact command match (never collapse by generic title like "Dev server").
+      if (bothHaveCmd) return prevCmd === nextCmd;
+      return Boolean(prevName && nextName && prevName === nextName);
+    }
+    if (isLongLivedBgKind(next.kind)) return false;
+    if (bothHaveCmd) {
+      if (prevCmd === nextCmd) return true;
+      const prevKeys = bgWorkKeys(prev);
+      if (prevKeys.size === 0) return false;
+      for (const k of bgWorkKeys(next)) {
+        if (prevKeys.has(k)) return true;
+      }
+      return false;
+    }
+    return Boolean(prevName && nextName && prevName === nextName);
+  };
+  const markBgSettled = (bg: RawBgTask) => {
+    if (bg.settledSeq === undefined) bg.settledSeq = ++bgEventSeq;
+    bg.completedInTruncatedHead = appendingTruncatedHead;
+    if (bg.status !== 'done') return;
+    for (const prev of rawBgTasks) {
+      if (prev === bg || prev.status !== 'error' || prev.recovered) continue;
+      // Never auto-recover across the >4MB HEAD/TAIL truncation gap where intervening turns may have been omitted.
+      if (prev.inTruncatedHead || prev.completedInTruncatedHead || bg.inTruncatedHead) continue;
+      const sameTurn = prev.turnIdx === bg.turnIdx
+        || (prev.completedTurnIdx !== undefined && bg.completedTurnIdx !== undefined && prev.completedTurnIdx === bg.completedTurnIdx);
+      if (!sameTurn) continue;
+      if (!isRelatedBgWork(prev, bg)) continue;
+      const hasSeq = bg.startedSeq !== undefined && prev.settledSeq !== undefined;
+      const hasTime = bg.startedAt !== undefined && prev.updatedAt !== undefined;
+      if (!hasSeq && !hasTime) continue;
+      if (hasSeq && bg.startedSeq! <= prev.settledSeq!) continue;
+      if (hasTime && bg.startedAt! < prev.updatedAt!) continue;
+      prev.recovered = true;
+    }
+  };
 
   const applyClaudeTaskNotification = (raw: string, at?: number): boolean => {
     if (!raw.includes('<task-notification')) return false;
@@ -905,12 +1117,16 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
 
       const bg = (taskId ? lookupBgTask(taskId) : undefined) ?? (toolUseId ? lookupBgTaskByToolUse(toolUseId) : undefined);
       if (bg) {
+        // Ignore stale late notifications belonging to an earlier run of a reused task ID.
+        if (toolUseId && bg.toolUseId && bg.toolUseId !== toolUseId) continue;
+        if (at !== undefined && bg.startedAt !== undefined && at < bg.startedAt - 1_000) continue;
         bg.status = nextStatus;
         if (exitCode !== undefined) bg.exitCode = exitCode;
         if (outputFile && !bg.rawOutputFile) bg.rawOutputFile = outputFile;
         if (summaryRaw) bg.completionSummary = compactCommandName(summaryRaw, 96);
         if (at) bg.updatedAt = Math.max(bg.updatedAt ?? 0, at);
         bg.completedTurnIdx = userTurnIdx;
+        markBgSettled(bg);
         continue;
       }
 
@@ -1149,11 +1365,17 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
 
     if (type === 'SYSTEM_MESSAGE') {
       const content = str(v.content);
-      const sender = SYSTEM_SENDER_RE.exec(content)?.[1];
+      // Parse message routing strictly from the `[Message] ... content=` envelope so command stdout
+      // quoting `sender=<UUID>` can never hijack a background-task completion into the subagent branch.
+      const msgIdx = content.indexOf('[Message]');
+      const contentIdx = content.indexOf('content=', msgIdx >= 0 ? msgIdx : 0);
+      const envelope = contentIdx >= 0 ? content.slice(msgIdx >= 0 ? msgIdx : 0, contentIdx) : '';
+      const bodyAfterContent = contentIdx >= 0 ? content.slice(contentIdx + 'content='.length) : content;
+      const bgSender = envelope ? SYSTEM_BG_TASK_SENDER_RE.exec(envelope)?.[1] : undefined;
+      const sender = !bgSender && envelope ? SYSTEM_SENDER_RE.exec(envelope)?.[1] : undefined;
       if (sender) {
         const key = sender.toLowerCase();
-        const bodyMatch = SYSTEM_CONTENT_RE.exec(content);
-        const snippet = clipSummary(bodyMatch ? bodyMatch[1] : content, 96);
+        const snippet = clipSummary(bodyAfterContent, 96);
         const prevReply = repliedAgySenders.get(key);
         const pendingDispatch = dispatchedAgyRecipients.get(key);
         const staleVsPrev = prevReply?.at !== undefined && (at === undefined || at < prevReply.at);
@@ -1175,24 +1397,37 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
         }
         return;
       }
-      const bgId = SYSTEM_BG_TASK_SENDER_RE.exec(content)?.[1] ?? AGY_BG_FINISHED_RE.exec(content)?.[1];
+      const bodyNoEndTag = bodyAfterContent.replace(/\s*<\/SYSTEM_MESSAGE>\s*$/i, '');
+      const finishLogMatch = AGY_BG_FINISH_LOG_RE.exec(bodyNoEndTag);
+      const finishLogPath = finishLogMatch ? fileUriToFsPath(finishLogMatch[1]) : '';
+      const bodyClean = finishLogMatch && finishLogPath ? bodyNoEndTag.slice(0, finishLogMatch.index) : bodyNoEndTag;
+      const outMatch = /Command output:\r?\n/i.exec(bodyClean);
+      const header = outMatch ? bodyClean.slice(0, outMatch.index) : bodyClean;
+      const bgId = bgSender ?? AGY_BG_FINISHED_RE.exec(header)?.[1];
       if (bgId) {
         const bg = lookupBgTask(bgId.trim());
         if (bg) {
-          const exitMatch = AGY_EXIT_CODE_RE.exec(content);
+          const msgAt = parseMs(SYSTEM_TIMESTAMP_RE.exec(envelope)?.[1]);
+          const doneAt = msgAt ?? at;
+          // Ignore stale late SYSTEM_MESSAGE from an earlier run when a task ID is reused in a newer turn.
+          if (bg.startedAt !== undefined && doneAt !== undefined && doneAt < bg.startedAt - 1_000) return;
+          if (finishLogPath && !bg.rawOutputFile) bg.rawOutputFile = finishLogPath;
+          const rawOut = outMatch ? bodyClean.slice(outMatch.index + outMatch[0].length) : '';
+          const exitMatch = AGY_EXIT_CODE_RE.exec(header);
           const exitCode = exitMatch ? Number(exitMatch[1]) : undefined;
-          const outMarker = 'Command output:\n';
-          const outIdx = content.indexOf(outMarker);
-          const rawOut = outIdx >= 0
-            ? content.slice(outIdx + outMarker.length).replace(/\s*<\/SYSTEM_MESSAGE>\s*$/i, '')
-            : '';
+          const durationMatch = AGY_DURATION_RE.exec(header);
+          const durationMs = durationMatch ? parseAgyDurationMs(durationMatch[1]) : undefined;
           const formatted = formatOutputTail(rawOut);
           bg.status = exitCode !== undefined && exitCode !== 0 ? 'error' : 'done';
           if (exitCode !== undefined) bg.exitCode = exitCode;
           if (formatted.outputTail) bg.outputTail = formatted.outputTail;
           bg.completionSummary = formatted.lastLine || (exitCode !== undefined ? `已退出（退出码 ${exitCode}）` : '后台任务已完成');
-          if (at) bg.updatedAt = Math.max(bg.updatedAt ?? 0, at);
+          if (doneAt !== undefined) {
+            bg.updatedAt = Math.max(bg.startedAt ?? 0, doneAt);
+            if (durationMs !== undefined) bg.startedAt = Math.max(0, bg.updatedAt - durationMs);
+          }
           bg.completedTurnIdx = userTurnIdx;
+          markBgSettled(bg);
         }
       }
       return;
@@ -1214,7 +1449,7 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
         const rawName = str(c.name) || 'tool';
         const shortName = rawName.replace(/^mcp_[^_]+_/, '').split(':').pop() ?? rawName;
         const todoUpdate = extractTodosFromToolCall(rawName, c.args);
-        if (todoUpdate) latestTodos = todoUpdate;
+        if (todoUpdate) recordTodoUpdate(todoUpdate);
         const parsed = summarizeToolCall(rawName, c.args);
         const callId = str(c.id) || `agy-${stepIdx}-${idx}`;
         const entry: StreamToolEntry = {
@@ -1407,6 +1642,8 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
       if (bgMatch) {
         const bgId = bgMatch[1].trim();
         const desc = (AGY_BG_TASK_DESC_RE.exec(content)?.[1] ?? '').trim();
+        const logMatch = AGY_BG_TASK_LOG_RE.exec(content);
+        const logPath = logMatch ? fileUriToFsPath(logMatch[1]) : '';
         let matchIdx = byCmdCall;
         if (matchIdx < 0 && stepIdx >= 0) {
           matchIdx = pendingAgyCmds.findIndex(c => c.stepIdx >= 0 && stepIdx >= c.stepIdx + 1 && stepIdx <= c.stepIdx + 8);
@@ -1417,15 +1654,17 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
         }
         if (matchIdx < 0 && pendingAgyCmds.length > 0) matchIdx = pendingAgyCmds.length - 1;
         const matched = matchIdx >= 0 ? pendingAgyCmds.splice(matchIdx, 1)[0] : undefined;
+        const startedAt = at ?? matched?.startedAt;
         registerBgTask({
           id: bgId,
           ...(explicitCallId ? { toolUseId: explicitCallId } : {}),
           kind: matched?.kind ?? 'shell',
           name: matched?.name || compactCommandName(desc) || '后台脚本',
           ...(matched?.command ? { command: matched.command } : desc ? { command: cap(desc, 500) } : {}),
+          ...(logPath ? { rawOutputFile: logPath } : {}),
           status: 'running',
-          startedAt: matched?.startedAt ?? at,
-          updatedAt: at,
+          startedAt,
+          updatedAt: startedAt,
           turnIdx: userTurnIdx,
           ...(appendingTruncatedHead ? { inTruncatedHead: true } : {}),
         });
@@ -1468,6 +1707,7 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
               bg.status = 'stopped';
               if (at) bg.updatedAt = Math.max(bg.updatedAt ?? 0, at);
               bg.completedTurnIdx = userTurnIdx;
+              markBgSettled(bg);
             }
           }
         }
@@ -1703,7 +1943,7 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
         } else if (b.type === 'tool_use') {
           const rawName = str(b.name) || 'tool';
           const todoUpdate = extractTodosFromToolCall(rawName, b.input);
-          if (todoUpdate) latestTodos = todoUpdate;
+          if (todoUpdate) recordTodoUpdate(todoUpdate);
           const parsed = summarizeToolCall(rawName, b.input);
           const id = str(b.id) || nextId('tool');
           const entry: StreamToolEntry = {
@@ -1806,6 +2046,8 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
         const bg = (procId ? lookupBgTask(`codex-proc-${procId}`) : undefined)
           ?? (callId ? lookupBgTaskByToolUse(callId) : undefined);
         if (bg) {
+          if (callId && bg.toolUseId && bg.toolUseId !== callId) return;
+          if (at !== undefined && bg.startedAt !== undefined && at < bg.startedAt - 1_000) return;
           const exitCode = typeof ep.item.exit_code === 'number' ? ep.item.exit_code : undefined;
           const st = str(ep.item.status).toLowerCase();
           bg.status = st === 'failed' || (exitCode !== undefined && exitCode !== 0) ? 'error' : 'done';
@@ -1815,6 +2057,7 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
           if (!bg.completionSummary && exitCode !== undefined) {
             bg.completionSummary = `已退出（退出码 ${exitCode}）`;
           }
+          markBgSettled(bg);
         }
       }
       return;
@@ -1842,7 +2085,7 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
         try { args = JSON.parse(args); } catch { /* keep string */ }
       }
       const todoUpdate = extractTodosFromToolCall(rawName, args);
-      if (todoUpdate) latestTodos = todoUpdate;
+      if (todoUpdate) recordTodoUpdate(todoUpdate);
       const parsed = summarizeToolCall(rawName, args);
       const id = str(p.call_id) || nextId('tool');
       const entry: StreamToolEntry = {
@@ -1947,6 +2190,7 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
           codexPendingStdin.delete(id);
           const bg = lookupBgTask(`codex-proc-${stdinSid}`);
           if (bg) {
+            if (at !== undefined && bg.startedAt !== undefined && at < bg.startedAt - 1_000) return;
             const formatted = formatOutputTail(outBody);
             if (formatted.outputTail) bg.outputTail = formatted.outputTail;
             if (formatted.lastLine) bg.summary = formatted.lastLine;
@@ -1958,9 +2202,15 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
               bg.exitCode = exitCode;
               bg.completedTurnIdx = userTurnIdx;
               if (!formatted.lastLine) bg.completionSummary = `已退出（退出码 ${exitCode}）`;
+              markBgSettled(bg);
             } else if (CODEX_BG_GONE_RE.test(outHeader)) {
-              bg.status = 'done';
-              bg.completedTurnIdx = userTurnIdx;
+              // Preserve any already-known terminal state (e.g. exit code 9 failure);
+              // when exit code is unknown, settle as `stopped` rather than falsely claiming `done` success.
+              if (bg.status === 'running') {
+                bg.status = 'stopped';
+                bg.completedTurnIdx = userTurnIdx;
+                markBgSettled(bg);
+              }
             }
           }
         } else {
@@ -2057,7 +2307,114 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
     if (at) lastEventAt = at;
   };
 
-  const each = agent === 'claude' ? applyClaude : agent === 'codex' ? applyCodex : agent === 'agy' ? applyAgy : applyFake;
+  const applyPi = (v: Obj) => {
+    const at = parseMs(v.timestamp);
+    if (v.type === 'compaction' || v.type === 'branch_summary') {
+      const summary = str(v.summary).trim();
+      markLatestStepAllDone();
+      blocks.push({ id: nextId('cmp'), kind: 'compact', summary: cap(summary || '上下文已压缩', MAX_BLOCK_TEXT), at });
+      if (at) lastEventAt = at;
+      return;
+    }
+    if (v.type !== 'message' || !isObj(v.message)) return;
+    const msg = v.message;
+    const role = str(msg.role);
+    const content = msg.content;
+    if (role === 'user') {
+      const parts = typeof content === 'string'
+        ? [content]
+        : Array.isArray(content)
+          ? content.filter((b): b is Obj => isObj(b) && b.type === 'text').map(b => str(b.text))
+          : [];
+      const text = parts.join('\n').trim();
+      if (text) {
+        markLatestStepAllDone();
+        userTurnIdx++;
+        blocks.push({ id: nextId('u'), kind: 'user', text: cap(text, MAX_BLOCK_TEXT), at });
+      }
+      if (at) lastEventAt = at;
+      return;
+    }
+    if (role === 'toolResult') {
+      const id = str(msg.toolCallId);
+      const hit = id ? toolIndex.get(id) : undefined;
+      if (hit) {
+        hit.entry.status = msg.isError === true ? 'error' : 'done';
+        if (hit.step.tools.every(t => t.status !== 'running')) hit.step.active = false;
+      }
+      if (at) lastEventAt = at;
+      return;
+    }
+    if (role === 'assistant') {
+      const prov = str(msg.provider);
+      const mod = str(msg.model);
+      const model = mod ? (prov && !mod.includes('/') ? `${prov}/${mod}` : mod) : undefined;
+      if (msg.stopReason === 'error' || str(msg.errorMessage)) {
+        const rawErr = str(msg.errorMessage) || '请求失败';
+        pushErrorBlock({ id: nextId('err'), raw: rawErr, at });
+        if (at) lastEventAt = at;
+        return;
+      }
+      markTrailingErrorRecovered();
+      const thinkingParts: string[] = [];
+      const textParts: string[] = [];
+      const tools: StreamToolEntry[] = [];
+      if (typeof content === 'string') {
+        if (content.trim()) textParts.push(content.trim());
+      } else if (Array.isArray(content)) {
+        for (const b of content) {
+          if (!isObj(b)) continue;
+          if (b.type === 'thinking') {
+            const th = str(b.thinking).trim();
+            if (th) thinkingParts.push(th);
+          } else if (b.type === 'text') {
+            const t = str(b.text).trim();
+            if (t) textParts.push(t);
+          } else if (b.type === 'toolCall') {
+            const rawName = str(b.name) || 'tool';
+            const parsed = summarizeToolCall(rawName, b.arguments);
+            const id = str(b.id) || nextId('tool');
+            tools.push({
+              id,
+              name: rawName,
+              summary: parsed.summary,
+              detail: toolDetail(rawName, b.arguments),
+              status: 'running',
+              files: mergeUniqueFiles(parsed.filesRead, parsed.filesWritten),
+            });
+          }
+        }
+      }
+      const thinking = thinkingParts.join('\n\n').trim();
+      const thinkingSec = calcThinkingSec(lastEventAt, at);
+      if (thinking || tools.length > 0) {
+        const step: Extract<StreamBlock, { kind: 'step' }> = {
+          id: nextId('step'),
+          kind: 'step',
+          ...(thinking ? { thinking: cap(thinking, MAX_THINKING_TEXT) } : {}),
+          ...(thinkingSec ? { thinkingSec } : {}),
+          tools,
+          model,
+          at,
+          active: tools.length > 0,
+        };
+        blocks.push(step);
+        for (const entry of tools) toolIndex.set(entry.id, { step, entry });
+      }
+      const text = textParts.join('\n\n').trim();
+      if (text) {
+        const prev = blocks.at(-1);
+        if (prev && prev.kind === 'assistant' && !thinking && tools.length === 0) {
+          prev.text = cap(`${prev.text}\n\n${text}`, MAX_BLOCK_TEXT);
+        } else {
+          blocks.push({ id: nextId('a'), kind: 'assistant', text: cap(text, MAX_BLOCK_TEXT), model, at });
+        }
+      }
+      if (at) lastEventAt = at;
+    }
+  };
+
+  const each = agent === 'claude' ? applyClaude : agent === 'codex' ? applyCodex : agent === 'agy' ? applyAgy : agent === 'pi' ? applyPi : applyFake;
   return {
     append(raw: string, offset = 0, truncatedHead = false) {
       appendingTruncatedHead = truncatedHead;
@@ -2077,7 +2434,16 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
       appendingTruncatedHead = false;
     },
     resolvePendingReceipts,
-    snapshot: (): ParsedParentCache => ({ blocks, todos: latestTodos, rawSubagents, rawBgTasks, lastUserTurnIdx: userTurnIdx }),
+    snapshot: (): ParsedParentCache => ({
+      blocks,
+      todos: latestTodos,
+      ...(latestTodosTurnIdx !== undefined ? { latestTodosTurnIdx } : {}),
+      ...(latestTodosSeq !== undefined ? { latestTodosSeq } : {}),
+      ...(latestTodosInTruncatedHead ? { latestTodosInTruncatedHead: true } : {}),
+      rawSubagents,
+      rawBgTasks,
+      lastUserTurnIdx: userTurnIdx,
+    }),
   };
 }
 
@@ -2112,8 +2478,24 @@ function finalizeSubagent(raw: RawSubagent, working: boolean): StreamSubagent {
   };
 }
 
-function finalizeBgTask(raw: RawBgTask, exited: boolean): StreamBgTask {
+function isRecoveredByCurrentTurnTodos(
+  raw: RawBgTask,
+  parsed: Pick<ParsedParentCache, 'todos' | 'lastUserTurnIdx' | 'latestTodosTurnIdx' | 'latestTodosSeq' | 'latestTodosInTruncatedHead'>,
+  hasRunningBg: boolean,
+): boolean {
+  if (raw.status !== 'error' || raw.recovered) return false;
+  if (hasRunningBg || raw.inTruncatedHead || raw.completedInTruncatedHead) return false;
+  if (raw.kind !== 'shell' && raw.kind !== 'task') return false;
+  if (parsed.todos.length === 0 || !parsed.todos.every(t => t.status === 'done' || t.status === 'skipped')) return false;
+  if (parsed.latestTodosInTruncatedHead || parsed.latestTodosTurnIdx !== parsed.lastUserTurnIdx) return false;
+  if (parsed.latestTodosSeq === undefined || raw.settledSeq === undefined) return false;
+  const sameTurn = raw.turnIdx === parsed.latestTodosTurnIdx || raw.completedTurnIdx === parsed.latestTodosTurnIdx;
+  return sameTurn && parsed.latestTodosSeq > raw.settledSeq;
+}
+
+function finalizeBgTask(raw: RawBgTask, exited: boolean, recoveredOverride = false): StreamBgTask {
   const status: StreamBgTaskStatus = exited && raw.status === 'running' ? 'stopped' : raw.status;
+  const recovered = status === 'error' && (raw.recovered || recoveredOverride);
   const summary = status === 'running'
     ? (raw.summary || undefined)
     : (raw.summary || raw.completionSummary || (raw.exitCode !== undefined ? `已退出（退出码 ${raw.exitCode}）` : undefined));
@@ -2123,6 +2505,7 @@ function finalizeBgTask(raw: RawBgTask, exited: boolean): StreamBgTask {
     name: raw.name,
     ...(raw.command ? { command: raw.command } : {}),
     status,
+    ...(recovered ? { recovered: true } : {}),
     ...(raw.startedAt ? { startedAt: raw.startedAt } : {}),
     ...(raw.updatedAt ? { updatedAt: raw.updatedAt } : {}),
     ...(raw.exitCode !== undefined ? { exitCode: raw.exitCode } : {}),
@@ -2140,10 +2523,11 @@ export function parseStreamData(agent: AgentKind, raw: string, keyPrefix = 's'):
     .filter(s => s.status === 'running' || s.turnIdx === res.lastUserTurnIdx)
     .slice(-MAX_VISIBLE_SUBAGENTS)
     .map(s => finalizeSubagent(s, true));
-  const bgTasks = res.rawBgTasks
+  const keptBgs = res.rawBgTasks
     .filter(b => !b.inTruncatedHead && (b.status === 'running' || b.turnIdx === res.lastUserTurnIdx || b.completedTurnIdx === res.lastUserTurnIdx))
-    .slice(-MAX_VISIBLE_BG_TASKS)
-    .map(b => finalizeBgTask(b, false));
+    .slice(-MAX_VISIBLE_BG_TASKS);
+  const hasRunningBg = keptBgs.some(b => b.status === 'running');
+  const bgTasks = keptBgs.map(b => finalizeBgTask(b, false, isRecoveredByCurrentTurnTodos(b, res, hasRunningBg)));
   return { blocks: res.blocks, todos: res.todos, subagents: kept, bgTasks };
 }
 
@@ -2154,6 +2538,9 @@ export function parseStreamBlocks(agent: AgentKind, raw: string, keyPrefix = 's'
 interface ParsedParentCache {
   blocks: StreamBlock[];
   todos: StreamTodoItem[];
+  latestTodosTurnIdx?: number;
+  latestTodosSeq?: number;
+  latestTodosInTruncatedHead?: boolean;
   rawSubagents: RawSubagent[];
   rawBgTasks: RawBgTask[];
   lastUserTurnIdx: number;
@@ -2273,12 +2660,14 @@ interface WatchedBgOutput {
   filePath: string;
   taskId: string;
   nativeSessionId: string | null;
+  agent?: AgentKind;
 }
 
 interface MissingBgOutput {
   rawPath: string;
   taskId: string;
   nativeSessionId: string | null;
+  agent?: AgentKind;
 }
 
 interface BuiltStreamData extends ParsedTranscriptStream {
@@ -2496,7 +2885,7 @@ function buildStreamDataFromParsed(opts: {
       if (bg.inTruncatedHead) {
         // Keep a HEAD task if it JUST completed in the latest TAIL turn (preserving done state + `.output` watcher),
         // or if it is still `running` and verifiably started by this live CLI process.
-        if (bg.completedTurnIdx === parsed.lastUserTurnIdx) return true;
+        if (!bg.completedInTruncatedHead && bg.completedTurnIdx === parsed.lastUserTurnIdx) return true;
         if (bg.status !== 'running' || sessionStartedAt <= 0 || bg.startedAt === undefined || isFromPriorProcess(bg)) {
           return false;
         }
@@ -2509,18 +2898,19 @@ function buildStreamDataFromParsed(opts: {
     .map(bg => ({ ...bg }));
 
   const bgSessionScopeId = sessionBgIdOf(session);
+  const bgAgent = session?.agent ?? task.agent;
   const bgOutputFiles: WatchedBgOutput[] = [];
   const observedBgOutputFileSigs: string[] = [];
   const missingBgOutputFiles: MissingBgOutput[] = [];
   for (const bg of boundedBg) {
     if (!bg.rawOutputFile) continue;
-    const scope: BgOutputScope = { nativeSessionId: bgSessionScopeId, taskId: bg.id };
+    const scope: BgOutputScope = { nativeSessionId: bgSessionScopeId, taskId: bg.id, agent: bgAgent };
     const tail = readBgOutputTail(bg.rawOutputFile, scope);
     if (!tail) {
       // Keep watching both running AND recently-completed visible tasks while the session is alive so late
       // `.output` creation after `<task-notification>` is still captured on the next watcher poll.
       if (!sessionExited) {
-        missingBgOutputFiles.push({ rawPath: bg.rawOutputFile, taskId: bg.id, nativeSessionId: bgSessionScopeId });
+        missingBgOutputFiles.push({ rawPath: bg.rawOutputFile, taskId: bg.id, nativeSessionId: bgSessionScopeId, agent: bgAgent });
       }
       continue;
     }
@@ -2528,7 +2918,9 @@ function buildStreamDataFromParsed(opts: {
     if (tail.outputTail) bg.outputTail = tail.outputTail;
     if (tail.lastLine) bg.summary = tail.lastLine;
     bg.outputBytes = tail.bytes;
-    if (tail.updatedAt) bg.updatedAt = Math.max(bg.updatedAt ?? 0, tail.updatedAt);
+    if (tail.updatedAt && (bg.status === 'running' || !bg.updatedAt)) {
+      bg.updatedAt = Math.max(bg.updatedAt ?? 0, tail.updatedAt);
+    }
     // If a current-session HEAD task's `<task-notification>` fell into the dropped >4MB middle, its `.output`
     // trailing `[exited with code N]` marker settles it cleanly without stranding it in `running`.
     if (bg.inTruncatedHead && bg.status === 'running' && tail.exitedCode !== undefined) {
@@ -2536,13 +2928,14 @@ function buildStreamDataFromParsed(opts: {
       bg.exitCode = tail.exitedCode;
     }
     if (!sessionExited) {
-      bgOutputFiles.push({ filePath: tail.filePath, taskId: bg.id, nativeSessionId: bgSessionScopeId });
+      bgOutputFiles.push({ filePath: tail.filePath, taskId: bg.id, nativeSessionId: bgSessionScopeId, agent: bgAgent });
       observedBgOutputFileSigs.push(tail.fileSig);
     }
   }
-  const bgTasks = boundedBg
-    .filter(bg => !(bg.inTruncatedHead && bg.status !== 'running' && bg.turnIdx !== parsed.lastUserTurnIdx && bg.completedTurnIdx !== parsed.lastUserTurnIdx))
-    .map(bg => finalizeBgTask(bg, sessionExited));
+  const visibleRawBgs = boundedBg
+    .filter(bg => !(bg.inTruncatedHead && bg.status !== 'running' && bg.turnIdx !== parsed.lastUserTurnIdx && bg.completedTurnIdx !== parsed.lastUserTurnIdx));
+  const hasRunningBg = !sessionExited && visibleRawBgs.some(bg => bg.status === 'running');
+  const bgTasks = visibleRawBgs.map(bg => finalizeBgTask(bg, sessionExited, isRecoveredByCurrentTurnTodos(bg, parsed, hasRunningBg)));
 
   return {
     blocks,
@@ -2658,11 +3051,11 @@ export function createStreamWatcher(deps: StreamWatcherDeps) {
       for (const [k, v] of hooks) parts.push(`${k}:${v.status}:${v.updatedAt}`);
     }
     for (const item of w.bgOutputFiles) {
-      const hit = checkedBgOutputPathWithStat(item.filePath, { nativeSessionId: item.nativeSessionId, taskId: item.taskId });
+      const hit = checkedBgOutputPathWithStat(item.filePath, { nativeSessionId: item.nativeSessionId, taskId: item.taskId, agent: item.agent });
       parts.push(hit ? bgStatSig(hit.filePath, hit.stat) : '');
     }
     for (const item of w.missingBgOutputFiles) {
-      const hit = checkedBgOutputPathWithStat(item.rawPath, { nativeSessionId: item.nativeSessionId, taskId: item.taskId });
+      const hit = checkedBgOutputPathWithStat(item.rawPath, { nativeSessionId: item.nativeSessionId, taskId: item.taskId, agent: item.agent });
       parts.push(hit ? bgStatSig(hit.filePath, hit.stat) : `missing-bg:${item.taskId}:${item.rawPath}`);
     }
     return parts.join(',');
@@ -3046,7 +3439,7 @@ export function createStreamWatcher(deps: StreamWatcherDeps) {
       const session = deps.getSession(sessionId);
       const task = session ? deps.getTask(session.taskId) : undefined;
       if (!session || !task || !bgTaskId.trim()) return undefined;
-      const scope: BgOutputScope = { nativeSessionId: sessionBgIdOf(session), taskId: bgTaskId.trim() };
+      const scope: BgOutputScope = { nativeSessionId: sessionBgIdOf(session), taskId: bgTaskId.trim(), agent: session.agent };
       const w = watched.get(sessionId);
       const list = w && !w.disposed
         ? w.cachedBgTasks

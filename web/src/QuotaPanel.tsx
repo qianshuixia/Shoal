@@ -670,17 +670,18 @@ export function InspectorOverview({
   onOpenStats(): void;
 }) {
   const activeAgent = task?.agent ?? session?.agent;
-  const activeResolved = activeAgent ? resolveQuotaForAgent(activeAgent, allQuota, now, cliTools) : null;
+  const activeResolved = activeAgent ? resolveQuotaForAgent(activeAgent, allQuota, now, cliTools, context?.model) : null;
   const activeQuota = activeResolved?.quota;
   const activeWindows = activeResolved?.windows ?? [];
   const activeQuotaKey = activeResolved?.key;
+  const quotaDisplayKey = activeQuotaKey ?? activeAgent;
   const primActive = primaryWindows(activeWindows);
   const secActive = secondaryWindows(activeWindows);
 
   const otherAgents = quotaDisplayAgents(allQuota, cliTools).filter(
     a => a !== activeAgent && a !== activeQuotaKey && liveWindows(allQuota[a], now).length > 0,
   );
-  const canCompact = !!session && session.status !== 'exited' && (activeAgent === 'claude' || activeAgent === 'agy' || activeAgent === 'codex');
+  const canCompact = !!session && session.status !== 'exited' && (activeAgent === 'claude' || activeAgent === 'agy' || activeAgent === 'codex' || activeAgent === 'pi');
 
   return (
     <div className="insp-overview" data-testid="insp-overview">
@@ -725,11 +726,15 @@ export function InspectorOverview({
       {/* Active Provider Quota Card (20-cell segmented bars like T3 Code right rail) */}
       <div className="insp-card insp-quota-card" data-testid="insp-quota-card">
         <div className="insp-card-head">
-          {activeAgent && <AgentIcon agent={activeAgent} fallbackAgent={quotaVendorOf(activeAgent, cliTools)} />}
+          {quotaDisplayKey && <AgentIcon agent={quotaDisplayKey} fallbackAgent={quotaVendorOf(quotaDisplayKey, cliTools)} />}
           <span className="insp-card-title">
-            {activeAgent ? agentLabel(activeAgent, cliTools) : '订阅配额'}
+            {activeAgent
+              ? (activeQuotaKey && activeQuotaKey !== activeAgent
+                ? `${agentLabel(activeAgent, cliTools)} · ${agentLabel(activeQuotaKey, cliTools)}`
+                : agentLabel(activeAgent, cliTools))
+              : '订阅配额'}
           </span>
-          {activeAgent && <span className="insp-card-plan">{vendorPlanBadge(activeAgent, activeQuota, cliTools)}</span>}
+          {quotaDisplayKey && <span className="insp-card-plan">{vendorPlanBadge(quotaDisplayKey, activeQuota, cliTools)}</span>}
           <button
             type="button"
             className={`icon-btn insp-quota-refresh ${refreshing ? 'is-spin' : ''}`}

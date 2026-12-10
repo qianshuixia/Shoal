@@ -1,20 +1,47 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { AgentKind, QuotaInfo, QuotaWindow, SessionContext } from '../shared/protocol.ts';
+import { piQuotaBucketForModel, type AgentKind, type QuotaInfo, type QuotaWindow, type SessionContext } from '../shared/protocol.ts';
 
 export interface LimitHit { message: string; resetsAt: number | null }
 
 const TAIL_BYTES = 256 * 1024;
 const LIMIT_TEXT = /hit your .*limit/i;
+const PI_LIMIT_RE = /\b(?:429|rate[_ -]?limit(?:ed)?|too many requests|billing[_ -]?error|insufficient[_ -]?quota|quota[_ -]?exceeded|resource_exhausted|usage limit|exceeded your current quota)\b/i;
+
+function parseResetTimestamp(v: unknown): number | null {
+  if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+    return v > 1e12 ? v : v * 1000;
+  }
+  if (typeof v === 'string' && v.trim()) {
+    const n = Number(v);
+    if (Number.isFinite(n) && n > 0) return n > 1e12 ? n : n * 1000;
+    const ms = Date.parse(v);
+    if (Number.isFinite(ms) && ms > 0) return ms;
+  }
+  return null;
+}
 
 // Whether a hook means the session ran out of quota.
-// Only claude (and the fake agent that imitates it) has a verified sample: StopFailure with error rate_limit / billing_error,
-// or a Stop whose last message says "You've hit your ... limit". codex and agy have no real sample yet, so for them
-// switching agent stays manual.
 export function detectLimit(agent: AgentKind, event: string, payload: Record<string, unknown>): LimitHit | null {
-  if (agent !== 'claude' && agent !== 'fake') return null;
   const last = typeof payload.last_assistant_message === 'string' ? payload.last_assistant_message.trim() : '';
+  if (agent === 'pi') {
+    const err = typeof payload.error === 'string' ? payload.error.trim() : '';
+    const resetsAt = parseResetTimestamp(payload.resets_at);
+    if (event === 'StopFailure') {
+      const combined = [err, last].filter(Boolean).join(' ');
+      if (!PI_LIMIT_RE.test(combined) && !LIMIT_TEXT.test(combined)) return null;
+      return { message: last || err || 'Pi API 触发限流或配额不足', resetsAt };
+    }
+    if (event === 'Stop') {
+      const combined = [err, last].filter(Boolean).join(' ');
+      if (LIMIT_TEXT.test(combined) || (err && PI_LIMIT_RE.test(err))) {
+        return { message: last || err, resetsAt };
+      }
+    }
+    return null;
+  }
+  if (agent !== 'claude' && agent !== 'fake') return null;
   if (event === 'StopFailure') {
     const err = payload.error;
     if (err !== 'rate_limit' && err !== 'billing_error') return null;
@@ -100,6 +127,121 @@ export function parseClaudeRateLimits(rl: unknown): QuotaWindow[] {
     }
   }
   return out;
+}
+
+function headerNum(headers: Record<string, unknown>, key: string): number | null {
+  const v = headers[key];
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  if (typeof v === 'string' && v.trim()) {
+    const n = Number(v);
+    if (Number.isFinite(n)) return n;
+  }
+  return null;
+}
+
+export interface PiProviderRateLimits {
+  targetAgent: AgentKind;
+  windows: QuotaWindow[];
+  plan?: string;
+}
+
+// Parses live HTTP rate-limit headers forwarded by hooks/pi-extension.mjs (`after_provider_response`).
+// Supports Anthropic unified rate-limit headers and OpenAI/Codex rate-limit headers.
+export function parsePiProviderRateLimits(payload: Record<string, unknown> | null | undefined, now = Date.now()): PiProviderRateLimits | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const rawHeaders = (payload.provider_rate_limits && typeof payload.provider_rate_limits === 'object' && !Array.isArray(payload.provider_rate_limits))
+    ? payload.provider_rate_limits as Record<string, unknown>
+    : null;
+  const model = typeof payload.model === 'string' ? payload.model : undefined;
+  const mappedBucket = piQuotaBucketForModel(model);
+
+  if (rawHeaders) {
+    const h: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(rawHeaders)) h[k.toLowerCase()] = v;
+
+    // 1. Anthropic unified headers (`anthropic-ratelimit-unified-*`)
+    const anthropicWindows: QuotaWindow[] = [];
+    const a5u = headerNum(h, 'anthropic-ratelimit-unified-5h-utilization');
+    const a5r = parseResetTimestamp(h['anthropic-ratelimit-unified-5h-reset']);
+    if (a5u !== null && a5r !== null) {
+      anthropicWindows.push({
+        label: '5h',
+        usedPercent: pct(a5u <= 1 ? a5u * 100 : a5u),
+        resetsAt: a5r,
+        windowMinutes: 300,
+        pool: 'claude',
+        poolLabel: 'Claude',
+        primary: true,
+      });
+    }
+    const a7u = headerNum(h, 'anthropic-ratelimit-unified-7d-utilization');
+    const a7r = parseResetTimestamp(h['anthropic-ratelimit-unified-7d-reset']);
+    if (a7u !== null && a7r !== null) {
+      anthropicWindows.push({
+        label: '7d',
+        usedPercent: pct(a7u <= 1 ? a7u * 100 : a7u),
+        resetsAt: a7r,
+        windowMinutes: 10080,
+        pool: 'claude',
+        poolLabel: 'Claude',
+        primary: true,
+      });
+    }
+    const aSonnetU = headerNum(h, 'anthropic-ratelimit-unified-sonnet-7d-utilization');
+    const aSonnetR = parseResetTimestamp(h['anthropic-ratelimit-unified-sonnet-7d-reset']);
+    if (aSonnetU !== null && aSonnetR !== null) {
+      anthropicWindows.push({
+        label: '7d',
+        usedPercent: pct(aSonnetU <= 1 ? aSonnetU * 100 : aSonnetU),
+        resetsAt: aSonnetR,
+        windowMinutes: 10080,
+        pool: 'sonnet',
+        poolLabel: 'Sonnet',
+        primary: false,
+      });
+    }
+    if (anthropicWindows.length > 0) {
+      return { targetAgent: mappedBucket ?? 'claude', windows: anthropicWindows };
+    }
+
+    // 2. OpenAI / Codex headers (`x-codex-*`)
+    const codexWindows: QuotaWindow[] = [];
+    const addCodexHeaderWindow = (prefix: string) => {
+      const used = headerNum(h, `${prefix}-used-percent`);
+      const resetAt = parseResetTimestamp(h[`${prefix}-reset-at`]);
+      if (used === null || resetAt === null) return;
+      const mins = headerNum(h, `${prefix}-window-minutes`);
+      const label = mins !== null ? (mins >= 10080 ? '7d' : mins >= 1440 ? `${Math.round(mins / 1440)}d` : `${Math.max(1, Math.round(mins / 60))}h`) : (prefix.includes('primary') ? '5h' : '7d');
+      codexWindows.push({
+        label,
+        usedPercent: pct(used),
+        resetsAt: resetAt,
+        windowMinutes: mins ?? (label === '5h' ? 300 : 10080),
+        pool: 'codex',
+        poolLabel: 'Codex',
+        primary: true,
+      });
+    };
+    addCodexHeaderWindow('x-codex-primary');
+    addCodexHeaderWindow('x-codex-secondary');
+    if (codexWindows.length > 0) {
+      const plan = typeof h['x-codex-plan-type'] === 'string' && h['x-codex-plan-type'].trim()
+        ? h['x-codex-plan-type'].trim()
+        : undefined;
+      return { targetAgent: mappedBucket ?? 'codex', windows: codexWindows, ...(plan ? { plan } : {}) };
+    }
+  }
+
+  // Fallback: standard `rate_limits` object (same shape as Claude)
+  const rlWindows = parseClaudeRateLimits(payload.rate_limits);
+  if (rlWindows.length > 0) {
+    return { targetAgent: mappedBucket ?? 'pi', windows: rlWindows };
+  }
+  const agyWindows = payload.quota ? parseAgyQuota(payload.quota, now) : [];
+  if (agyWindows.length > 0) {
+    return { targetAgent: mappedBucket ?? 'agy', windows: agyWindows, plan: 'Google' };
+  }
+  return null;
 }
 
 interface AgyBucketMeta {

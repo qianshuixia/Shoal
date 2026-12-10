@@ -1,11 +1,12 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import type {
-  DelegationState, StreamBgTask, StreamBgTaskKind, StreamBgTaskStatus, StreamSubagentStatus, StreamTodoItem,
+  DelegationState, StreamBgTask, StreamBgTaskKind, StreamSubagentStatus, StreamTodoItem,
 } from '../../../shared/protocol.ts';
 import { DELEGATION_LABEL, DELEGATION_MODE_LABEL, delegationDisplayTitle } from '../../../shared/protocol.ts';
 import { AgentIcon } from '../agentIcons.tsx';
 import type { DelegateView } from '../DelegationHud.tsx';
 import { fmtClock } from '../util.ts';
+import { classifyBgTasks, formatBgTrayLabel, isRecoveredBgError } from './bgTasks.ts';
 import { fileBase, fmtCompactSec } from './format.ts';
 import type { MergedSubagent } from './subagents.ts';
 import { useTick } from './useTick.ts';
@@ -33,13 +34,6 @@ const SUBAGENT_SORT_RANK: Record<StreamSubagentStatus, number> = {
   running: 0,
   error: 1,
   done: 2,
-};
-
-const BG_TASK_SORT_RANK: Record<StreamBgTaskStatus, number> = {
-  running: 0,
-  error: 1,
-  stopped: 2,
-  done: 3,
 };
 
 const BG_TASK_KIND_LABEL: Record<StreamBgTaskKind, string> = {
@@ -110,6 +104,11 @@ export const DockTray = memo(function DockTray({
   onOpenTerminal?(): void;
 }) {
   const hasTodos = todos.length > 0;
+  const doneCount = todos.filter((t) => t.status === 'done').length;
+  const allTodosDone = hasTodos && todos.every((t) => t.status === 'done' || t.status === 'skipped');
+  const activeTodo = todos.find((t) => t.status === 'in_progress') ?? todos.find((t) => t.status === 'pending');
+  const todoPct = hasTodos ? Math.round((doneCount / todos.length) * 100) : 0;
+
   const sortedDelegates = useMemo(
     () => [...delegates].sort((a, b) => DELEGATION_SORT_RANK[a.state] - DELEGATION_SORT_RANK[b.state]),
     [delegates],
@@ -118,8 +117,8 @@ export const DockTray = memo(function DockTray({
     () => [...subagents].sort((a, b) => SUBAGENT_SORT_RANK[a.status] - SUBAGENT_SORT_RANK[b.status]),
     [subagents],
   );
-  const sortedBgTasks = useMemo(
-    () => [...bgTasks].sort((a, b) => BG_TASK_SORT_RANK[a.status] - BG_TASK_SORT_RANK[b.status]),
+  const bgView = useMemo(
+    () => classifyBgTasks(bgTasks),
     [bgTasks],
   );
 
@@ -128,7 +127,7 @@ export const DockTray = memo(function DockTray({
   const bgDoneSeenAtRef = useRef<Map<string, number>>(new Map());
   const [lingerRev, setLingerRev] = useState(0);
   const [dismissedDoneKey, setDismissedDoneKey] = useState<string | null>(null);
-  const [dismissedBgDoneKey, setDismissedBgDoneKey] = useState<string | null>(null);
+  const [dismissedBgKey, setDismissedBgKey] = useState<string | null>(null);
   const [showDoneSubs, setShowDoneSubs] = useState(false);
   const [showDoneBgs, setShowDoneBgs] = useState(false);
 
@@ -152,11 +151,9 @@ export const DockTray = memo(function DockTray({
   const runningCount = runningDelegates.length + runningInternals.length;
   const needsAttention = needsYouCount > 0 || failedCount > 0 || reviewCount > 0;
 
-  const runningBgs = sortedBgTasks.filter((t) => t.status === 'running');
-  const errorBgs = sortedBgTasks.filter((t) => t.status === 'error');
-  const finishedBgs = sortedBgTasks.filter((t) => t.status === 'done' || t.status === 'stopped');
+  const runningBgs = bgView.running;
   const runningBgCount = runningBgs.length;
-  const errorBgCount = errorBgs.length;
+  const activeErrorBgCount = bgView.activeErrors.length;
 
   // Completed-only internal subagents (no active subagents, no errors, no delegates) linger briefly,
   // then auto-clear cleanly like the native CLI bottom bar (unless the user currently has the drawer open).
@@ -167,12 +164,8 @@ export const DockTray = memo(function DockTray({
     return doneInternals.map((s) => `${s.id}:${s.updatedAt ?? 0}`).join('|');
   }, [sortedDelegates.length, runningInternals.length, errorInternals.length, doneInternals]);
 
-  const doneOnlyBgSignature = useMemo(() => {
-    if (runningBgs.length > 0 || errorBgs.length > 0 || finishedBgs.length === 0) {
-      return null;
-    }
-    return finishedBgs.map((t) => `${t.id}:${t.status}:${t.updatedAt ?? 0}`).join('|');
-  }, [runningBgs.length, errorBgs.length, finishedBgs]);
+  const autoLingerBgSignature = bgView.autoLingerSignature;
+  const dismissableBgSignature = bgView.dismissableSignature;
 
   const nowCheck = Date.now();
   const latestDoneAt = useMemo(() => {
@@ -191,9 +184,9 @@ export const DockTray = memo(function DockTray({
   }, [doneOnlySignature, doneInternals, lingerRev]);
 
   const latestBgDoneAt = useMemo(() => {
-    if (!doneOnlyBgSignature) return 0;
+    if (!autoLingerBgSignature) return 0;
     let latest = 0;
-    for (const bg of finishedBgs) {
+    for (const bg of bgView.sorted) {
       let t = bg.updatedAt ?? 0;
       if (!t) {
         const seen = bgDoneSeenAtRef.current.get(bg.id);
@@ -203,7 +196,7 @@ export const DockTray = memo(function DockTray({
     }
     return latest;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [doneOnlyBgSignature, finishedBgs, lingerRev]);
+  }, [autoLingerBgSignature, bgView.sorted, lingerRev]);
 
   useEffect(() => {
     const map = doneSeenAtRef.current;
@@ -217,13 +210,14 @@ export const DockTray = memo(function DockTray({
 
   useEffect(() => {
     const map = bgDoneSeenAtRef.current;
-    const liveIds = new Set(finishedBgs.map((t) => t.id));
+    const settled = bgView.sorted.filter((t) => t.status !== 'running');
+    const liveIds = new Set(settled.map((t) => t.id));
     for (const k of map.keys()) if (!liveIds.has(k)) map.delete(k);
     const ts = Date.now();
-    for (const t of finishedBgs) {
+    for (const t of settled) {
       if (!t.updatedAt && !map.has(t.id)) map.set(t.id, ts);
     }
-  }, [finishedBgs]);
+  }, [bgView.sorted]);
 
   // Schedule a single timeout (no 1s idle polling) to retire completed-only internal subagents after the linger window.
   useEffect(() => {
@@ -236,23 +230,27 @@ export const DockTray = memo(function DockTray({
   }, [doneOnlySignature, latestDoneAt, userChoice, dismissedDoneKey]);
 
   useEffect(() => {
-    if (!doneOnlyBgSignature || userChoice === 'bgtask') return;
-    if (dismissedBgDoneKey === doneOnlyBgSignature) return;
+    if (!autoLingerBgSignature || userChoice === 'bgtask') return;
+    if (dismissableBgSignature !== null && dismissedBgKey === dismissableBgSignature) return;
     const remaining = latestBgDoneAt + BG_TASK_DONE_LINGER_MS - Date.now();
     if (remaining <= 0) return;
     const timer = window.setTimeout(() => setLingerRev((n) => n + 1), remaining + 20);
     return () => window.clearTimeout(timer);
-  }, [doneOnlyBgSignature, latestBgDoneAt, userChoice, dismissedBgDoneKey]);
+  }, [autoLingerBgSignature, dismissableBgSignature, latestBgDoneAt, userChoice, dismissedBgKey]);
 
   const doneOnlyExpired =
     doneOnlySignature !== null &&
     userChoice !== 'subagent' &&
     (dismissedDoneKey === doneOnlySignature || nowCheck - latestDoneAt >= SUBAGENT_DONE_LINGER_MS);
 
-  const doneOnlyBgExpired =
-    doneOnlyBgSignature !== null &&
+  const bgDismissed =
+    dismissableBgSignature !== null &&
+    dismissedBgKey === dismissableBgSignature;
+  const bgLingerExpired =
+    autoLingerBgSignature !== null &&
     userChoice !== 'bgtask' &&
-    (dismissedBgDoneKey === doneOnlyBgSignature || nowCheck - latestBgDoneAt >= BG_TASK_DONE_LINGER_MS);
+    nowCheck - latestBgDoneAt >= BG_TASK_DONE_LINGER_MS;
+  const bgHidden = bgDismissed || bgLingerExpired;
 
   const visibleInternals = doneOnlyExpired ? [] : sortedInternals;
   const visibleDoneInternals = doneOnlyExpired ? [] : doneInternals;
@@ -263,12 +261,9 @@ export const DockTray = memo(function DockTray({
   const totalSubs = sortedDelegates.length + visibleInternals.length;
   const hasSubs = totalSubs > 0;
 
-  const visibleBgTasks = doneOnlyBgExpired ? [] : sortedBgTasks;
-  const visibleFinishedBgs = doneOnlyBgExpired ? [] : finishedBgs;
-  const activeBgs = useMemo(
-    () => visibleBgTasks.filter((t) => t.status === 'running' || t.status === 'error'),
-    [visibleBgTasks],
-  );
+  const visibleBgTasks = bgHidden ? [] : bgView.sorted;
+  const visiblePrimaryBgs = bgHidden ? [] : bgView.primary;
+  const visibleCollapsedBgs = bgHidden ? [] : bgView.collapsed;
   const totalBgs = visibleBgTasks.length;
   const hasBg = totalBgs > 0;
 
@@ -292,17 +287,17 @@ export const DockTray = memo(function DockTray({
     if (prevRunning > 0 && runningCount === 0 && !needsAttention && userChoice === 'subagent') {
       setUserChoice(null);
     }
-    if (prevRunningBg > 0 && runningBgCount === 0 && errorBgCount === 0 && userChoice === 'bgtask') {
+    if (prevRunningBg > 0 && runningBgCount === 0 && activeErrorBgCount === 0 && userChoice === 'bgtask') {
       setUserChoice(null);
     }
-  }, [sessionId, runningCount, runningBgCount, needsAttention, errorBgCount, userChoice]);
+  }, [sessionId, runningCount, runningBgCount, needsAttention, activeErrorBgCount, userChoice]);
 
   // Reset stale 'subagent' / 'bgtask' choice when switching sessions if nothing is currently running/needs attention.
   useEffect(() => {
     const loaded = loadTrayChoice(sessionId);
     const nextChoice =
       (loaded === 'subagent' && runningCount === 0 && !needsAttention) ||
-      (loaded === 'bgtask' && runningBgCount === 0 && errorBgCount === 0)
+      (loaded === 'bgtask' && runningBgCount === 0 && activeErrorBgCount === 0)
         ? null
         : loaded;
     setUserChoiceState(nextChoice);
@@ -310,13 +305,8 @@ export const DockTray = memo(function DockTray({
     setShowDoneSubs(false);
     setShowDoneBgs(false);
     setDismissedDoneKey(null);
-    setDismissedBgDoneKey(null);
+    setDismissedBgKey(null);
   }, [sessionId]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  const doneCount = todos.filter((t) => t.status === 'done').length;
-  const allTodosDone = hasTodos && todos.every((t) => t.status === 'done' || t.status === 'skipped');
-  const activeTodo = todos.find((t) => t.status === 'in_progress') ?? todos.find((t) => t.status === 'pending');
-  const todoPct = hasTodos ? Math.round((doneCount / todos.length) * 100) : 0;
 
   // Per-second clock only while something is actually running; an idle tray owns no timer.
   const now = useTick(runningCount > 0 || runningBgCount > 0);
@@ -333,9 +323,12 @@ export const DockTray = memo(function DockTray({
   useEffect(() => {
     if (focusBgTaskTick !== lastFocusBgTickRef.current) {
       lastFocusBgTickRef.current = focusBgTaskTick;
-      if (hasBg) setUserChoiceState('bgtask');
+      if (bgView.sorted.length > 0) {
+        setDismissedBgKey(null);
+        setUserChoiceState('bgtask');
+      }
     }
-  }, [focusBgTaskTick, hasBg]);
+  }, [focusBgTaskTick, bgView.sorted.length]);
 
   if (!hasTodos && !hasSubs && !hasBg) return null;
 
@@ -352,7 +345,7 @@ export const DockTray = memo(function DockTray({
     } else if (hasSubs && (needsAttention || runningCount > 0)) {
       // Stay steadily on subagent while any subagent/delegation is genuinely running (never flip-flop on livePhase).
       activeTab = 'subagent';
-    } else if (hasBg && (runningBgCount > 0 || errorBgCount > 0)) {
+    } else if (hasBg && bgView.shouldAutoOpen) {
       activeTab = 'bgtask';
     } else if (hasTodos && !allTodosDone) {
       activeTab = 'todo';
@@ -403,28 +396,17 @@ export const DockTray = memo(function DockTray({
     const starts = runningBgs.map((t) => t.startedAt).filter((v): v is number => typeof v === 'number' && v > 0);
     if (starts.length > 0) bgElapsed = fmtCompactSec((now - Math.min(...starts)) / 1000);
   }
-  let bgStatusTone = 'is-done';
-  let bgLabel = `后台脚本 ${totalBgs} ✓`;
-  if (errorBgCount > 0 && runningBgCount === 0) {
-    bgStatusTone = 'is-error';
-    bgLabel = `后台脚本 ${errorBgCount} 失败`;
-  } else if (runningBgCount > 0) {
-    bgStatusTone = 'is-running';
-    bgLabel = runningBgCount === 1 && leadBg && !hasTodos && !hasSubs
-      ? `后台脚本 · ${leadBg.name}`
-      : `后台脚本 ${runningBgCount} 运行中`;
-  } else if (visibleBgTasks.length > 0 && visibleBgTasks.every((t) => t.status === 'stopped')) {
-    bgLabel = `后台脚本 ${totalBgs} 已停止`;
-  }
+  const bgStatusTone = bgView.tone;
+  const bgLabel = formatBgTrayLabel(bgView, { hasTodos, hasSubs });
 
   const hasActiveOrDelegate = activeInternals.length > 0 || sortedDelegates.length > 0;
   const shownDoneInternals = !hasActiveOrDelegate || showDoneSubs ? visibleDoneInternals : [];
-  const hasActiveBg = activeBgs.length > 0;
-  const shownDoneBgs = !hasActiveBg || showDoneBgs ? visibleFinishedBgs : [];
+  const shownCollapsedBgs = showDoneBgs ? visibleCollapsedBgs : [];
 
   const renderBgTaskItem = (bg: StreamBgTask) => {
     const key = `bg:${bg.id}`;
     const isOpen = expandedItemId === key;
+    const isRecovered = isRecoveredBgError(bg);
     const hasDetail = Boolean(bg.command || bg.outputTail || bg.status === 'running');
     const elapsed = bg.status === 'running'
       ? (bg.startedAt ? fmtCompactSec((now - bg.startedAt) / 1000) : '')
@@ -434,14 +416,17 @@ export const DockTray = memo(function DockTray({
     const hasOutput = Boolean(bg.outputTail || (bg.outputBytes !== undefined && bg.outputBytes > 0));
     const note = bg.status === 'running' && hasOutput ? activityNote(bg.updatedAt, now, '输出') : null;
     const previewLine = bg.summary || (bg.command ? `$ ${bg.command}` : '');
-    const exitTone = bg.exitCode !== undefined ? (bg.exitCode === 0 ? 'st-accepted' : 'st-failed') : '';
+    const exitTone = bg.exitCode !== undefined
+      ? (bg.exitCode === 0 ? 'st-accepted' : isRecovered ? '' : 'st-failed')
+      : '';
     return (
       <div
         key={key}
-        className={`sv-sub-item sv-bg-item is-${bg.status}`}
+        className={`sv-sub-item sv-bg-item is-${bg.status}${isRecovered ? ' is-recovered' : ''}`}
         data-testid="sv-bgtask-item"
         data-kind={bg.kind}
         data-status={bg.status}
+        data-recovered={isRecovered ? 'true' : undefined}
       >
         <div
           className={`sv-sub-row ${hasDetail ? 'is-clickable' : ''}`}
@@ -454,6 +439,9 @@ export const DockTray = memo(function DockTray({
           <span className="sv-sub-tag">{BG_TASK_KIND_LABEL[bg.kind]}</span>
           {bg.exitCode !== undefined && bg.status !== 'running' && (
             <span className={`sv-sub-chip ${exitTone}`}>退出码 {bg.exitCode}</span>
+          )}
+          {isRecovered && (
+            <span className="sv-sub-chip">已恢复</span>
           )}
           {bg.status === 'stopped' && bg.exitCode === undefined && (
             <span className="sv-sub-chip">已停止</span>
@@ -595,7 +583,7 @@ export const DockTray = memo(function DockTray({
 
   return (
     <div
-      className={`sv-todo-card sv-dock-tray ${activeTab ? 'is-open' : 'is-collapsed'} ${!activeTab && allTodosDone && runningCount === 0 && runningBgCount === 0 && !needsAttention && errorBgCount === 0 ? 'is-all-done' : ''}`}
+      className={`sv-todo-card sv-dock-tray ${activeTab ? 'is-open' : 'is-collapsed'} ${!activeTab && allTodosDone && runningCount === 0 && runningBgCount === 0 && !needsAttention && activeErrorBgCount === 0 ? 'is-all-done' : ''}`}
       data-testid={hasTodos ? 'sv-todo-card' : hasSubs ? 'sv-subagents-card' : 'sv-bgtasks-card'}
       data-has-subagents={hasSubs ? 'true' : 'false'}
       data-has-bgtasks={hasBg ? 'true' : 'false'}
@@ -684,15 +672,15 @@ export const DockTray = memo(function DockTray({
                 <path d="M5 6.5l3 3 3-3" />
               </svg>
             </button>
-            {doneOnlyBgSignature !== null && (
+            {dismissableBgSignature !== null && (
               <button
                 type="button"
                 className="sv-tray-dismiss"
                 data-testid="sv-bgtasks-dismiss"
-                title="隐藏已完成的后台脚本"
-                aria-label="隐藏已完成的后台脚本"
+                title="隐藏已结束的后台脚本"
+                aria-label="隐藏已结束的后台脚本"
                 onClick={() => {
-                  setDismissedBgDoneKey(doneOnlyBgSignature);
+                  setDismissedBgKey(dismissableBgSignature);
                   if (userChoice === 'bgtask') setUserChoice(null);
                 }}
               >
@@ -813,9 +801,9 @@ export const DockTray = memo(function DockTray({
 
       {activeTab === 'bgtask' && hasBg && (
         <div className="sv-subagents-list sv-bgtasks-list" data-testid="sv-bgtasks-list">
-          {activeBgs.map(renderBgTaskItem)}
+          {visiblePrimaryBgs.map(renderBgTaskItem)}
 
-          {hasActiveBg && visibleFinishedBgs.length > 0 && (
+          {visibleCollapsedBgs.length > 0 && (
             <button
               type="button"
               className="sv-sub-done-toggle"
@@ -823,14 +811,18 @@ export const DockTray = memo(function DockTray({
               aria-expanded={showDoneBgs}
               onClick={() => setShowDoneBgs((v) => !v)}
             >
-              <span>{showDoneBgs ? `收起已结束的后台脚本 (${visibleFinishedBgs.length})` : `已结束的后台脚本 (${visibleFinishedBgs.length})`}</span>
+              <span>
+                {bgView.collapsedKind === 'recovered'
+                  ? (showDoneBgs ? `收起历史重试失败 (${visibleCollapsedBgs.length})` : `历史重试失败 (${visibleCollapsedBgs.length})`)
+                  : (showDoneBgs ? `收起已结束的后台脚本 (${visibleCollapsedBgs.length})` : `已结束的后台脚本 (${visibleCollapsedBgs.length})`)}
+              </span>
               <svg className={`sv-chev ${showDoneBgs ? 'on' : ''}`} viewBox="0 0 16 16" aria-hidden="true">
                 <path d="M5 6.5l3 3 3-3" />
               </svg>
             </button>
           )}
 
-          {shownDoneBgs.map(renderBgTaskItem)}
+          {shownCollapsedBgs.map(renderBgTaskItem)}
         </div>
       )}
     </div>

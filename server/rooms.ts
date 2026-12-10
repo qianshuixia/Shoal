@@ -85,7 +85,7 @@ function normRepoPath(p: string): string {
 }
 
 export function supportsNativeCompact(agent: AgentKind): boolean {
-  return agent === 'claude' || agent === 'agy';
+  return agent === 'claude' || agent === 'agy' || agent === 'pi';
 }
 
 export function isRoomSupportedAgent(agent: AgentKind): boolean {

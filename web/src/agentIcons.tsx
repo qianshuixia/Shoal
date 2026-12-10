@@ -3,6 +3,7 @@ import { agentLabel } from '../../shared/protocol.ts';
 import claudeUrl from './icons/claude-color.svg?url';
 import codexUrl from './icons/codex-color.svg?url';
 import agyUrl from './icons/antigravity-color.svg?url';
+import piUrl from './icons/pi-color.svg?url';
 import geminiUrl from './icons/gemini-color.svg?url';
 import kimiUrl from './icons/kimi-color.svg?url';
 import qwenUrl from './icons/qwen-color.svg?url';
@@ -16,6 +17,7 @@ const COLOR: Partial<Record<AgentKind, string>> = {
   claude: claudeUrl,
   codex: codexUrl,
   agy: agyUrl,
+  pi: piUrl,
   gemini: geminiUrl,
   kimi: kimiUrl,
   qwen: qwenUrl,
@@ -27,6 +29,7 @@ const SHORT_LABELS: Record<string, string> = {
   agy: 'Agy',
   codex: 'Codex',
   claude: 'Claude',
+  pi: 'Pi',
   gemini: 'Gemini',
   kimi: 'Kimi',
   qwen: 'Qwen',

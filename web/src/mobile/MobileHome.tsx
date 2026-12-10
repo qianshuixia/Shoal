@@ -1,9 +1,10 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type {
   MobileRouteVia,
   SessionInfo,
   Snapshot,
   Task,
+  TaskSearchIndexState,
   TaskSearchServerHit,
   TaskSearchServerResponse,
 } from '../../../shared/protocol.ts';
@@ -16,19 +17,25 @@ import {
   delegationDisplayTitle,
   delegationState,
   quotaVendorOf,
+  resolveCopyableSessionId,
+  shortSessionId,
 } from '../../../shared/protocol.ts';
 import {
+  hasSearchableFreeText,
   MATCH_SOURCE_LABEL,
   searchTasks,
   splitHighlightSegments,
   TASK_SEARCH_QUERY_MAX,
   type TaskSearchScope,
+  type TaskSearchSort,
   type TextRange,
 } from '../../../shared/taskSearch.ts';
 import { AgentIcon } from '../agentIcons.tsx';
+import { CheckIcon, CopyIdIcon } from '../bits.tsx';
+import { copyText } from '../ContextMenu.tsx';
 import { liveWindows, quotaDisplayAgents, QUOTA_WARN, quotaTitle } from '../quota.ts';
 import { setPrivacy, usePrivacy } from '../privacy.ts';
-import { isTitleShimmering, needsList, reviewList, STATUS_LABEL, waitText } from '../util.ts';
+import { fmtCompactDateTime, formatSessionIdCopyNotice, isTitleShimmering, needsList, reviewList, sessionIdTooltip, STATUS_LABEL, waitText } from '../util.ts';
 import { mobileGet, mobilePost } from './api.ts';
 import { ConfirmSheet } from './ConfirmSheet.tsx';
 import { ConnBar } from './ConnBar.tsx';
@@ -42,8 +49,7 @@ const VIA_NAME: Record<MobileRouteVia, string> = {
 };
 
 const RECENT_STOPPED_LIMIT = 2;
-const SERVER_SEARCH_DEBOUNCE_MS = 200;
-const CJK_RE = /[\u3400-\u9fff\uf900-\ufaff]/;
+const SERVER_SEARCH_DEBOUNCE_MS = 160;
 
 function HighlightedText({ text, ranges }: { text: string; ranges?: readonly TextRange[] }) {
   const segs = splitHighlightSegments(text, ranges);
@@ -135,6 +141,7 @@ export interface MobileServerSearchCache {
   query: string;
   hitsByScope: Partial<Record<TaskSearchScope, Map<string, TaskSearchServerHit>>>;
   truncatedByScope: Partial<Record<TaskSearchScope, boolean>>;
+  indexState?: TaskSearchIndexState;
 }
 
 export interface MobileHomeViewState {
@@ -197,8 +204,26 @@ export function MobileHome({
   const [logoutError, setLogoutError] = useState('');
   const [searchingServer, setSearchingServer] = useState(false);
   const [restoringId, setRestoringId] = useState<string | null>(null);
-  const menuLayer = useBackLayer(menuOpen, () => setMenuOpen(false));
+  const [searchSort, setSearchSort] = useState<TaskSearchSort>('relevance');
+  const [serverPollTick, setServerPollTick] = useState(0);
+  const [copiedTaskId, setCopiedTaskId] = useState<string | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const privacy = usePrivacy();
+  useEffect(() => () => {
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+  }, []);
+  const handleCopySessionId = useCallback(async (task: Task, session?: SessionInfo) => {
+    const resolved = resolveCopyableSessionId(session, task.sessionId);
+    if (!resolved) return;
+    const ok = await copyText(resolved.id);
+    onNotify(formatSessionIdCopyNotice(resolved, ok, privacy));
+    if (ok) {
+      setCopiedTaskId(task.id);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopiedTaskId(null), 1500);
+    }
+  }, [onNotify, privacy]);
+  const menuLayer = useBackLayer(menuOpen, () => setMenuOpen(false));
   const scrollRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
@@ -246,10 +271,11 @@ export function MobileHome({
     [state.projects, state.tasks, sessionsById],
   );
 
-  const trimmedQuery = viewState.query.trim().slice(0, TASK_SEARCH_QUERY_MAX);
+  const deferredQuery = useDeferredValue(viewState.query);
+  const trimmedQuery = deferredQuery.trim().slice(0, TASK_SEARCH_QUERY_MAX);
   const searchScope = viewState.searchScope;
-  const isSearching = trimmedQuery.length > 0;
-  const shouldServerSearch = trimmedQuery.length >= 2 || (trimmedQuery.length >= 1 && CJK_RE.test(trimmedQuery));
+  const isSearching = viewState.query.trim().length > 0;
+  const shouldServerSearch = useMemo(() => hasSearchableFreeText(trimmedQuery), [trimmedQuery]);
 
   useEffect(() => {
     if (!shouldServerSearch) {
@@ -273,11 +299,13 @@ export function MobileHome({
                 query: trimmedQuery,
                 hitsByScope: { ...prev.hitsByScope, [searchScope]: map },
                 truncatedByScope: { ...prev.truncatedByScope, [searchScope]: Boolean(res.truncated) },
+                indexState: res.indexState,
               }
             : {
                 query: trimmedQuery,
                 hitsByScope: { [searchScope]: map },
                 truncatedByScope: { [searchScope]: Boolean(res.truncated) },
+                indexState: res.indexState,
               },
         );
       } catch {
@@ -300,7 +328,7 @@ export function MobileHome({
       clearTimeout(timer);
       ac.abort();
     };
-  }, [trimmedQuery, searchScope, shouldServerSearch, onUpdateServerSearch]);
+  }, [trimmedQuery, searchScope, shouldServerSearch, onUpdateServerSearch, serverPollTick]);
 
   const activeServerHits = useMemo(() => {
     if (!shouldServerSearch || viewState.serverSearch.query !== trimmedQuery) return undefined;
@@ -316,6 +344,21 @@ export function MobileHome({
     shouldServerSearch &&
     viewState.serverSearch.query === trimmedQuery &&
     Boolean(viewState.serverSearch.truncatedByScope[searchScope]);
+  const serverIndexState =
+    shouldServerSearch && viewState.serverSearch.query === trimmedQuery
+      ? viewState.serverSearch.indexState
+      : undefined;
+  const isIndexingNow = Boolean(
+    shouldServerSearch &&
+    serverIndexState?.indexing &&
+    serverIndexState.total > 0 &&
+    serverIndexState.indexed < serverIndexState.total,
+  );
+  useEffect(() => {
+    if (!isIndexingNow) return;
+    const t = setTimeout(() => setServerPollTick((n) => n + 1), 2500);
+    return () => clearTimeout(t);
+  }, [isIndexingNow, serverPollTick]);
 
   const searchOutput = useMemo(() => {
     if (!isSearching) return null;
@@ -326,12 +369,13 @@ export function MobileHome({
       cards: state.cards,
       activityById: state.activity,
       cliTools: state.cliTools,
-      query: viewState.query,
+      query: deferredQuery,
       scope: searchScope,
+      sort: searchSort,
       serverHits: activeServerHits,
       limit: 80,
     });
-  }, [isSearching, state.tasks, state.projects, sessionsById, state.cards, state.activity, state.cliTools, viewState.query, searchScope, activeServerHits]);
+  }, [isSearching, state.tasks, state.projects, sessionsById, state.cards, state.activity, state.cliTools, deferredQuery, searchScope, searchSort, activeServerHits]);
 
   const quotaChips = useMemo(() => {
     return quotaDisplayAgents(state.quota, state.cliTools).flatMap((agent) => {
@@ -428,6 +472,27 @@ export function MobileHome({
             {pill.pulse && <span className="dot is-pulse" />}
             {pill.text}
           </span>
+          {(() => {
+            const c = resolveCopyableSessionId(parentSession, parent.sessionId);
+            if (!c) return null;
+            const copied = copiedTaskId === parent.id;
+            return (
+              <button
+                type="button"
+                className={`mob-copy-sid ${copied ? 'is-copied' : ''}`}
+                data-testid="mobile-copy-session-id"
+                data-session-id-value={c.id}
+                aria-label={copied ? '已复制会话 ID' : '复制会话 ID'}
+                title={sessionIdTooltip(c, privacy)}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleCopySessionId(parent, parentSession);
+                }}
+              >
+                {copied ? <CheckIcon /> : <CopyIdIcon />}
+              </button>
+            );
+          })()}
         </div>
         {summaryText && (
           <div className="mob-task-summary" data-private="">{summaryText}</div>
@@ -485,16 +550,26 @@ export function MobileHome({
       const mode = kid.delegation?.mode;
       const round = kid.delegation?.round ?? 1;
       const kSummary = !closed ? (kAct?.summary || kid.delegation?.brief || '') : '';
+      const kidCopyable = resolveCopyableSessionId(ks, kid.sessionId);
+      const kidCopied = copiedTaskId === kid.id;
       return (
-        <button
+        <div
           key={kid.id}
-          type="button"
+          role="button"
+          tabIndex={0}
           className={`mob-subtask-card ${kPill.tone} ${closed ? 'is-closed' : ''}`}
           data-testid={`mobile-task-card-${kid.id}`}
           data-task-kind="subtask"
           data-delegated="true"
           data-parent-task-id={parent.id}
           onClick={() => onSelectTask(kid.id)}
+          onKeyDown={(e) => {
+            if (e.target !== e.currentTarget) return;
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              onSelectTask(kid.id);
+            }
+          }}
         >
           <div className="mob-subtask-top">
             <span className={`mob-kind-badge ${mode ? `is-${mode}` : ''}`}>
@@ -513,11 +588,27 @@ export function MobileHome({
               {kPill.pulse && <span className="dot is-pulse" />}
               {kPill.text}
             </span>
+            {kidCopyable && (
+              <button
+                type="button"
+                className={`mob-copy-sid compact ${kidCopied ? 'is-copied' : ''}`}
+                data-testid="mobile-copy-session-id"
+                data-session-id-value={kidCopyable.id}
+                aria-label={kidCopied ? '已复制会话 ID' : '复制会话 ID'}
+                title={sessionIdTooltip(kidCopyable, privacy)}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void handleCopySessionId(kid, ks);
+                }}
+              >
+                {kidCopied ? <CheckIcon /> : <CopyIdIcon />}
+              </button>
+            )}
           </div>
           {kSummary && (
             <div className="mob-subtask-summary" data-private="">{kSummary}</div>
           )}
-        </button>
+        </div>
       );
     };
 
@@ -655,12 +746,22 @@ export function MobileHome({
                 {label} {count}
               </button>
             ))}
+            <button
+              type="button"
+              className={`mob-scope-pill ${searchSort === 'recent' ? 'on' : ''}`}
+              data-testid="mobile-search-sort-toggle"
+              onClick={() => setSearchSort((s) => (s === 'relevance' ? 'recent' : 'relevance'))}
+            >
+              {searchSort === 'relevance' ? '相关度' : '最近'}
+            </button>
             <span className="mob-search-status">
               {searchingServer
                 ? '检索对话中…'
-                : serverTruncated
-                  ? `${searchOutput.results.length} 条（部分）`
-                  : `${searchOutput.results.length} 条`}
+                : serverIndexState?.indexing && serverIndexState.total > 0 && serverIndexState.indexed < serverIndexState.total
+                  ? `${searchOutput.totalScoped} 条 · 索引 ${serverIndexState.indexed}/${serverIndexState.total}`
+                  : serverTruncated
+                    ? `${searchOutput.totalScoped} 条（部分）`
+                    : `${searchOutput.totalScoped} 条`}
             </span>
           </div>
         ) : null}
@@ -689,14 +790,25 @@ export function MobileHome({
                 const { task, session, project, parentTask, displayTitle } = r;
                 const pill = mainStatusPill(task, session, state.tasks, sessionsById);
                 const mode = task.delegation?.mode;
+                const copyable = resolveCopyableSessionId(session, task.sessionId);
+                const copied = copiedTaskId === task.id;
+                const timeText = fmtCompactDateTime(r.recency, now);
                 return (
-                  <button
+                  <div
                     key={task.id}
-                    type="button"
+                    role="button"
+                    tabIndex={0}
                     className={`mob-task-card ${task.delegation ? 'is-sub-hit' : ''}`}
                     data-testid="mobile-search-item"
                     data-task-id={task.id}
                     onClick={() => onSelectTask(task.id)}
+                    onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget) return;
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        onSelectTask(task.id);
+                      }
+                    }}
                   >
                     <div className="mob-task-top">
                       <span className="mob-swatch" style={{ background: task.color }} />
@@ -714,6 +826,22 @@ export function MobileHome({
                         <HighlightedText text={displayTitle} ranges={r.titleRanges} />
                       </span>
                       <span className={`mob-pill compact ${pill.tone}`}>{pill.text}</span>
+                      {copyable && (
+                        <button
+                          type="button"
+                          className={`mob-copy-sid compact ${copied ? 'is-copied' : ''}`}
+                          data-testid="mobile-copy-session-id"
+                          data-session-id-value={copyable.id}
+                          aria-label={copied ? '已复制会话 ID' : '复制会话 ID'}
+                          title={sessionIdTooltip(copyable, privacy)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleCopySessionId(task, session);
+                          }}
+                        >
+                          {copied ? <CheckIcon /> : <CopyIdIcon />}
+                        </button>
+                      )}
                     </div>
                     {r.snippet && r.matchSource && (
                       <div className="mob-search-hit-line">
@@ -729,6 +857,18 @@ export function MobileHome({
                           <HighlightedText text={project.name} ranges={r.projectRanges} />
                         </span>
                       )}
+                      {timeText && (
+                        <>
+                          {project?.name && <span>·</span>}
+                          <span>{timeText}</span>
+                        </>
+                      )}
+                      {copyable && (
+                        <>
+                          <span>·</span>
+                          <span className="mob-sid-chip" data-private="">{shortSessionId(copyable.id)}</span>
+                        </>
+                      )}
                       {parentTask && r.matchSource !== 'parent' && (
                         <>
                           <span>·</span>
@@ -736,7 +876,7 @@ export function MobileHome({
                         </>
                       )}
                     </div>
-                  </button>
+                  </div>
                 );
               })
             )}
@@ -849,6 +989,28 @@ export function MobileHome({
                             className="agent-icon"
                           />
                           <span className="mob-task-name" data-private="">{task.title}</span>
+                          {(() => {
+                            const archSession = task.sessionId ? sessionsById.get(task.sessionId) : undefined;
+                            const c = resolveCopyableSessionId(archSession, task.sessionId);
+                            if (!c) return null;
+                            const copied = copiedTaskId === task.id;
+                            return (
+                              <button
+                                type="button"
+                                className={`mob-copy-sid compact ${copied ? 'is-copied' : ''}`}
+                                data-testid="mobile-copy-session-id"
+                                data-session-id-value={c.id}
+                                aria-label={copied ? '已复制会话 ID' : '复制会话 ID'}
+                                title={sessionIdTooltip(c, privacy)}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleCopySessionId(task, archSession);
+                                }}
+                              >
+                                {copied ? <CheckIcon /> : <CopyIdIcon />}
+                              </button>
+                            );
+                          })()}
                           <button
                             type="button"
                             className="mob-btn compact"

@@ -15,10 +15,11 @@ import {
   delegationDisplayTitle,
   delegationHandle,
   delegationState,
-  isActionableReview,
 } from './protocol.ts';
 
 export type TaskSearchScope = 'all' | 'active' | 'archived';
+export type TaskSearchKind = 'all' | 'main' | 'delegated';
+export type TaskSearchSort = 'relevance' | 'recent';
 
 export const TASK_SEARCH_QUERY_MAX = 200;
 
@@ -50,10 +51,20 @@ export const MATCH_SOURCE_LABEL: Record<MatchSourceKey, string> = {
   status: '状态',
   activity: '进行中',
   path: '目录',
-  id: '标识',
+  id: '会话 ID',
   card: '历史卡片',
   transcript: '对话记录',
 };
+
+export interface ParsedSearchQuery {
+  raw: string;
+  terms: string[];
+  fullTextNorm: string;
+  projectFilters: string[];
+  agentFilters: string[];
+  scopeOverride?: TaskSearchScope;
+  kindOverride?: TaskSearchKind;
+}
 
 export interface TaskSearchResult {
   task: Task;
@@ -62,6 +73,7 @@ export interface TaskSearchResult {
   parentTask?: Task;
   displayTitle: string;
   score: number;
+  recency: number;
   titleRanges: TextRange[];
   projectRanges: TextRange[];
   matchSource?: MatchSourceKey;
@@ -72,6 +84,7 @@ export interface TaskSearchResult {
 
 export interface TaskSearchOutput {
   results: TaskSearchResult[];
+  totalScoped: number;
   counts: { all: number; active: number; archived: number };
 }
 
@@ -84,15 +97,22 @@ export interface TaskSearchInput {
   cliTools?: readonly CliToolInfo[];
   query: string;
   scope?: TaskSearchScope;
+  projectId?: string;
+  agent?: string;
+  kind?: TaskSearchKind;
+  sort?: TaskSearchSort;
   serverHits?: ReadonlyMap<string, TaskSearchServerHit>;
   limit?: number;
 }
 
 const CJK_RE = /[\u3400-\u9fff\uf900-\ufaff]/;
+const NON_ASCII_RE = /[^\x00-\x7f]/;
 const COMBINING_MARK_RE = /^\p{M}$/u;
 const SEP_CHAR_RE = /[-_./:\\\s\u3000·•—–,，。、!！?？()（）【】[\]「」『』《》"'`~@#$%^&*+=|;；:：<>]/;
+const SEP_CHAR_GLOBAL_RE = /[-_./:\\\s\u3000·•—–,，。、!！?？()（）【】[\]「」『』《》"'`~@#$%^&*+=|;；:：<>]/g;
 const ASCII_ALNUM_RE = /^[a-z0-9]+$/;
 const BOUNDARY_PREV_RE = /[\s\u3000\-_./:\\()（）【】[\]「」『』,，。、:：]/;
+const RAW_TOKEN_RE = /(?:[^\s"']+|"[^"]*"|'[^']*')+/g;
 const STATUS_SEARCH_LABEL: Record<SessionInfo['status'], string> = {
   starting: '启动中',
   idle: '就绪',
@@ -102,14 +122,244 @@ const STATUS_SEARCH_LABEL: Record<SessionInfo['status'], string> = {
 };
 
 export function normalizeSearchText(text: string): string {
+  if (!text) return '';
+  if (!NON_ASCII_RE.test(text)) return text.toLowerCase();
   return text.normalize('NFKC').toLowerCase();
 }
 
-export function tokenizeSearchQuery(raw: string): string[] {
-  const norm = normalizeSearchText(raw.trim().slice(0, TASK_SEARCH_QUERY_MAX)).trim();
-  if (!norm) return [];
-  return norm.split(/\s+/).filter(Boolean).slice(0, 8);
+function unquote(s: string): string {
+  if (s.length >= 2 && ((s[0] === '"' && s[s.length - 1] === '"') || (s[0] === "'" && s[s.length - 1] === "'"))) {
+    return s.slice(1, -1);
+  }
+  return s;
 }
+
+/** Parse structured directives (`project:`, `p:`, `agent:`, `a:`, `is:active|archived|main|sub`) alongside free-text terms. */
+export function parseSearchQuery(raw: string): ParsedSearchQuery {
+  const bounded = raw.trim().slice(0, TASK_SEARCH_QUERY_MAX);
+  if (!bounded) {
+    return { raw: '', terms: [], fullTextNorm: '', projectFilters: [], agentFilters: [] };
+  }
+
+  const terms: string[] = [];
+  const projectFilters: string[] = [];
+  const agentFilters: string[] = [];
+  let scopeOverride: TaskSearchScope | undefined;
+  let kindOverride: TaskSearchKind | undefined;
+
+  const rawTokens = bounded.match(RAW_TOKEN_RE) ?? [];
+  for (const tok of rawTokens) {
+    const colonIdx = tok.indexOf(':');
+    if (colonIdx > 0) {
+      const prefix = tok.slice(0, colonIdx).toLowerCase();
+      const rawVal = tok.slice(colonIdx + 1);
+      // Never swallow Windows drive-letter paths (e.g. `A:\Repo\demo`, `P:\work\foo`) or URLs (`foo://...`).
+      const looksLikePath = rawVal.startsWith('\\') || rawVal.startsWith('/');
+      const val = looksLikePath ? '' : normalizeSearchText(unquote(rawVal).trim());
+      if (!looksLikePath && (prefix === 'project' || prefix === 'p')) {
+        if (val) projectFilters.push(val);
+        continue;
+      }
+      if (!looksLikePath && (prefix === 'agent' || prefix === 'a')) {
+        if (val) agentFilters.push(val);
+        continue;
+      }
+      if (!looksLikePath && prefix === 'is') {
+        if (val === 'active' || val === '活跃') { scopeOverride = 'active'; continue; }
+        if (val === 'archived' || val === '归档' || val === '已归档') { scopeOverride = 'archived'; continue; }
+        if (val === 'main' || val === '主任务') { kindOverride = 'main'; continue; }
+        if (val === 'sub' || val === 'delegated' || val === 'child' || val === '子任务' || val === '委派') {
+          kindOverride = 'delegated';
+          continue;
+        }
+        // Unrecognized `is:<unknown>` (e.g. `is:ready`) falls through as a normal search term.
+      }
+    }
+
+    const norm = normalizeSearchText(unquote(tok)).trim();
+    if (!norm) continue;
+    for (const piece of norm.split(/\s+/)) {
+      if (piece && terms.length < 8) terms.push(piece);
+    }
+  }
+
+  return {
+    raw: bounded,
+    terms,
+    fullTextNorm: terms.join(' '),
+    projectFilters,
+    agentFilters,
+    scopeOverride,
+    kindOverride,
+  };
+}
+
+export function tokenizeSearchQuery(raw: string): string[] {
+  return parseSearchQuery(raw).terms;
+}
+
+export function hasSearchableFreeText(query: string): boolean {
+  const parsed = parseSearchQuery(query);
+  if (!parsed.terms.length) return false;
+  return parsed.terms.some((t) => CJK_RE.test(t) || t.length >= 2) || parsed.fullTextNorm.length >= 2;
+}
+
+// ---- Per-object & concise-string normalization caches (O(1) reference-validated) ----
+
+const cardNormCache = new WeakMap<Card, { raw: string; norm: string }>();
+
+function getCardNorm(card: Card): string {
+  const raw = card.body;
+  if (!raw) return '';
+  const hit = cardNormCache.get(card);
+  if (hit && hit.raw === raw) return hit.norm;
+  const norm = normalizeSearchText(raw);
+  cardNormCache.set(card, { raw, norm });
+  return norm;
+}
+
+interface TaskCardBucket {
+  cards: Card[];
+  joinedNorm: string;
+}
+
+const cardsIndexCache = new WeakMap<
+  readonly Card[],
+  { len: number; first: Card | undefined; last: Card | undefined; byTask: Map<string, TaskCardBucket> }
+>();
+
+function getCardsByTask(cards: readonly Card[]): Map<string, TaskCardBucket> {
+  const len = cards.length;
+  const first = cards[0];
+  const last = cards[len - 1];
+  const hit = cardsIndexCache.get(cards);
+  if (hit && hit.len === len && hit.first === first && hit.last === last) {
+    return hit.byTask;
+  }
+  const byTask = new Map<string, TaskCardBucket>();
+  const normsByTask = new Map<string, string[]>();
+  for (const c of cards) {
+    if (!c.body) continue;
+    const bucket = byTask.get(c.taskId);
+    const norm = getCardNorm(c);
+    if (bucket) {
+      bucket.cards.push(c);
+      normsByTask.get(c.taskId)!.push(norm);
+    } else {
+      byTask.set(c.taskId, { cards: [c], joinedNorm: '' });
+      normsByTask.set(c.taskId, [norm]);
+    }
+  }
+  for (const [taskId, bucket] of byTask) {
+    const norms = normsByTask.get(taskId)!;
+    bucket.joinedNorm = norms.length === 1 ? norms[0] : norms.join('\n');
+  }
+  cardsIndexCache.set(cards, { len, first, last, byTask });
+  return byTask;
+}
+
+interface TaskNormalizedCache {
+  rawTitle: string;
+  rawDisplayTitle: string;
+  rawPrompt: string;
+  rawLastPrompt: string;
+  rawBrief: string;
+  cleanPrompt: string;
+  cleanPromptNorm: string;
+  cleanLastPrompt: string;
+  cleanLastPromptNorm: string;
+  brief: string;
+  briefNorm: string;
+}
+
+const taskNormCache = new WeakMap<Task, TaskNormalizedCache>();
+
+function getTaskNormalized(task: Task, displayTitle: string): TaskNormalizedCache {
+  const rawTitle = task.title;
+  const rawPrompt = task.prompt ?? '';
+  const rawLastPrompt = task.lastPrompt ?? '';
+  const rawBrief = task.delegation?.brief ?? '';
+  const hit = taskNormCache.get(task);
+  if (
+    hit &&
+    hit.rawTitle === rawTitle &&
+    hit.rawDisplayTitle === displayTitle &&
+    hit.rawPrompt === rawPrompt &&
+    hit.rawLastPrompt === rawLastPrompt &&
+    hit.rawBrief === rawBrief
+  ) {
+    return hit;
+  }
+  const cleanLastPrompt = rawLastPrompt ? cleanPreviewText(rawLastPrompt) : '';
+  const cleanPromptRaw = rawPrompt ? cleanPreviewText(rawPrompt) : '';
+  const cleanPrompt = cleanPromptRaw && cleanPromptRaw !== cleanLastPrompt ? cleanPromptRaw : '';
+  const entry: TaskNormalizedCache = {
+    rawTitle,
+    rawDisplayTitle: displayTitle,
+    rawPrompt,
+    rawLastPrompt,
+    rawBrief,
+    cleanPrompt,
+    cleanPromptNorm: cleanPrompt ? normalizeSearchText(cleanPrompt) : '',
+    cleanLastPrompt,
+    cleanLastPromptNorm: cleanLastPrompt ? normalizeSearchText(cleanLastPrompt) : '',
+    brief: rawBrief,
+    briefNorm: rawBrief ? normalizeSearchText(rawBrief) : '',
+  };
+  taskNormCache.set(task, entry);
+  return entry;
+}
+
+interface ConciseTextCache {
+  norm: string;
+  stripped: string;
+  asciiBoundaries: number[]; // indices in `norm` that begin an ASCII alnum word (incl. camelCase)
+  isPureAscii: boolean;
+}
+
+const CONCISE_CACHE_MAX = 4096;
+const CONCISE_MAX_LEN = 320;
+const conciseTextCache = new Map<string, ConciseTextCache>();
+
+function computeAsciiBoundaries(raw: string, norm: string, isPureAscii: boolean): number[] {
+  const out: number[] = [];
+  const sameLen = isPureAscii || raw.length === norm.length;
+  for (let i = 0; i < norm.length; i++) {
+    const ch = norm.charCodeAt(i);
+    const isAlnum = (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57);
+    if (!isAlnum) continue;
+    if (i === 0 || BOUNDARY_PREV_RE.test(norm[i - 1])) {
+      out.push(i);
+      continue;
+    }
+    if (sameLen) {
+      const rc = raw.charCodeAt(i);
+      const prc = raw.charCodeAt(i - 1);
+      if (rc >= 65 && rc <= 90 && prc >= 97 && prc <= 122) {
+        out.push(i);
+      }
+    }
+  }
+  return out;
+}
+
+function getConciseCache(raw: string): ConciseTextCache {
+  const hit = conciseTextCache.get(raw);
+  if (hit) return hit;
+  const isPureAscii = !NON_ASCII_RE.test(raw);
+  const norm = isPureAscii ? raw.toLowerCase() : raw.normalize('NFKC').toLowerCase();
+  const stripped = norm.length <= CONCISE_MAX_LEN ? norm.replace(SEP_CHAR_GLOBAL_RE, '') : '';
+  const asciiBoundaries = norm.length <= CONCISE_MAX_LEN ? computeAsciiBoundaries(raw, norm, isPureAscii) : [];
+  const entry: ConciseTextCache = { norm, stripped, asciiBoundaries, isPureAscii };
+  if (conciseTextCache.size >= CONCISE_CACHE_MAX) {
+    const oldest = conciseTextCache.keys().next().value;
+    if (oldest !== undefined) conciseTextCache.delete(oldest);
+  }
+  conciseTextCache.set(raw, entry);
+  return entry;
+}
+
+// ---- Exact raw-offset NormMap (ONLY invoked on final <= 80 displayed items & snippet extraction) ----
 
 interface NormMap {
   raw: string;
@@ -121,6 +371,16 @@ interface NormMap {
 // Group each base code point together with any trailing Unicode combining marks (\p{M}) before NFKC
 // so NFD sequences like `e\u0301` normalize identically to NFC `é` while preserving exact raw ranges.
 function buildNormMap(raw: string): NormMap {
+  if (!NON_ASCII_RE.test(raw)) {
+    const len = raw.length;
+    const rawStart = new Array<number>(len);
+    const rawEnd = new Array<number>(len);
+    for (let i = 0; i < len; i++) {
+      rawStart[i] = i;
+      rawEnd[i] = i + 1;
+    }
+    return { raw, norm: raw.toLowerCase(), rawStart, rawEnd };
+  }
   let norm = '';
   const rawStart: number[] = [];
   const rawEnd: number[] = [];
@@ -205,6 +465,132 @@ function isWordBoundary(raw: string, normMap: NormMap, normIdx: number): boolean
     if (ch >= 'A' && ch <= 'Z' && prevCh >= 'a' && prevCh <= 'z') return true;
   }
   return false;
+}
+
+function isWordBoundaryFast(raw: string, norm: string, idx: number, sameLen: boolean): boolean {
+  if (idx <= 0) return true;
+  if (BOUNDARY_PREV_RE.test(norm[idx - 1])) return true;
+  if (sameLen) {
+    const ch = raw.charCodeAt(idx);
+    const prev = raw.charCodeAt(idx - 1);
+    if (ch >= 65 && ch <= 90 && prev >= 97 && prev <= 122) return true;
+  }
+  return false;
+}
+
+function matchCompactSubsequenceFast(token: string, norm: string, maxGap: number, maxSpan: number): boolean {
+  if (token.length < 2 || norm.length < token.length) return false;
+  let startsChecked = 0;
+  const first = token[0];
+  for (let start = 0; start <= norm.length - token.length && startsChecked < 24; start++) {
+    if (norm[start] !== first) continue;
+    startsChecked++;
+    let prev = start;
+    let ok = true;
+    for (let ti = 1; ti < token.length; ti++) {
+      const ch = token[ti];
+      const limit = Math.min(norm.length - 1, prev + 1 + maxGap);
+      let found = -1;
+      for (let j = prev + 1; j <= limit; j++) {
+        if (norm[j] === ch) {
+          found = j;
+          break;
+        }
+      }
+      if (found === -1) {
+        ok = false;
+        break;
+      }
+      prev = found;
+    }
+    if (ok && prev - start + 1 <= maxSpan) return true;
+  }
+  return false;
+}
+
+function matchAsciiInitialsFast(token: string, norm: string, boundaries: readonly number[]): boolean {
+  if (token.length < 2 || boundaries.length < token.length) return false;
+  const maxSpan = Math.max(token.length * 16, 32);
+  for (let bi = 0; bi <= boundaries.length - token.length; bi++) {
+    if (norm[boundaries[bi]] !== token[0]) continue;
+    const first = boundaries[bi];
+    let last = first;
+    let ti = 1;
+    for (let bj = bi + 1; bj < boundaries.length && ti < token.length; bj++) {
+      if (norm[boundaries[bj]] === token[ti]) {
+        last = boundaries[bj];
+        ti++;
+      }
+    }
+    if (ti === token.length && last - first + 1 <= maxSpan) return true;
+  }
+  return false;
+}
+
+interface PreparedTerm {
+  token: string;
+  stripped: string;
+  isCjk: boolean;
+  isAsciiAlnum: boolean;
+}
+
+function prepareTerm(token: string): PreparedTerm {
+  return {
+    token,
+    stripped: token.replace(SEP_CHAR_GLOBAL_RE, ''),
+    isCjk: CJK_RE.test(token),
+    isAsciiAlnum: ASCII_ALNUM_RE.test(token),
+  };
+}
+
+/** Fast tier-only matcher for hot scan loop (zero NormMap / zero range array allocation). */
+function scoreTokenInConcise(pt: PreparedTerm, raw: string, cache: ConciseTextCache, allowFuzzy: boolean): number {
+  const { norm } = cache;
+  const { token } = pt;
+  if (!norm || !token) return 0;
+
+  if (norm === token) return 100;
+
+  const firstIdx = norm.indexOf(token);
+  if (firstIdx !== -1) {
+    if (firstIdx === 0) return 88;
+    const sameLen = cache.isPureAscii || raw.length === norm.length;
+    if (isWordBoundaryFast(raw, norm, firstIdx, sameLen)) return 80;
+    let probe = norm.indexOf(token, firstIdx + 1);
+    let hops = 0;
+    while (probe !== -1 && hops < 8) {
+      hops++;
+      if (isWordBoundaryFast(raw, norm, probe, sameLen)) return 80;
+      probe = norm.indexOf(token, probe + 1);
+    }
+    return 72;
+  }
+
+  if (pt.stripped.length >= 2 && cache.stripped && cache.stripped.includes(pt.stripped)) {
+    return 60;
+  }
+
+  if (!allowFuzzy || token.length < 2) return 0;
+
+  if (pt.isCjk) {
+    return matchCompactSubsequenceFast(token, norm, 6, Math.max(token.length * 4, token.length + 10)) ? 44 : 0;
+  }
+  if (pt.isAsciiAlnum) {
+    if (matchAsciiInitialsFast(token, norm, cache.asciiBoundaries)) return 46;
+    if (token.length >= 3 && matchCompactSubsequenceFast(token, norm, 4, token.length * 3)) return 40;
+  }
+  return 0;
+}
+
+/** Fast substring-only tier matcher for long body fields (cards, prompts, activity). */
+function scoreTokenInBody(pt: PreparedTerm, norm: string): number {
+  const { token } = pt;
+  if (!norm || !token) return 0;
+  const idx = norm.indexOf(token);
+  if (idx === -1) return 0;
+  if (idx === 0) return norm.length === token.length ? 100 : 88;
+  if (BOUNDARY_PREV_RE.test(norm[idx - 1])) return 80;
+  return 72;
 }
 
 function matchCompactSubsequence(
@@ -303,13 +689,11 @@ function matchTokenInMap(token: string, map: NormMap, allowFuzzy: boolean): Toke
   const { norm } = map;
   if (!norm || !token) return null;
 
-  // 1. Exact full-field match
   if (norm === token) {
     const r = toRange(map, 0, norm.length);
     return { tier: 100, ranges: [r], spanStart: r[0], spanEnd: r[1] };
   }
 
-  // 2. Contiguous substring match (preferring prefix or word-boundary occurrence)
   const firstIdx = norm.indexOf(token);
   if (firstIdx !== -1) {
     if (firstIdx === 0) {
@@ -339,9 +723,8 @@ function matchTokenInMap(token: string, map: NormMap, allowFuzzy: boolean): Toke
     };
   }
 
-  // 3. Separator-agnostic contiguous match (e.g. "agentworkbench" <-> "agent-workbench")
-  const strippedToken = [...token].filter((ch) => !SEP_CHAR_RE.test(ch)).join('');
-  if (strippedToken.length >= 2) {
+  const strippedToken = token.replace(SEP_CHAR_GLOBAL_RE, '');
+  if (strippedToken.length >= 2 && norm.length <= CONCISE_MAX_LEN) {
     let stripped = '';
     const normIdx: number[] = [];
     for (let i = 0; i < norm.length; i++) {
@@ -361,7 +744,6 @@ function matchTokenInMap(token: string, map: NormMap, allowFuzzy: boolean): Toke
 
   if (!allowFuzzy || token.length < 2) return null;
 
-  // 4. Compact ordered subsequence for concise fields
   if (CJK_RE.test(token)) {
     return matchCompactSubsequence(token, map, 6, Math.max(token.length * 4, token.length + 10), 44);
   }
@@ -376,18 +758,47 @@ function matchTokenInMap(token: string, map: NormMap, allowFuzzy: boolean): Toke
 /** Shared single-token matcher (used by server search to keep initials/fuzzy/NFKC parity with client). */
 export function matchTokenInText(token: string, rawText: string, allowFuzzy: boolean): boolean {
   if (!token || !rawText) return false;
-  return matchTokenInMap(token, buildNormMap(rawText), allowFuzzy) !== null;
+  const pt = prepareTerm(token);
+  if (rawText.length <= CONCISE_MAX_LEN) {
+    return scoreTokenInConcise(pt, rawText, getConciseCache(rawText), allowFuzzy) > 0;
+  }
+  return scoreTokenInBody(pt, normalizeSearchText(rawText)) > 0;
 }
 
 /** Extract a concise single-line snippet centered around the matched terms, with highlight ranges. */
 export function extractSearchSnippet(
   rawText: string,
   terms: readonly string[],
-  maxChars = 76,
+  maxChars = 88,
 ): { snippet: string; ranges: TextRange[] } {
   const clean = rawText.replace(/\s+/g, ' ').trim();
   if (!clean) return { snippet: '', ranges: [] };
-  const map = buildNormMap(clean);
+
+  // Fast pre-slice around the first match when rawText is very long (e.g. a 20KB card body)
+  // so buildNormMap never allocates arrays for tens of thousands of characters outside the snippet window.
+  let windowBase = clean;
+  let preTruncatedHead = false;
+  let preTruncatedTail = false;
+  if (clean.length > 600) {
+    const cleanNorm = normalizeSearchText(clean);
+    let anchor = -1;
+    for (const term of terms) {
+      const idx = cleanNorm.indexOf(term);
+      if (idx !== -1 && (anchor === -1 || idx < anchor)) anchor = idx;
+    }
+    if (anchor === -1) anchor = 0;
+    const approxRatio = cleanNorm.length ? clean.length / cleanNorm.length : 1;
+    const rawAnchor = Math.min(clean.length, Math.floor(anchor * approxRatio));
+    let sliceStart = Math.max(0, rawAnchor - 200);
+    let sliceEnd = Math.min(clean.length, rawAnchor + maxChars + 260);
+    if (sliceStart > 0 && clean.charCodeAt(sliceStart) >= 0xdc00 && clean.charCodeAt(sliceStart) <= 0xdfff) sliceStart++;
+    if (sliceEnd < clean.length && clean.charCodeAt(sliceEnd - 1) >= 0xd800 && clean.charCodeAt(sliceEnd - 1) <= 0xdbff) sliceEnd--;
+    preTruncatedHead = sliceStart > 0;
+    preTruncatedTail = sliceEnd < clean.length;
+    windowBase = clean.slice(sliceStart, sliceEnd);
+  }
+
+  const map = buildNormMap(windowBase);
   const hits: TextRange[] = [];
   for (const term of terms) {
     const m = matchTokenInMap(term, map, false) ?? matchTokenInMap(term, map, true);
@@ -395,28 +806,28 @@ export function extractSearchSnippet(
   }
   const merged = mergeRanges(hits);
   const anchorStart = merged[0]?.[0] ?? 0;
-  const anchorEnd = merged[0]?.[1] ?? Math.min(clean.length, maxChars);
+  const anchorEnd = merged[0]?.[1] ?? Math.min(windowBase.length, maxChars);
 
-  if (clean.length <= maxChars) {
-    return { snippet: clean, ranges: merged };
+  if (windowBase.length <= maxChars && !preTruncatedHead && !preTruncatedTail) {
+    return { snippet: windowBase, ranges: merged };
   }
 
-  const lead = Math.min(20, Math.floor((maxChars - Math.min(maxChars - 10, anchorEnd - anchorStart)) / 2));
+  const lead = Math.min(22, Math.floor((maxChars - Math.min(maxChars - 10, anchorEnd - anchorStart)) / 2));
   let winStart = Math.max(0, anchorStart - lead);
-  let winEnd = Math.min(clean.length, winStart + maxChars);
+  let winEnd = Math.min(windowBase.length, winStart + maxChars);
   if (winEnd - winStart < maxChars) {
     winStart = Math.max(0, winEnd - maxChars);
   }
-  if (winStart > 0 && clean.charCodeAt(winStart) >= 0xdc00 && clean.charCodeAt(winStart) <= 0xdfff) {
+  if (winStart > 0 && windowBase.charCodeAt(winStart) >= 0xdc00 && windowBase.charCodeAt(winStart) <= 0xdfff) {
     winStart++;
   }
-  if (winEnd < clean.length && clean.charCodeAt(winEnd - 1) >= 0xd800 && clean.charCodeAt(winEnd - 1) <= 0xdbff) {
+  if (winEnd < windowBase.length && windowBase.charCodeAt(winEnd - 1) >= 0xd800 && windowBase.charCodeAt(winEnd - 1) <= 0xdbff) {
     winEnd--;
   }
 
-  const prefix = winStart > 0 ? '…' : '';
-  const suffix = winEnd < clean.length ? '…' : '';
-  const slice = clean.slice(winStart, winEnd);
+  const prefix = winStart > 0 || preTruncatedHead ? '…' : '';
+  const suffix = winEnd < windowBase.length || preTruncatedTail ? '…' : '';
+  const slice = windowBase.slice(winStart, winEnd);
   const offset = prefix.length - winStart;
   const shifted: TextRange[] = [];
   for (const [s, e] of merged) {
@@ -430,7 +841,7 @@ export function extractSearchSnippet(
   };
 }
 
-function taskRecency(task: Task, session?: SessionInfo): number {
+export function taskRecency(task: Task, session?: SessionInfo): number {
   const base = Math.max(task.lastActiveAt ?? 0, session?.startedAt ?? 0, task.createdAt);
   if (!session || session.status === 'exited') {
     return Math.max(base, session?.statusSince ?? 0, task.phaseSince ?? 0);
@@ -439,17 +850,11 @@ function taskRecency(task: Task, session?: SessionInfo): number {
 }
 
 // 0: needs_you/working/starting live, 1: review/idle live, 2: approved live, 3: exited/unstarted, 4: archived.
-function browseTier(
-  task: Task,
-  session: SessionInfo | undefined,
-  tasks: readonly Task[],
-  sessionsById: ReadonlyMap<string, SessionInfo>,
-): number {
+function browseTierFast(task: Task, session: SessionInfo | undefined): number {
   if (task.phase === 'archived') return 4;
   if (session && session.status !== 'exited') {
     if (session.blocked || session.limit || session.status === 'needs_you') return 0;
     if (session.status === 'working' || session.status === 'starting') return 0;
-    if (isActionableReview(task, tasks, sessionsById, false)) return 1;
     if (task.phase === 'approved') return 2;
     return 1;
   }
@@ -457,17 +862,45 @@ function browseTier(
   return 3;
 }
 
-interface SearchField {
-  key: MatchSourceKey;
-  raw: string;
-  weight: number;
-  allowFuzzy: boolean;
-  map?: NormMap;
+interface CandidateMatch {
+  task: Task;
+  session?: SessionInfo;
+  project?: Project;
+  parentTask?: Task;
+  displayTitle: string;
+  score: number;
+  tier: number;
+  recency: number;
+  isActive: boolean;
+  matchSource?: MatchSourceKey;
+  snippetRaw?: string;
+  snippetMaxChars?: number;
+  serverHit?: TaskSearchServerHit;
 }
 
-function getFieldMap(f: SearchField): NormMap {
-  if (!f.map) f.map = buildNormMap(f.raw);
-  return f.map;
+function projectMatchesFilter(filterToken: string, project: Project | undefined): boolean {
+  if (!project) return false;
+  const pt = prepareTerm(filterToken);
+  if (project.name && scoreTokenInConcise(pt, project.name, getConciseCache(project.name), true) > 0) return true;
+  if (project.path && scoreTokenInConcise(pt, project.path, getConciseCache(project.path), false) > 0) return true;
+  return false;
+}
+
+function agentMatchesFilter(filterToken: string, agent: string, agentText: string): boolean {
+  if (agent.toLowerCase() === filterToken) return true;
+  const pt = prepareTerm(filterToken);
+  return scoreTokenInConcise(pt, agentText, getConciseCache(agentText), false) > 0;
+}
+
+function computeHighlightRanges(raw: string, tokens: readonly string[], allowFuzzy: boolean): TextRange[] {
+  if (!raw || !tokens.length) return [];
+  const map = buildNormMap(raw);
+  const ranges: TextRange[] = [];
+  for (const t of tokens) {
+    const hit = matchTokenInMap(t, map, allowFuzzy);
+    if (hit) ranges.push(...hit.ranges);
+  }
+  return mergeRanges(ranges);
 }
 
 export function searchTasks(input: TaskSearchInput): TaskSearchOutput {
@@ -479,7 +912,11 @@ export function searchTasks(input: TaskSearchInput): TaskSearchOutput {
     activityById = {},
     cliTools,
     query,
-    scope = 'all',
+    scope: rawScope = 'all',
+    projectId,
+    agent: agentFilterProp,
+    kind: rawKind = 'all',
+    sort = 'relevance',
     serverHits,
     limit = 80,
   } = input;
@@ -503,44 +940,40 @@ export function searchTasks(input: TaskSearchInput): TaskSearchOutput {
     return Boolean(s && s.status !== 'exited');
   };
 
-  const cardsByTaskId = new Map<string, Card[]>();
-  for (const c of cards) {
-    const list = cardsByTaskId.get(c.taskId);
-    if (list) list.push(c);
-    else cardsByTaskId.set(c.taskId, [c]);
-  }
+  const parsed = parseSearchQuery(query);
+  const effectiveScope: TaskSearchScope = parsed.scopeOverride ?? rawScope;
+  const effectiveKind: TaskSearchKind = parsed.kindOverride ?? rawKind;
+  const terms = parsed.terms;
+  const preparedTerms = terms.map(prepareTerm);
+  const fullQueryNorm = parsed.fullTextNorm;
 
-  const boundedQuery = query.trim().slice(0, TASK_SEARCH_QUERY_MAX);
-  const terms = tokenizeSearchQuery(boundedQuery);
-  const fullQueryNorm = normalizeSearchText(boundedQuery).trim();
+  // Only index cards by taskId when there are actual free-text terms to match.
+  const cardsByTaskId = terms.length > 0 && cards.length > 0 ? getCardsByTask(cards) : null;
 
-  const matchedAll: TaskSearchResult[] = [];
+  const matchedAll: CandidateMatch[] = [];
+  const normAgentProp = agentFilterProp ? normalizeSearchText(agentFilterProp) : '';
 
   for (const task of regularTasks) {
+    if (projectId && task.projectId !== projectId) continue;
+    if (effectiveKind === 'main' && task.delegation) continue;
+    if (effectiveKind === 'delegated' && !task.delegation) continue;
+
     const session = task.sessionId ? sessionsById.get(task.sessionId) : undefined;
     const project = projectsById.get(task.projectId);
-    const parentTask = task.delegation ? tasksById.get(task.delegation.parentTaskId) : undefined;
-    const delegSt = delegationState(task, session);
-    const displayTitle = delegSt ? delegationDisplayTitle(task.title) : task.title;
-    const active = isTaskActive(task, session);
 
-    if (terms.length === 0) {
-      matchedAll.push({
-        task,
-        session,
-        project,
-        parentTask,
-        displayTitle,
-        score: 0,
-        titleRanges: [],
-        projectRanges: [],
-        isActive: active,
-      });
-      continue;
+    if (parsed.projectFilters.length > 0) {
+      let ok = true;
+      for (const pf of parsed.projectFilters) {
+        if (!projectMatchesFilter(pf, project)) {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) continue;
     }
 
-    const act = session ? activityById[session.id] : undefined;
     const agent = session?.agent ?? task.agent;
+    const act = session ? activityById[session.id] : undefined;
     const agentText = [
       agent,
       agentLabel(agent, cliTools),
@@ -548,140 +981,274 @@ export function searchTasks(input: TaskSearchInput): TaskSearchOutput {
       act?.model ?? '',
     ].filter(Boolean).join(' ');
 
-    const statusParts: string[] = [];
-    if (task.phase === 'archived') statusParts.push('已归档 archived');
-    else if (task.phase === 'approved') statusParts.push('已通过 approved');
-    else if (task.phase === 'review') statusParts.push('待验收 review');
-    if (session) statusParts.push(STATUS_SEARCH_LABEL[session.status]);
-    else if (task.phase !== 'archived') statusParts.push('已退出 未启动');
-    if (task.delegation) {
-      statusParts.push('子任务 委派 delegated');
-      if (task.delegation.mode) statusParts.push(DELEGATION_MODE_LABEL[task.delegation.mode]);
-      if (delegSt) statusParts.push(DELEGATION_LABEL[delegSt]);
+    if (normAgentProp && agent.toLowerCase() !== normAgentProp) continue;
+    if (parsed.agentFilters.length > 0) {
+      let ok = true;
+      for (const af of parsed.agentFilters) {
+        if (!agentMatchesFilter(af, agent, agentText)) {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) continue;
     }
 
-    const actParts: string[] = [];
-    if (act?.summary) actParts.push(act.summary);
-    if (act?.filesWritten?.length) actParts.push(act.filesWritten.join(' '));
-    if (act?.filesRead?.length) actParts.push(act.filesRead.join(' '));
+    const parentTask = task.delegation ? tasksById.get(task.delegation.parentTaskId) : undefined;
+    const delegSt = delegationState(task, session);
+    const displayTitle = delegSt ? delegationDisplayTitle(task.title) : task.title;
+    const active = isTaskActive(task, session);
+    const tier = browseTierFast(task, session);
+    const recency = taskRecency(task, session);
 
-    const taskCards = cardsByTaskId.get(task.id) ?? [];
-    const fields: SearchField[] = [
-      { key: 'title', raw: displayTitle, weight: 1.0, allowFuzzy: true },
-    ];
-    if (task.title !== displayTitle) {
-      fields.push({ key: 'title', raw: task.title, weight: 0.96, allowFuzzy: true });
-    }
-    if (project?.name) {
-      fields.push({ key: 'project', raw: project.name, weight: 0.86, allowFuzzy: true });
-    }
-    const cleanLastPrompt = task.lastPrompt ? cleanPreviewText(task.lastPrompt) : '';
-    if (cleanLastPrompt) {
-      fields.push({ key: 'lastPrompt', raw: cleanLastPrompt, weight: 0.80, allowFuzzy: true });
-    }
-    if (task.delegation?.brief) {
-      fields.push({ key: 'brief', raw: task.delegation.brief, weight: 0.80, allowFuzzy: true });
-    }
-    const cleanPrompt = task.prompt ? cleanPreviewText(task.prompt) : '';
-    if (cleanPrompt && cleanPrompt !== cleanLastPrompt) {
-      fields.push({ key: 'prompt', raw: cleanPrompt, weight: 0.76, allowFuzzy: false });
-    }
-    if (parentTask?.title) {
-      fields.push({ key: 'parent', raw: parentTask.title, weight: 0.72, allowFuzzy: true });
-    }
-    if (agentText) {
-      fields.push({ key: 'agent', raw: agentText, weight: 0.68, allowFuzzy: false });
-    }
-    const idText = [delegationHandle(task.id), task.id, task.sessionId ?? ''].filter(Boolean).join(' ');
-    if (idText) {
-      fields.push({ key: 'id', raw: idText, weight: 0.70, allowFuzzy: false });
-    }
-    if (actParts.length) {
-      fields.push({ key: 'activity', raw: actParts.join(' '), weight: 0.66, allowFuzzy: false });
-    }
-    if (project?.path) {
-      fields.push({ key: 'path', raw: project.path, weight: 0.62, allowFuzzy: false });
-    }
-    if (statusParts.length) {
-      fields.push({ key: 'status', raw: statusParts.join(' '), weight: 0.60, allowFuzzy: false });
-    }
-    for (let ci = taskCards.length - 1; ci >= 0; ci--) {
-      const body = taskCards[ci].body;
-      if (body) fields.push({ key: 'card', raw: body, weight: 0.58, allowFuzzy: false });
+    if (preparedTerms.length === 0) {
+      matchedAll.push({
+        task,
+        session,
+        project,
+        parentTask,
+        displayTitle,
+        score: 0,
+        tier,
+        recency,
+        isActive: active,
+      });
+      continue;
     }
 
-    const titleMap = getFieldMap(fields[0]);
-    const projectField = fields.find((f) => f.key === 'project');
-    const titleRanges: TextRange[] = [];
-    const projectRanges: TextRange[] = [];
+    const cachedTask = getTaskNormalized(task, displayTitle);
+    const titleCache = getConciseCache(displayTitle);
+    const rawTitleCache = task.title !== displayTitle ? getConciseCache(task.title) : null;
+    const projectCache = project?.name ? getConciseCache(project.name) : null;
+    const lastPromptCache = cachedTask.cleanLastPrompt && cachedTask.cleanLastPrompt.length <= CONCISE_MAX_LEN
+      ? getConciseCache(cachedTask.cleanLastPrompt)
+      : null;
+    const briefCache = cachedTask.brief && cachedTask.brief.length <= CONCISE_MAX_LEN
+      ? getConciseCache(cachedTask.brief)
+      : null;
+    const parentCache = parentTask?.title ? getConciseCache(parentTask.title) : null;
+    const agentCache = agentText ? getConciseCache(agentText) : null;
+
+    const idParts = [
+      session?.nativeSessionId ?? '',
+      delegationHandle(task.id),
+      task.id,
+      task.sessionId ?? '',
+    ].filter(Boolean);
+    const idText = idParts.join(' ');
+    const idCache = idText ? getConciseCache(idText) : null;
+    const pathCache = project?.path ? getConciseCache(project.path) : null;
+
+    let statusText = '';
+    let statusCache: ConciseTextCache | null = null;
+    const ensureStatus = () => {
+      if (statusCache) return statusCache;
+      const statusParts: string[] = [];
+      if (task.phase === 'archived') statusParts.push('已归档 archived');
+      else if (task.phase === 'approved') statusParts.push('已通过 approved');
+      else if (task.phase === 'review') statusParts.push('待验收 review');
+      if (session) statusParts.push(STATUS_SEARCH_LABEL[session.status]);
+      else if (task.phase !== 'archived') statusParts.push('已退出 未启动');
+      if (task.delegation) {
+        statusParts.push('子任务 委派 delegated');
+        if (task.delegation.mode) statusParts.push(DELEGATION_MODE_LABEL[task.delegation.mode]);
+        if (delegSt) statusParts.push(DELEGATION_LABEL[delegSt]);
+      }
+      statusText = statusParts.join(' ');
+      statusCache = getConciseCache(statusText);
+      return statusCache;
+    };
+
+    let actRaw: string | null = null;
+    let actNorm = '';
+    const ensureAct = () => {
+      if (actRaw !== null) return actNorm;
+      const actParts: string[] = [];
+      if (act?.summary) actParts.push(act.summary);
+      if (act?.filesWritten?.length) actParts.push(act.filesWritten.join(' '));
+      if (act?.filesRead?.length) actParts.push(act.filesRead.join(' '));
+      actRaw = actParts.join(' ');
+      actNorm = actRaw ? normalizeSearchText(actRaw) : '';
+      return actNorm;
+    };
+
+    const taskCards = cardsByTaskId?.get(task.id);
 
     let totalScore = 0;
     let localMatchedCount = 0;
     let allLocalMatched = true;
     let allInTitle = true;
-    let bestNonTitle: { field: SearchField; score: number } | null = null;
+    let bestNonTitle: { key: MatchSourceKey; raw: string; score: number } | null = null;
 
-    for (const term of terms) {
+    for (const pt of preparedTerms) {
       let bestTermScore = 0;
-      let bestField: SearchField | null = null;
+      let bestKey: MatchSourceKey | null = null;
+      let bestRaw = '';
 
-      const titleHit = matchTokenInMap(term, titleMap, true);
-      if (titleHit) {
-        titleRanges.push(...titleHit.ranges);
-        const s = titleHit.tier * fields[0].weight;
-        bestTermScore = s;
-        bestField = fields[0];
+      const titleTier = scoreTokenInConcise(pt, displayTitle, titleCache, true);
+      if (titleTier > 0) {
+        bestTermScore = titleTier * 1.0;
+        bestKey = 'title';
+        bestRaw = displayTitle;
       } else {
         allInTitle = false;
       }
 
-      if (projectField) {
-        const projHit = matchTokenInMap(term, getFieldMap(projectField), true);
-        if (projHit) {
-          projectRanges.push(...projHit.ranges);
-          const s = projHit.tier * projectField.weight;
+      if (rawTitleCache && bestTermScore < 96) {
+        const t = scoreTokenInConcise(pt, task.title, rawTitleCache, true);
+        const s = t * 0.96;
+        if (s > bestTermScore) {
+          bestTermScore = s;
+          bestKey = 'title';
+          bestRaw = task.title;
+        }
+      }
+
+      if (projectCache && project?.name && bestTermScore < 86) {
+        const t = scoreTokenInConcise(pt, project.name, projectCache, true);
+        const s = t * 0.86;
+        if (s > bestTermScore) {
+          bestTermScore = s;
+          bestKey = 'project';
+          bestRaw = project.name;
+        }
+      }
+
+      if (cachedTask.cleanLastPrompt && bestTermScore < 80) {
+        const t = lastPromptCache
+          ? scoreTokenInConcise(pt, cachedTask.cleanLastPrompt, lastPromptCache, true)
+          : scoreTokenInBody(pt, cachedTask.cleanLastPromptNorm);
+        const s = t * 0.80;
+        if (s > bestTermScore) {
+          bestTermScore = s;
+          bestKey = 'lastPrompt';
+          bestRaw = cachedTask.cleanLastPrompt;
+        }
+      }
+
+      if (cachedTask.brief && bestTermScore < 80) {
+        const t = briefCache
+          ? scoreTokenInConcise(pt, cachedTask.brief, briefCache, true)
+          : scoreTokenInBody(pt, cachedTask.briefNorm);
+        const s = t * 0.80;
+        if (s > bestTermScore) {
+          bestTermScore = s;
+          bestKey = 'brief';
+          bestRaw = cachedTask.brief;
+        }
+      }
+
+      if (cachedTask.cleanPrompt && bestTermScore < 76) {
+        const t = scoreTokenInBody(pt, cachedTask.cleanPromptNorm);
+        const s = t * 0.76;
+        if (s > bestTermScore) {
+          bestTermScore = s;
+          bestKey = 'prompt';
+          bestRaw = cachedTask.cleanPrompt;
+        }
+      }
+
+      if (idCache && bestTermScore < 75) {
+        const t = scoreTokenInConcise(pt, idText, idCache, false);
+        const s = t * 0.75;
+        if (s > bestTermScore) {
+          bestTermScore = s;
+          bestKey = 'id';
+          // Prefer displaying the specific matched ID (nativeSessionId first) rather than concatenating all 4 IDs.
+          bestRaw = idParts.find((part) => normalizeSearchText(part).includes(pt.token))
+            ?? idParts.find((part) => part.toLowerCase().replace(SEP_CHAR_GLOBAL_RE, '').includes(pt.stripped))
+            ?? idParts[0]
+            ?? idText;
+        }
+      }
+
+      if (parentCache && parentTask?.title && bestTermScore < 72) {
+        const t = scoreTokenInConcise(pt, parentTask.title, parentCache, true);
+        const s = t * 0.72;
+        if (s > bestTermScore) {
+          bestTermScore = s;
+          bestKey = 'parent';
+          bestRaw = parentTask.title;
+        }
+      }
+
+      if (agentCache && bestTermScore < 68) {
+        const t = scoreTokenInConcise(pt, agentText, agentCache, false);
+        const s = t * 0.68;
+        if (s > bestTermScore) {
+          bestTermScore = s;
+          bestKey = 'agent';
+          bestRaw = agentText;
+        }
+      }
+
+      if (act && bestTermScore < 66) {
+        const an = ensureAct();
+        if (an) {
+          const t = scoreTokenInBody(pt, an);
+          const s = t * 0.66;
           if (s > bestTermScore) {
             bestTermScore = s;
-            bestField = projectField;
+            bestKey = 'activity';
+            bestRaw = actRaw ?? '';
           }
         }
       }
 
-      for (const f of fields) {
-        if (f === fields[0] || f === projectField) continue;
-        if (bestTermScore >= 100 * f.weight) continue;
-        const hit = matchTokenInMap(term, getFieldMap(f), f.allowFuzzy);
-        if (!hit) continue;
-        const s = hit.tier * f.weight;
+      if (pathCache && project?.path && bestTermScore < 62) {
+        const t = scoreTokenInConcise(pt, project.path, pathCache, false);
+        const s = t * 0.62;
         if (s > bestTermScore) {
           bestTermScore = s;
-          bestField = f;
+          bestKey = 'path';
+          bestRaw = project.path;
         }
       }
 
-      if (!bestField) {
+      if (bestTermScore < 60) {
+        const sc = ensureStatus();
+        const t = scoreTokenInConcise(pt, statusText, sc, false);
+        const s = t * 0.60;
+        if (s > bestTermScore) {
+          bestTermScore = s;
+          bestKey = 'status';
+          bestRaw = statusText;
+        }
+      }
+
+      if (taskCards && bestTermScore < 58 && taskCards.joinedNorm.includes(pt.token)) {
+        for (let ci = taskCards.cards.length - 1; ci >= 0; ci--) {
+          const card = taskCards.cards[ci];
+          const t = scoreTokenInBody(pt, getCardNorm(card));
+          if (t === 0) continue;
+          const s = t * 0.58;
+          if (s > bestTermScore) {
+            bestTermScore = s;
+            bestKey = 'card';
+            bestRaw = card.body;
+            if (t >= 88) break;
+          }
+        }
+      }
+
+      if (!bestKey) {
         allLocalMatched = false;
         continue;
       }
 
       localMatchedCount++;
       totalScore += bestTermScore;
-      if (bestField.key !== 'title' && (!bestNonTitle || bestTermScore > bestNonTitle.score)) {
-        bestNonTitle = { field: bestField, score: bestTermScore };
+      if (bestKey !== 'title' && (!bestNonTitle || bestTermScore > bestNonTitle.score)) {
+        bestNonTitle = { key: bestKey, raw: bestRaw, score: bestTermScore };
       }
     }
 
     const serverHit = serverHits?.get(task.id);
-    const tier = browseTier(task, session, regularTasks, sessionsById);
     const livenessBoost = tier === 0 ? 4 : tier === 1 ? 3 : tier === 2 ? 2 : tier === 3 ? 1 : 0;
 
     if (!allLocalMatched) {
       if (!serverHit) continue;
-      // Same per-term average scale as local hits: transcript/server terms contribute 34 each,
-      // capped strictly below exact local title hits regardless of query length.
-      const serverTerms = terms.length - localMatchedCount;
-      const blendedAvg = (totalScore + serverTerms * 34) / terms.length;
-      const snippetInfo = extractSearchSnippet(serverHit.snippet, terms, 84);
+      const serverTerms = preparedTerms.length - localMatchedCount;
+      const blendedAvg = (totalScore + serverTerms * 34) / preparedTerms.length;
       const sourceKey: MatchSourceKey =
         serverHit.source === 'transcript' ? 'transcript' : serverHit.source === 'card' ? 'card' : 'prompt';
       matchedAll.push({
@@ -691,31 +1258,30 @@ export function searchTasks(input: TaskSearchInput): TaskSearchOutput {
         parentTask,
         displayTitle,
         score: Math.min(68, blendedAvg) + livenessBoost,
-        titleRanges: mergeRanges(titleRanges),
-        projectRanges: mergeRanges(projectRanges),
-        matchSource: sourceKey,
-        snippet: snippetInfo.snippet,
-        snippetRanges: snippetInfo.ranges,
+        tier,
+        recency,
         isActive: active,
+        matchSource: sourceKey,
+        snippetRaw: serverHit.snippet,
+        snippetMaxChars: 96,
+        serverHit,
       });
       continue;
     }
 
-    let avgScore = totalScore / terms.length;
+    let avgScore = totalScore / preparedTerms.length;
     if (allInTitle) avgScore += 14;
-    if (terms.length > 1) {
-      if (titleMap.norm.includes(fullQueryNorm)) avgScore += 22;
-      else if (cleanLastPrompt && normalizeSearchText(cleanLastPrompt).includes(fullQueryNorm)) avgScore += 10;
-      else if (cleanPrompt && normalizeSearchText(cleanPrompt).includes(fullQueryNorm)) avgScore += 8;
+    if (preparedTerms.length > 1 && fullQueryNorm) {
+      if (titleCache.norm.includes(fullQueryNorm)) avgScore += 22;
+      else if (cachedTask.cleanLastPromptNorm && cachedTask.cleanLastPromptNorm.includes(fullQueryNorm)) avgScore += 10;
+      else if (cachedTask.cleanPromptNorm && cachedTask.cleanPromptNorm.includes(fullQueryNorm)) avgScore += 8;
     }
 
     let matchSource: MatchSourceKey | undefined;
-    let snippet: string | undefined;
-    let snippetRanges: TextRange[] | undefined;
-
-    const mergedTitleRanges = mergeRanges(titleRanges);
+    let snippetRaw: string | undefined;
+    let snippetMaxChars: number | undefined;
     if (bestNonTitle) {
-      matchSource = bestNonTitle.field.key;
+      matchSource = bestNonTitle.key;
       if (
         matchSource === 'prompt' ||
         matchSource === 'lastPrompt' ||
@@ -723,17 +1289,12 @@ export function searchTasks(input: TaskSearchInput): TaskSearchOutput {
         matchSource === 'card' ||
         matchSource === 'activity' ||
         matchSource === 'path' ||
-        matchSource === 'parent'
+        matchSource === 'parent' ||
+        matchSource === 'id'
       ) {
-        const sn = extractSearchSnippet(bestNonTitle.field.raw, terms, 76);
-        snippet = sn.snippet;
-        snippetRanges = sn.ranges;
+        snippetRaw = bestNonTitle.raw;
+        snippetMaxChars = 88;
       }
-    } else if (!mergedTitleRanges.length && serverHit) {
-      matchSource = serverHit.source === 'transcript' ? 'transcript' : serverHit.source === 'card' ? 'card' : 'prompt';
-      const sn = extractSearchSnippet(serverHit.snippet, terms, 84);
-      snippet = sn.snippet;
-      snippetRanges = sn.ranges;
     }
 
     matchedAll.push({
@@ -743,12 +1304,13 @@ export function searchTasks(input: TaskSearchInput): TaskSearchOutput {
       parentTask,
       displayTitle,
       score: avgScore + livenessBoost,
-      titleRanges: mergedTitleRanges,
-      projectRanges: mergeRanges(projectRanges),
-      matchSource,
-      snippet,
-      snippetRanges,
+      tier,
+      recency,
       isActive: active,
+      matchSource,
+      snippetRaw,
+      snippetMaxChars,
+      serverHit,
     });
   }
 
@@ -760,18 +1322,23 @@ export function searchTasks(input: TaskSearchInput): TaskSearchOutput {
   }
 
   const scoped = matchedAll.filter((r) => {
-    if (scope === 'active') return r.isActive;
-    if (scope === 'archived') return r.task.phase === 'archived';
+    if (effectiveScope === 'active') return r.isActive;
+    if (effectiveScope === 'archived') return r.task.phase === 'archived';
     return true;
   });
 
-  if (terms.length === 0) {
+  if (sort === 'recent') {
+    scoped.sort((a, b) =>
+      b.recency - a.recency ||
+      b.score - a.score ||
+      a.tier - b.tier ||
+      b.task.createdAt - a.task.createdAt,
+    );
+  } else if (preparedTerms.length === 0) {
     scoped.sort((a, b) => {
-      const ta = browseTier(a.task, a.session, regularTasks, sessionsById);
-      const tb = browseTier(b.task, b.session, regularTasks, sessionsById);
-      if (ta !== tb) return ta - tb;
+      if (a.tier !== b.tier) return a.tier - b.tier;
       return (
-        taskRecency(b.task, b.session) - taskRecency(a.task, a.session) ||
+        b.recency - a.recency ||
         (b.session?.startedAt ?? 0) - (a.session?.startedAt ?? 0) ||
         b.task.createdAt - a.task.createdAt
       );
@@ -780,15 +1347,54 @@ export function searchTasks(input: TaskSearchInput): TaskSearchOutput {
     scoped.sort((a, b) => {
       const diff = b.score - a.score;
       if (Math.abs(diff) > 0.01) return diff;
-      const ta = browseTier(a.task, a.session, regularTasks, sessionsById);
-      const tb = browseTier(b.task, b.session, regularTasks, sessionsById);
-      if (ta !== tb) return ta - tb;
-      return taskRecency(b.task, b.session) - taskRecency(a.task, a.session) || b.task.createdAt - a.task.createdAt;
+      if (a.tier !== b.tier) return a.tier - b.tier;
+      return b.recency - a.recency || b.task.createdAt - a.task.createdAt;
     });
   }
 
+  // Defer NormMap highlighting & snippet extraction to ONLY the final displayed slice (<= limit).
+  const projectHighlightTerms = parsed.projectFilters.length ? [...terms, ...parsed.projectFilters] : terms;
+  const results: TaskSearchResult[] = scoped.slice(0, limit).map((c) => {
+    const titleRanges = terms.length ? computeHighlightRanges(c.displayTitle, terms, true) : [];
+    const projectRanges = c.project?.name && projectHighlightTerms.length
+      ? computeHighlightRanges(c.project.name, projectHighlightTerms, true)
+      : [];
+
+    let matchSource = c.matchSource;
+    let snippet: string | undefined;
+    let snippetRanges: TextRange[] | undefined;
+
+    if (c.snippetRaw && terms.length) {
+      const sn = extractSearchSnippet(c.snippetRaw, terms, c.snippetMaxChars ?? 88);
+      snippet = sn.snippet;
+      snippetRanges = sn.ranges;
+    } else if (!titleRanges.length && c.serverHit && terms.length) {
+      matchSource = c.serverHit.source === 'transcript' ? 'transcript' : c.serverHit.source === 'card' ? 'card' : 'prompt';
+      const sn = extractSearchSnippet(c.serverHit.snippet, terms, 96);
+      snippet = sn.snippet;
+      snippetRanges = sn.ranges;
+    }
+
+    return {
+      task: c.task,
+      session: c.session,
+      project: c.project,
+      parentTask: c.parentTask,
+      displayTitle: c.displayTitle,
+      score: c.score,
+      recency: c.recency,
+      titleRanges,
+      projectRanges,
+      matchSource,
+      snippet,
+      snippetRanges,
+      isActive: c.isActive,
+    };
+  });
+
   return {
-    results: scoped.slice(0, limit),
+    results,
+    totalScoped: scoped.length,
     counts: {
       all: matchedAll.length,
       active: activeCount,
