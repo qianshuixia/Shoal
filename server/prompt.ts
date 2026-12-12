@@ -82,7 +82,7 @@ export function screenText(screen: string[]): string[] {
 const clipLabel = (label: string) => (label.length > MAX_LABEL_CHARS ? `${label.slice(0, MAX_LABEL_CHARS - 1)}…` : label);
 
 // The selection cursors a TUI menu draws; one set for reading a menu and for refusing Enter over a half-drawn one.
-const CURSOR = '[❯›>▸▶]';
+const CURSOR = '[❯›>▸▶→]';
 const MENU_RE = new RegExp(`^\\s*(?:(?:${CURSOR}|\\*)\\s*)?(\\d)[.)]\\s+(.+?)\\s*$`);
 const YN_RE = /[([]\s*y\s*\/\s*n\s*[)\]]/i;
 // TUI dialogs draw a frame; its side borders are not part of the text.
@@ -90,7 +90,17 @@ const unbox = (line: string) => line.replace(/^\s*[│┃║|]/, '').replace(/[�
 const isFrame = (line: string) => /^[\s─━═╭╮╰╯┌┐└┘│┃║|]*$/.test(line);
 // Lines a dialog may draw under its options (hints like "Esc to cancel", a closing frame).
 const MAX_FOOTER_LINES = 2;
+const MAX_ARROW_FOOTER_LINES = 3;
+const MAX_ARROW_OPTIONS = 12;
 const CURSOR_RE = new RegExp(`^\\s*${CURSOR}`);
+const ARROW_CURSOR_RE = new RegExp(`^(\\s*)${CURSOR}\\s+(.+?)\\s*$`);
+const ARROW_SCROLL_INFO_RE = /^\(\d+\/\d+\)$/;
+const ARROW_NAV_HINT_RE = /(?:^|[\s·•|│])(?:↑↓|↑\/↓|↓\/↑)\s+(?:to\s+)?(?:navigate|move|select)(?:$|[\s·•|│])/i;
+const ARROW_CONFIRM_HINT_RE = /(?:^|[\s·•|│])enter\s+(?:to\s+)?(?:select|confirm|save|finish|submit|choose)(?:$|[\s·•|│])/i;
+const ARROW_CANCEL_HINT_RE = /(?:^|[\s·•|│])(?:esc(?:ape)?(?:\/ctrl\+c)?|ctrl\+c)\s+(?:to\s+)?(?:cancel|skip(?:\s+setup)?|close|exit)(?:$|[\s·•|│])/i;
+const ARROW_UNSUPPORTED_HINT_RE = /(?:^|[\s·•|│])(?:space\s+(?:to\s+)?(?:toggle|select|check)|type\s+to\s+input)(?:$|[\s·•|│])/i;
+const ARROW_CANCEL_OPTION_RE = /^(?:cancel|取消|skip(?:\s+setup)?)$/i;
+const CJK_RE = /[\u3000-\u303f\u3400-\u9fff\uf900-\ufaff\uff00-\uffef]/;
 // A line that is nothing but an instruction to press Enter to go on: the only evidence that Enter answers a startup
 // screen ("Do not press Enter", "select, then press Enter" are not).
 const ENTER_LINE_RE = /^\s*(?:press|hit)\s+enter\s+to\s+(?:continue|confirm|proceed|accept)[\s.…!]*$/i;
@@ -127,6 +137,101 @@ function bottomMenu(lines: string[]): PromptKey[] | null {
     if (m[1] === '1') break;
   }
   return cursor && items.length >= 2 && items[0].data === '1' ? items : null;
+}
+
+function joinWrappedOption(prev: string, next: string): string {
+  const a = prev.trimEnd();
+  const b = next.trimStart();
+  if (!a) return b;
+  if (!b) return a;
+  return CJK_RE.test(a[a.length - 1]) || CJK_RE.test(b[0]) ? a + b : `${a} ${b}`;
+}
+
+function parseArrowHint(line: string): { hasCancel: boolean } | null {
+  const t = line.trim();
+  if (!t || t.length > 160 || /[.。!?;:]$/.test(t)) return null;
+  if (ARROW_UNSUPPORTED_HINT_RE.test(t)) return null;
+  if (!ARROW_NAV_HINT_RE.test(t) || !ARROW_CONFIRM_HINT_RE.test(t)) return null;
+  return { hasCancel: ARROW_CANCEL_HINT_RE.test(t) };
+}
+
+// Unnumbered arrow-navigated selector dialogs (e.g. Pi CLI's ExtensionSelectorComponent / TrustSelectorComponent):
+// a contiguous option block with exactly one selection cursor (`→ Yes` / `  No`) directly above an explicit
+// `↑↓ navigate  enter select` hint bar (optionally followed by a closing rule and up to 3 status footer rows).
+function arrowMenu(lines: string[]): PromptKey[] | null {
+  const text = lines.map(unbox);
+  let hintIdx = -1;
+  let hintInfo: { hasCancel: boolean } | null = null;
+  let footer = 0;
+  for (let i = text.length - 1; i >= 0; i--) {
+    const line = text[i];
+    if (!line.trim() || isFrame(line)) continue;
+    const parsed = parseArrowHint(line);
+    if (parsed) {
+      hintIdx = i;
+      hintInfo = parsed;
+      break;
+    }
+    if (++footer > MAX_ARROW_FOOTER_LINES) return null;
+  }
+  if (hintIdx < 0 || !hintInfo) return null;
+
+  let end = hintIdx - 1;
+  while (end >= 0 && !text[end].trim()) end--;
+  if (end >= 0 && ARROW_SCROLL_INFO_RE.test(text[end].trim())) {
+    end--;
+    while (end >= 0 && !text[end].trim()) end--;
+  }
+  if (end < 0 || isFrame(text[end])) return null;
+
+  let start = end;
+  while (start > 0 && text[start - 1].trim() && !isFrame(text[start - 1])) start--;
+  const block = text.slice(start, end + 1);
+
+  let cursorIndent = -1;
+  let cursorCount = 0;
+  for (const row of block) {
+    const m = ARROW_CURSOR_RE.exec(row);
+    if (m) {
+      cursorCount++;
+      cursorIndent = m[1].length;
+    }
+  }
+  if (cursorCount !== 1 || cursorIndent < 0) return null;
+
+  const options: Array<{ label: string; isCursor: boolean }> = [];
+  for (const row of block) {
+    const cm = ARROW_CURSOR_RE.exec(row);
+    if (cm) {
+      options.push({ label: cm[2], isCursor: true });
+      continue;
+    }
+    const trimmed = row.trim();
+    const indent = row.length - row.trimStart().length;
+    if (indent >= cursorIndent + 1 && indent <= cursorIndent + 4) {
+      options.push({ label: trimmed, isCursor: false });
+    } else if (options.length > 0 && (indent === cursorIndent || indent > cursorIndent + 4)) {
+      options[options.length - 1].label = joinWrappedOption(options[options.length - 1].label, trimmed);
+    } else if (options.length === 0) {
+      // Unseparated title/header line above the option rows.
+      continue;
+    } else {
+      return null;
+    }
+  }
+
+  const cursorIdx = options.findIndex(o => o.isCursor);
+  if (cursorIdx < 0 || options.length < 2 || options.length > MAX_ARROW_OPTIONS) return null;
+
+  const keys: PromptKey[] = options.map((opt, idx) => {
+    const delta = idx - cursorIdx;
+    const moves = delta > 0 ? '\x1b[B'.repeat(delta) : delta < 0 ? '\x1b[A'.repeat(-delta) : '';
+    return { label: opt.label, data: `${moves}\r` };
+  });
+  if (hintInfo.hasCancel && !options.some(o => ARROW_CANCEL_OPTION_RE.test(o.label))) {
+    keys.push({ label: '取消 (Esc)', data: '\x1b' });
+  }
+  return keys;
 }
 
 function closedStartupFrame(lines: string[], last: number, rightBorders?: ReadonlyMap<string, number>): boolean {
@@ -183,7 +288,7 @@ export function classifyPrompt(
 ): { kind: PromptKind; keys: PromptKey[] } {
   const tail = lines.filter(l => l.trim() && !isFrame(l)).slice(-2).join('\n');
   if (YN_RE.test(tail)) return { kind: 'yn', keys: [{ label: '是 (y)', data: 'y' }, { label: '否 (n)', data: 'n' }] };
-  const menu = bottomMenu(lines);
+  const menu = bottomMenu(lines) ?? arrowMenu(lines);
   if (menu) return { kind: 'menu', keys: menu };
   if (blocked === 'startup' && startupEnter(lines, rightBorders)) {
     return { kind: 'confirm', keys: [{ label: '确认 (Enter)', data: '\r' }] };

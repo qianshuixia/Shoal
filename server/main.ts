@@ -32,6 +32,7 @@ const usage = createUsage({ stateDir, source: store });
 const { server, mobile, taskSearcher } = createApp({ port, token, store, sessions, stateDir, usage, onShutdown: () => shutdown() });
 
 server.listen(port, '127.0.0.1', () => {
+  sessions.pruneStalePeerAuthFiles();
   console.log(`Shoal on http://127.0.0.1:${port}`);
   console.log(`agents: ${enabledAgentsFrom(store.settings()).join(', ') || '(none)'}  state: ${stateDir}`);
   // Keeps the totals current even if nobody opens the stats tab, before the CLIs clean up old transcripts.

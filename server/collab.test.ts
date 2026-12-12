@@ -1772,4 +1772,182 @@ describe('cross-CLI delegation', () => {
       await h.close();
     }
   });
+
+  it('Codex WORKBENCH_PEER_AUTH_FILE works across create/switch/resume/delegate under stripped env and reports accurate diagnostics', { timeout: 30_000 }, async () => {
+    process.env.WORKBENCH_FAKE_AGENT = '1';
+    const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-collab-codexhome-'));
+    const prevHome = process.env.CODEX_HOME;
+    process.env.CODEX_HOME = codexHome;
+    // Unknown model_provider makes headless handoff card generation fail-fast (<50ms) and use fallbackCard without network calls.
+    fs.writeFileSync(
+      path.join(codexHome, 'config.toml'),
+      'model_provider = "test_noop"\n\n[shell_environment_policy]\ninherit = "core"\n',
+      'utf8',
+    );
+
+    const h = await setupHarness();
+    const shoalCli = path.join(h.stateDir, 'bin', 'shoal-cli.mjs');
+    const extractAuthFile = (args: string[]) => {
+      const prefix = 'shell_environment_policy.set.WORKBENCH_PEER_AUTH_FILE=';
+      const hit = args.find(a => a.startsWith(prefix));
+      return hit ? JSON.parse(hit.slice(prefix.length)) as string : '';
+    };
+    // Simulate Codex inherit="core" shell env: NO WORKBENCH_PORT / WORKBENCH_PEER_TOKEN / WORKBENCH_SESSION_ID at all!
+    const coreEnvWithAuthFile = (authFile: string): Record<string, string> => ({
+      PATH: process.env.PATH ?? process.env.Path ?? '',
+      SystemRoot: process.env.SystemRoot ?? '',
+      ComSpec: process.env.ComSpec ?? '',
+      CODEX_SESSION_ID: '01999999-0000-7000-8000-000000000001',
+      CODEX_THREAD_ID: '01999999-0000-7000-8000-000000000001',
+      WORKBENCH_PEER_AUTH_FILE: authFile,
+    });
+
+    try {
+      const p1 = (await h.api('POST', '/api/projects', { name: 'Alpha', path: h.projDir })).json;
+      const p2 = (await h.api('POST', '/api/projects', { name: 'Beta', path: h.projDir2 })).json;
+      await h.api('POST', '/api/tasks', { projectId: p2.id, agent: 'fake', title: 'Other Project Task', prompt: 'hi' });
+
+      // 1. Start as claude, then switch to codex (reproduces the exact claude -> codex handoff scenario).
+      const claudeTask = (await h.api('POST', '/api/tasks', { projectId: p1.id, agent: 'claude', title: 'Main Task', prompt: 'init' })).json;
+      await h.hook(claudeTask.session.id, 'claude', 'Stop', { last_assistant_message: 'claude done' });
+      const switched = await h.api('POST', `/api/tasks/${claudeTask.task.id}/switch`, { agent: 'codex', note: 'continue on codex' });
+      expect(switched.status).toBe(200);
+      const cxSid1 = switched.json.session.id as string;
+      const cxRec1 = h.spawnBySession.get(cxSid1)!;
+      const authFile1 = extractAuthFile(cxRec1.args);
+      expect(authFile1).toContain(path.join(h.stateDir, 'peer-auth'));
+      expect(fs.existsSync(authFile1)).toBe(true);
+      expect(cxRec1.args.join(' ')).not.toContain(cxRec1.peerToken);
+
+      // With all WORKBENCH_* stripped except WORKBENCH_PEER_AUTH_FILE, status / peers / quota / delegate all succeed!
+      const env1 = coreEnvWithAuthFile(authFile1);
+      const statusRes = await runCli(process.execPath, [shoalCli, 'status', '--json'], { cwd: h.projDir, env: env1 });
+      expect(statusRes.code).toBe(0);
+      expect(JSON.parse(statusRes.stdout).tasks).toEqual([]);
+
+      const peersRes = await runCli(process.execPath, [shoalCli, 'peers', '--json'], { cwd: h.projDir, env: env1 });
+      expect(peersRes.code).toBe(0);
+      const peersData = JSON.parse(peersRes.stdout);
+      expect(peersData.projectName).toBe('Alpha');
+      expect(peersData.tasks.every((t: { title: string }) => t.title !== 'Other Project Task')).toBe(true);
+
+      const quotaRes = await runCli(process.execPath, [shoalCli, 'quota', '--json'], { cwd: h.projDir, env: env1 });
+      expect(quotaRes.code).toBe(0);
+      expect(JSON.parse(quotaRes.stdout)).toHaveProperty('agents');
+
+      // Delegate a child task via WORKBENCH_PEER_AUTH_FILE and verify child cannot delegate further.
+      const delegRes = await runCli(
+        process.execPath,
+        [shoalCli, 'delegate', 'codex', '--review', '--title', 'Codex Review', '-m', 'review auth'],
+        { cwd: h.projDir, env: env1 },
+      );
+      expect(delegRes.code).toBe(0);
+      const statusAfter = JSON.parse((await runCli(process.execPath, [shoalCli, 'status', '--json'], { cwd: h.projDir, env: env1 })).stdout);
+      expect(statusAfter.tasks).toHaveLength(1);
+      const childTask = statusAfter.tasks[0];
+      const childRec = [...h.spawnBySession.values()].find(r => r.sessionId !== cxSid1 && extractAuthFile(r.args));
+      expect(childRec).toBeTruthy();
+      const childAuthFile = extractAuthFile(childRec!.args);
+      expect(childAuthFile).not.toBe(authFile1);
+      // Child session attempting recursive delegate MUST be rejected with 403 (exit 3).
+      const childRecursive = await runCli(
+        process.execPath,
+        [shoalCli, 'delegate', 'fake', '-m', 'nested'],
+        { cwd: h.projDir, env: coreEnvWithAuthFile(childAuthFile) },
+      );
+      expect(childRecursive.code).toBe(3);
+      // Child completes its review round (Stop hook), then parent settles it cleanly via WORKBENCH_PEER_AUTH_FILE.
+      await h.hook(childRec!.sessionId, 'codex', 'Stop', { last_assistant_message: 'VERDICT: PASS' });
+      const doneRes = await runCli(process.execPath, [shoalCli, 'done', childTask.handle], { cwd: h.projDir, env: env1 });
+      expect(doneRes.code).toBe(0);
+
+      // 2. Resume Codex session: old authFile1 is removed, new authFile2 works, and stale authFile1 fails cleanly.
+      await h.hook(cxSid1, 'codex', 'SessionStart', { session_id: 'codex-native-abc', source: 'startup' });
+      await h.hook(cxSid1, 'codex', 'UserPromptSubmit', { session_id: 'codex-native-abc', prompt: 'hi' });
+      cxRec1.emitExit(0);
+      expect(fs.existsSync(authFile1)).toBe(false);
+
+      const resumed = await h.api('POST', `/api/tasks/${claudeTask.task.id}/resume`, {});
+      expect(resumed.status).toBe(200);
+      const cxSid2 = resumed.json.session.id as string;
+      const cxRec2 = h.spawnBySession.get(cxSid2)!;
+      const authFile2 = extractAuthFile(cxRec2.args);
+      expect(authFile2).toBeTruthy();
+      expect(authFile2).not.toBe(authFile1);
+      expect(fs.existsSync(authFile2)).toBe(true);
+      const resumedStatus = await runCli(process.execPath, [shoalCli, 'status', '--json'], {
+        cwd: h.projDir,
+        env: { ...coreEnvWithAuthFile(authFile2), CODEX_SESSION_ID: 'codex-native-abc', CODEX_THREAD_ID: 'codex-native-abc' },
+      });
+      expect(resumedStatus.code).toBe(0);
+
+      // Cross-session context binding: replaying authFile2 from a room bot / different WORKBENCH_SESSION_ID MUST be rejected with 403!
+      const wrongSessionRes = await runCli(process.execPath, [shoalCli, 'status', '--json'], {
+        cwd: h.projDir,
+        env: { ...coreEnvWithAuthFile(authFile2), WORKBENCH_SESSION_ID: 'different-bot-session' },
+      });
+      expect(wrongSessionRes.code).toBe(3);
+      expect(wrongSessionRes.stderr).toContain('当前会话不匹配');
+
+      // Malformed non-hex token in peer-auth file is rejected locally before any network call.
+      const badTokFile = path.join(h.stateDir, 'bad-peer-auth.json');
+      fs.writeFileSync(badTokFile, JSON.stringify({ port: Number(cxRec1.env.WORKBENCH_PORT), token: 'not-64-hex' }), 'utf8');
+      const badTokRes = await runCli(process.execPath, [shoalCli, 'status'], { cwd: h.projDir, env: coreEnvWithAuthFile(badTokFile) });
+      expect(badTokRes.code).toBe(2);
+      expect(badTokRes.stderr).toContain('缺少有效的端口或令牌');
+
+      // 3. Error diagnostics coverage:
+      // (a) Deleted/stale auth file -> ENOENT diagnostic (exit 2)
+      const staleFileRes = await runCli(process.execPath, [shoalCli, 'status'], { cwd: h.projDir, env: coreEnvWithAuthFile(authFile1) });
+      expect(staleFileRes.code).toBe(2);
+      expect(staleFileRes.stderr).toContain('协作凭据已失效或已清理');
+
+      // (b) Codex shell with all WORKBENCH_* stripped -> neutral Codex policy diagnostic (exit 2)
+      const codexFilteredRes = await runCli(process.execPath, [shoalCli, 'status'], {
+        cwd: h.projDir,
+        env: { PATH: process.env.PATH ?? '', CODEX_THREAD_ID: '01999999-0000-7000-8000-000000000002' },
+      });
+      expect(codexFilteredRes.code).toBe(2);
+      expect(codexFilteredRes.stderr).toContain('shell_environment_policy');
+      expect(codexFilteredRes.stderr).toContain('Codex');
+
+      // (c) Partial WORKBENCH_* (room bot or *TOKEN* filter) -> specific token-missing diagnostic (exit 2)
+      const partialWbRes = await runCli(process.execPath, [shoalCli, 'status'], {
+        cwd: h.projDir,
+        env: { PATH: process.env.PATH ?? '', WORKBENCH_PORT: cxRec1.env.WORKBENCH_PORT, WORKBENCH_SESSION_ID: 'sid-bot' },
+      });
+      expect(partialWbRes.code).toBe(2);
+      expect(partialWbRes.stderr).toContain('缺少协作令牌');
+
+      // (d) Plain external terminal -> neutral diagnostic (exit 2)
+      const externalRes = await runCli(process.execPath, [shoalCli, 'status'], {
+        cwd: h.projDir,
+        env: { PATH: process.env.PATH ?? '' },
+      });
+      expect(externalRes.code).toBe(2);
+      expect(externalRes.stderr).toContain('Shoal 外部');
+
+      // (e) Expired / revoked token -> HTTP 401 diagnostic (exit 3)
+      const expiredRes = await runCli(process.execPath, [shoalCli, 'status'], {
+        cwd: h.projDir,
+        env: { PATH: process.env.PATH ?? '', WORKBENCH_PORT: cxRec1.env.WORKBENCH_PORT, WORKBENCH_PEER_TOKEN: cxRec1.peerToken },
+      });
+      expect(expiredRes.code).toBe(3);
+      expect(expiredRes.stderr).toContain('鉴权失败');
+
+      // (f) Unreachable local server -> clean connection error without raw stack trace (exit 1)
+      const deadPort = await getFreePort();
+      const unreachableRes = await runCli(process.execPath, [shoalCli, 'status'], {
+        cwd: h.projDir,
+        env: { PATH: process.env.PATH ?? '', WORKBENCH_PORT: String(deadPort), WORKBENCH_PEER_TOKEN: 'dummy-tok' },
+      });
+      expect(unreachableRes.code).toBe(1);
+      expect(unreachableRes.stderr).toContain('无法连接到 Shoal 本地服务');
+      expect(unreachableRes.stderr).not.toContain('at async');
+    } finally {
+      await h.close();
+      if (prevHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = prevHome;
+      fs.rmSync(codexHome, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+    }
+  });
 });

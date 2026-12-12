@@ -1138,3 +1138,57 @@ it('handles Claude single-question tab badges, ASCII (推荐), normal-screen wra
     term.dispose();
   }
 });
+
+it('extractPtyInteractivePrompt: parses Pi arrow-navigated confirm/select pickers with Pi status footer', () => {
+  const piConfirm = extractPtyInteractivePrompt('pi', mkLines([
+    '────────────────────────────────────────────────────────',
+    '',
+    ' Configure github MCP in .pi/mcp.json?',
+    '',
+    ' → Yes',
+    '   No',
+    '',
+    ' ↑↓ navigate  enter select  escape/ctrl+c cancel',
+    '',
+    '────────────────────────────────────────────────────────',
+    '↑685.5k ↓122.9k $0.000                  gemini-4-neon (main)',
+  ]), false);
+  expect(piConfirm).not.toBeNull();
+  expect(piConfirm?.mode).toBe('select');
+  expect(piConfirm?.title).toBe('Configure github MCP in .pi/mcp.json?');
+  expect(piConfirm?.selectedIndex).toBe(0);
+  expect(piConfirm?.options.map((o) => ({ label: o.label, selected: o.selected }))).toEqual([
+    { label: 'Yes', selected: true },
+    { label: 'No', selected: false },
+  ]);
+  expect(piConfirm?.actions.some((a) => a.id === 'cancel' && a.key === 'esc')).toBe(true);
+
+  // Mixed labels (first matches `yes\b.*`, second does not) + default 2-line Pi footer (`pwd` + stats).
+  const piMixed = extractPtyInteractivePrompt('pi', mkLines([
+    '────────────────────────────────────────────────────────',
+    '',
+    ' Replace existing settings?',
+    '',
+    ' → Yes, overwrite settings.json',
+    '   Keep existing file',
+    '',
+    ' ↑↓ navigate  enter save  escape/ctrl+c cancel',
+    '',
+    '────────────────────────────────────────────────────────',
+    'G:/Workspace/agent-workbench (main)',
+    '↑12.4k ↓2.1k $0.000                     gemini-4-neon',
+  ]), false);
+  expect(piMixed).not.toBeNull();
+  expect(piMixed?.mode).toBe('select');
+  expect(piMixed?.options.map((o) => o.label)).toEqual([
+    'Yes, overwrite settings.json',
+    'Keep existing file',
+  ]);
+
+  // Ordinary Pi prose without shortcut hint bar must NOT trigger QuestionCard.
+  expect(extractPtyInteractivePrompt('pi', mkLines([
+    'Should we proceed?',
+    ' → Yes',
+    '   No',
+  ]), false)).toBeNull();
+});

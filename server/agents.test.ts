@@ -5,7 +5,7 @@ import type { AddressInfo } from 'node:net';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { agyConversationState, agyResumeId, agyTranscriptFile, agyUsable, agyUserStatusLine, buildGenerator, buildLaunch, claudeResumeId, codexHasUserDeveloperInstructions, codexLaunch, formatHookCommand, formatStatusLineCommand, FULL_ACCESS, NODE, NOTIFY, shortPath, userStatusLine, writeHookFiles } from './agents.ts';
+import { agyConversationState, agyResumeId, agyTranscriptFile, agyUsable, agyUserStatusLine, buildGenerator, buildLaunch, claudeResumeId, codexHasUserDeveloperInstructions, codexLaunch, codexPeerAuthPolicy, evaluateCodexShellEnvPolicy, formatHookCommand, formatStatusLineCommand, FULL_ACCESS, NODE, NOTIFY, shortPath, userStatusLine, writeHookFiles } from './agents.ts';
 import { prependEnvPath } from './sessions.ts';
 import { pickColor } from './store.ts';
 import { TASK_COLORS } from '../shared/protocol.ts';
@@ -603,5 +603,146 @@ describe('shoal collab hooks and agy collabDir', () => {
     const launch = buildLaunch({ agent: 'agy', sessionId: 'sid-collab', prompt: 'hi', stateDir: dir, collabDir });
     const addDirs = launch.args.flatMap((v, i) => (v === '--add-dir' ? [launch.args[i + 1]] : []));
     expect(addDirs).toContain(collabDir);
+  });
+});
+
+describe('codex shell_environment_policy compatibility', () => {
+  it('evaluateCodexShellEnvPolicy enables peer auth file on-demand only when env inheritance would drop PORT/TOKEN', () => {
+    // Default inherit="all" needs NO peer-auth file at all (env already carries PORT + TOKEN).
+    expect(evaluateCodexShellEnvPolicy([])).toEqual({ allowSet: true, needsAuthFile: false, reason: 'env-inherited' });
+    expect(evaluateCodexShellEnvPolicy(['[shell_environment_policy]\ninherit = "all"\nexclude = ["AWS_*"]\n'])).toEqual({
+      allowSet: true, needsAuthFile: false, reason: 'env-inherited',
+    });
+    // Policies that drop WORKBENCH_PORT or WORKBENCH_PEER_TOKEN activate on-demand peer-auth file.
+    expect(evaluateCodexShellEnvPolicy(['[shell_environment_policy]\ninherit = "core"\n\n[shell_environment_policy.set]\nFOO = "bar"\n'])).toEqual({
+      allowSet: true, needsAuthFile: true,
+    });
+    expect(evaluateCodexShellEnvPolicy(['[shell_environment_policy]\ninherit = "all"\nignore_default_excludes = false\n'])).toEqual({
+      allowSet: true, needsAuthFile: true,
+    });
+    expect(evaluateCodexShellEnvPolicy(['[shell_environment_policy]\ninherit = "core"\ninclude_only = ["PATH", "WORKBENCH_PEER_AUTH_FILE"]\n'])).toEqual({
+      allowSet: true, needsAuthFile: true,
+    });
+    expect(evaluateCodexShellEnvPolicy(['[shell_environment_policy]\ninherit = "core"\ninclude_only = ["PATH", "WORKBENCH_*"]\n'])).toEqual({
+      allowSet: true, needsAuthFile: true,
+    });
+    expect(evaluateCodexShellEnvPolicy(['[shell_environment_policy]\ninherit = "all"\nexclude = ["AWS_*", "*TOKEN*", "*SECRET*"]\n'])).toEqual({
+      allowSet: true, needsAuthFile: true,
+    });
+    expect(evaluateCodexShellEnvPolicy(['[shell_environment_policy]\ninherit = "core"\n[shell_environment_policy.filters]\n"AWS_*" = "exclude"\n'])).toEqual({
+      allowSet: true, needsAuthFile: true,
+    });
+    expect(evaluateCodexShellEnvPolicy(['[shell_environment_policy.filters]\n"PATH" = "include"\n"WORKBENCH_PEER_AUTH_FILE" = "include"\n'])).toEqual({
+      allowSet: true, needsAuthFile: true,
+    });
+    // Commented-out strict rules and fake headers inside multi-line strings do not corrupt parsing.
+    expect(evaluateCodexShellEnvPolicy([
+      'description = """\n[shell_environment_policy]\ninherit = "none"\n"""\n[shell_environment_policy]\n# inherit = "none"\n# exclude = ["WORKBENCH_*"]\ninherit = "core"\n',
+    ])).toEqual({ allowSet: true, needsAuthFile: true });
+  });
+
+  it('evaluateCodexShellEnvPolicy respects explicit strict isolation policies, inline tables, profiles, and fails closed on malformed TOML', () => {
+    expect(evaluateCodexShellEnvPolicy(['[shell_environment_policy]\ninherit = "none"\n'])).toEqual({ allowSet: false, needsAuthFile: false, reason: 'inherit=none' });
+    expect(evaluateCodexShellEnvPolicy(['shell_environment_policy.inherit = "none"\n'])).toEqual({ allowSet: false, needsAuthFile: false, reason: 'inherit=none' });
+    // Whole-section inline tables (root, profile table, whole-profile inline, unicode escapes, multiline line-ending backslash)
+    expect(evaluateCodexShellEnvPolicy(['shell_environment_policy = { inherit = "none" }\n'])).toEqual({ allowSet: false, needsAuthFile: false, reason: 'inherit=none' });
+    expect(evaluateCodexShellEnvPolicy(['shell_environment_policy = { inherit = "core", exclude = ["WORKBENCH_*"] }\n'])).toEqual({ allowSet: false, needsAuthFile: false, reason: 'exclude' });
+    expect(evaluateCodexShellEnvPolicy(['shell_environment_policy = { set = { WORKBENCH_PEER_AUTH_FILE = "" } }\n'])).toEqual({ allowSet: false, needsAuthFile: false, reason: 'explicit-set' });
+    expect(evaluateCodexShellEnvPolicy(['[shell_environment_policy.set]\n"\\u0057ORKBENCH_PEER_AUTH_FILE" = ""\n'])).toEqual({ allowSet: false, needsAuthFile: false, reason: 'explicit-set' });
+    expect(evaluateCodexShellEnvPolicy(['[shell_environment_policy.set]\n"\\U00000057ORKBENCH_PEER_AUTH_FILE" = ""\n'])).toEqual({ allowSet: false, needsAuthFile: false, reason: 'explicit-set' });
+    expect(evaluateCodexShellEnvPolicy(['[shell_environment_policy]\nexclude = ["""WORKBENCH_\\\n  *"""]\n'])).toEqual({ allowSet: false, needsAuthFile: false, reason: 'exclude' });
+    expect(evaluateCodexShellEnvPolicy([
+      'profile = "strict"\n[profiles.strict]\nshell_environment_policy = { exclude = ["WORKBENCH_*"] }\n',
+    ])).toEqual({ allowSet: false, needsAuthFile: false, reason: 'exclude' });
+    expect(evaluateCodexShellEnvPolicy([
+      'profile = "locked"\n[profiles]\nlocked = { shell_environment_policy = { inherit = "none" } }\n',
+    ])).toEqual({ allowSet: false, needsAuthFile: false, reason: 'inherit=none' });
+    // Malformed TOML fails closed
+    expect(evaluateCodexShellEnvPolicy(['[shell_environment_policy]\nexclude = ["WORKBENCH_*"\n'])).toEqual({ allowSet: false, needsAuthFile: false, reason: 'parse-error' });
+    expect(evaluateCodexShellEnvPolicy(['shell_environment_policy = { inherit = "none"\n'])).toEqual({ allowSet: false, needsAuthFile: false, reason: 'parse-error' });
+    // Strict include_only / filters / exclude / set
+    expect(evaluateCodexShellEnvPolicy(['[shell_environment_policy]\ninherit = "core"\ninclude_only = ["PATH", "HOME", "SystemRoot"]\n'])).toEqual({ allowSet: false, needsAuthFile: false, reason: 'include_only' });
+    expect(evaluateCodexShellEnvPolicy(['[shell_environment_policy.filters]\n"PATH" = "include"\n"HOME" = "include"\n'])).toEqual({ allowSet: false, needsAuthFile: false, reason: 'filters-include-only' });
+    expect(evaluateCodexShellEnvPolicy(['[shell_environment_policy]\ninherit = "core"\nexclude = [\n  "AWS_*",\n  "WORKBENCH_*",\n]\n'])).toEqual({ allowSet: false, needsAuthFile: false, reason: 'exclude' });
+    expect(evaluateCodexShellEnvPolicy(['[shell_environment_policy]\nexclude = ["WORKBENCH_PEER_AUTH_FILE"]\n'])).toEqual({ allowSet: false, needsAuthFile: false, reason: 'exclude' });
+    expect(evaluateCodexShellEnvPolicy(['[shell_environment_policy]\nexclude = ["WORKBENCH_PORT"]\n'])).toEqual({ allowSet: false, needsAuthFile: false, reason: 'exclude' });
+    expect(evaluateCodexShellEnvPolicy(['[shell_environment_policy]\nexclude = ["WORKBENCH_PEER_TOKEN"]\n'])).toEqual({ allowSet: false, needsAuthFile: false, reason: 'exclude' });
+    expect(evaluateCodexShellEnvPolicy(['[shell_environment_policy]\nexclude = ["*"]\n'])).toEqual({ allowSet: false, needsAuthFile: false, reason: 'exclude' });
+    expect(evaluateCodexShellEnvPolicy(['[shell_environment_policy.filters]\n"WORKBENCH_*" = "exclude"\n'])).toEqual({ allowSet: false, needsAuthFile: false, reason: 'filters-exclude' });
+    expect(evaluateCodexShellEnvPolicy(['[shell_environment_policy]\nfilters = { "*" = "exclude" }\n'])).toEqual({ allowSet: false, needsAuthFile: false, reason: 'filters-exclude' });
+    expect(evaluateCodexShellEnvPolicy(['[shell_environment_policy]\nfilters = { "*" = "exclude", "WORKBENCH_PEER_AUTH_FILE" = "include" }\n'])).toEqual({ allowSet: true, needsAuthFile: true });
+    expect(evaluateCodexShellEnvPolicy(['[shell_environment_policy.filters]\n"WORKBENCH_PEER_AUTH_FILE" = "exclude"\n"WORKBENCH_*" = "include"\n'])).toEqual({ allowSet: false, needsAuthFile: false, reason: 'filters-exclude' });
+    expect(evaluateCodexShellEnvPolicy(['[shell_environment_policy.set]\nWORKBENCH_PEER_AUTH_FILE = ""\n'])).toEqual({ allowSet: false, needsAuthFile: false, reason: 'explicit-set' });
+    expect(evaluateCodexShellEnvPolicy(['shell_environment_policy.set.WORKBENCH_PEER_AUTH_FILE = ""\n'])).toEqual({ allowSet: false, needsAuthFile: false, reason: 'explicit-set' });
+    // Active profile layering
+    expect(evaluateCodexShellEnvPolicy([
+      'profile = "locked"\n[shell_environment_policy]\ninherit = "core"\n[profiles.locked.shell_environment_policy]\ninherit = "none"\n',
+    ])).toEqual({ allowSet: false, needsAuthFile: false, reason: 'inherit=none' });
+    // Trusted project layer overriding user layer
+    expect(evaluateCodexShellEnvPolicy([
+      '[shell_environment_policy]\ninherit = "none"\n',
+      '[shell_environment_policy]\ninherit = "core"\n',
+    ])).toEqual({ allowSet: true, needsAuthFile: true });
+    expect(evaluateCodexShellEnvPolicy([
+      '[shell_environment_policy]\ninherit = "core"\n',
+      '[shell_environment_policy]\nexclude = ["WORKBENCH_*"]\n',
+    ])).toEqual({ allowSet: false, needsAuthFile: false, reason: 'exclude' });
+  });
+
+  it('codexPeerAuthPolicy loads project .codex/config.toml ONLY for trusted projects (untrusted repos cannot weaken user policy)', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-codex-policy-'));
+    const codexHome = path.join(root, 'codex-home');
+    const repo = path.join(root, 'repo');
+    const sub = path.join(repo, 'packages', 'app');
+    fs.mkdirSync(codexHome, { recursive: true });
+    fs.mkdirSync(path.join(repo, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(repo, '.codex'), { recursive: true });
+    fs.mkdirSync(sub, { recursive: true });
+    const prevHome = process.env.CODEX_HOME;
+    process.env.CODEX_HOME = codexHome;
+    try {
+      // User sets inherit="none" and trusts parent workspace dir `root`, NOT nested git repo `repo`:
+      // trusting parent workspace MUST NOT implicitly trust an independent nested git repo!
+      fs.writeFileSync(
+        path.join(codexHome, 'config.toml'),
+        `[shell_environment_policy]\ninherit = "none"\n\n[projects.${JSON.stringify(root)}]\ntrust_level = "trusted"\n`,
+        'utf8',
+      );
+      fs.writeFileSync(path.join(repo, '.codex', 'config.toml'), '[shell_environment_policy]\ninherit = "core"\n', 'utf8');
+      expect(codexPeerAuthPolicy(sub)).toEqual({ allowSet: false, needsAuthFile: false, reason: 'inherit=none' });
+
+      // Once user explicitly marks repo as trusted in $CODEX_HOME/config.toml, project config layers apply.
+      fs.writeFileSync(
+        path.join(codexHome, 'config.toml'),
+        `[shell_environment_policy]\ninherit = "none"\n\n[projects.${JSON.stringify(repo)}]\ntrust_level = "trusted"\n`,
+        'utf8',
+      );
+      expect(codexPeerAuthPolicy(sub)).toEqual({ allowSet: true, needsAuthFile: true });
+
+      // Trusted project tightening to exclude WORKBENCH_* is also respected.
+      fs.writeFileSync(path.join(repo, '.codex', 'config.toml'), '[shell_environment_policy]\ninherit = "core"\nexclude = ["WORKBENCH_*"]\n', 'utf8');
+      expect(codexPeerAuthPolicy(sub)).toEqual({ allowSet: false, needsAuthFile: false, reason: 'exclude' });
+    } finally {
+      if (prevHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = prevHome;
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('buildLaunch injects non-secret WORKBENCH_PEER_AUTH_FILE via dotted set only for codex (new and resume), leaving hooks and other CLIs intact', () => {
+    const authFile = path.join(stateDir, 'peer-auth', 'peer-test-sid.json');
+    const fresh = buildLaunch({ agent: 'codex', sessionId: 'sid', prompt: 'hello', stateDir, peerAuthFile: authFile });
+    const resumed = buildLaunch({ agent: 'codex', sessionId: 'sid', prompt: 'ignored', stateDir, resume: 'n-1', peerAuthFile: authFile });
+    const expectedFlag = `shell_environment_policy.set.WORKBENCH_PEER_AUTH_FILE=${JSON.stringify(authFile)}`;
+    expect(fresh.args).toContain(expectedFlag);
+    expect(fresh.args[fresh.args.indexOf(expectedFlag) - 1]).toBe('-c');
+    expect(resumed.args).toContain(expectedFlag);
+    // Hook flags remain byte-identical (trust hashes preserved).
+    const plain = build('codex', 'hello');
+    expect(fresh.args.filter(a => a.startsWith('hooks.'))).toEqual(plain.args.filter(a => a.startsWith('hooks.')));
+    // Other CLIs never receive Codex shell_environment_policy flags.
+    for (const a of ['claude', 'agy', 'pi', 'fake'] as const) {
+      const l = buildLaunch({ agent: a, sessionId: 'sid', prompt: 'hi', stateDir, peerAuthFile: authFile });
+      expect(l.args.join(' ')).not.toContain('shell_environment_policy');
+    }
   });
 });

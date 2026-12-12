@@ -3766,7 +3766,7 @@ kbd {
   font-size: 0.75rem;
   line-height: 1.5;
   color: var(--text-2);
-  max-height: 9rem;
+  max-height: 11rem;
   overflow: auto;
   white-space: pre-wrap;
 }

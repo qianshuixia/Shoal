@@ -199,4 +199,107 @@ describe('prompt reading', () => {
     expect(lines.join('\n')).toContain('Alt screen content');
     expect(lines.join('\n')).not.toContain('[Pasted text #1 +10 lines]');
   });
+
+  it('classifies Pi arrow-navigated confirm/select menus with footer chrome into arrow+Enter and Esc keys', async () => {
+    const piConfirm = [
+      '────────────────────────────────────────────────────────',
+      '',
+      ' Delete 3 temporary files?',
+      '',
+      ' → Yes',
+      '   No',
+      '',
+      ' ↑↓ navigate  enter select  escape/ctrl+c cancel',
+      '',
+      '────────────────────────────────────────────────────────',
+      '↑685.5k ↓122.9k $0.000                  gemini-4-neon (main)',
+    ];
+    const view = await readPrompt({ id: 'pi-1', blocked: 'permission', cols: 80, rows: 20 }, 2, piConfirm.join('\r\n'), t => t);
+    expect(view?.kind).toBe('menu');
+    expect(view?.keys).toEqual([
+      { label: 'Yes', data: '\r' },
+      { label: 'No', data: '\x1b[B\r' },
+      { label: '取消 (Esc)', data: '\x1b' },
+    ]);
+
+    // Cursor in the middle of a scrolled Pi select list (`(2/15)`): Up/Enter/Down keys relative to cursor.
+    const piSelect = classifyPrompt([
+      ' Pick target environment',
+      '',
+      '   Development',
+      ' → Staging',
+      '   Production',
+      '  (2/15)',
+      '',
+      ' ↑↓ navigate  enter select  escape/ctrl+c cancel',
+      '────────────────────────────────────────────────────────',
+      'G:/Workspace/agent-workbench (main)',
+      '↑10.2k ↓3.1k $0.000                     gemini-4-neon',
+    ], 'permission');
+    expect(piSelect).toEqual({
+      kind: 'menu',
+      keys: [
+        { label: 'Development', data: '\x1b[A\r' },
+        { label: 'Staging', data: '\r' },
+        { label: 'Production', data: '\x1b[B\r' },
+        { label: '取消 (Esc)', data: '\x1b' },
+      ],
+    });
+
+    // Pi TrustSelectorComponent (mixed +2/+4 indentation from `✓ ` marker) and `enter save`.
+    const piTrust = classifyPrompt([
+      ' Project trust',
+      '',
+      ' → ✓ Trust this project',
+      '     Do not trust this project',
+      '',
+      ' ↑↓ navigate  enter save  escape/ctrl+c cancel',
+      '────────────────────────────────────────────────────────',
+      'G:/Workspace/agent-workbench (main)',
+      '↑10.2k ↓3.1k $0.000                     gemini-4-neon',
+    ], 'startup');
+    expect(piTrust).toEqual({
+      kind: 'menu',
+      keys: [
+        { label: '✓ Trust this project', data: '\r' },
+        { label: 'Do not trust this project', data: '\x1b[B\r' },
+        { label: '取消 (Esc)', data: '\x1b' },
+      ],
+    });
+
+    // Wrapped long option label merges cleanly; explicit Cancel option avoids duplicate `取消 (Esc)`.
+    const wrapped = classifyPrompt([
+      ' Confirm action',
+      '',
+      ' → Yes, delete everything in this',
+      ' workspace directory',
+      '   Cancel',
+      '',
+      ' ↑↓ navigate  enter select  escape/ctrl+c cancel',
+    ], 'permission');
+    expect(wrapped).toEqual({
+      kind: 'menu',
+      keys: [
+        { label: 'Yes, delete everything in this workspace directory', data: '\r' },
+        { label: 'Cancel', data: '\x1b[B\r' },
+      ],
+    });
+  });
+
+  it('rejects incomplete, multi-select, input, or hintless arrow lists', () => {
+    // Missing hint bar (ordinary output)
+    expect(classifyPrompt([' → Yes', '   No'], 'permission')).toEqual({ kind: 'unknown', keys: [] });
+    // Half-drawn single option
+    expect(classifyPrompt([' → Yes', '', ' ↑↓ navigate  enter select  escape/ctrl+c cancel'], 'permission')).toEqual({ kind: 'unknown', keys: [] });
+    // No cursor
+    expect(classifyPrompt(['   Yes', '   No', '', ' ↑↓ navigate  enter select  escape/ctrl+c cancel'], 'permission')).toEqual({ kind: 'unknown', keys: [] });
+    // Two cursors
+    expect(classifyPrompt([' → Yes', ' → No', '', ' ↑↓ navigate  enter select  escape/ctrl+c cancel'], 'permission')).toEqual({ kind: 'unknown', keys: [] });
+    // Multi-select hint (space to toggle)
+    expect(classifyPrompt([' → Alpha', '   Beta', '', ' ↑↓ navigate • space toggle • enter confirm • esc cancel'], 'permission')).toEqual({ kind: 'unknown', keys: [] });
+    // Free-text input hint
+    expect(classifyPrompt([' → Alpha', '   Beta', '', ' ↑↓ navigate • type to input • Enter select • Esc cancel'], 'permission')).toEqual({ kind: 'unknown', keys: [] });
+    // `→` cursor on a startup Enter screen must still refuse bare Enter
+    expect(classifyPrompt(['Hooks need review', '→ Review now', 'Press Enter to continue'], 'startup')).toEqual({ kind: 'unknown', keys: [] });
+  });
 });

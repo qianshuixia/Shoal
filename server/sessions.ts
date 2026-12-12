@@ -8,7 +8,7 @@ import type { AgentKind, HookBody, InteractiveInputReason, InteractiveKey, Pendi
 
 const { Terminal: HeadlessTerminal } = xtermHeadless;
 import { formatCoalescedDelegations, isDeepAgent, isSingleLineSlashCommand, MAX_INTERACTIVE_TEXT } from '../shared/protocol.ts';
-import { agyConversationState, agyUserStatusLine, buildLaunch, userStatusLine } from './agents.ts';
+import { agyConversationState, agyUserStatusLine, buildLaunch, codexPeerAuthPolicy, userStatusLine } from './agents.ts';
 import type { LaunchCliMeta } from './agents.ts';
 import { getRefreshedWinPathDirs } from './cliRegistry.ts';
 import { detectLimit, readResetsAt } from './quota.ts';
@@ -45,6 +45,17 @@ function encodeInteractiveKey(key: InteractiveKey, appCursor: boolean): string {
     case 'tab': return '\t';
     case 'shift+tab': return '\x1b[Z';
   }
+}
+const PROMPT_ARROW_SUBMIT_RE = /^(?:\x1b\[[AB])+\r$/;
+
+function splitPromptAnswerChunks(d: string, appCursor: boolean): string[] | null {
+  if (!PROMPT_ARROW_SUBMIT_RE.test(d)) return null;
+  const chunks: string[] = [];
+  for (let i = 0; i < d.length - 1; i += 3) {
+    chunks.push(encodeInteractiveKey(d[i + 2] === 'A' ? 'up' : 'down', appCursor));
+  }
+  chunks.push('\r');
+  return chunks;
 }
 // Codex on Windows drains pastes as per-key console events (~2,000 chars/s) and suppresses Enter for ~120 ms after a
 // paste burst so trailing newlines in clipboard pastes do not auto-submit. Wait for both a size-based floor and PTY
@@ -88,7 +99,7 @@ export const MAX_COALESCE_CHARS = 24_000;
 // Claude Code notes its PID when a fullscreen launch starts and clears it 10 s after the first frame. A process killed
 // before that counts as a crash, and two of them turn fullscreen (and with it mouse clicks on its menus) off for that version.
 const CLAUDE_HEALTHY_MS = 11_000;
-export const ENV_STRIP = /^(CLAUDECODE|CLAUDE_CODE_|CLAUDE_AGENT|CODEX_SANDBOX|CODEX_THREAD|AGY_SESSION)/;
+export const ENV_STRIP = /^(CLAUDECODE|CLAUDE_CODE_|CLAUDE_AGENT|CODEX_SANDBOX|CODEX_THREAD|AGY_SESSION|WORKBENCH_PEER_AUTH_FILE$)/i;
 export const STARTUP_BLOCK_RE = /Hooks need review|Trust all and continue|Do you trust the files in this folder|trust this folder|Trust this project|Trust project\?|No,\s*exit/i;
 const ESC_INTERRUPT_WINDOW_MS = 15_000;
 const ESC_ALT_SETTLE_MS = 750;
@@ -401,6 +412,7 @@ interface Live {
   collabDir?: string; // `<stateDir>/collab/<projectId>`, passed to the CLI as an extra workspace folder
   extraDirs?: string[]; // additional Shoal-managed `--add-dir` paths (e.g. room dir, agy-roles/<roleId>)
   peerToken: string;
+  peerAuthFile?: string; // ephemeral 0600 session credential file for Codex shell_environment_policy compatibility
   proc: pty.IPty;
   buf: string;
   quiet: NodeJS.Timeout | null;
@@ -1429,7 +1441,7 @@ export class SessionManager {
     const s = this.live.get(id);
     if (!s || s.removed || s.info.status === 'exited' || !s.info.blocked || s.waitSeq !== waitSeq) return 'stale';
     if (s.outSeq !== outSeq) return 'redrawn';
-    this.input(id, data, { fromMobile: true });
+    this.input(id, data, { fromMobile: true, promptAnswer: true });
     return 'ok';
   }
 
@@ -1472,6 +1484,83 @@ export class SessionManager {
     return undefined;
   }
 
+  // Writes an ephemeral, owner-only session peer-auth file with an unpredictable filename, used ONLY when
+  // Codex's shell_environment_policy strips inherited WORKBENCH_PORT / WORKBENCH_PEER_TOKEN.
+  // Removed immediately on session exit/drop; crashed orphans are pruned after server bind via PID liveness check.
+  private writePeerAuthFile(sessionId: string, peerToken: string): string {
+    const dir = path.join(this.cfg.stateDir, 'peer-auth');
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const file = path.join(dir, `peer-${crypto.randomBytes(16).toString('hex')}.json`);
+    const payload = JSON.stringify({ version: 1, pid: process.pid, port: this.cfg.port, token: peerToken, sessionId });
+    fs.writeFileSync(file, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    if (process.platform !== 'win32') {
+      try { fs.chmodSync(file, 0o600); } catch { /* ignore */ }
+    }
+    return file;
+  }
+
+  private removePeerAuthFile(file?: string): void {
+    if (!file) return;
+    try { fs.rmSync(file, { force: true }); } catch { /* ignore */ }
+  }
+
+  // Sweeps orphaned peer-*.json files whose owning Shoal PID is no longer alive (safe against concurrent instances).
+  pruneStalePeerAuthFiles(): number {
+    const dir = path.join(this.cfg.stateDir, 'peer-auth');
+    let removed = 0;
+    let entries: string[];
+    try {
+      entries = fs.readdirSync(dir);
+    } catch {
+      return 0;
+    }
+    const isPidAlive = (pid: number): boolean => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch (e) {
+        return (e as NodeJS.ErrnoException)?.code === 'EPERM';
+      }
+    };
+    const now = Date.now();
+    for (const entry of entries) {
+      if (!/^peer-[0-9a-f-]+\.json$/i.test(entry)) continue;
+      const full = path.join(dir, entry);
+      try {
+        const parsed = JSON.parse(fs.readFileSync(full, 'utf8')) as { pid?: unknown; sessionId?: unknown };
+        const ownerPid = typeof parsed?.pid === 'number' && Number.isInteger(parsed.pid) && parsed.pid > 0 ? parsed.pid : null;
+        if (ownerPid === process.pid) {
+          const sid = typeof parsed.sessionId === 'string' ? parsed.sessionId : '';
+          if (!sid || !this.live.has(sid)) {
+            fs.rmSync(full, { force: true });
+            removed++;
+          }
+        } else if (ownerPid !== null) {
+          if (!isPidAlive(ownerPid)) {
+            fs.rmSync(full, { force: true });
+            removed++;
+          }
+        } else {
+          // Legacy file without PID: only prune if older than 60s to avoid racing a concurrent writer.
+          const st = fs.statSync(full);
+          if (now - st.mtimeMs > 60_000) {
+            fs.rmSync(full, { force: true });
+            removed++;
+          }
+        }
+      } catch {
+        try {
+          const st = fs.statSync(full);
+          if (now - st.mtimeMs > 60_000) {
+            fs.rmSync(full, { force: true });
+            removed++;
+          }
+        } catch { /* ignore */ }
+      }
+    }
+    return removed;
+  }
+
   spawn(o: SpawnOptions): SessionInfo {
     const id = crypto.randomUUID();
     const deep = isDeepAgent(o.agent);
@@ -1483,44 +1572,59 @@ export class SessionManager {
       ...(o.extraDirs ?? []),
       ...(o.instructionsDir && o.instructions ? [o.instructionsDir] : []),
     ].filter(Boolean);
-    const launch = buildLaunch({
-      agent: o.agent, sessionId: id, prompt: o.prompt, stateDir: this.cfg.stateDir,
-      resume: o.resume, model: o.model, reasoningEffort: o.reasoningEffort, collabDir,
-      extraDirs: o.extraDirs, instructionsDir: o.instructionsDir,
-      instructions: deep ? o.instructions : undefined,
-      readOnly: o.readOnly,
-      permissionMode, cliMeta: o.cliMeta,
-    });
-    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !ENV_STRIP.test(k))) as Record<string, string>;
-    Object.assign(env, {
-      TERM: 'xterm-256color',
-      COLORTERM: 'truecolor',
-    });
-    appendMissingWinPathDirs(env, getRefreshedWinPathDirs());
-    if (deep) {
-      // Always on PATH: agy resolves its hook and status line commands (`shoal-hook`, `shoal-statusline`) through PATH,
-      // so without it room bots never report lifecycle hooks. `shoal` itself still refuses to run without a peer token.
-      prependEnvPath(env, path.join(this.cfg.stateDir, 'bin'));
-      // A server started from inside a Shoal session inherits that session's peer env; room bots must not.
-      if (!allowPeer) for (const k of ['WORKBENCH_PEER_TOKEN', 'WORKBENCH_COLLAB_DIR', 'WORKBENCH_PEERS_FILE']) delete env[k];
-      Object.assign(env, {
-        // Claude Code only turns on synchronized output (DEC 2026) for terminals it recognizes; xterm.js supports it, and
-        // without it half-drawn frames show the cursor jumping around the spinner and status lines.
-        ...(o.agent === 'claude' ? { CLAUDE_CODE_FORCE_SYNC_OUTPUT: '1' } : {}),
-        WORKBENCH_SESSION_ID: id,
-        WORKBENCH_PORT: String(this.cfg.port),
-        WORKBENCH_HOOK_TOKEN: this.cfg.token,
-        ...(peerToken ? { WORKBENCH_PEER_TOKEN: peerToken } : {}),
-        WORKBENCH_NODE: process.execPath,
-        ...(collabDir ? { WORKBENCH_COLLAB_DIR: collabDir, WORKBENCH_PEERS_FILE: path.join(collabDir, 'PEERS.md') } : {}),
-      });
-    }
-    // Our status line (for the rate limits) replaces the user's own; the relay script runs theirs.
-    const userSl = o.agent === 'claude' ? userStatusLine(o.cwd) : o.agent === 'agy' ? agyUserStatusLine().command : undefined;
-    if (userSl) env.WORKBENCH_USER_STATUSLINE = userSl;
+    const codexPolicy = allowPeer && o.agent === 'codex' ? codexPeerAuthPolicy(o.cwd) : null;
+    const peerAuthFile = codexPolicy?.allowSet && codexPolicy.needsAuthFile
+      ? this.writePeerAuthFile(id, peerToken)
+      : undefined;
+    let launch: ReturnType<typeof buildLaunch>;
+    let proc: pty.IPty;
     const cols = clamp(o.cols ?? 120, 20, 500);
     const rows = clamp(o.rows ?? 36, 5, 200);
-    const proc = pty.spawn(launch.file, launch.verbatimArgs ?? launch.args, { name: 'xterm-256color', cols, rows, cwd: o.cwd, env });
+    try {
+      launch = buildLaunch({
+        agent: o.agent, sessionId: id, prompt: o.prompt, stateDir: this.cfg.stateDir,
+        resume: o.resume, model: o.model, reasoningEffort: o.reasoningEffort, collabDir,
+        extraDirs: o.extraDirs, instructionsDir: o.instructionsDir,
+        instructions: deep ? o.instructions : undefined,
+        readOnly: o.readOnly,
+        permissionMode, peerAuthFile, cliMeta: o.cliMeta,
+      });
+      const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !ENV_STRIP.test(k))) as Record<string, string>;
+      Object.assign(env, {
+        TERM: 'xterm-256color',
+        COLORTERM: 'truecolor',
+      });
+      appendMissingWinPathDirs(env, getRefreshedWinPathDirs());
+      if (deep) {
+        // Always on PATH: agy resolves its hook and status line commands (`shoal-hook`, `shoal-statusline`) through PATH,
+        // so without it room bots never report lifecycle hooks. `shoal` itself still refuses to run without a peer token.
+        prependEnvPath(env, path.join(this.cfg.stateDir, 'bin'));
+        // A server started from inside a Shoal session inherits that session's peer env; room bots must not (case-insensitive for Windows).
+        if (!allowPeer) {
+          for (const k of Object.keys(env)) {
+            if (/^(WORKBENCH_PEER_TOKEN|WORKBENCH_PEER_AUTH_FILE|WORKBENCH_COLLAB_DIR|WORKBENCH_PEERS_FILE)$/i.test(k)) delete env[k];
+          }
+        }
+        Object.assign(env, {
+          // Claude Code only turns on synchronized output (DEC 2026) for terminals it recognizes; xterm.js supports it, and
+          // without it half-drawn frames show the cursor jumping around the spinner and status lines.
+          ...(o.agent === 'claude' ? { CLAUDE_CODE_FORCE_SYNC_OUTPUT: '1' } : {}),
+          WORKBENCH_SESSION_ID: id,
+          WORKBENCH_PORT: String(this.cfg.port),
+          WORKBENCH_HOOK_TOKEN: this.cfg.token,
+          ...(peerToken ? { WORKBENCH_PEER_TOKEN: peerToken } : {}),
+          WORKBENCH_NODE: process.execPath,
+          ...(collabDir ? { WORKBENCH_COLLAB_DIR: collabDir, WORKBENCH_PEERS_FILE: path.join(collabDir, 'PEERS.md') } : {}),
+        });
+      }
+      // Our status line (for the rate limits) replaces the user's own; the relay script runs theirs.
+      const userSl = o.agent === 'claude' ? userStatusLine(o.cwd) : o.agent === 'agy' ? agyUserStatusLine().command : undefined;
+      if (userSl) env.WORKBENCH_USER_STATUSLINE = userSl;
+      proc = pty.spawn(launch.file, launch.verbatimArgs ?? launch.args, { name: 'xterm-256color', cols, rows, cwd: o.cwd, env });
+    } catch (err) {
+      this.removePeerAuthFile(peerAuthFile);
+      throw err;
+    }
     const now = Date.now();
     const s: Live = {
       info: {
@@ -1529,7 +1633,7 @@ export class SessionManager {
         permissionMode,
         status: 'starting', statusSince: now, startedAt: now, exitCode: null, cols, rows,
       },
-      cwd: o.cwd, collabDir, extraDirs: extraDirs.length ? extraDirs : undefined, peerToken, proc, buf: '', quiet: null, removed: false, exitWaiters: [],
+      cwd: o.cwd, collabDir, extraDirs: extraDirs.length ? extraDirs : undefined, peerToken, peerAuthFile, proc, buf: '', quiet: null, removed: false, exitWaiters: [],
       queue: [], recentDeliveries: [], pendingSeq: 0, permBlocked: false, questionWaiting: false, menuBlocked: false, menuBlockedOutSeq: 0, startupBlocked: false, firstTurnSeen: false, startupTail: '', codexTail: '', inputDisabledUntil: 0,
       hasDraft: false, draftLen: 0, draftComplex: false, draftTimer: null,
       interruptedByUser: false, escInterruptUntil: 0, interruptTail: '', interruptSettleTimer: null, lastPtyInterruptAt: 0, lastPtyInterruptConvId: null, lastInputAt: 0, lastDeliveryAt: 0, deliveringUntil: 0,
@@ -1644,6 +1748,8 @@ export class SessionManager {
     });
     proc.onExit(e => {
       if (s.peerToken) this.peerTokens.delete(s.peerToken);
+      this.removePeerAuthFile(s.peerAuthFile);
+      s.peerAuthFile = undefined;
       if (s.quiet) clearTimeout(s.quiet);
       this.clearEscInterrupt(s);
       this.clearLastPtyInterrupt(s);
@@ -2078,7 +2184,7 @@ export class SessionManager {
     }
   }
 
-  input(id: string, d: string, opts?: { fromMobile?: boolean }) {
+  input(id: string, d: string, opts?: { fromMobile?: boolean; promptAnswer?: boolean }) {
     const s = this.live.get(id);
     if (!s || s.info.status === 'exited') return;
     if (isTerminalReportSequence(d)) {
@@ -2137,8 +2243,9 @@ export class SessionManager {
     const paste = d.includes(PASTE_START) || d.includes(PASTE_END);
     const isSubmitEnter = !paste && (d === '\r' || d === '\n' || d === '\r\n');
     const isBareEsc = !paste && isBareEscInput(d);
+    const promptKeyChunks = opts?.promptAnswer ? splitPromptAnswerChunks(d, s.appCursorKeys) : null;
     const queuingBehindInputPaste = s.pasteWriter?.source === 'input' && !d.includes('\x03');
-    const chunks = this.conptyChunks(d);
+    const chunks = promptKeyChunks ?? this.conptyChunks(d);
     let turnErrChanged = false;
     if (d.includes('\x03')) {
       this.clearEscInterrupt(s);
@@ -2203,7 +2310,9 @@ export class SessionManager {
     } else if (isBareEsc) {
       if (s.hasDraft) s.draftComplex = true;
       if (!wasPermBlocked) this.armEscInterrupt(s);
+      if (opts?.promptAnswer) s.startupBlocked = false;
     } else {
+      if (opts?.promptAnswer && promptKeyChunks !== null) s.startupBlocked = false;
       this.applyDraftInput(s, d, paste, wasPermBlocked);
     }
     const blockedChanged = this.syncBlocked(s);
@@ -3757,6 +3866,8 @@ export class SessionManager {
     const s = this.live.get(id);
     if (!s) return Promise.resolve();
     this.peerTokens.delete(s.peerToken);
+    this.removePeerAuthFile(s.peerAuthFile);
+    s.peerAuthFile = undefined;
     s.removed = true;
     this.dropQueue(s);
     this.clearEscInterrupt(s);

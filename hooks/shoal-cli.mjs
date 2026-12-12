@@ -35,9 +35,6 @@ const stateLabel = state => DELEGATION_LABEL[state] ?? state;
 // Mirrors DELEGATION_MODE_LABEL in shared/protocol.ts.
 const MODE_LABEL = { review: '评审', plan: '方案' };
 
-const port = process.env.WORKBENCH_PORT;
-const token = process.env.WORKBENCH_PEER_TOKEN;
-
 function fail(msg, code = 1) {
   process.stderr.write(`[shoal] ${msg}\n`);
   process.exit(code);
@@ -51,27 +48,129 @@ if (cmd === 'help' || cmd === '--help' || cmd === '-h') {
   process.exit(0);
 }
 
-if (!port || !token) {
-  fail('当前终端未在 Shoal 会话内运行（缺少 WORKBENCH_PORT / WORKBENCH_PEER_TOKEN）', 2);
+function parseValidPort(raw) {
+  const s = typeof raw === 'number' ? String(raw) : typeof raw === 'string' ? raw.trim() : '';
+  if (!/^\d+$/.test(s)) return null;
+  const n = Number(s);
+  return Number.isInteger(n) && n >= 1 && n <= 65535 ? s : null;
 }
 
+function resolvePeerAuth() {
+  const envPort = parseValidPort(process.env.WORKBENCH_PORT);
+  const envToken = (process.env.WORKBENCH_PEER_TOKEN ?? '').trim();
+  if (envPort && envToken) {
+    return { port: envPort, token: envToken };
+  }
+
+  const authFile = (process.env.WORKBENCH_PEER_AUTH_FILE ?? '').trim();
+  if (authFile) {
+    let raw;
+    try {
+      raw = fs.readFileSync(authFile, 'utf8');
+    } catch (err) {
+      const code = err?.code;
+      if (code === 'ENOENT') {
+        fail('Shoal 会话协作凭据已失效或已清理（当前会话可能已退出、重启或已被关闭）。若仍在 Shoal 工作台内，请续接或新建会话。', 2);
+      }
+      if (code === 'EACCES' || code === 'EPERM') {
+        fail('无权读取 Shoal 会话协作凭据文件（可能受当前沙箱或文件权限限制）。请检查会话权限设置或在 Shoal 中重开会话。', 2);
+      }
+      fail(`无法读取 Shoal 会话协作凭据文件${code ? ` (${code})` : ''}，请在 Shoal 中续接或新建会话。`, 2);
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      fail('Shoal 会话协作凭据文件格式无效或已损坏，请在 Shoal 中续接或新建会话。', 2);
+    }
+    const filePort = parseValidPort(parsed?.port);
+    const fileToken = typeof parsed?.token === 'string' ? parsed.token.trim() : '';
+    if (!filePort || !/^[0-9a-f]{64}$/i.test(fileToken)) {
+      fail('Shoal 会话协作凭据文件缺少有效的端口或令牌，请在 Shoal 中续接或新建会话。', 2);
+    }
+    return { port: filePort, token: fileToken };
+  }
+
+  const hasPartialWorkbench = Boolean(
+    (process.env.WORKBENCH_PORT ?? '').trim()
+    || (process.env.WORKBENCH_SESSION_ID ?? '').trim()
+    || (process.env.WORKBENCH_HOOK_TOKEN ?? '').trim(),
+  );
+  if (hasPartialWorkbench) {
+    fail(
+      '检测到 Shoal 会话环境，但缺少协作令牌（WORKBENCH_PEER_TOKEN / WORKBENCH_PEER_AUTH_FILE）：'
+      + '当前会话可能未授权同伴协作（例如群聊大厅成员），或被 CLI 环境策略过滤了含 TOKEN 的环境变量。'
+      + '请确认当前会话类型，或检查 CLI 的环境变量策略配置。',
+      2,
+    );
+  }
+
+  const inCodex = Boolean(
+    process.env.CODEX_THREAD_ID
+    || process.env.CODEX_SESSION_ID
+    || process.env.CODEX_VERSION
+    || process.env.CODEX_CLI,
+  );
+  if (inCodex) {
+    fail(
+      '未获取到 Shoal 会话协作凭据（缺少 WORKBENCH_PORT / WORKBENCH_PEER_TOKEN / WORKBENCH_PEER_AUTH_FILE）。'
+      + '当前命令运行在 Codex 终端内：若该 Codex 是在 Shoal 外部独立启动的，则无法使用 Shoal 协作命令；'
+      + '若确实在 Shoal 工作台内运行，可能是环境变量被 Codex 的 shell_environment_policy 策略拦截（例如 inherit = "none"、exclude 或未放行 WORKBENCH_PEER_AUTH_FILE 的 include_only 规则），'
+      + '或该会话在升级前启动。请检查 ~/.codex/config.toml 或在 Shoal 中续接/新建会话。',
+      2,
+    );
+  }
+
+  fail(
+    '未获取到 Shoal 会话协作凭据（缺少 WORKBENCH_PORT / WORKBENCH_PEER_TOKEN）。'
+    + '若当前终端运行在 Shoal 外部，请在 Shoal 工作台内执行协作命令；'
+    + '若已在 Shoal 内运行，可能是 CLI 或子 Shell 环境策略过滤了 WORKBENCH_* 环境变量，请检查环境策略或重启会话。',
+    2,
+  );
+}
+
+const { port, token } = resolvePeerAuth();
+
 const baseUrl = `http://127.0.0.1:${port}`;
-const authHeader = { authorization: `Bearer ${token}` };
+const contextHeaders = {};
+const envSessionId = (process.env.WORKBENCH_SESSION_ID ?? '').trim();
+if (envSessionId) contextHeaders['x-shoal-session-id'] = envSessionId;
+const authHeader = { authorization: `Bearer ${token}`, ...contextHeaders };
 
 async function callJson(method, urlPath, body) {
-  const res = await fetch(`${baseUrl}${urlPath}`, {
-    method,
-    headers: body !== undefined
-      ? { ...authHeader, 'content-type': 'application/json' }
-      : authHeader,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(15_000),
-  });
-  const text = await res.text();
+  let res;
+  let text;
+  try {
+    res = await fetch(`${baseUrl}${urlPath}`, {
+      method,
+      headers: body !== undefined
+        ? { ...authHeader, 'content-type': 'application/json' }
+        : authHeader,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(15_000),
+    });
+    text = await res.text();
+  } catch (err) {
+    if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+      fail(`连接 Shoal 本地服务超时（${baseUrl}）。请确认 Shoal 工作台未无响应后重试。`, 1);
+    }
+    const causeCode = err?.cause?.code || err?.code || '';
+    fail(
+      `无法连接到 Shoal 本地服务（${baseUrl}${causeCode ? `, ${causeCode}` : ''}）。`
+      + 'Shoal 服务可能已退出、正在重启或端口已变更；请确认 Shoal 正在运行并在工作台中重连或新建会话。',
+      1,
+    );
+  }
   let json = null;
   try { json = text ? JSON.parse(text) : null; } catch { /* ignore */ }
   if (!res.ok) {
-    fail(json?.error ?? `请求失败 (HTTP ${res.status})`, res.status === 401 || res.status === 403 ? 3 : 1);
+    if (res.status === 401) {
+      fail(
+        `Shoal 会话鉴权失败（${json?.error ?? 'HTTP 401'}）：当前会话可能已退出、重启或凭据已过期，请在 Shoal 中续接或新建会话。`,
+        3,
+      );
+    }
+    fail(json?.error ?? `请求失败 (HTTP ${res.status})`, res.status === 403 ? 3 : 1);
   }
   return json;
 }

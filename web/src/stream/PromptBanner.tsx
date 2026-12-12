@@ -31,7 +31,7 @@ export function PromptBanner({
         </button>
       </div>
       {prompt.lines.length > 0 && (
-        <pre className="sv-prompt-lines" ref={linesRef} data-private="">{prompt.lines.slice(-12).join('\n')}</pre>
+        <pre className="sv-prompt-lines" ref={linesRef} data-private="">{prompt.lines.join('\n')}</pre>
       )}
       {prompt.keys.length > 0 ? (
         <div className="sv-prompt-actions">

@@ -3268,4 +3268,163 @@ describe('deep-agent post-Enter verification, menu/marker guards & delivery life
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it('answerPrompt paces multi-key arrow+Enter sequences, honors DECCKM, and clears blocked without polluting draft', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-prompt-arrow-'));
+    const writes: string[] = [];
+    let emitData: (d: string) => void = () => {};
+    let emitExit: (e: { exitCode: number }) => void = () => {};
+    vi.useFakeTimers();
+    const spawnSpy = vi.spyOn(pty, 'spawn').mockImplementation(() => ({
+      pid: 77777,
+      write: (d: string) => { writes.push(d); },
+      resize: () => {},
+      kill: () => {},
+      onData: (cb: (d: string) => void) => { emitData = cb; return { dispose: () => {} }; },
+      onExit: (cb: (e: { exitCode: number }) => void) => { emitExit = cb; return { dispose: () => {} }; },
+    }) as unknown as pty.IPty);
+    const mgr = new SessionManager({ stateDir: tmp, port: 19999, token: 'tok', conptyChunking: true });
+    try {
+      const s = mgr.spawn({ taskId: 't-pi', agent: 'pi', cwd: tmp, prompt: '' });
+      mgr.hook({ sessionId: s.id, agent: 'pi', event: 'SessionStart', at: Date.now(), payload: {} });
+      emitData('\x1b[?1h'); // Enable DECCKM application cursor keys
+      mgr.hook({ sessionId: s.id, agent: 'pi', event: 'PermissionRequest', at: Date.now(), payload: { tool_name: 'confirm' } });
+      expect(mgr.list().find(x => x.id === s.id)?.blocked).toBe('permission');
+
+      const w = mgr.promptWait(s.id)!;
+      expect(w).not.toBeNull();
+      expect(mgr.answerPrompt(s.id, w.waitSeq, w.outSeq, '\x1b[B\r')).toBe('ok');
+      // Immediately writes the first arrow key (translated to SS3 under DECCKM), then paces `\r` after CONPTY_WRITE_GAP_MS.
+      expect(writes).toEqual(['\x1bOB']);
+      expect(mgr.list().find(x => x.id === s.id)?.blocked).toBeUndefined();
+      expect(mgr.list().find(x => x.id === s.id)?.hasTerminalDraft).toBeFalsy();
+
+      await vi.advanceTimersByTimeAsync(25);
+      expect(writes).toEqual(['\x1bOB', '\r']);
+      expect(mgr.list().find(x => x.id === s.id)?.hasTerminalDraft).toBeFalsy();
+    } finally {
+      emitExit({ exitCode: 0 });
+      await mgr.killAll();
+      spawnSpy.mockRestore();
+      vi.useRealTimers();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('codex peerAuthFile lifecycle: on-demand random file without token in argv, case-insensitive env strip, PID-safe orphan pruning, and strict policy respect', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-codex-peerauth-'));
+    const codexHome = path.join(tmp, 'codex-home');
+    fs.mkdirSync(codexHome, { recursive: true });
+    const prevHome = process.env.CODEX_HOME;
+    const prevOuterAuthFile = process.env.WorkBench_Peer_Auth_File;
+    process.env.CODEX_HOME = codexHome;
+    // Mixed-case outer env var verifies case-insensitive stripping on Windows and POSIX.
+    process.env.WorkBench_Peer_Auth_File = path.join(tmp, 'leaked-outer.json');
+
+    const spawns: { args: string[]; env: Record<string, string>; emitExit: (e: { exitCode: number }) => void }[] = [];
+    let shouldThrow = false;
+    const spawnSpy = vi.spyOn(pty, 'spawn').mockImplementation(((_f: string, args: string[] | string, opts: { env: Record<string, string> }) => {
+      if (shouldThrow) throw new Error('boom-spawn');
+      let onExitCb: (e: { exitCode: number }) => void = () => {};
+      const rec = {
+        args: Array.isArray(args) ? [...args] : [args],
+        env: { ...opts.env },
+        emitExit: (e: { exitCode: number }) => onExitCb(e),
+      };
+      spawns.push(rec);
+      return {
+        pid: 88000 + spawns.length, cols: 120, rows: 36, process: 'codex', handleFlowControl: false,
+        onData: () => ({ dispose() {} }),
+        onExit: (cb: (e: { exitCode: number }) => void) => { onExitCb = cb; return { dispose() {} }; },
+        write() {}, resize() {}, kill() {}, pause() {}, resume() {}, clear() {},
+      };
+    }) as unknown as typeof pty.spawn);
+
+    const extractAuthFile = (args: string[]) => {
+      const prefix = 'shell_environment_policy.set.WORKBENCH_PEER_AUTH_FILE=';
+      const hit = args.find(a => a.startsWith(prefix));
+      return hit ? JSON.parse(hit.slice(prefix.length)) as string : '';
+    };
+
+    const mgr = new SessionManager({ port: 47911, token: 'hook-tok', stateDir: tmp });
+    try {
+      // 0. Default Codex policy (inherit="all"): NO peer-auth file created on disk, NO -c set override.
+      fs.writeFileSync(path.join(codexHome, 'config.toml'), '', 'utf8');
+      mgr.spawn({ taskId: 't-default', projectId: 'p1', agent: 'codex', cwd: tmp, prompt: 'hi' });
+      expect(extractAuthFile(spawns[0].args)).toBe('');
+      expect(fs.existsSync(path.join(tmp, 'peer-auth'))).toBe(false);
+      // Mixed-case outer WORKBENCH_PEER_AUTH_FILE is stripped.
+      expect(Object.keys(spawns[0].env).some(k => k.toLowerCase() === 'workbench_peer_auth_file')).toBe(false);
+
+      // 1. Authorized Codex session under inherit="core": creates unpredictable random peer-<32hex>.json, never leaks token in argv.
+      fs.writeFileSync(path.join(codexHome, 'config.toml'), '[shell_environment_policy]\ninherit = "core"\n', 'utf8');
+      const s1 = mgr.spawn({ taskId: 't-cx1', projectId: 'p1', agent: 'codex', cwd: tmp, prompt: 'hi' });
+      const rec1 = spawns[1];
+      const file1 = extractAuthFile(rec1.args);
+      expect(path.basename(file1)).toMatch(/^peer-[0-9a-f]{32}\.json$/);
+      expect(file1).not.toContain(s1.id);
+      expect(fs.existsSync(file1)).toBe(true);
+      if (process.platform !== 'win32') {
+        expect(fs.statSync(path.dirname(file1)).mode & 0o777).toBe(0o700);
+        expect(fs.statSync(file1).mode & 0o777).toBe(0o600);
+      }
+      const parsed1 = JSON.parse(fs.readFileSync(file1, 'utf8'));
+      expect(parsed1).toEqual({ version: 1, pid: process.pid, port: 47911, token: rec1.env.WORKBENCH_PEER_TOKEN, sessionId: s1.id });
+      expect(rec1.args.join(' ')).not.toContain(rec1.env.WORKBENCH_PEER_TOKEN);
+
+      // PID-safe orphan pruning: keeps live session's file AND keeps file owned by another alive PID (process.ppid), removes dead-PID orphan!
+      const deadOrphan = path.join(tmp, 'peer-auth', 'peer-dead0000000000000000000000000001.json');
+      const otherAlive = path.join(tmp, 'peer-auth', 'peer-live0000000000000000000000000002.json');
+      fs.writeFileSync(deadOrphan, JSON.stringify({ version: 1, pid: 999999, port: 1, token: 'a'.repeat(64), sessionId: 'dead' }), 'utf8');
+      fs.writeFileSync(otherAlive, JSON.stringify({ version: 1, pid: process.ppid, port: 2, token: 'b'.repeat(64), sessionId: 'other-live' }), 'utf8');
+      expect(mgr.pruneStalePeerAuthFiles()).toBe(1);
+      expect(fs.existsSync(deadOrphan)).toBe(false);
+      expect(fs.existsSync(otherAlive)).toBe(true);
+      expect(fs.existsSync(file1)).toBe(true);
+      fs.rmSync(otherAlive, { force: true });
+
+      // Exiting the session immediately removes the peer-auth file and invalidates the peer token.
+      rec1.emitExit({ exitCode: 0 });
+      expect(fs.existsSync(file1)).toBe(false);
+      expect(mgr.resolvePeerToken(rec1.env.WORKBENCH_PEER_TOKEN)).toBeUndefined();
+
+      // 2. Removing/dropping a live session also removes the peer-auth file.
+      const s2 = mgr.spawn({ taskId: 't-cx2', projectId: 'p1', agent: 'codex', cwd: tmp, prompt: 'hi', resume: 'native-1' });
+      const file2 = extractAuthFile(spawns[2].args);
+      expect(fs.existsSync(file2)).toBe(true);
+      await mgr.remove(s2.id);
+      expect(fs.existsSync(file2)).toBe(false);
+
+      // 3. Room bot (disablePeerToken: true) MUST NOT get a peer-auth file or -c set override, and strips mixed-case peer env.
+      mgr.spawn({ taskId: 't-bot', projectId: 'p1', agent: 'codex', cwd: tmp, prompt: '', disablePeerToken: true });
+      const recBot = spawns[3];
+      expect(extractAuthFile(recBot.args)).toBe('');
+      expect(recBot.env.WORKBENCH_PEER_TOKEN).toBeUndefined();
+      expect(Object.keys(recBot.env).some(k => k.toLowerCase() === 'workbench_peer_auth_file')).toBe(false);
+
+      // 4. Non-codex session (claude) does NOT create a peer-auth file and strips outer WORKBENCH_PEER_AUTH_FILE.
+      mgr.spawn({ taskId: 't-cl', projectId: 'p1', agent: 'claude', cwd: tmp, prompt: '' });
+      expect(Object.keys(spawns[4].env).some(k => k.toLowerCase() === 'workbench_peer_auth_file')).toBe(false);
+
+      // 5. Explicit strict Codex policy (inline table inherit="none") is respected: no file, no -c override.
+      fs.writeFileSync(path.join(codexHome, 'config.toml'), 'shell_environment_policy = { inherit = "none" }\n', 'utf8');
+      mgr.spawn({ taskId: 't-strict', projectId: 'p1', agent: 'codex', cwd: tmp, prompt: '' });
+      expect(extractAuthFile(spawns[5].args)).toBe('');
+
+      // 6. Failed pty.spawn cleans up the newly created peer-auth file immediately.
+      fs.writeFileSync(path.join(codexHome, 'config.toml'), '[shell_environment_policy]\ninherit = "core"\n', 'utf8');
+      shouldThrow = true;
+      expect(() => mgr.spawn({ taskId: 't-fail', projectId: 'p1', agent: 'codex', cwd: tmp, prompt: '' })).toThrow('boom-spawn');
+      shouldThrow = false;
+      const leftover = fs.existsSync(path.join(tmp, 'peer-auth')) ? fs.readdirSync(path.join(tmp, 'peer-auth')) : [];
+      expect(leftover).toEqual([]);
+    } finally {
+      for (const r of spawns) r.emitExit({ exitCode: 0 });
+      await mgr.killAll();
+      spawnSpy.mockRestore();
+      if (prevHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = prevHome;
+      if (prevOuterAuthFile === undefined) delete process.env.WorkBench_Peer_Auth_File; else process.env.WorkBench_Peer_Auth_File = prevOuterAuthFile;
+      fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+    }
+  });
 });

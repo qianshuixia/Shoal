@@ -1100,7 +1100,7 @@ const CJK_CHAR_RE = /[\u3000-\u303f\u3400-\u9fff\uf900-\ufaff\uff00-\uffef]/;
 const PANEL_FRAME_TOP_RE = /^\s*[╭┌][─━═]+[╮┐]\s*$/;
 const PANEL_FRAME_BOTTOM_RE = /^\s*[╰└][─━═]+[╯┘]\s*$/;
 const QUESTION_HEADER_RE = /^Question\s+(\d+)\s*\/\s*(\d+)(?:\s*\([^)]*\))?\s*(?:[:：]\s*(.*))?$/i;
-const PICKER_CURSOR_RE = /^(\s*)([>❯›▸▶])(?:\s+(.*)|)$/;
+const PICKER_CURSOR_RE = /^(\s*)([>❯›▸▶→])(?:\s+(.*)|)$/;
 const NUMBERED_OPT_RE = /^(\d+)[.)](?:\s+(?:(?:\[([ xX✓✔])\]|([☐☑☒])|([✓✔]))(?:\s+(.*?))?|(.*?)))?\s*$/;
 const CHECKBOX_OPT_RE = /^(?:\[([ xX✓✔])\]|([☐☑☒])|([✓✔]))(?:\s+(?:(\d+)[.)](?:\s+(.*?))?|(.*?)))?\s*$/;
 const RECOMMENDED_PREFIX_RE = /^(?:\(Recommended\)|[（(]推荐[）)]|\[Recommended\])\s*/i;
@@ -1193,7 +1193,7 @@ function parseHintLineTokens(raw: string): ParsedHintBar | null {
       // Valid Claude Code vim-mode badge prefix in hint bar.
       continue;
     }
-    if (/^(?:(?:tab\/)?(?:↑\/↓|↓\/↑|j\/k|arrow\s*keys?)\s+(?:to\s+)?(?:navigate|move|select)|navigate\s+(?:↑\/↓|↓\/↑))$/i.test(seg)) {
+    if (/^(?:(?:tab\/)?(?:↑↓|↑\/↓|↓\/↑|j\/k|arrow\s*keys?)\s+(?:to\s+)?(?:navigate|move|select)|navigate\s+(?:↑↓|↑\/↓|↓\/↑))$/i.test(seg)) {
       hasNavigate = true;
       if (/^tab\//i.test(seg)) {
         prevKey ??= 'left';
@@ -1220,7 +1220,7 @@ function parseHintLineTokens(raw: string): ParsedHintBar | null {
       hasSelect = true;
     } else if (/^enter\s+(?:to\s+)?(?:select|choose|edit|open)$/i.test(seg)) {
       hasSelect = true;
-    } else if (/^enter\s+(?:to\s+)?(?:confirm|save|continue|done|next|send|apply)$/i.test(seg)) {
+    } else if (/^enter\s+(?:to\s+)?(?:confirm|save|continue|done|next|send|apply|finish)$/i.test(seg)) {
       hasConfirm = true;
     } else if (/^enter\s+(?:to\s+)?submit(?:\s+(?:all|answer|answers))?$/i.test(seg)) {
       hasSubmit = true;
@@ -1228,7 +1228,7 @@ function parseHintLineTokens(raw: string): ParsedHintBar | null {
       hasSkip = true;
     } else if (/^esc\s+(?:to\s+)?(?:back|go\s+back|return)$/i.test(seg)) {
       hasBack = true;
-    } else if (/^esc\s+(?:to\s+)?(?:cancel|close|interrupt|dismiss|discard|exit)$/i.test(seg)) {
+    } else if (/^(?:esc(?:ape)?(?:\/ctrl\+c)?|ctrl\+c)\s+(?:to\s+)?(?:cancel|close|interrupt|dismiss|discard|exit|skip(?:\s+setup)?)$/i.test(seg)) {
       hasCancel = true;
     } else if (/^ctrl\+r\s+(?:to\s+)?review(?:\s*(?:&|and)\s*submit)?$/i.test(seg)) {
       hasReview = true;
@@ -1558,6 +1558,7 @@ export function extractPtyInteractivePrompt(
   let hint: ParsedHintBar | null = null;
   const hintRowIndices: number[] = [];
   let hasGlobalCancel = false;
+  let sawPiStatsFooter = false;
 
   while (end > 0 && scanned < 24) {
     const raw = lines[end - 1].text;
@@ -1613,6 +1614,18 @@ export function extractPtyInteractivePrompt(
     if (BRAILLE_SPINNER_RE.test(t)) {
       end--;
       continue;
+    }
+    if (agent === 'pi') {
+      if (PI_FOOTER_STATS_RE.test(t) || PI_HINT_RE.test(t)) {
+        if (PI_FOOTER_STATS_RE.test(t)) sawPiStatsFooter = true;
+        end--;
+        continue;
+      }
+      // Pi's default footer renders `pwd (branch)` immediately below the selector's closing rule and above `↑.. ↓..`.
+      if (sawPiStatsFooter && end - 2 >= 0 && RULE_RE.test(unboxPanelLine(lines[end - 2].text).trim())) {
+        end--;
+        continue;
+      }
     }
     // Strip agy's live todolist panel (`  ⎿  ✓ ...` / `     ● ...` / `     ○ ...`) if rendered below the hint bar.
     if ((agent === 'agy' || agent === 'fake') && /^\s{2,}/.test(raw) && AGY_TODO_LINE_RE.test(t)) {
@@ -1842,16 +1855,19 @@ export function extractPtyInteractivePrompt(
       let blockStart = cursorRow;
       while (blockStart > 0) {
         const u = unboxPanelLine(slice[blockStart - 1].text).trim();
-        if (!u || !UNNUMBERED_ACTION_RE.test(u.replace(/^[>❯›▸▶]\s+/, ''))) break;
+        if (!u || !UNNUMBERED_ACTION_RE.test(u.replace(/^[>❯›▸▶→]\s+/, ''))) break;
         blockStart--;
       }
       let blockEnd = cursorRow;
       while (blockEnd + 1 < slice.length) {
         const u = unboxPanelLine(slice[blockEnd + 1].text).trim();
-        if (!u || !UNNUMBERED_ACTION_RE.test(u.replace(/^[>❯›▸▶]\s+/, ''))) break;
+        if (!u || !UNNUMBERED_ACTION_RE.test(u.replace(/^[>❯›▸▶→]\s+/, ''))) break;
         blockEnd++;
       }
-      if (blockEnd >= blockStart) {
+      const onlyCursorSubmit =
+        blockEnd === blockStart &&
+        SUBMIT_LABEL_RE.test(unboxPanelLine(slice[cursorRow].text).trim().replace(/^[>❯›▸▶→]\s+/, ''));
+      if (blockEnd > blockStart || onlyCursorSubmit) {
         firstOptIdx = blockStart;
         lastOptEndIdx = blockEnd;
         for (let i = blockStart; i <= blockEnd; i++) {
@@ -1863,6 +1879,62 @@ export function extractPtyInteractivePrompt(
             label: (cm ? (cm[3] ?? '') : u).trim(),
             numbered: false,
           });
+        }
+      }
+    }
+  }
+
+  // Fallback for Pi CLI's unnumbered `→ <option>` selector lists (e.g. ExtensionSelectorComponent / TrustSelectorComponent).
+  if (rawOpts.length === 0 && agent === 'pi' && hint && hint.hasNavigate && (hint.hasSelect || hint.hasConfirm) && !hint.hasToggle) {
+    let blockEnd = slice.length - 1;
+    while (blockEnd >= 0 && !unboxPanelLine(slice[blockEnd].text).trim()) blockEnd--;
+    if (blockEnd >= 0 && /^\(\d+\/\d+\)$/.test(unboxPanelLine(slice[blockEnd].text).trim())) {
+      blockEnd--;
+      while (blockEnd >= 0 && !unboxPanelLine(slice[blockEnd].text).trim()) blockEnd--;
+    }
+    if (blockEnd >= 0) {
+      let blockStart = blockEnd;
+      while (blockStart > 0 && unboxPanelLine(slice[blockStart - 1].text).trim() && !RULE_RE.test(unboxPanelLine(slice[blockStart - 1].text).trim())) {
+        blockStart--;
+      }
+      const piCursorRe = /^(\s*)→\s+(.+?)\s*$/;
+      let cursorCount = 0;
+      let cursorIndent = -1;
+      for (let i = blockStart; i <= blockEnd; i++) {
+        const m = piCursorRe.exec(unboxPanelLine(slice[i].text));
+        if (m) {
+          cursorCount++;
+          cursorIndent = m[1].length;
+        }
+      }
+      if (cursorCount === 1 && cursorIndent >= 0) {
+        const piOpts: RawOpt[] = [];
+        let piFirst = -1;
+        let valid = true;
+        for (let i = blockStart; i <= blockEnd; i++) {
+          const u = unboxPanelLine(slice[i].text);
+          const m = piCursorRe.exec(u);
+          if (m) {
+            if (piFirst < 0) piFirst = i;
+            piOpts.push({ rowIdx: i, cursor: true, label: m[2], numbered: false });
+            continue;
+          }
+          const trimmed = u.trim();
+          const indent = u.length - u.trimStart().length;
+          if (indent >= cursorIndent + 1 && indent <= cursorIndent + 4) {
+            if (piFirst < 0) piFirst = i;
+            piOpts.push({ rowIdx: i, cursor: false, label: trimmed, numbered: false });
+          } else if (piOpts.length > 0 && (indent === cursorIndent || indent > cursorIndent + 4)) {
+            piOpts[piOpts.length - 1].label = joinWrappedLine(piOpts[piOpts.length - 1].label, trimmed);
+          } else if (piOpts.length > 0) {
+            valid = false;
+            break;
+          }
+        }
+        if (valid && piOpts.length >= 2 && piFirst >= 0) {
+          rawOpts = piOpts;
+          firstOptIdx = piFirst;
+          lastOptEndIdx = blockEnd;
         }
       }
     }

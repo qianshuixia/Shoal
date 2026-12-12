@@ -553,6 +553,652 @@ export function codexHasUserDeveloperInstructions(): boolean {
   }
 }
 
+interface ParsedCodexShellEnvPolicy {
+  inherit?: string;
+  ignoreDefaultExcludes?: boolean;
+  exclude?: string[];
+  includeOnly?: string[];
+  filters: Map<string, string>;
+  set: Map<string, string>;
+  parseError?: boolean;
+}
+
+export interface CodexPeerAuthPolicyResult {
+  allowSet: boolean;
+  needsAuthFile: boolean;
+  reason?: string;
+}
+
+// Collapses TOML multi-line basic ("""...""") and literal ('''...''') strings into single-line quoted
+// representations while stripping comments outside strings, so table headers and keys inside multi-line
+// strings can never corrupt line-based statement parsing.
+function normalizeTomlStatements(toml: string): { statements: string[]; malformed: boolean } {
+  const statements: string[] = [];
+  let cur = '';
+  let quote: '"' | "'" | '"""' | "'''" | null = null;
+  let escaped = false;
+  let bracketDepth = 0;
+
+  const flush = () => {
+    const trimmed = cur.trim();
+    if (trimmed) statements.push(trimmed);
+    cur = '';
+  };
+
+  for (let i = 0; i < toml.length; i++) {
+    const ch = toml[i];
+    if (quote === '"""') {
+      if (escaped) {
+        escaped = false;
+        // TOML line-ending backslash trims newline and any following whitespace/newlines.
+        if (ch === '\n' || ch === '\r' || ch === ' ' || ch === '\t') {
+          let j = i;
+          while (j < toml.length && (toml[j] === ' ' || toml[j] === '\t' || toml[j] === '\r')) j++;
+          if (toml[j] === '\n') {
+            j++;
+            while (j < toml.length && (toml[j] === ' ' || toml[j] === '\t' || toml[j] === '\r' || toml[j] === '\n')) j++;
+            i = j - 1;
+            continue;
+          }
+        }
+        cur += `\\${ch}`;
+        continue;
+      }
+      if (ch === '\\') { escaped = true; continue; }
+      if (toml.startsWith('"""', i)) {
+        quote = null;
+        cur += '"';
+        i += 2;
+        continue;
+      }
+      if (ch === '"') cur += '\\"';
+      else if (ch === '\n') cur += '\\n';
+      else if (ch === '\r') { /* ignore */ }
+      else cur += ch;
+      continue;
+    }
+    if (quote === "'''") {
+      if (toml.startsWith("'''", i)) {
+        quote = null;
+        cur += '"';
+        i += 2;
+        continue;
+      }
+      if (ch === '\\') cur += '\\\\';
+      else if (ch === '"') cur += '\\"';
+      else if (ch === '\n') cur += '\\n';
+      else if (ch === '\r') { /* ignore */ }
+      else cur += ch;
+      continue;
+    }
+    if (quote === '"') {
+      cur += ch;
+      if (escaped) { escaped = false; continue; }
+      if (ch === '\\') { escaped = true; continue; }
+      if (ch === '"') quote = null;
+      else if (ch === '\n') return { statements, malformed: true };
+      continue;
+    }
+    if (quote === "'") {
+      cur += ch;
+      if (ch === "'") quote = null;
+      else if (ch === '\n') return { statements, malformed: true };
+      continue;
+    }
+
+    // Outside any string:
+    if (toml.startsWith('"""', i)) {
+      quote = '"""';
+      cur += '"';
+      i += 2;
+      if (toml[i + 1] === '\r' && toml[i + 2] === '\n') i += 2;
+      else if (toml[i + 1] === '\n') i += 1;
+      continue;
+    }
+    if (toml.startsWith("'''", i)) {
+      quote = "'''";
+      cur += '"';
+      i += 2;
+      if (toml[i + 1] === '\r' && toml[i + 2] === '\n') i += 2;
+      else if (toml[i + 1] === '\n') i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === '#') {
+      while (i + 1 < toml.length && toml[i + 1] !== '\n') i++;
+      continue;
+    }
+    if (ch === '\r') continue;
+    if (ch === '\n') {
+      if (bracketDepth === 0) flush();
+      else cur += ' ';
+      continue;
+    }
+    if (ch === '[' && cur.trim() === '') {
+      // Table header `[...]` starts a fresh line statement.
+      cur += ch;
+      continue;
+    }
+    if (ch === '[' || ch === '{') {
+      bracketDepth++;
+      cur += ch;
+      continue;
+    }
+    if (ch === ']' || ch === '}') {
+      if (bracketDepth > 0) bracketDepth--;
+      cur += ch;
+      continue;
+    }
+    cur += ch;
+  }
+  flush();
+  return { statements, malformed: quote !== null || bracketDepth !== 0 };
+}
+
+function parseTomlString(raw: string): string | null {
+  const s = raw.trim();
+  if (s.length < 2) return null;
+  if (s.startsWith("'") && s.endsWith("'")) return s.slice(1, -1);
+  if (s.startsWith('"') && s.endsWith('"')) {
+    try {
+      // Support TOML 8-digit \UXXXXXXXX unicode escapes in addition to JSON's \uXXXX.
+      const normalized = s.replace(/((?:^|[^\\])(?:\\\\)*)\\U([0-9a-fA-F]{8})/g, (_m, pre: string, hex: string) => {
+        const cp = parseInt(hex, 16);
+        if (cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) throw new Error('invalid unicode scalar');
+        return `${pre}${JSON.stringify(String.fromCodePoint(cp)).slice(1, -1)}`;
+      });
+      return JSON.parse(normalized) as string;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function parseTomlBool(raw: string): boolean | null {
+  const s = raw.trim();
+  if (s === 'true') return true;
+  if (s === 'false') return false;
+  return null;
+}
+
+function splitTomlPath(raw: string): string[] {
+  const parts: string[] = [];
+  let cur = '';
+  let quote: '"' | "'" | null = null;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (quote === '"') {
+      cur += ch;
+      if (escaped) { escaped = false; continue; }
+      if (ch === '\\') { escaped = true; continue; }
+      if (ch === '"') quote = null;
+    } else if (quote === "'") {
+      cur += ch;
+      if (ch === "'") quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      cur += ch;
+    } else if (ch === '.') {
+      if (cur.trim()) parts.push(parseTomlString(cur) ?? cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.trim()) parts.push(parseTomlString(cur) ?? cur.trim());
+  return parts;
+}
+
+function splitTopLevel(raw: string, sep: ',' | '='): string[] {
+  const out: string[] = [];
+  let cur = '';
+  let quote: '"' | "'" | null = null;
+  let escaped = false;
+  let depth = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (quote === '"') {
+      cur += ch;
+      if (escaped) { escaped = false; continue; }
+      if (ch === '\\') { escaped = true; continue; }
+      if (ch === '"') quote = null;
+    } else if (quote === "'") {
+      cur += ch;
+      if (ch === "'") quote = null;
+    } else {
+      if (ch === '"' || ch === "'") { quote = ch; cur += ch; }
+      else if (ch === '[' || ch === '{') { depth++; cur += ch; }
+      else if (ch === ']' || ch === '}') { depth = Math.max(0, depth - 1); cur += ch; }
+      else if (depth === 0 && ch === sep) {
+        out.push(cur);
+        cur = '';
+        if (sep === '=') {
+          out.push(raw.slice(i + 1));
+          return out;
+        }
+      } else {
+        cur += ch;
+      }
+    }
+  }
+  out.push(cur);
+  return out;
+}
+
+function parseTomlStringArray(raw: string): string[] | null {
+  const s = raw.trim();
+  if (!s.startsWith('[') || !s.endsWith(']')) return null;
+  const inner = s.slice(1, -1).trim();
+  if (!inner) return [];
+  const out: string[] = [];
+  for (const item of splitTopLevel(inner, ',')) {
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    const parsed = parseTomlString(trimmed);
+    if (parsed === null) return null;
+    out.push(parsed);
+  }
+  return out;
+}
+
+function parseTomlInlineEntries(raw: string): Array<[string[], string]> | null {
+  const s = raw.trim();
+  if (!s.startsWith('{') || !s.endsWith('}')) return null;
+  const inner = s.slice(1, -1).trim();
+  const out: Array<[string[], string]> = [];
+  if (!inner) return out;
+  for (const entry of splitTopLevel(inner, ',')) {
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    const pair = splitTopLevel(trimmed, '=');
+    if (pair.length !== 2) return null;
+    const keyParts = splitTomlPath(pair[0]);
+    if (!keyParts.length) return null;
+    out.push([keyParts, pair[1].trim()]);
+  }
+  return out;
+}
+
+function parseTomlInlineStringMap(raw: string): Map<string, string> | null {
+  const entries = parseTomlInlineEntries(raw);
+  if (!entries) return null;
+  const out = new Map<string, string>();
+  for (const [keyParts, valRaw] of entries) {
+    const k = keyParts.join('.');
+    const v = parseTomlString(valRaw);
+    if (!k || v === null) return null;
+    out.set(k, v);
+  }
+  return out;
+}
+
+function emptyParsedPolicy(): ParsedCodexShellEnvPolicy {
+  return { filters: new Map(), set: new Map() };
+}
+
+function setMapCaseInsensitive(map: Map<string, string>, key: string, val: string): void {
+  const lower = key.toLowerCase();
+  for (const existing of map.keys()) {
+    if (existing.toLowerCase() === lower) {
+      map.delete(existing);
+      break;
+    }
+  }
+  map.set(key, val);
+}
+
+function applyPolicyKeyValue(target: ParsedCodexShellEnvPolicy, relPath: string[], rawVal: string): void {
+  if (relPath.length === 0) {
+    // Whole-section inline table: `shell_environment_policy = { inherit = "none", ... }`
+    const entries = parseTomlInlineEntries(rawVal);
+    if (!entries) { target.parseError = true; return; }
+    for (const [subKey, subVal] of entries) {
+      applyPolicyKeyValue(target, subKey, subVal);
+    }
+    return;
+  }
+  if (relPath.length === 1) {
+    const key = relPath[0];
+    if (key === 'inherit') {
+      const v = parseTomlString(rawVal);
+      if (v === null) { target.parseError = true; return; }
+      target.inherit = v;
+    } else if (key === 'ignore_default_excludes') {
+      const v = parseTomlBool(rawVal);
+      if (v === null) { target.parseError = true; return; }
+      target.ignoreDefaultExcludes = v;
+    } else if (key === 'exclude') {
+      const arr = parseTomlStringArray(rawVal);
+      if (arr === null) { target.parseError = true; return; }
+      target.exclude = arr;
+    } else if (key === 'include_only') {
+      const arr = parseTomlStringArray(rawVal);
+      if (arr === null) { target.parseError = true; return; }
+      target.includeOnly = arr;
+    } else if (key === 'filters') {
+      const map = parseTomlInlineStringMap(rawVal);
+      if (!map) { target.parseError = true; return; }
+      target.filters.clear();
+      for (const [k, v] of map) setMapCaseInsensitive(target.filters, k, v);
+    } else if (key === 'set') {
+      const map = parseTomlInlineStringMap(rawVal);
+      if (!map) { target.parseError = true; return; }
+      target.set.clear();
+      for (const [k, v] of map) setMapCaseInsensitive(target.set, k, v);
+    }
+    return;
+  }
+  if (relPath.length >= 2 && relPath[0] === 'filters') {
+    const k = relPath.slice(1).join('.');
+    const v = parseTomlString(rawVal);
+    if (!k || v === null) { target.parseError = true; return; }
+    setMapCaseInsensitive(target.filters, k, v);
+    return;
+  }
+  if (relPath.length >= 2 && relPath[0] === 'set') {
+    const k = relPath.slice(1).join('.');
+    const v = parseTomlString(rawVal);
+    if (!k || v === null) { target.parseError = true; return; }
+    setMapCaseInsensitive(target.set, k, v);
+  }
+}
+
+function mergeParsedPolicy(dst: ParsedCodexShellEnvPolicy, src: ParsedCodexShellEnvPolicy): void {
+  if (src.parseError) dst.parseError = true;
+  if (src.inherit !== undefined) dst.inherit = src.inherit;
+  if (src.ignoreDefaultExcludes !== undefined) dst.ignoreDefaultExcludes = src.ignoreDefaultExcludes;
+  if (src.exclude !== undefined) dst.exclude = [...src.exclude];
+  if (src.includeOnly !== undefined) dst.includeOnly = [...src.includeOnly];
+  for (const [k, v] of src.filters) setMapCaseInsensitive(dst.filters, k, v);
+  for (const [k, v] of src.set) setMapCaseInsensitive(dst.set, k, v);
+}
+
+function parseCodexConfigDoc(toml: string): {
+  profile?: string;
+  base: ParsedCodexShellEnvPolicy;
+  profiles: Map<string, ParsedCodexShellEnvPolicy>;
+  projectTrust: Map<string, string>;
+  malformed: boolean;
+} {
+  const base = emptyParsedPolicy();
+  const profiles = new Map<string, ParsedCodexShellEnvPolicy>();
+  const projectTrust = new Map<string, string>();
+  let profile: string | undefined;
+  let section: string[] = [];
+
+  const { statements, malformed } = normalizeTomlStatements(toml);
+  for (const clean of statements) {
+    if (clean.startsWith('[')) {
+      if (clean.startsWith('[[')) {
+        section = ['__array__'];
+        continue;
+      }
+      const closeIdx = clean.lastIndexOf(']');
+      if (closeIdx > 1) section = splitTomlPath(clean.slice(1, closeIdx));
+      continue;
+    }
+    const pair = splitTopLevel(clean, '=');
+    if (pair.length !== 2) {
+      if (section[0] === 'shell_environment_policy' || (section[0] === 'profiles' && section[2] === 'shell_environment_policy')) {
+        base.parseError = true;
+      }
+      continue;
+    }
+    const keyParts = splitTomlPath(pair[0]);
+    const rawVal = pair[1].trim();
+    const fullPath = [...section, ...keyParts];
+    if (fullPath.length === 1 && fullPath[0] === 'profile') {
+      const p = parseTomlString(rawVal);
+      if (p) profile = p;
+      continue;
+    }
+    if (fullPath[0] === 'projects' && fullPath.length >= 2) {
+      const projPath = fullPath[1];
+      if (fullPath.length === 3 && fullPath[2] === 'trust_level') {
+        const lvl = parseTomlString(rawVal);
+        if (projPath && lvl) projectTrust.set(projPath, lvl);
+      } else if (fullPath.length === 2 && rawVal.startsWith('{')) {
+        const map = parseTomlInlineStringMap(rawVal);
+        const lvl = map?.get('trust_level');
+        if (projPath && lvl) projectTrust.set(projPath, lvl);
+      }
+      continue;
+    }
+    if (fullPath[0] === 'shell_environment_policy') {
+      applyPolicyKeyValue(base, fullPath.slice(1), rawVal);
+      continue;
+    }
+    if (fullPath[0] === 'profiles' && fullPath.length === 2 && rawVal.startsWith('{')) {
+      // Whole-profile inline table: `[profiles]\nlocked = { shell_environment_policy = { inherit = "none" } }`
+      const pName = fullPath[1];
+      const entries = parseTomlInlineEntries(rawVal);
+      if (!entries) {
+        let target = profiles.get(pName);
+        if (!target) { target = emptyParsedPolicy(); profiles.set(pName, target); }
+        target.parseError = true;
+      } else {
+        for (const [subKey, subVal] of entries) {
+          if (subKey[0] === 'shell_environment_policy') {
+            let target = profiles.get(pName);
+            if (!target) { target = emptyParsedPolicy(); profiles.set(pName, target); }
+            applyPolicyKeyValue(target, subKey.slice(1), subVal);
+          }
+        }
+      }
+      continue;
+    }
+    if (fullPath[0] === 'profiles' && fullPath.length >= 3 && fullPath[2] === 'shell_environment_policy') {
+      const pName = fullPath[1];
+      let target = profiles.get(pName);
+      if (!target) { target = emptyParsedPolicy(); profiles.set(pName, target); }
+      applyPolicyKeyValue(target, fullPath.slice(3), rawVal);
+    }
+  }
+  return { profile, base, profiles, projectTrust, malformed };
+}
+
+function codexEnvPatternMatches(pattern: string, target: string): boolean {
+  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*').replaceAll('?', '.');
+  return new RegExp(`^${escaped}$`, 'i').test(target);
+}
+
+function patternExplicitlyBlocksShoal(pattern: string): boolean {
+  const p = pattern.trim();
+  if (!p) return false;
+  if (codexEnvPatternMatches(p, 'WORKBENCH_PEER_AUTH_FILE')) return true;
+  if (codexEnvPatternMatches(p, 'WORKBENCH_PORT')) return true;
+  // Generic *TOKEN* hygiene should NOT disable the non-secret auth file pointer,
+  // whereas an explicit WORKBENCH_PEER_TOKEN exclusion signals intentional Shoal opt-out.
+  if (/^workbench/i.test(p) && codexEnvPatternMatches(p, 'WORKBENCH_PEER_TOKEN')) return true;
+  return false;
+}
+
+// Exact normalized directory match against [projects."<dir>"] trust_level = "trusted", matching Codex 0.169.0
+// (trusting a parent workspace directory does NOT implicitly trust nested independent git repositories).
+function isCodexDirTrusted(dir: string, projectTrust: Map<string, string>): boolean {
+  const norm = (p: string) => {
+    const resolved = path.resolve(p).replace(/[\\/]+$/, '');
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  };
+  const target = norm(dir);
+  for (const [rawKey, level] of projectTrust) {
+    if (norm(rawKey) === target) {
+      return level.trim().toLowerCase() === 'trusted';
+    }
+  }
+  return false;
+}
+
+// Evaluates layered Codex config.toml contents (user -> trusted project) to decide:
+// 1. `allowSet`: whether Shoal is permitted to inject the non-secret WORKBENCH_PEER_AUTH_FILE pointer
+//    via `-c shell_environment_policy.set` (fail-closed on malformed TOML, inherit="none", explicit
+//    WORKBENCH_*/wildcard excludes, strict include_only/filters allowlists, or explicit set).
+//    Note: Codex applies `set` after `exclude` in its runtime, but we intentionally treat explicit
+//    WORKBENCH_* excludes conservatively as a user opt-out boundary.
+// 2. `needsAuthFile`: true ONLY when Codex's shell_environment_policy would drop WORKBENCH_PORT or
+//    WORKBENCH_PEER_TOKEN from inherited env (so default inherit="all" creates ZERO credential files).
+export function evaluateCodexShellEnvPolicy(tomlDocs: string[]): CodexPeerAuthPolicyResult {
+  const effective = emptyParsedPolicy();
+  const parsedDocs = tomlDocs.map(parseCodexConfigDoc);
+  let activeProfile: string | undefined;
+  for (const doc of parsedDocs) {
+    if (doc.malformed) return { allowSet: false, needsAuthFile: false, reason: 'parse-error' };
+    if (doc.profile) activeProfile = doc.profile;
+    mergeParsedPolicy(effective, doc.base);
+  }
+  if (activeProfile) {
+    for (const doc of parsedDocs) {
+      const pPolicy = doc.profiles.get(activeProfile);
+      if (pPolicy) mergeParsedPolicy(effective, pPolicy);
+    }
+  }
+  if (effective.parseError) {
+    return { allowSet: false, needsAuthFile: false, reason: 'parse-error' };
+  }
+
+  const inherit = (effective.inherit ?? 'all').trim().toLowerCase();
+  if (inherit === 'none') {
+    return { allowSet: false, needsAuthFile: false, reason: 'inherit=none' };
+  }
+  for (const key of effective.set.keys()) {
+    if (key.trim().toUpperCase() === 'WORKBENCH_PEER_AUTH_FILE') {
+      return { allowSet: false, needsAuthFile: false, reason: 'explicit-set' };
+    }
+  }
+  if (effective.exclude?.some(patternExplicitlyBlocksShoal)) {
+    return { allowSet: false, needsAuthFile: false, reason: 'exclude' };
+  }
+  if (effective.includeOnly && effective.includeOnly.length > 0) {
+    const allowedByIncludeOnly = effective.includeOnly.some(p => codexEnvPatternMatches(p.trim(), 'WORKBENCH_PEER_AUTH_FILE'));
+    if (!allowedByIncludeOnly) {
+      return { allowSet: false, needsAuthFile: false, reason: 'include_only' };
+    }
+  }
+  let filtersDropPortOrToken = false;
+  if (effective.filters.size > 0) {
+    let blockedByFilter = false;
+    let exactExcluded = false;
+    let hasAnyInclude = false;
+    let matchedInclude = false;
+    let explicitlyIncluded = false;
+    let exactIncluded = false;
+    let portIncluded = false;
+    let tokenIncluded = false;
+    for (const [pat, rawAction] of effective.filters) {
+      const p = pat.trim();
+      const action = rawAction.trim().toLowerCase();
+      if (action === 'exclude') {
+        if (patternExplicitlyBlocksShoal(p)) {
+          blockedByFilter = true;
+          if (!p.includes('*') && !p.includes('?') && codexEnvPatternMatches(p, 'WORKBENCH_PEER_AUTH_FILE')) {
+            exactExcluded = true;
+          }
+        }
+        if (codexEnvPatternMatches(p, 'WORKBENCH_PORT') || codexEnvPatternMatches(p, 'WORKBENCH_PEER_TOKEN')) {
+          filtersDropPortOrToken = true;
+        }
+      } else if (action === 'include') {
+        hasAnyInclude = true;
+        if (codexEnvPatternMatches(p, 'WORKBENCH_PEER_AUTH_FILE')) {
+          matchedInclude = true;
+          if (p !== '*') explicitlyIncluded = true;
+          if (!p.includes('*') && !p.includes('?')) exactIncluded = true;
+        }
+        if (codexEnvPatternMatches(p, 'WORKBENCH_PORT')) portIncluded = true;
+        if (codexEnvPatternMatches(p, 'WORKBENCH_PEER_TOKEN')) tokenIncluded = true;
+      }
+    }
+    if (exactExcluded && !exactIncluded) {
+      return { allowSet: false, needsAuthFile: false, reason: 'filters-exclude' };
+    }
+    if (blockedByFilter && !explicitlyIncluded) {
+      return { allowSet: false, needsAuthFile: false, reason: 'filters-exclude' };
+    }
+    if (hasAnyInclude && !matchedInclude) {
+      return { allowSet: false, needsAuthFile: false, reason: 'filters-include-only' };
+    }
+    if (hasAnyInclude && (!portIncluded || !tokenIncluded)) {
+      filtersDropPortOrToken = true;
+    }
+  }
+
+  const excludeDropsPortOrToken = Boolean(
+    effective.exclude?.some(p => codexEnvPatternMatches(p.trim(), 'WORKBENCH_PORT') || codexEnvPatternMatches(p.trim(), 'WORKBENCH_PEER_TOKEN')),
+  );
+  const includeOnlyDropsPortOrToken = Boolean(
+    effective.includeOnly && effective.includeOnly.length > 0 && (
+      !effective.includeOnly.some(p => codexEnvPatternMatches(p.trim(), 'WORKBENCH_PORT'))
+      || !effective.includeOnly.some(p => codexEnvPatternMatches(p.trim(), 'WORKBENCH_PEER_TOKEN'))
+    ),
+  );
+  const needsAuthFile = inherit === 'core'
+    || effective.ignoreDefaultExcludes === false
+    || excludeDropsPortOrToken
+    || includeOnlyDropsPortOrToken
+    || filtersDropPortOrToken;
+
+  return {
+    allowSet: true,
+    needsAuthFile,
+    ...(needsAuthFile ? {} : { reason: 'env-inherited' }),
+  };
+}
+
+// Reads user ($CODEX_HOME/config.toml) and trusted project (<repo>/.codex/config.toml) Codex config layers (read-only).
+// Untrusted project configs are skipped to match Codex's own project trust rules so an untrusted repo cannot weaken user policy.
+export function codexPeerAuthPolicy(cwd?: string): CodexPeerAuthPolicyResult {
+  const norm = (p: string) => {
+    const resolved = path.resolve(p);
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  };
+  const userConfigPath = path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'config.toml');
+  const docs: string[] = [];
+  const seen = new Set<string>([norm(userConfigPath)]);
+  let projectTrust = new Map<string, string>();
+  try {
+    const userRaw = fs.readFileSync(userConfigPath, 'utf8');
+    docs.push(userRaw);
+    const parsedUser = parseCodexConfigDoc(userRaw);
+    if (parsedUser.malformed) return { allowSet: false, needsAuthFile: false, reason: 'parse-error' };
+    projectTrust = parsedUser.projectTrust;
+  } catch { /* missing or unreadable user config */ }
+
+  if (cwd && projectTrust.size > 0) {
+    const startDir = path.resolve(cwd);
+    const chain: string[] = [];
+    let cur = startDir;
+    let foundGit = false;
+    for (let depth = 0; depth < 16; depth++) {
+      chain.push(cur);
+      try {
+        if (fs.existsSync(path.join(cur, '.git'))) { foundGit = true; break; }
+      } catch { /* ignore */ }
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    const projectDirs = foundGit ? chain.reverse() : [startDir];
+    for (const dir of projectDirs) {
+      if (!isCodexDirTrusted(dir, projectTrust)) continue;
+      const cfgPath = path.join(dir, '.codex', 'config.toml');
+      const key = norm(cfgPath);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      try {
+        docs.push(fs.readFileSync(cfgPath, 'utf8'));
+      } catch { /* missing or unreadable project config */ }
+    }
+  }
+
+  return evaluateCodexShellEnvPolicy(docs);
+}
+
 export type LaunchCliMeta = Pick<CliToolInfo, 'path' | 'command' | 'normalArgs' | 'fullAccessArgs' | 'promptArg'>;
 
 const CLAUDE_VALID_EFFORTS = new Set<ReasoningEffort>(['low', 'medium', 'high', 'xhigh', 'max']);
@@ -586,9 +1232,10 @@ export function buildLaunch(opts: {
   instructions?: string; // standing instructions for the session (the fake agent ignores them)
   readOnly?: boolean; // true = enforce CLI-native read-only mode where supported (claude plan+disallowedTools, codex -s read-only)
   permissionMode?: PermissionMode; // default 'full'; 'normal' omits skip-permission flags
+  peerAuthFile?: string; // session-scoped ephemeral peer auth file path (non-secret pointer for Codex shell_environment_policy)
   cliMeta?: LaunchCliMeta; // resolved executable & args for generic/custom CLIs (or fallback path for built-ins)
 }): Launch {
-  const { agent, sessionId, stateDir, resume, model, reasoningEffort, collabDir, extraDirs, instructionsDir, instructions, readOnly, cliMeta } = opts;
+  const { agent, sessionId, stateDir, resume, model, reasoningEffort, collabDir, extraDirs, instructionsDir, instructions, readOnly, peerAuthFile, cliMeta } = opts;
   const fullAccess = opts.permissionMode !== 'normal' && !readOnly;
   const prompt = resume ? '' : preparePrompt(opts.prompt, sessionId, stateDir);
   const dirs = (extraDirs ?? []).filter(Boolean);
@@ -625,6 +1272,11 @@ export function buildLaunch(opts: {
       // Not injected when the user's own Codex config defines developer_instructions: a -c override would replace it.
       if (instructions && !codexHasUserDeveloperInstructions()) codexArgs.push('-c', `developer_instructions=${JSON.stringify(instructions)}`);
       codexArgs.push('-c', 'check_for_update_on_startup=false');
+      if (peerAuthFile) {
+        // Inject ONLY a non-secret session auth file pointer via dotted key so Codex merges into any existing
+        // [shell_environment_policy.set] without widening inherit="core" or leaking real tokens into argv.
+        codexArgs.push('-c', `shell_environment_policy.set.WORKBENCH_PEER_AUTH_FILE=${JSON.stringify(peerAuthFile)}`);
+      }
       if (readOnly) {
         codexArgs.push('-s', 'read-only', '-a', 'never');
       } else if (fullAccess) {
@@ -681,6 +1333,10 @@ export function buildLaunch(opts: {
       if (resume) {
         args.push('--session', resume);
       }
+      // Run Pi in regular (main-screen) TUI mode so xterm.js keeps native scrollback/wheel scrolling,
+      // copy-on-select, and live stream preview; Pi's default fullscreen mode enters ?1049h and writes
+      // ?1000h/?1006h before stdin.setRawMode(true), which Windows ConPTY drops (breaking wheel scroll).
+      args.push('--tui-mode', 'regular');
       const extPath = path.join(stateDir, 'bin', 'pi-extension.mjs');
       const fallbackExt = path.join(ROOT, 'hooks', 'pi-extension.mjs');
       args.push('-e', fs.existsSync(extPath) ? extPath : fallbackExt);

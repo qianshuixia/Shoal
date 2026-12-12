@@ -2411,6 +2411,10 @@ export function createApp(cfg: AppConfig) {
     if (!caller) throw new HttpError(401, '无效或已过期的协作会话令牌');
     if (!isDeepAgent(caller.session.agent)) throw new HttpError(403, '仅深度适配 CLI 可调用协作接口');
     if (caller.subagentWait) throw new HttpError(403, 'Antigravity 子代理等待期间禁止发起对外协作请求');
+    const claimedSessionId = typeof req.headers['x-shoal-session-id'] === 'string' ? req.headers['x-shoal-session-id'].trim() : '';
+    if (claimedSessionId && claimedSessionId !== caller.session.id) {
+      throw new HttpError(403, '协作令牌与当前会话不匹配');
+    }
 
     const method = req.method ?? 'GET';
     if (method === 'GET' && pathname === '/api/peer/peers') {

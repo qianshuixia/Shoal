@@ -157,6 +157,8 @@ describe('Pi CLI deep adaptation', () => {
     });
     expect(full.nativeSessionId).toBeNull();
     expect(full.args).not.toContain('--session-id');
+    expect(full.args).toContain('--tui-mode');
+    expect(full.args[full.args.indexOf('--tui-mode') + 1]).toBe('regular');
     expect(full.args).toContain('-e');
     expect(full.args).toContain(copiedExt);
     expect(full.args).toContain('--approve');
@@ -203,6 +205,8 @@ describe('Pi CLI deep adaptation', () => {
       cliMeta: { path: '/usr/local/bin/pi', command: 'pi', normalArgs: [], fullAccessArgs: ['--approve'], promptArg: 'positional' },
     });
     expect(resumed.args.slice(0, 2)).toEqual(['--session', '/tmp/pi-session.jsonl']);
+    expect(resumed.args).toContain('--tui-mode');
+    expect(resumed.args[resumed.args.indexOf('--tui-mode') + 1]).toBe('regular');
     expect(resumed.args).not.toContain('ignored');
 
     const gen = buildGenerator('pi', 'Summarize', 'out.md');

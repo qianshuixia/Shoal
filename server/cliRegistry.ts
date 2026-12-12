@@ -225,7 +225,7 @@ const BUILTIN_BY_ID = new Map(BUILTIN_CLI_CATALOG.map((c) => [c.id, c]));
 const WIN_EXEC_EXTS = ['.exe', '.com', '.cmd', '.bat'] as const;
 const WIN_EXT_SET = new Set<string>(WIN_EXEC_EXTS);
 const CMD_METACHAR_RE = /[&|<>^%!\r\n"]/;
-const ENV_STRIP_SCAN = /^(CLAUDECODE|CLAUDE_CODE_|CLAUDE_AGENT|CODEX_SANDBOX|CODEX_THREAD|AGY_SESSION|PI_CODING_AGENT_SESSION_DIR)/;
+const ENV_STRIP_SCAN = /^(CLAUDECODE|CLAUDE_CODE_|CLAUDE_AGENT|CODEX_SANDBOX|CODEX_THREAD|AGY_SESSION|PI_CODING_AGENT_SESSION_DIR|WORKBENCH_PEER_AUTH_FILE$)/i;
 const VERSION_RE = /\b\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?\b/;
 
 function isRegularFile(p: string): boolean {
