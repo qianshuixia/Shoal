@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { ClientMsg, MobileRouteVia, ServerMsg, SessionActivity, Snapshot, Task } from '../../../shared/protocol.ts';
+import type { ClientMsg, MobileDeviceScope, MobileRouteVia, ServerMsg, SessionActivity, Snapshot, Task } from '../../../shared/protocol.ts';
 import { delegationDisplayTitle } from '../../../shared/protocol.ts';
 import type { TaskSearchScope } from '../../../shared/taskSearch.ts';
 import { usePrivacy } from '../privacy.ts';
@@ -112,6 +112,8 @@ function applyServerMsg(prev: Snapshot, m: ServerMsg): Snapshot {
     }
     case 'telemetry':
       return { ...prev, telemetry: m.telemetry };
+    case 'cockpit':
+      return { ...prev, cockpit: m.cockpit };
     case 'activity': {
       const activity: Record<string, SessionActivity> = { ...(prev.activity ?? {}) };
       if (m.activity) activity[m.sessionId] = m.activity;
@@ -128,6 +130,7 @@ export function MobileApp() {
   const [pairToken, setPairToken] = useState<string | null>(() => initialRoute.current.pairToken);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(() => initialRoute.current.taskId);
   const [auth, setAuth] = useState<'checking' | 'paired' | 'unpaired'>('checking');
+  const [effectiveMode, setEffectiveMode] = useState<MobileDeviceScope>('full');
   const [via, setVia] = useState<MobileRouteVia>('lan');
   const [pairNotice, setPairNotice] = useState('');
   const [state, setState] = useState<Snapshot | null>(null);
@@ -263,12 +266,15 @@ export function MobileApp() {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const run = async () => {
       try {
-        const res = await mobileGet<{ authenticated: boolean; via: MobileRouteVia }>('/api/mobile/session');
+        const res = await mobileGet<{ authenticated: boolean; via: MobileRouteVia; effectiveMode?: MobileDeviceScope }>('/api/mobile/session');
         if (!alive) return;
         setCheckFailing(false);
         setCheckError('');
         setVia(res.via);
         if (res.authenticated === true) {
+          const mode: MobileDeviceScope = res.effectiveMode === 'cockpit' ? 'cockpit' : 'full';
+          setEffectiveMode(mode);
+          if (mode === 'cockpit') setHomeTab('cockpit');
           setPairNotice('');
           setAuth('paired');
         } else if (res.authenticated === false) {
@@ -306,6 +312,20 @@ export function MobileApp() {
   useEffect(() => {
     if (auth !== 'paired') return;
     let alive = true;
+    // Always sync effectiveMode upon entering paired state (covers fresh pairing without page reload).
+    const syncSessionMode = (allowAutoSwitchTab: boolean) => {
+      void mobileGet<{ authenticated: boolean; via: MobileRouteVia; effectiveMode?: MobileDeviceScope }>('/api/mobile/session').then(
+        (res) => {
+          if (!alive || !res.authenticated) return;
+          setVia(res.via);
+          const mode: MobileDeviceScope = res.effectiveMode === 'cockpit' ? 'cockpit' : 'full';
+          setEffectiveMode(mode);
+          if (allowAutoSwitchTab && mode === 'cockpit') setHomeTab('cockpit');
+        },
+        () => {},
+      );
+    };
+    syncSessionMode(true);
     // The server pushes a snapshot as soon as the socket is up; it is the source of truth for this connection. The
     // initial HTTP snapshot only fills the gap before the first one and must never overwrite WS state, even after a
     // disconnect (so this flag is never reset; `wsConnected` tracks the current connection).
@@ -338,6 +358,10 @@ export function MobileApp() {
           dropToPair('当前设备已被桌面端撤销授权。');
           return;
         }
+        if (m.t === 'error') {
+          showToast(m.message || '操作被服务端拒绝');
+          return;
+        }
         if (m.t === 'pong') {
           setVia(m.via);
           setRttMs(Math.max(1, Date.now() - m.ts));
@@ -351,6 +375,9 @@ export function MobileApp() {
         if (m.t === 'snapshot') {
           wsSnapshotSeen = true;
           setWsConnected(true);
+        }
+        if (m.t === 'cockpit') {
+          syncSessionMode(false);
         }
         setState((prev) => {
           if (m.t === 'snapshot') return m.state;
@@ -542,6 +569,7 @@ export function MobileApp() {
       <MobileHome
         state={state}
         via={via}
+        effectiveMode={effectiveMode}
         rttMs={rttMs}
         wsConnected={wsConnected}
         lastSyncAt={lastSyncAt}

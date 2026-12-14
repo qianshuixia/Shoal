@@ -1,5 +1,6 @@
 import { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type {
+  MobileDeviceScope,
   MobileRouteVia,
   SessionInfo,
   Snapshot,
@@ -39,6 +40,7 @@ import { fmtCompactDateTime, formatSessionIdCopyNotice, isTitleShimmering, needs
 import { mobileGet, mobilePost } from './api.ts';
 import { ConfirmSheet } from './ConfirmSheet.tsx';
 import { ConnBar } from './ConnBar.tsx';
+import { MobileCockpit } from './MobileCockpit.tsx';
 import { buildMobileHomeHierarchy, type MobileHomeTab, type MobileTaskFamily } from './homeModel.ts';
 import { useBackLayer } from './useBackLayer.ts';
 
@@ -159,6 +161,7 @@ export interface MobileHomeViewState {
 export function MobileHome({
   state,
   via,
+  effectiveMode = 'full',
   rttMs,
   wsConnected,
   lastSyncAt,
@@ -180,6 +183,7 @@ export function MobileHome({
 }: {
   state: Snapshot;
   via: MobileRouteVia;
+  effectiveMode?: MobileDeviceScope;
   rttMs: number | null;
   wsConnected: boolean;
   lastSyncAt: number | null;
@@ -659,9 +663,11 @@ export function MobileHome({
           <span className="dot" />
           {connLabel}
         </span>
-        <button type="button" className="mob-btn compact primary" data-testid="mobile-new-task-btn" onClick={() => onOpenNewTask()}>
-          + 新建
-        </button>
+        {effectiveMode === 'full' && (
+          <button type="button" className="mob-btn compact primary" data-testid="mobile-new-task-btn" onClick={() => onOpenNewTask()}>
+            + 新建
+          </button>
+        )}
         <button type="button" className="mob-btn compact ghost" data-testid="mobile-home-more-btn" onClick={() => setMenuOpen(true)} aria-label="更多">
           ⋯
         </button>
@@ -709,10 +715,20 @@ export function MobileHome({
         {!isSearching ? (
           <div className="mob-seg" role="tablist" aria-label="任务视图切换" data-testid="mobile-filter-tabs">
             {([
+              ...(effectiveMode === 'cockpit' || state.cockpit?.configured
+                ? ([
+                    [
+                      'cockpit',
+                      '今日',
+                      (state.cockpit?.pendingApprovals.length ?? 0) +
+                        (state.cockpit?.schedules.filter((s) => s.missed && !s.missed.dismissed).length ?? 0),
+                    ],
+                  ] as const)
+                : []),
               ['active', '活跃', hierarchy.counts.active],
               ['all', '全部', hierarchy.counts.all],
               ['archived', '已归档', hierarchy.counts.archived],
-            ] as const).map(([key, label, count]) => (
+            ] as ReadonlyArray<readonly [MobileHomeTab, string, number]>).map(([key, label, count]) => (
               <button
                 key={key}
                 type="button"
@@ -883,7 +899,7 @@ export function MobileHome({
           </div>
         ) : (
           <>
-            {quotaChips.length > 0 && viewState.tab !== 'archived' && (
+            {quotaChips.length > 0 && viewState.tab !== 'archived' && viewState.tab !== 'cockpit' && (
               <div className="mob-quota-row">
                 {quotaChips.map(({ agent, q, wins, peak }) => (
                   <div
@@ -957,7 +973,15 @@ export function MobileHome({
               </section>
             )}
 
-            {viewState.tab === 'archived' ? (
+            {viewState.tab === 'cockpit' ? (
+              <MobileCockpit
+                cockpit={state.cockpit}
+                projects={state.projects}
+                now={now}
+                restricted={effectiveMode === 'cockpit'}
+                onNotify={onNotify}
+              />
+            ) : viewState.tab === 'archived' ? (
               <section data-testid="mobile-archived-section">
                 {hierarchy.archivedTasks.length === 0 ? (
                   <div className="mob-empty-card">

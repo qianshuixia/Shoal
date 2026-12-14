@@ -54,6 +54,7 @@ import { discoverCliModels } from './cliModels.ts';
 import { getSlashCommands } from './slashCommands.ts';
 import { createRoomManager, RoomError } from './rooms.ts';
 import { createTaskSearcher } from './taskSearch.ts';
+import { createCockpitController, type CockpitController } from './cockpit.ts';
 
 const MAX_BODY = 1024 * 1024;
 const MAX_FILE_BODY = 5 * 1024 * 1024;
@@ -494,6 +495,7 @@ export function createApp(cfg: AppConfig) {
       roles: rooms.listRoles(), rooms: rooms.listRooms(),
       agents: enabledAgentsFrom(settings, cliTools), cliTools, settings,
       git: Object.fromEntries(gitMap), quota: quota.all(), telemetry, context, activity: activity.all(),
+      ...(cockpit ? { cockpit: cockpit.snapshot() } : {}),
     };
   };
 
@@ -515,6 +517,7 @@ export function createApp(cfg: AppConfig) {
     !!saved && JSON.stringify(stripTransient(saved)) === JSON.stringify(stripTransient(next));
 
   let mobile: ReturnType<typeof createMobileController> | null = null;
+  let cockpit: CockpitController | null = null;
   const clients = new Set<WebSocket>();
   const broadcast = (m: ServerMsg) => {
     const raw = JSON.stringify(m);
@@ -1223,7 +1226,11 @@ export function createApp(cfg: AppConfig) {
   }
 
   // Makes a handoff card with the target agent (an excerpt of the transcript if that fails) and starts the target on the task.
-  async function switchAgent(id: string, b: Record<string, unknown>): Promise<SwitchResult> {
+  async function switchAgent(
+    id: string,
+    b: Record<string, unknown>,
+    opts?: { assertStillAuthorized?: () => void },
+  ): Promise<SwitchResult> {
     const body = b as Partial<SwitchAgentBody>;
     const agent = body.agent as AgentKind;
     if (!currentAgents().includes(agent)) throw new HttpError(400, `智能体不可用：${String(body.agent)}`);
@@ -1263,6 +1270,7 @@ export function createApp(cfg: AppConfig) {
         transcriptPath: tp, note, limit: before?.limit,
       };
       const generated = await generateCard(agent, generatorPrompt(input), { cwd: project.path, stateDir: cfg.stateDir, available: currentAgents() });
+      opts?.assertStillAuthorized?.();
       const task = store.getTask(id);
       if (!task) throw new HttpError(404, '任务已删除');
       const prev = current(task);
@@ -1743,8 +1751,93 @@ export function createApp(cfg: AppConfig) {
     if (method === 'POST' && pathname === '/api/mobile/admin/pair/cancel') return send(res, 200, mobile!.cancelPairing());
     if (method === 'POST' && pathname === '/api/mobile/admin/devices/revoke-all') return send(res, 200, mobile!.revokeAllDevices());
     if (method === 'POST' && pathname === '/api/mobile/admin/notify/test') return send(res, 200, await mobile!.sendTestNotification());
+    const mobDevScope = pathname.match(/^\/api\/mobile\/admin\/devices\/([^/]+)\/scope$/);
+    if (method === 'POST' && mobDevScope) return send(res, 200, mobile!.setDeviceScope(safeDecode(mobDevScope[1]), body));
     const mobDev = pathname.match(/^\/api\/mobile\/admin\/devices\/([^/]+)$/);
     if (method === 'DELETE' && mobDev) return send(res, 200, mobile!.revokeDevice(safeDecode(mobDev[1])));
+
+    if (cockpit && pathname.startsWith('/api/cockpit/')) {
+      // Desktop /api/cockpit/* mutating endpoints require an explicit allowed Origin header (no missing-Origin bypass).
+      if (method !== 'GET' && method !== 'HEAD') {
+        if (!origin || !allowed.has(origin)) {
+          throw new HttpError(403, '总控台写接口必须携带合法同源 Origin 头');
+        }
+      }
+      if (method === 'GET' && pathname === '/api/cockpit/state') return send(res, 200, cockpit.snapshot());
+      if (method === 'GET' && pathname === '/api/cockpit/audit') {
+        const limitRaw = new URL(req.url ?? '/', 'http://x').searchParams.get('limit');
+        const limit = limitRaw ? Number(limitRaw) : 100;
+        return send(res, 200, { entries: cockpit.getAudit(Number.isFinite(limit) ? limit : 100) });
+      }
+      const runGet = pathname.match(/^\/api\/cockpit\/runs\/([^/]+)$/);
+      if (method === 'GET' && runGet) return send(res, 200, cockpit.getRunView(safeDecode(runGet[1])));
+      if (method === 'POST' && pathname === '/api/cockpit/reload') return send(res, 200, cockpit.reloadConfig());
+      const connRefresh = pathname.match(/^\/api\/cockpit\/connectors\/([^/]+)\/refresh$/);
+      if (method === 'POST' && connRefresh) return send(res, 200, await cockpit.refreshConnector(safeDecode(connRefresh[1])));
+      const pbTrigger = pathname.match(/^\/api\/cockpit\/playbooks\/([^/]+)\/trigger$/);
+      if (method === 'POST' && pbTrigger) {
+        const r = cockpit.triggerPlaybook({
+          playbookId: safeDecode(pbTrigger[1]),
+          body,
+          idempotencyKeyHeader: req.headers['idempotency-key'],
+          source: 'desktop',
+          actorId: 'desktop',
+        });
+        return send(res, r.statusCode, r.body);
+      }
+      const schedCatchup = pathname.match(/^\/api\/cockpit\/schedules\/([^/]+)\/catchup$/);
+      if (method === 'POST' && schedCatchup) {
+        const r = cockpit.catchupSchedule({
+          scheduleId: safeDecode(schedCatchup[1]),
+          body,
+          idempotencyKeyHeader: req.headers['idempotency-key'],
+          source: 'desktop',
+          actorId: 'desktop',
+        });
+        return send(res, r.statusCode, r.body);
+      }
+      const schedDismiss = pathname.match(/^\/api\/cockpit\/schedules\/([^/]+)\/dismiss$/);
+      if (method === 'POST' && schedDismiss) {
+        const r = cockpit.dismissSchedule({
+          scheduleId: safeDecode(schedDismiss[1]),
+          idempotencyKeyHeader: req.headers['idempotency-key'],
+          source: 'desktop',
+          actorId: 'desktop',
+        });
+        return send(res, r.statusCode, r.body);
+      }
+      const aprDecide = pathname.match(/^\/api\/cockpit\/approvals\/([^/]+)\/decision$/);
+      if (method === 'POST' && aprDecide) {
+        const r = cockpit.decideApproval({
+          approvalId: safeDecode(aprDecide[1]),
+          body,
+          idempotencyKeyHeader: req.headers['idempotency-key'],
+          source: 'desktop',
+          actorId: 'desktop',
+        });
+        return send(res, r.statusCode, r.body);
+      }
+      const runResolve = pathname.match(/^\/api\/cockpit\/runs\/([^/]+)\/resolve$/);
+      if (method === 'POST' && runResolve) {
+        const r = cockpit.resolveRun({
+          runId: safeDecode(runResolve[1]),
+          body,
+          idempotencyKeyHeader: req.headers['idempotency-key'],
+          actorId: 'desktop',
+        });
+        return send(res, r.statusCode, r.body);
+      }
+      const lockRel = pathname.match(/^\/api\/cockpit\/locks\/([^/]+)\/release$/);
+      if (method === 'POST' && lockRel) {
+        const r = cockpit.releaseLockByHash({
+          lockKeyHash: safeDecode(lockRel[1]),
+          idempotencyKeyHeader: req.headers['idempotency-key'],
+          actorId: 'desktop',
+        });
+        return send(res, r.statusCode, r.body);
+      }
+      throw new HttpError(404, '未找到总控台接口');
+    }
     if ((method === 'GET' || method === 'HEAD') && pathname === '/api/local-media') {
       const fetchSite = req.headers['sec-fetch-site'];
       const siteVal = Array.isArray(fetchSite) ? fetchSite[0] : fetchSite;
@@ -2576,6 +2669,21 @@ export function createApp(cfg: AppConfig) {
     else pipeline(fs.createReadStream(file), res, e => { if (e && e.code !== 'ERR_STREAM_PREMATURE_CLOSE') console.warn('[static]', file, e.message); });
   }
 
+  cockpit = createCockpitController({
+    stateDir: cfg.stateDir,
+    getProjects: () => store.projects(),
+    getQuotas: () => quota.all(),
+    getActiveSessions: () => sessions.activeRepoSessions(),
+    createTask: body => createTask(body),
+    broadcastCockpit: snap => broadcast({ t: 'cockpit', cockpit: snap }),
+    onConfigChanged: () => { mobile?.onCockpitConfigChanged(); },
+    onNotify: ev => { mobile?.sendCockpitAlert(ev); },
+  });
+  sessions.setRepoGuard({
+    resolveRepoKey: dir => cockpit!.locks.resolveRepoKey(dir),
+    checkRepoAccess: (dir, opts) => cockpit!.locks.checkRepoAccessForSession(dir, opts),
+  });
+
   mobile = createMobileController({
     distDir: DIST,
     mainPort: cfg.port,
@@ -2584,6 +2692,7 @@ export function createApp(cfg: AppConfig) {
     store,
     sessions,
     activity,
+    cockpit,
     availableAgents: currentAgents,
     onClientConnect: () => { refreshCodexQuota(true); refreshAgyImageQuota(); },
     snapshot,
@@ -2618,6 +2727,8 @@ export function createApp(cfg: AppConfig) {
       return openRawPreview(project.path, relPath);
     },
     forwardHttpError(err) {
+      const cockpitErr = cockpit?.forwardCockpitError(err);
+      if (cockpitErr) return { status: cockpitErr.status, message: cockpitErr.message, code: cockpitErr.code };
       if (err instanceof HttpError) return { status: err.status, message: err.message, code: err.code };
       if (err instanceof WorkspaceError || err instanceof CollabError || err instanceof RoomError) return { status: err.status, message: err.message };
       return null;
@@ -2644,6 +2755,15 @@ export function createApp(cfg: AppConfig) {
     };
     run().catch(e => {
       if (res.headersSent) return;
+      const cockpitErr = cockpit?.forwardCockpitError(e);
+      if (cockpitErr) {
+        send(res, cockpitErr.status, {
+          error: cockpitErr.message,
+          ...(cockpitErr.code && { code: cockpitErr.code }),
+          ...(cockpitErr.extra ?? {}),
+        });
+        return;
+      }
       const mobErr = mobile?.forwardMobileError(e);
       if (mobErr) {
         send(res, mobErr.status, { error: mobErr.message, ...(mobErr.code && { code: mobErr.code }) });
@@ -2748,8 +2868,19 @@ export function createApp(cfg: AppConfig) {
       try { m = JSON.parse(raw.toString()) as ClientMsg; } catch { return; }
       if (!m || typeof m !== 'object') return;
       if (m.t === 'in' && typeof m.id === 'string' && typeof m.d === 'string') {
-        if (m.d === '\x03' || m.d === '\x1b' || rooms.checkTerminalInputLock(m.id).allowed) {
+        if (m.d === '\x03' || m.d === '\x1b') {
           sessions.input(m.id, m.d);
+        } else if (!rooms.checkTerminalInputLock(m.id).allowed) {
+          // room lock active
+        } else {
+          const repoCheck = sessions.checkSessionWriteAllowed(m.id);
+          if (!repoCheck.allowed) {
+            if (ws.readyState === 1) {
+              ws.send(JSON.stringify({ t: 'error', code: 'repo-locked-by-run', message: repoCheck.message } satisfies ServerMsg));
+            }
+          } else {
+            sessions.input(m.id, m.d);
+          }
         }
       }
       else if (m.t === 'interactive-input' && typeof m.id === 'string') {
@@ -2808,7 +2939,10 @@ export function createApp(cfg: AppConfig) {
     });
   });
 
-  server.once('close', () => taskSearcher.close());
+  server.once('close', () => {
+    taskSearcher.close();
+    void cockpit?.shutdown();
+  });
 
-  return { server, wss, mobile, taskSearcher };
+  return { server, wss, mobile, taskSearcher, cockpit };
 }

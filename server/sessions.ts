@@ -15,6 +15,7 @@ import { detectLimit, readResetsAt } from './quota.ts';
 import { prepareScreenReplay, renderScreen, SCREEN_TAIL_BYTES } from './prompt.ts';
 import { isStatusHook, isWorkingHook, reduceStatus } from './status.ts';
 import type { StatusEvent } from './status.ts';
+import { CockpitLockError, type ActiveSessionRef } from './cockpitLock.ts';
 import { extractHookTurnError } from '../shared/turnError.ts';
 
 const BUF_KEEP = 1024 * 1024;
@@ -409,6 +410,8 @@ function deliveryIsRecent(item: PendingUserInput, now: number): boolean {
 interface Live {
   info: SessionInfo;
   cwd: string;
+  readOnly?: boolean;
+  repoLockKey?: string;
   collabDir?: string; // `<stateDir>/collab/<projectId>`, passed to the CLI as an extra workspace folder
   extraDirs?: string[]; // additional Shoal-managed `--add-dir` paths (e.g. room dir, agy-roles/<roleId>)
   peerToken: string;
@@ -1273,9 +1276,19 @@ export function deliverable(s: DeliveryState, now: number): boolean {
 
 const clamp = (n: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, Math.round(n)));
 
+export interface SessionRepoGuard {
+  resolveRepoKey(dir: string): string;
+  checkRepoAccess(
+    dir: string,
+    opts?: { agent?: AgentKind; readOnly?: boolean; cachedLockKey?: string },
+  ): { allowed: true; lockKey: string } | { allowed: false; lockKey: string; message: string };
+}
+
 export class SessionManager {
   private live = new Map<string, Live>();
   private dead = new Map<string, SessionInfo>(); // restored from disk, no process
+  private closingSessions = new Map<string, ActiveSessionRef>(); // dropped sessions awaiting real proc.onExit
+  private repoGuard: SessionRepoGuard | null = null;
   private peerTokens = new Map<string, string>(); // peerToken -> sessionId
   private listeners = new Set<(m: ServerMsg) => void>();
   private cfg: SessionManagerConfig;
@@ -1287,6 +1300,43 @@ export class SessionManager {
 
   constructor(cfg: SessionManagerConfig) {
     this.cfg = cfg;
+  }
+
+  setRepoGuard(guard: SessionRepoGuard | null) {
+    this.repoGuard = guard;
+    if (guard) {
+      for (const s of this.live.values()) {
+        if (!s.repoLockKey) s.repoLockKey = guard.resolveRepoKey(s.cwd);
+      }
+    }
+  }
+
+  activeRepoSessions(): ActiveSessionRef[] {
+    const out: ActiveSessionRef[] = [];
+    for (const [id, s] of this.live) {
+      if (s.info.status === 'exited') continue;
+      const lockKey = s.repoLockKey ?? this.repoGuard?.resolveRepoKey(s.cwd);
+      if (!lockKey) continue;
+      s.repoLockKey = lockKey;
+      out.push({ sessionId: id, lockKey, agent: s.info.agent, readOnly: s.readOnly });
+    }
+    for (const ref of this.closingSessions.values()) {
+      out.push(ref);
+    }
+    return out;
+  }
+
+  checkSessionWriteAllowed(id: string): { allowed: true } | { allowed: false; message: string } {
+    if (!this.repoGuard) return { allowed: true };
+    const s = this.live.get(id);
+    if (!s || s.info.status === 'exited') return { allowed: true };
+    const res = this.repoGuard.checkRepoAccess(s.cwd, {
+      agent: s.info.agent,
+      readOnly: s.readOnly,
+      cachedLockKey: s.repoLockKey,
+    });
+    if (!res.allowed) return { allowed: false, message: res.message };
+    return { allowed: true };
   }
 
   // Terminal output is kept on disk so an exited session can still be shown after Shoal restarts.
@@ -1562,6 +1612,14 @@ export class SessionManager {
   }
 
   spawn(o: SpawnOptions): SessionInfo {
+    let cachedRepoLockKey: string | undefined;
+    if (this.repoGuard) {
+      const check = this.repoGuard.checkRepoAccess(o.cwd, { agent: o.agent, readOnly: o.readOnly });
+      if (!check.allowed) {
+        throw new CockpitLockError(409, check.message, 'repo-locked-by-run');
+      }
+      cachedRepoLockKey = check.lockKey;
+    }
     const id = crypto.randomUUID();
     const deep = isDeepAgent(o.agent);
     const permissionMode: PermissionMode = o.permissionMode === 'normal' ? 'normal' : 'full';
@@ -1633,7 +1691,7 @@ export class SessionManager {
         permissionMode,
         status: 'starting', statusSince: now, startedAt: now, exitCode: null, cols, rows,
       },
-      cwd: o.cwd, collabDir, extraDirs: extraDirs.length ? extraDirs : undefined, peerToken, peerAuthFile, proc, buf: '', quiet: null, removed: false, exitWaiters: [],
+      cwd: o.cwd, readOnly: o.readOnly, repoLockKey: cachedRepoLockKey, collabDir, extraDirs: extraDirs.length ? extraDirs : undefined, peerToken, peerAuthFile, proc, buf: '', quiet: null, removed: false, exitWaiters: [],
       queue: [], recentDeliveries: [], pendingSeq: 0, permBlocked: false, questionWaiting: false, menuBlocked: false, menuBlockedOutSeq: 0, startupBlocked: false, firstTurnSeen: false, startupTail: '', codexTail: '', inputDisabledUntil: 0,
       hasDraft: false, draftLen: 0, draftComplex: false, draftTimer: null,
       interruptedByUser: false, escInterruptUntil: 0, interruptTail: '', interruptSettleTimer: null, lastPtyInterruptAt: 0, lastPtyInterruptConvId: null, lastInputAt: 0, lastDeliveryAt: 0, deliveringUntil: 0,
@@ -1747,6 +1805,7 @@ export class SessionManager {
       if (!s.removed) this.emit({ t: 'out', id, d });
     });
     proc.onExit(e => {
+      this.closingSessions.delete(id);
       if (s.peerToken) this.peerTokens.delete(s.peerToken);
       this.removePeerAuthFile(s.peerAuthFile);
       s.peerAuthFile = undefined;
@@ -2190,6 +2249,14 @@ export class SessionManager {
     if (isTerminalReportSequence(d)) {
       if (!s.pasteWriter) s.proc.write(d);
       return;
+    }
+    if (d !== '\x03' && d !== '\x1b' && this.repoGuard) {
+      const access = this.repoGuard.checkRepoAccess(s.cwd, {
+        agent: s.info.agent,
+        readOnly: s.readOnly,
+        cachedLockKey: s.repoLockKey,
+      });
+      if (!access.allowed) return;
     }
     const hasPasteFrame = d.includes(PASTE_START) || d.includes(PASTE_END);
     const isBareSubmit = !hasPasteFrame && (d === '\r' || d === '\n' || d === '\r\n');
@@ -2717,6 +2784,16 @@ export class SessionManager {
   enqueue(id: string, text: string, opts?: EnqueueOptions): boolean {
     const s = this.live.get(id);
     if (!s || s.info.status === 'exited') return false;
+    if (this.repoGuard) {
+      const access = this.repoGuard.checkRepoAccess(s.cwd, {
+        agent: s.info.agent,
+        readOnly: s.readOnly,
+        cachedLockKey: s.repoLockKey,
+      });
+      if (!access.allowed) {
+        throw new CockpitLockError(409, access.message, 'repo-locked-by-run');
+      }
+    }
     const system = opts?.system === true;
     if (!system) {
       // Explicit human action from UI unfreezes prior Ctrl+C pause.
@@ -3451,6 +3528,14 @@ export class SessionManager {
   // Once paste bytes start writing into the PTY composer, we do not abort the trailing `\r` on a later child-state
   // change, because leaving pasted text stranded in the TUI composer would set `hasDraft = true` and wedge future sends.
   private deliver(s: Live, now: number) {
+    if (this.repoGuard) {
+      const access = this.repoGuard.checkRepoAccess(s.cwd, {
+        agent: s.info.agent,
+        readOnly: s.readOnly,
+        cachedLockKey: s.repoLockKey,
+      });
+      if (!access.allowed) return;
+    }
     this.clearPostEnter(s, 'rollback');
     this.abortInteractiveSteps(s, 'aborted');
     const deliveryId = ++this.deliverySeq;
@@ -3900,6 +3985,12 @@ export class SessionManager {
     if (s.enterTimer) {
       clearTimeout(s.enterTimer);
       s.enterTimer = null;
+    }
+    if (s.info.status !== 'exited') {
+      const lockKey = s.repoLockKey ?? this.repoGuard?.resolveRepoKey(s.cwd);
+      if (lockKey) {
+        this.closingSessions.set(id, { sessionId: id, lockKey, agent: s.info.agent, readOnly: s.readOnly });
+      }
     }
     this.live.delete(id);
     // Killing an already-exited ConPTY makes node-pty's console-list helper print an AttachConsole stack.

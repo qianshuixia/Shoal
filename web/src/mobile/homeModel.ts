@@ -2,7 +2,7 @@ import type { Project, SessionInfo, Task } from '../../../shared/protocol.ts';
 import { awaitingDelegation, delegationState, isActionableReview } from '../../../shared/protocol.ts';
 import { isActiveFilterTask, nestDelegated, taskActivityAt } from '../util.ts';
 
-export type MobileHomeTab = 'active' | 'all' | 'archived';
+export type MobileHomeTab = 'cockpit' | 'active' | 'all' | 'archived';
 
 // Lower number = higher priority (shown earlier on mobile).
 // 0: needs_you / blocked / limit (or delegated child needs_you)

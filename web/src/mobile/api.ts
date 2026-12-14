@@ -23,11 +23,11 @@ export async function mobileGet<T>(url: string, signal?: AbortSignal): Promise<T
   return handleResponse<T>(res);
 }
 
-export async function mobilePost<T>(url: string, body: unknown): Promise<T> {
+export async function mobilePost<T>(url: string, body: unknown, extraHeaders?: Record<string, string>): Promise<T> {
   const res = await fetch(url, {
     method: 'POST',
     credentials: 'same-origin',
-    headers: { 'content-type': 'application/json', 'x-shoal-mobile': '1' },
+    headers: { 'content-type': 'application/json', 'x-shoal-mobile': '1', ...extraHeaders },
     body: JSON.stringify(body),
   });
   return handleResponse<T>(res);

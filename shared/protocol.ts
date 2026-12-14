@@ -845,6 +845,7 @@ export interface Snapshot {
   telemetry?: TelemetrySummary; // derived live token / cache / speed telemetry from usage.ts
   context?: Record<string, SessionContext>; // by sessionId: live prompt context occupancy
   activity?: Record<string, SessionActivity>; // by sessionId for currently working sessions
+  cockpit?: CockpitSnapshot; // optional personal command center snapshot (derived from <stateDir>/cockpit.json)
 }
 
 // ---- Multi-Agent Shared Group Chat Hall (Roles + Rooms) ----
@@ -2227,6 +2228,8 @@ export interface MobileTunnelStatus {
   binaryPath: string | null;
 }
 
+export type MobileDeviceScope = 'cockpit' | 'full';
+
 export interface PairedDeviceSummary {
   id: string;
   name: string;
@@ -2235,6 +2238,8 @@ export interface PairedDeviceSummary {
   lastIp: string;
   via: MobileRouteVia;
   online: boolean;
+  scope?: MobileDeviceScope;
+  effectiveMode?: MobileDeviceScope;
 }
 
 export interface MobilePairChallengeView {
@@ -2276,6 +2281,8 @@ export interface MobileConfigView {
   feishuWebhookUrlMasked: string;
   hasFeishuSecret: boolean;
   quietWhenDesktopActive: boolean;
+  allowFreeTaskCreation?: boolean;
+  hasCockpitConfig?: boolean;
 }
 
 export interface MobileConfigPatch {
@@ -2292,6 +2299,7 @@ export interface MobileConfigPatch {
   feishuWebhookUrl?: string;
   feishuSecret?: string;
   quietWhenDesktopActive?: boolean;
+  allowFreeTaskCreation?: boolean | null;
 }
 
 export interface MobileAdminStatus {
@@ -2499,7 +2507,9 @@ export type ServerMsg =
   | { t: 'replay'; id: string; d: string } // buffered history, sent once per running session right after snapshot, or on 'want-replay'
   | { t: 'out'; id: string; d: string }
   | { t: 'pong'; ts: number; via: MobileRouteVia }
-  | { t: 'revoked' };
+  | { t: 'revoked' }
+  | { t: 'cockpit'; cockpit: CockpitSnapshot }
+  | { t: 'error'; code: string; message: string };
 
 export type InteractiveKey = 'up' | 'down' | 'left' | 'right' | 'enter' | 'space' | 'esc' | 'ctrl+r' | 'tab' | 'shift+tab';
 export type InteractiveInputReason = 'busy' | 'blocked' | 'invalid' | 'exited' | 'too-large' | 'aborted';
@@ -2573,5 +2583,291 @@ export function parseSlashCommand(text: string): { name: string; args: string; r
 
 export function isSingleLineSlashCommand(text: string): boolean {
   return parseSlashCommand(text) !== null;
+}
+
+// ---- Personal AI Command Center (Cockpit Phase 1) ----
+
+export type CockpitRiskLevel = 'read' | 'write-local' | 'external';
+export type CockpitLockMode = 'none' | 'exclusive';
+export type CockpitLockTarget = 'cwd' | 'param:projectId' | { path: string };
+export type CockpitCardSeverity = 'info' | 'ok' | 'warn' | 'urgent';
+export type CockpitTone = 'neutral' | 'ok' | 'warn' | 'danger';
+
+export type CockpitRunStatus =
+  | 'claimed'
+  | 'running'
+  | 'awaiting_approval'
+  | 'approved_executing'
+  | 'succeeded'
+  | 'failed'
+  | 'rejected'
+  | 'expired'
+  | 'invalidated'
+  | 'timed_out'
+  | 'unknown_outcome'
+  | 'stalled';
+
+export type CockpitApprovalStatus = 'pending' | 'approved' | 'rejected' | 'expired' | 'invalidated';
+
+export interface CockpitCardMetric {
+  label: string;
+  value: string;
+  tone?: CockpitTone;
+}
+
+export interface CockpitCardItem {
+  title: string;
+  subtitle?: string;
+  badge?: string;
+  tone?: CockpitTone;
+}
+
+export interface CockpitSuggestedPlaybook {
+  playbookId: string;
+  label: string;
+  params?: Record<string, unknown>;
+}
+
+export interface CockpitCardInput {
+  id: string;
+  title: string;
+  summary: string;
+  severity?: CockpitCardSeverity;
+  groupId?: string;
+  projectKey?: string;
+  metrics?: CockpitCardMetric[];
+  items?: CockpitCardItem[];
+  suggestedPlaybook?: CockpitSuggestedPlaybook;
+  updatedAt?: number;
+}
+
+export interface CockpitCardView extends CockpitCardInput {
+  sourceKind: 'connector' | 'run';
+  sourceId: string;
+  sourceName: string;
+  groupId: string;
+  stale?: boolean;
+  degraded?: boolean;
+}
+
+export interface CockpitProjectGroup {
+  id: string;
+  name: string;
+  order: number;
+  projectIds: string[]; // Shoal Project.id list belonging to this group
+  unregisteredProjects: CockpitRegistryProjectView[]; // in external projects.yaml but not yet added to Shoal state.json
+}
+
+export interface CockpitRegistryProjectView {
+  registryId: string;
+  name: string;
+  groupId: string;
+  stage?: string;
+  domain?: string;
+  types?: string[];
+  path?: string; // omitted in mobile views
+}
+
+export interface CockpitProjectGroupLink {
+  projectId: string;
+  groupId: string;
+  groupName: string;
+  registryId?: string;
+  stage?: string;
+  domain?: string;
+}
+
+export interface CockpitPlaybookParamSchema {
+  name: string;
+  label: string;
+  type: 'string' | 'number' | 'boolean' | 'projectId';
+  required?: boolean;
+  enum?: string[];
+  pattern?: string;
+  maxLength?: number;
+  min?: number;
+  max?: number;
+  defaultValue?: string | number | boolean;
+}
+
+export interface CockpitPlaybookQuotaGuard {
+  agent: AgentKind;
+  pool?: string;
+  maxUsedPercent: number;
+}
+
+export interface CockpitPlaybookView {
+  id: string;
+  name: string;
+  description: string;
+  groupId: string;
+  kind: 'script' | 'cli_session';
+  riskLevel: CockpitRiskLevel;
+  lockMode: CockpitLockMode;
+  approvalOnly?: boolean;
+  allowMobile: boolean;
+  allowMobileApprove: boolean;
+  agent?: AgentKind;
+  model?: string;
+  quotaGuard?: CockpitPlaybookQuotaGuard;
+  paramsSchema: CockpitPlaybookParamSchema[];
+}
+
+export interface CockpitConnectorStatusView {
+  id: string;
+  name: string;
+  groupId: string;
+  enabled: boolean;
+  status: 'idle' | 'running' | 'ok' | 'degraded';
+  lastSuccessAt?: number;
+  lastAttemptAt?: number;
+  stale: boolean;
+  errorCode?: string;
+  errorMessage?: string;
+  cardCount: number;
+}
+
+export interface CockpitScheduleMissedView {
+  latestSlotAt: number;
+  latestSlotKey: string;
+  missedCount: number;
+  detectedAt: number;
+  reason: 'misfire' | 'runner-busy';
+  dismissed?: boolean;
+}
+
+export interface CockpitScheduleView {
+  id: string;
+  name: string;
+  cron: string;
+  playbookId: string;
+  playbookName: string;
+  groupId: string;
+  enabled: boolean;
+  misfirePolicy: 'skip';
+  graceWindowSec: number;
+  lastSlotKey?: string;
+  lastRunId?: string;
+  missed: CockpitScheduleMissedView | null;
+}
+
+export interface CockpitApprovalArtifact {
+  id: string;
+  label: string;
+  relPath: string;
+  sha256: string;
+  sizeBytes: number;
+  previewText: string;
+}
+
+export interface CockpitApprovalView {
+  approvalId: string;
+  runId: string;
+  version: number;
+  status: CockpitApprovalStatus;
+  riskLevel: CockpitRiskLevel;
+  allowMobileApprove: boolean;
+  title: string;
+  summary: string;
+  targetLabel?: string;
+  artifacts: CockpitApprovalArtifact[];
+  contentSha256: string;
+  nonce?: string; // present only while status === 'pending'
+  createdAt: number;
+  expiresAt: number;
+  decidedAt?: number;
+  decidedBy?: string;
+  decisionNote?: string;
+  invalidReason?: string;
+}
+
+export interface CockpitRunView {
+  runId: string;
+  playbookId: string;
+  playbookName: string;
+  kind: 'script' | 'cli_session';
+  riskLevel: CockpitRiskLevel;
+  trigger: {
+    source: 'scheduler' | 'desktop' | 'mobile' | 'catchup';
+    scheduleId?: string;
+    slotKey?: string;
+  };
+  groupId?: string;
+  projectId?: string;
+  status: CockpitRunStatus;
+  linkedTaskId?: string;
+  linkedSessionId?: string;
+  createdAt: number;
+  startedAt?: number;
+  finishedAt?: number;
+  exitCode?: number | null;
+  summary?: string;
+  errorCode?: string;
+  error?: string;
+  cards?: CockpitCardInput[];
+  approval?: CockpitApprovalView;
+  resolution?: {
+    resolvedAt: number;
+    actorId: string;
+    note: string;
+    releasedLock?: boolean;
+  };
+}
+
+export interface CockpitQuotaPoolView {
+  agent: AgentKind;
+  pool: string;
+  poolLabel: string;
+  usedPercent: number;
+  remainingPercent: number;
+  resetsAt: number;
+  sampledAt: number;
+  expired: boolean;
+  stale: boolean;
+  status: 'ok' | 'warn' | 'depleted';
+  windows: QuotaWindow[];
+}
+
+export interface CockpitLockView {
+  lockKeyHash: string;
+  runId: string;
+  phase: 'preparing' | 'running';
+  state: 'held' | 'tainted';
+  acquiredAt: number;
+  label?: string; // desktop-only friendly label
+}
+
+export interface CockpitAuditEntry {
+  ts: number;
+  actor: string;
+  source: 'desktop' | 'mobile' | 'scheduler' | 'system';
+  action: string;
+  ok: boolean;
+  code?: string;
+  runId?: string;
+  approvalId?: string;
+  playbookId?: string;
+  scheduleId?: string;
+  idempotencyKey?: string;
+  detail?: string;
+}
+
+export interface CockpitSnapshot {
+  configured: boolean; // true whenever <stateDir>/cockpit.json file exists (fail-closed)
+  configError?: string;
+  configWarnings: string[];
+  timezone: string;
+  hasProjectGroups: boolean;
+  groups: CockpitProjectGroup[];
+  projectLinks: Record<string, CockpitProjectGroupLink>;
+  connectors: CockpitConnectorStatusView[];
+  cards: CockpitCardView[];
+  playbooks: CockpitPlaybookView[];
+  schedules: CockpitScheduleView[];
+  runs: CockpitRunView[];
+  pendingApprovals: CockpitApprovalView[];
+  locks: CockpitLockView[]; // desktop-only; empty on mobile
+  quotaPools: CockpitQuotaPoolView[];
+  updatedAt: number;
 }
 

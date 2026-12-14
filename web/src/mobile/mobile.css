@@ -94,13 +94,14 @@
 }
 
 .mob-seg {
-  display: grid; grid-template-columns: repeat(3, 1fr); gap: 0.25rem;
+  display: flex; align-items: stretch; gap: 0.2rem;
   padding: 0.1875rem; border-radius: 0.5625rem;
   background: var(--bg); border: 1px solid var(--line);
 }
 .mob-seg-btn {
-  display: inline-flex; align-items: center; justify-content: center; gap: 0.3125rem;
-  min-height: 2rem; border-radius: 0.4375rem; border: 0;
+  flex: 1; min-width: 0; white-space: nowrap;
+  display: inline-flex; align-items: center; justify-content: center; gap: 0.25rem;
+  min-height: 2rem; padding: 0 0.35rem; border-radius: 0.4375rem; border: 0;
   background: transparent; color: var(--text-3); font-size: 0.8125rem; font-weight: 500;
   transition: background-color .14s ease, color .14s ease;
 }
@@ -556,4 +557,49 @@
     transition: none !important;
   }
   .mob-pill .dot.is-pulse { animation: none !important; }
+}
+
+
+/* ---- Mobile Cockpit View (47801 Safe Command Center) ---- */
+.mob-cockpit { display: flex; flex-direction: column; gap: 0.75rem; padding-bottom: calc(1rem + env(safe-area-inset-bottom)); }
+.mob-cockpit-banner {
+  padding: 0.5rem 0.7rem; border-radius: 0.5rem; font-size: 0.78rem;
+  background: var(--surface); border: 1px solid var(--line-2); color: var(--text-2);
+}
+.mob-cockpit-banner.is-warn { background: var(--signal-bg); border-color: color-mix(in srgb, var(--signal) 45%, transparent); color: var(--signal); }
+.mob-cockpit-quotas { display: flex; flex-wrap: wrap; gap: 0.35rem; }
+.mob-cockpit-block { display: flex; flex-direction: column; gap: 0.45rem; }
+.mob-cockpit-sec-title { font-size: 0.78rem; font-weight: 600; color: var(--text-3); padding: 0 0.125rem; }
+.mob-cockpit-card {
+  padding: 0.75rem; border-radius: 0.625rem; background: var(--surface); border: 1px solid var(--line);
+  display: flex; flex-direction: column; gap: 0.45rem;
+}
+.mob-cockpit-card.is-approval { border-color: color-mix(in srgb, var(--signal) 45%, transparent); }
+.mob-cockpit-card.is-warn { border-color: color-mix(in srgb, var(--signal) 38%, transparent); }
+.mob-cockpit-card-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+.mob-cockpit-summary { margin: 0; font-size: 0.8125rem; color: var(--text-2); line-height: 1.45; }
+.mob-cockpit-meta { font-size: 0.72rem; color: var(--text-3); display: flex; gap: 0.5rem; font-variant-numeric: tabular-nums; }
+.mob-cockpit-metrics { display: flex; flex-wrap: wrap; gap: 0.35rem; }
+.mob-cockpit-pre {
+  margin: 0; padding: 0.5rem; border-radius: 0.4rem; max-height: 7.5rem; overflow: auto;
+  background: var(--bg); font-family: var(--mono); font-size: 0.72rem; color: var(--text-2); white-space: pre-wrap;
+}
+.mob-cockpit-actions { display: flex; gap: 0.5rem; flex-wrap: wrap; }
+.mob-cockpit-pb-list { display: flex; flex-direction: column; gap: 0.45rem; }
+.mob-cockpit-pb-btn { justify-content: space-between; width: 100%; }
+.mob-cockpit-sheet-backdrop {
+  position: fixed; inset: 0; z-index: 60; background: rgba(0, 0, 0, .62);
+  display: flex; align-items: flex-end; justify-content: center;
+}
+.mob-cockpit-sheet {
+  width: 100%; max-height: 82dvh; overflow-y: auto; overscroll-behavior: contain;
+  padding: 1rem 1rem calc(1rem + env(safe-area-inset-bottom));
+  border-radius: 1rem 1rem 0 0; background: var(--surface); border-top: 1px solid var(--line-2);
+  display: flex; flex-direction: column; gap: 0.7rem;
+}
+.mob-cockpit-sheet h3 { margin: 0; font-size: 1rem; }
+.mob-cockpit-field { display: flex; flex-direction: column; gap: 0.25rem; font-size: 0.8125rem; color: var(--text-2); }
+.mob-cockpit-field input, .mob-cockpit-field select {
+  min-height: 2.75rem; padding: 0.5rem 0.65rem; border-radius: 0.5rem;
+  background: var(--bg); border: 1px solid var(--line-2); color: var(--text); font-size: 1rem;
 }

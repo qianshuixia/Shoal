@@ -1,0 +1,1060 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import type {
+  AgentKind,
+  CockpitLockMode,
+  CockpitLockTarget,
+  CockpitPlaybookParamSchema,
+  CockpitPlaybookQuotaGuard,
+  CockpitPlaybookView,
+  CockpitProjectGroup,
+  CockpitProjectGroupLink,
+  CockpitRegistryProjectView,
+  CockpitRiskLevel,
+  Project,
+} from '../shared/protocol.ts';
+
+export interface CockpitGroupRule {
+  id: string;
+  name: string;
+  order: number;
+  matchTypes?: string[];
+  matchIds?: string[];
+  matchPathPrefix?: string[];
+}
+
+export interface CockpitProjectsRegistryConfig {
+  path: string;
+  defaultGroup: { id: string; name: string; order: number };
+  groups: CockpitGroupRule[];
+}
+
+export interface CockpitConnectorConfig {
+  id: string;
+  name: string;
+  groupId: string;
+  command: string[];
+  cwd?: string;
+  timeoutMs: number;
+  maxOutputBytes: number;
+  cacheTtlSec: number;
+  enabled: boolean;
+}
+
+export interface CockpitPlaybookConfig {
+  id: string;
+  name: string;
+  description: string;
+  groupId: string;
+  kind: 'script' | 'cli_session';
+  riskLevel: CockpitRiskLevel;
+  lockMode: CockpitLockMode;
+  lockTarget?: CockpitLockTarget;
+  approvalOnly: boolean;
+  allowMobile: boolean;
+  allowMobileApprove: boolean;
+  command?: string[];
+  cwd?: string;
+  timeoutMs: number;
+  agent?: AgentKind;
+  model?: string;
+  promptTemplate?: string;
+  quotaGuard?: CockpitPlaybookQuotaGuard;
+  paramsSchema: CockpitPlaybookParamSchema[];
+  actionSpecSha256: string;
+}
+
+export interface CockpitScheduleConfig {
+  id: string;
+  name: string;
+  cron: string;
+  playbookId: string;
+  params: Record<string, unknown>;
+  misfirePolicy: 'skip';
+  graceWindowSec: number;
+  notifyOnSuccess: boolean;
+  enabled: boolean;
+}
+
+export interface RegistryProjectEntry {
+  id: string;
+  name: string;
+  path: string;
+  extraPaths: string[];
+  group?: string;
+  types: string[];
+  stage?: string;
+  domain?: string;
+  docs: string[];
+}
+
+export interface LoadedCockpitConfig {
+  configPath: string;
+  hasCockpitConfig: boolean; // fail-closed: true whenever cockpit.json exists on disk (even if JSON is malformed)
+  configError?: string;
+  warnings: string[];
+  timezone: string;
+  projectsRegistry?: CockpitProjectsRegistryConfig;
+  registryProjects: RegistryProjectEntry[];
+  aliasToPrimaryPath: Map<string, string>; // canonical extra_path -> canonical primary path
+  connectors: CockpitConnectorConfig[];
+  playbooks: CockpitPlaybookConfig[];
+  playbooksById: Map<string, CockpitPlaybookConfig>;
+  schedules: CockpitScheduleConfig[];
+  schedulesById: Map<string, CockpitScheduleConfig>;
+}
+
+const ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/;
+const DEFAULT_GROUP = { id: 'ungrouped', name: '其他项目', order: 99 };
+const DEFAULT_CONNECTOR_TIMEOUT_MS = 30_000;
+const MAX_CONNECTOR_TIMEOUT_MS = 120_000;
+const DEFAULT_CONNECTOR_MAX_BYTES = 512 * 1024;
+const MAX_CONNECTOR_MAX_BYTES = 2 * 1024 * 1024;
+const DEFAULT_CONNECTOR_CACHE_TTL_SEC = 300;
+const DEFAULT_SCRIPT_TIMEOUT_MS = 60_000;
+const MAX_SCRIPT_TIMEOUT_MS = 600_000;
+
+export function canonicalPath(raw: string): string {
+  let resolved = path.resolve(raw);
+  try {
+    resolved = fs.realpathSync.native(resolved);
+  } catch {
+    // Path may not exist yet or be offline; fall back to path.resolve
+  }
+  const clean = resolved.replace(/[\\/]+$/, '') || resolved;
+  return process.platform === 'win32' ? clean.toLowerCase() : clean;
+}
+
+export function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj)
+    .filter(k => obj[k] !== undefined)
+    .sort();
+  return `{${keys.map(k => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(',')}}`;
+}
+
+export function sha256Hex(text: string | Buffer): string {
+  return crypto.createHash('sha256').update(text).digest('hex');
+}
+
+export function computeActionSpecSha256(pb: {
+  id: string;
+  command?: string[];
+  cwd?: string;
+  riskLevel: CockpitRiskLevel;
+  allowMobileApprove: boolean;
+  lockMode: CockpitLockMode;
+  lockTarget?: CockpitLockTarget;
+  timeoutMs: number;
+}): string {
+  return sha256Hex(
+    canonicalJson({
+      id: pb.id,
+      command: pb.command ?? [],
+      cwd: pb.cwd ?? '',
+      riskLevel: pb.riskLevel,
+      allowMobileApprove: pb.allowMobileApprove,
+      lockMode: pb.lockMode,
+      lockTarget: pb.lockTarget ?? null,
+      timeoutMs: pb.timeoutMs,
+    }),
+  );
+}
+
+// ---- Zero-dependency restricted YAML / JSON parser for external projects.yaml ----
+
+function stripYamlComment(line: string): string {
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"' && i + 1 < line.length) {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = null;
+    } else {
+      if (ch === '"' || ch === "'") quote = ch;
+      else if (ch === '#' && (i === 0 || /\s/.test(line[i - 1]))) {
+        return line.slice(0, i).trimEnd();
+      }
+    }
+  }
+  return line.trimEnd();
+}
+
+function parseYamlScalar(raw: string): unknown {
+  const s = raw.trim();
+  if (!s || s === '~' || s === 'null') return null;
+  if (s === 'true') return true;
+  if (s === 'false') return false;
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    if (s.startsWith('"')) {
+      try {
+        return JSON.parse(s);
+      } catch {
+        return s.slice(1, -1);
+      }
+    }
+    return s.slice(1, -1).replace(/''/g, "'");
+  }
+  if (/^-?\d+(?:\.\d+)?$/.test(s)) return Number(s);
+  return s;
+}
+
+function parseYamlInlineArray(raw: string): unknown[] {
+  const inner = raw.trim().slice(1, -1).trim();
+  if (!inner) return [];
+  const out: unknown[] = [];
+  let cur = '';
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"' && i + 1 < inner.length) {
+        cur += ch + inner[++i];
+        continue;
+      }
+      if (ch === quote) quote = null;
+      cur += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      cur += ch;
+    } else if (ch === ',') {
+      out.push(parseYamlScalar(cur));
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.trim() || inner.endsWith(',')) out.push(parseYamlScalar(cur));
+  return out;
+}
+
+function parseYamlValue(raw: string): unknown {
+  const s = raw.trim();
+  if (s.startsWith('[') && s.endsWith(']')) return parseYamlInlineArray(s);
+  return parseYamlScalar(s);
+}
+
+function splitKeyValue(text: string): { key: string; value: string } | null {
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"' && i + 1 < text.length) {
+        i++;
+        continue;
+      }
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === ':' && (i + 1 === text.length || text[i + 1] === ' ' || text[i + 1] === '\t')) {
+      const key = text.slice(0, i).trim().replace(/^['"]|['"]$/g, '');
+      const value = text.slice(i + 1).trim();
+      return key ? { key, value } : null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Parses either a JSON registry file or a restricted YAML registry (such as external projects.yaml files)
+ * with zero third-party runtime dependencies.
+ */
+export function parseProjectsRegistryContent(raw: string, filePath: string): RegistryProjectEntry[] {
+  const ext = path.extname(filePath).toLowerCase();
+  let rawProjects: unknown[];
+
+  if (ext === '.json') {
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) rawProjects = parsed;
+    else if (parsed && typeof parsed === 'object' && Array.isArray((parsed as Record<string, unknown>).projects)) {
+      rawProjects = (parsed as Record<string, unknown>).projects as unknown[];
+    } else {
+      throw new Error('JSON 项目注册表必须包含 projects 数组');
+    }
+  } else {
+    const lines = raw.replace(/^\uFEFF/, '').split(/\r?\n/);
+    const projects: Record<string, unknown>[] = [];
+    let inProjects = false;
+    let projectsIndent = -1;
+    let curItem: Record<string, unknown> | null = null;
+    let itemBaseIndent = -1;
+    let curListKey: string | null = null;
+    let curListIndent = -1;
+
+    for (let i = 0; i < lines.length; i++) {
+      const stripped = stripYamlComment(lines[i]);
+      if (!stripped.trim()) continue;
+      const indent = stripped.length - stripped.trimStart().length;
+      const content = stripped.trimStart();
+
+      if (!inProjects) {
+        if (indent === 0 && /^projects\s*:\s*$/.test(content)) {
+          inProjects = true;
+          projectsIndent = indent;
+        }
+        continue;
+      }
+
+      if (indent <= projectsIndent && !content.startsWith('-')) {
+        // Reached next top-level key
+        inProjects = false;
+        curItem = null;
+        curListKey = null;
+        continue;
+      }
+
+      // Active block list under a project key (e.g. extra_paths:\n  - path1)
+      if (curItem && curListKey && indent >= curListIndent && content.startsWith('- ')) {
+        const arr = curItem[curListKey];
+        if (Array.isArray(arr)) arr.push(parseYamlValue(content.slice(2)));
+        continue;
+      }
+      if (curListKey && indent < curListIndent) {
+        curListKey = null;
+      }
+
+      // New project list item: `- id: foo` or `-`
+      if (content.startsWith('- ') || content === '-') {
+        const isTopItem = itemBaseIndent === -1 || indent <= itemBaseIndent;
+        if (isTopItem) {
+          itemBaseIndent = indent;
+          curItem = {};
+          curListKey = null;
+          projects.push(curItem);
+          const rest = content.slice(1).trim();
+          if (rest) {
+            const kv = splitKeyValue(rest);
+            if (kv) {
+              if (kv.value === '') {
+                curItem[kv.key] = [];
+                curListKey = kv.key;
+                curListIndent = indent + 1;
+              } else {
+                curItem[kv.key] = parseYamlValue(kv.value);
+              }
+            }
+          }
+          continue;
+        }
+      }
+
+      if (curItem && indent > itemBaseIndent) {
+        const kv = splitKeyValue(content);
+        if (kv) {
+          curListKey = null;
+          if (kv.value === '') {
+            curItem[kv.key] = [];
+            curListKey = kv.key;
+            curListIndent = indent + 1;
+          } else {
+            curItem[kv.key] = parseYamlValue(kv.value);
+          }
+        }
+      }
+    }
+    rawProjects = projects;
+  }
+
+  const entries: RegistryProjectEntry[] = [];
+  for (const item of rawProjects) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const id = typeof obj.id === 'string' ? obj.id.trim() : '';
+    const rawPath = typeof obj.path === 'string' ? obj.path.trim() : '';
+    if (!id || !rawPath) continue;
+    const name = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim() : id;
+    const extraPaths = Array.isArray(obj.extra_paths)
+      ? obj.extra_paths.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map(x => x.trim())
+      : Array.isArray(obj.extraPaths)
+        ? obj.extraPaths.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map(x => x.trim())
+        : [];
+    const group =
+      typeof obj.group === 'string' && obj.group.trim()
+        ? obj.group.trim()
+        : typeof obj.track === 'string' && obj.track.trim()
+          ? obj.track.trim()
+          : undefined;
+    const types = Array.isArray(obj.types)
+      ? obj.types.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map(x => x.trim())
+      : [];
+    const stage = typeof obj.stage === 'string' && obj.stage.trim() ? obj.stage.trim() : undefined;
+    const domain = typeof obj.domain === 'string' && obj.domain.trim() ? obj.domain.trim() : undefined;
+    const docs = Array.isArray(obj.docs)
+      ? obj.docs.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map(x => x.trim())
+      : [];
+    entries.push({ id, name, path: rawPath, extraPaths, group, types, stage, domain, docs });
+  }
+  return entries;
+}
+
+// ---- Playbook parameter validation ----
+
+export class CockpitConfigError extends Error {
+  status: number;
+  code: string;
+  constructor(status: number, message: string, code: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+function parseParamSchemaList(
+  rawList: unknown,
+  kind: 'script' | 'cli_session',
+  playbookId: string,
+): { ok: true; schema: CockpitPlaybookParamSchema[] } | { ok: false; reason: string } {
+  if (rawList === undefined) return { ok: true, schema: [] };
+  if (!Array.isArray(rawList)) return { ok: false, reason: `剧本 ${playbookId} 的 paramsSchema 必须是数组` };
+  const out: CockpitPlaybookParamSchema[] = [];
+  const seen = new Set<string>();
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      return { ok: false, reason: `剧本 ${playbookId} 存在无效参数定义` };
+    }
+    const p = item as Record<string, unknown>;
+    const name = typeof p.name === 'string' ? p.name.trim() : '';
+    const label = typeof p.label === 'string' && p.label.trim() ? p.label.trim() : name;
+    const type = p.type;
+    if (!name || !/^[A-Za-z_][A-Za-z0-9_]{0,47}$/.test(name) || seen.has(name)) {
+      return { ok: false, reason: `剧本 ${playbookId} 参数名无效或重复：${name || '(empty)'}` };
+    }
+    seen.add(name);
+    if (type !== 'string' && type !== 'number' && type !== 'boolean' && type !== 'projectId') {
+      return { ok: false, reason: `剧本 ${playbookId} 参数 ${name} 类型无效` };
+    }
+    let enumVals: string[] | undefined;
+    if (p.enum !== undefined) {
+      if (!Array.isArray(p.enum) || p.enum.length === 0 || !p.enum.every(v => typeof v === 'string' && v.length > 0)) {
+        return { ok: false, reason: `剧本 ${playbookId} 参数 ${name} 的 enum 必须为非空字符串数组` };
+      }
+      enumVals = [...new Set(p.enum as string[])];
+    }
+    // Hard guard: cli_session MUST NOT accept free-text string parameters (prevents mobile prompt injection).
+    if (kind === 'cli_session' && type === 'string' && !enumVals) {
+      return { ok: false, reason: `cli_session 剧本 ${playbookId} 参数 ${name} 严禁自由文本 string，必须声明 enum` };
+    }
+    let pattern: string | undefined;
+    if (p.pattern !== undefined) {
+      if (typeof p.pattern !== 'string' || !p.pattern) {
+        return { ok: false, reason: `剧本 ${playbookId} 参数 ${name} 的 pattern 无效` };
+      }
+      try {
+        new RegExp(p.pattern);
+      } catch {
+        return { ok: false, reason: `剧本 ${playbookId} 参数 ${name} 的正则无效` };
+      }
+      pattern = p.pattern;
+    }
+    const maxLength = typeof p.maxLength === 'number' && Number.isInteger(p.maxLength) && p.maxLength > 0 ? Math.min(p.maxLength, 1024) : undefined;
+    const min = typeof p.min === 'number' && Number.isFinite(p.min) ? p.min : undefined;
+    const max = typeof p.max === 'number' && Number.isFinite(p.max) ? p.max : undefined;
+    const required = Boolean(p.required);
+    const defaultValue =
+      typeof p.defaultValue === 'string' || typeof p.defaultValue === 'number' || typeof p.defaultValue === 'boolean'
+        ? p.defaultValue
+        : undefined;
+    out.push({
+      name,
+      label,
+      type,
+      required,
+      ...(enumVals ? { enum: enumVals } : {}),
+      ...(pattern ? { pattern } : {}),
+      ...(maxLength !== undefined ? { maxLength } : {}),
+      ...(min !== undefined ? { min } : {}),
+      ...(max !== undefined ? { max } : {}),
+      ...(defaultValue !== undefined ? { defaultValue } : {}),
+    });
+  }
+  return { ok: true, schema: out };
+}
+
+export function validatePlaybookParams(
+  playbook: Pick<CockpitPlaybookConfig, 'id' | 'paramsSchema'>,
+  rawParams: unknown,
+  validProjectIds?: ReadonlySet<string>,
+): Record<string, unknown> {
+  if (rawParams !== undefined && (!rawParams || typeof rawParams !== 'object' || Array.isArray(rawParams))) {
+    throw new CockpitConfigError(400, '参数必须是 JSON 对象', 'invalid-params');
+  }
+  const input = (rawParams ?? {}) as Record<string, unknown>;
+  const allowedKeys = new Set(playbook.paramsSchema.map(p => p.name));
+  for (const key of Object.keys(input)) {
+    if (!allowedKeys.has(key)) {
+      throw new CockpitConfigError(400, `剧本 ${playbook.id} 不接受未知参数：${key}`, 'unknown-param');
+    }
+  }
+  const out: Record<string, unknown> = {};
+  for (const spec of playbook.paramsSchema) {
+    const val = input[spec.name] !== undefined ? input[spec.name] : spec.defaultValue;
+    if (val === undefined || val === null || val === '') {
+      if (spec.required) {
+        throw new CockpitConfigError(400, `缺少必填参数：${spec.label}`, 'missing-param');
+      }
+      continue;
+    }
+    if (spec.type === 'string') {
+      if (typeof val !== 'string') throw new CockpitConfigError(400, `参数 ${spec.label} 必须为字符串`, 'invalid-param');
+      const maxLen = spec.maxLength ?? 256;
+      if (val.length > maxLen) throw new CockpitConfigError(400, `参数 ${spec.label} 超过长度上限 ${maxLen}`, 'invalid-param');
+      if (spec.enum && !spec.enum.includes(val)) {
+        throw new CockpitConfigError(400, `参数 ${spec.label} 不在允许的枚举值中`, 'invalid-param');
+      }
+      if (spec.pattern && !new RegExp(spec.pattern).test(val)) {
+        throw new CockpitConfigError(400, `参数 ${spec.label} 格式不符合要求`, 'invalid-param');
+      }
+      out[spec.name] = val;
+    } else if (spec.type === 'number') {
+      if (typeof val !== 'number' || !Number.isFinite(val)) {
+        throw new CockpitConfigError(400, `参数 ${spec.label} 必须为有效数字`, 'invalid-param');
+      }
+      if (spec.min !== undefined && val < spec.min) {
+        throw new CockpitConfigError(400, `参数 ${spec.label} 不能小于 ${spec.min}`, 'invalid-param');
+      }
+      if (spec.max !== undefined && val > spec.max) {
+        throw new CockpitConfigError(400, `参数 ${spec.label} 不能大于 ${spec.max}`, 'invalid-param');
+      }
+      out[spec.name] = val;
+    } else if (spec.type === 'boolean') {
+      if (typeof val !== 'boolean') {
+        throw new CockpitConfigError(400, `参数 ${spec.label} 必须为布尔值`, 'invalid-param');
+      }
+      out[spec.name] = val;
+    } else if (spec.type === 'projectId') {
+      if (typeof val !== 'string' || !val.trim()) {
+        throw new CockpitConfigError(400, `参数 ${spec.label} 必须为项目 ID`, 'invalid-param');
+      }
+      if (validProjectIds && !validProjectIds.has(val)) {
+        throw new CockpitConfigError(400, `项目不存在：${val}`, 'invalid-project');
+      }
+      out[spec.name] = val;
+    }
+  }
+  return out;
+}
+
+// ---- Main cockpit.json loader ----
+
+function clampInt(v: unknown, def: number, min: number, max: number): number {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return def;
+  return Math.max(min, Math.min(max, Math.round(v)));
+}
+
+function isNonEmptyStringArray(v: unknown): v is string[] {
+  return Array.isArray(v) && v.length > 0 && v.every(x => typeof x === 'string' && x.length > 0);
+}
+
+function parseLockTarget(raw: unknown): CockpitLockTarget | null {
+  if (raw === 'cwd' || raw === 'param:projectId') return raw;
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const p = (raw as Record<string, unknown>).path;
+    if (typeof p === 'string' && p.trim()) return { path: p.trim() };
+  }
+  return null;
+}
+
+function isValidTimeZone(tz: string): boolean {
+  try {
+    Intl.DateTimeFormat(undefined, { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function loadCockpitConfig(stateDir: string): LoadedCockpitConfig {
+  const configPath = path.join(stateDir, 'cockpit.json');
+  const defaultTz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  const empty = (hasCockpitConfig: boolean, configError?: string, warnings: string[] = []): LoadedCockpitConfig => ({
+    configPath,
+    hasCockpitConfig,
+    ...(configError ? { configError } : {}),
+    warnings,
+    timezone: defaultTz,
+    registryProjects: [],
+    aliasToPrimaryPath: new Map(),
+    connectors: [],
+    playbooks: [],
+    playbooksById: new Map(),
+    schedules: [],
+    schedulesById: new Map(),
+  });
+
+  // Fail-closed: check file existence independent of whether it parses cleanly.
+  let exists = false;
+  try {
+    fs.statSync(configPath);
+    exists = true;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return empty(false);
+    return empty(true, `无法访问 cockpit.json：${(e as Error).message}`);
+  }
+  if (!exists) return empty(false);
+
+  let rawObj: Record<string, unknown>;
+  try {
+    const text = fs.readFileSync(configPath, 'utf8');
+    const parsed = JSON.parse(text) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return empty(true, 'cockpit.json 根节点必须为 JSON 对象');
+    }
+    rawObj = parsed as Record<string, unknown>;
+    if (rawObj.version !== 1) {
+      return empty(true, `cockpit.json 版本不支持：${String(rawObj.version)}（仅支持 version: 1）`);
+    }
+  } catch (e) {
+    return empty(true, `cockpit.json 解析失败：${(e as Error).message}`);
+  }
+
+  const warnings: string[] = [];
+  let timezone = defaultTz;
+  if (typeof rawObj.timezone === 'string' && rawObj.timezone.trim()) {
+    if (isValidTimeZone(rawObj.timezone.trim())) timezone = rawObj.timezone.trim();
+    else warnings.push(`无效时区 ${rawObj.timezone}，已回退到本机时区 ${defaultTz}`);
+  }
+
+  // 1) External projectsRegistry (read-only)
+  let projectsRegistry: CockpitProjectsRegistryConfig | undefined;
+  let registryProjects: RegistryProjectEntry[] = [];
+  const aliasToPrimaryPath = new Map<string, string>();
+  if (rawObj.projectsRegistry && typeof rawObj.projectsRegistry === 'object' && !Array.isArray(rawObj.projectsRegistry)) {
+    const pr = rawObj.projectsRegistry as Record<string, unknown>;
+    const regPath = typeof pr.path === 'string' ? pr.path.trim() : '';
+    if (regPath) {
+      const defRaw = pr.defaultGroup && typeof pr.defaultGroup === 'object' ? (pr.defaultGroup as Record<string, unknown>) : {};
+      const defaultGroup = {
+        id: typeof defRaw.id === 'string' && ID_RE.test(defRaw.id) ? defRaw.id : DEFAULT_GROUP.id,
+        name: typeof defRaw.name === 'string' && defRaw.name.trim() ? defRaw.name.trim() : DEFAULT_GROUP.name,
+        order: clampInt(defRaw.order, DEFAULT_GROUP.order, -999, 9999),
+      };
+      const groups: CockpitGroupRule[] = [];
+      const seenGroups = new Set<string>();
+      if (Array.isArray(pr.groups)) {
+        for (const g of pr.groups) {
+          if (!g || typeof g !== 'object' || Array.isArray(g)) continue;
+          const go = g as Record<string, unknown>;
+          const id = typeof go.id === 'string' ? go.id.trim() : '';
+          const name = typeof go.name === 'string' ? go.name.trim() : '';
+          if (!id || !ID_RE.test(id) || !name || seenGroups.has(id)) {
+            warnings.push(`跳过无效或重复赛道分组定义：${id || '(empty)'}`);
+            continue;
+          }
+          seenGroups.add(id);
+          groups.push({
+            id,
+            name,
+            order: clampInt(go.order, groups.length + 1, -999, 9999),
+            ...(Array.isArray(go.matchTypes)
+              ? { matchTypes: go.matchTypes.filter((x): x is string => typeof x === 'string' && Boolean(x.trim())) }
+              : {}),
+            ...(Array.isArray(go.matchIds)
+              ? { matchIds: go.matchIds.filter((x): x is string => typeof x === 'string' && Boolean(x.trim())) }
+              : {}),
+            ...(Array.isArray(go.matchPathPrefix)
+              ? { matchPathPrefix: go.matchPathPrefix.filter((x): x is string => typeof x === 'string' && Boolean(x.trim())) }
+              : {}),
+          });
+        }
+      }
+      projectsRegistry = { path: regPath, defaultGroup, groups };
+      try {
+        const regText = fs.readFileSync(regPath, 'utf8');
+        registryProjects = parseProjectsRegistryContent(regText, regPath);
+        for (const entry of registryProjects) {
+          const primaryCanon = canonicalPath(entry.path);
+          for (const extra of entry.extraPaths) {
+            aliasToPrimaryPath.set(canonicalPath(extra), primaryCanon);
+          }
+        }
+      } catch (e) {
+        warnings.push(`外部项目注册表读取失败（已降级为空映射）：${(e as Error).message}`);
+      }
+    }
+  }
+
+  const defaultGroupId = projectsRegistry?.defaultGroup.id ?? DEFAULT_GROUP.id;
+
+  // 2) Connectors v0
+  const connectors: CockpitConnectorConfig[] = [];
+  const seenConn = new Set<string>();
+  if (Array.isArray(rawObj.connectors)) {
+    for (const c of rawObj.connectors) {
+      if (!c || typeof c !== 'object' || Array.isArray(c)) continue;
+      const co = c as Record<string, unknown>;
+      const id = typeof co.id === 'string' ? co.id.trim() : '';
+      const name = typeof co.name === 'string' ? co.name.trim() : id;
+      if (!id || !ID_RE.test(id) || seenConn.has(id)) {
+        warnings.push(`跳过无效或重复连接器 ID：${id || '(empty)'}`);
+        continue;
+      }
+      if (!isNonEmptyStringArray(co.command)) {
+        warnings.push(`连接器 ${id} 缺少合法 command 字符串数组，已拒载`);
+        continue;
+      }
+      seenConn.add(id);
+      connectors.push({
+        id,
+        name: name || id,
+        groupId: typeof co.groupId === 'string' && ID_RE.test(co.groupId.trim()) ? co.groupId.trim() : defaultGroupId,
+        command: [...co.command],
+        ...(typeof co.cwd === 'string' && co.cwd.trim() ? { cwd: co.cwd.trim() } : {}),
+        timeoutMs: clampInt(co.timeoutMs, DEFAULT_CONNECTOR_TIMEOUT_MS, 1000, MAX_CONNECTOR_TIMEOUT_MS),
+        maxOutputBytes: clampInt(co.maxOutputBytes, DEFAULT_CONNECTOR_MAX_BYTES, 4096, MAX_CONNECTOR_MAX_BYTES),
+        cacheTtlSec: clampInt(co.cacheTtlSec, DEFAULT_CONNECTOR_CACHE_TTL_SEC, 30, 3600),
+        enabled: co.enabled !== false,
+      });
+    }
+  }
+
+  // 3) Playbooks
+  const playbooks: CockpitPlaybookConfig[] = [];
+  const playbooksById = new Map<string, CockpitPlaybookConfig>();
+  if (Array.isArray(rawObj.playbooks)) {
+    for (const p of rawObj.playbooks) {
+      if (!p || typeof p !== 'object' || Array.isArray(p)) continue;
+      const po = p as Record<string, unknown>;
+      const id = typeof po.id === 'string' ? po.id.trim() : '';
+      const name = typeof po.name === 'string' ? po.name.trim() : id;
+      if (!id || !ID_RE.test(id) || playbooksById.has(id)) {
+        warnings.push(`跳过无效或重复剧本 ID：${id || '(empty)'}`);
+        continue;
+      }
+      const kind = po.kind;
+      if (kind !== 'script' && kind !== 'cli_session') {
+        warnings.push(`剧本 ${id} kind 无效，已拒载`);
+        continue;
+      }
+      const riskLevel = po.riskLevel;
+      if (riskLevel !== 'read' && riskLevel !== 'write-local' && riskLevel !== 'external') {
+        warnings.push(`剧本 ${id} riskLevel 无效，已拒载`);
+        continue;
+      }
+      const schemaRes = parseParamSchemaList(po.paramsSchema, kind, id);
+      if (!schemaRes.ok) {
+        warnings.push(schemaRes.reason);
+        continue;
+      }
+      const approvalOnly = Boolean(po.approvalOnly) || riskLevel === 'external';
+      const allowMobile = !approvalOnly && Boolean(po.allowMobile);
+      const allowMobileApprove = po.allowMobileApprove !== false;
+      const groupId = typeof po.groupId === 'string' && ID_RE.test(po.groupId.trim()) ? po.groupId.trim() : defaultGroupId;
+      const description = typeof po.description === 'string' ? po.description.trim().slice(0, 300) : '';
+
+      if (kind === 'script') {
+        if (!isNonEmptyStringArray(po.command)) {
+          warnings.push(`脚本剧本 ${id} 缺少合法 command 字符串数组，已拒载`);
+          continue;
+        }
+        const lockMode: CockpitLockMode =
+          riskLevel === 'write-local' || riskLevel === 'external'
+            ? 'exclusive'
+            : po.lockMode === 'exclusive'
+              ? 'exclusive'
+              : 'none';
+        let lockTarget: CockpitLockTarget | undefined;
+        if (lockMode === 'exclusive') {
+          const parsedTarget = parseLockTarget(po.lockTarget);
+          if (!parsedTarget) {
+            warnings.push(`独占脚本剧本 ${id} 必须显式声明合法 lockTarget（'cwd' | 'param:projectId' | { path }），已拒载`);
+            continue;
+          }
+          if (parsedTarget === 'param:projectId' && !schemaRes.schema.some(s => s.name === 'projectId' && s.type === 'projectId')) {
+            warnings.push(`独占脚本剧本 ${id} 的 lockTarget 为 param:projectId，但 paramsSchema 缺少 projectId 参数，已拒载`);
+            continue;
+          }
+          lockTarget = parsedTarget;
+        }
+        const timeoutMs = clampInt(po.timeoutMs, DEFAULT_SCRIPT_TIMEOUT_MS, 1000, MAX_SCRIPT_TIMEOUT_MS);
+        const cwd = typeof po.cwd === 'string' && po.cwd.trim() ? po.cwd.trim() : undefined;
+        const pb: CockpitPlaybookConfig = {
+          id,
+          name: name || id,
+          description,
+          groupId,
+          kind: 'script',
+          riskLevel,
+          lockMode,
+          ...(lockTarget ? { lockTarget } : {}),
+          approvalOnly,
+          allowMobile,
+          allowMobileApprove,
+          command: [...po.command],
+          ...(cwd ? { cwd } : {}),
+          timeoutMs,
+          paramsSchema: schemaRes.schema,
+          actionSpecSha256: computeActionSpecSha256({
+            id,
+            command: [...po.command],
+            cwd,
+            riskLevel,
+            allowMobileApprove,
+            lockMode,
+            lockTarget,
+            timeoutMs,
+          }),
+        };
+        playbooks.push(pb);
+        playbooksById.set(id, pb);
+      } else {
+        // cli_session
+        const agent = typeof po.agent === 'string' && po.agent.trim() ? po.agent.trim() : '';
+        const promptTemplate = typeof po.promptTemplate === 'string' ? po.promptTemplate.trim() : '';
+        if (!agent || !promptTemplate) {
+          warnings.push(`cli_session 剧本 ${id} 必须提供 agent 与 promptTemplate，已拒载`);
+          continue;
+        }
+        if (riskLevel === 'external') {
+          warnings.push(`cli_session 剧本 ${id} 不允许设为 external 风险级别，已拒载`);
+          continue;
+        }
+        let quotaGuard: CockpitPlaybookQuotaGuard | undefined;
+        if (po.quotaGuard && typeof po.quotaGuard === 'object' && !Array.isArray(po.quotaGuard)) {
+          const qg = po.quotaGuard as Record<string, unknown>;
+          const qAgent = typeof qg.agent === 'string' && qg.agent.trim() ? qg.agent.trim() : agent;
+          const maxUsedPercent = clampInt(qg.maxUsedPercent, 90, 1, 100);
+          quotaGuard = {
+            agent: qAgent,
+            ...(typeof qg.pool === 'string' && qg.pool.trim() ? { pool: qg.pool.trim() } : {}),
+            maxUsedPercent,
+          };
+        }
+        const pb: CockpitPlaybookConfig = {
+          id,
+          name: name || id,
+          description,
+          groupId,
+          kind: 'cli_session',
+          riskLevel,
+          lockMode: 'none',
+          approvalOnly: false,
+          allowMobile: Boolean(po.allowMobile),
+          allowMobileApprove: false,
+          agent,
+          ...(typeof po.model === 'string' && po.model.trim() ? { model: po.model.trim() } : {}),
+          promptTemplate,
+          timeoutMs: DEFAULT_SCRIPT_TIMEOUT_MS,
+          ...(quotaGuard ? { quotaGuard } : {}),
+          paramsSchema: schemaRes.schema,
+          actionSpecSha256: '',
+        };
+        playbooks.push(pb);
+        playbooksById.set(id, pb);
+      }
+    }
+  }
+
+  // 4) Schedules (Phase 1 hard guard: deterministic read-only scripts ONLY)
+  const schedules: CockpitScheduleConfig[] = [];
+  const schedulesById = new Map<string, CockpitScheduleConfig>();
+  if (Array.isArray(rawObj.schedules)) {
+    for (const s of rawObj.schedules) {
+      if (!s || typeof s !== 'object' || Array.isArray(s)) continue;
+      const so = s as Record<string, unknown>;
+      const id = typeof so.id === 'string' ? so.id.trim() : '';
+      const name = typeof so.name === 'string' ? so.name.trim() : id;
+      const cron = typeof so.cron === 'string' ? so.cron.trim() : '';
+      const playbookId = typeof so.playbookId === 'string' ? so.playbookId.trim() : '';
+      if (!id || !ID_RE.test(id) || schedulesById.has(id)) {
+        warnings.push(`跳过无效或重复定时任务 ID：${id || '(empty)'}`);
+        continue;
+      }
+      const pb = playbooksById.get(playbookId);
+      if (!pb) {
+        warnings.push(`定时任务 ${id} 引用了不存在的剧本 ${playbookId}，已拒载`);
+        continue;
+      }
+      if (pb.kind !== 'script' || pb.riskLevel !== 'read' || pb.approvalOnly) {
+        warnings.push(`定时任务 ${id} 违反 Phase 1 护栏：仅允许绑定确定性只读脚本（script + read），已拒载`);
+        continue;
+      }
+      if (!cron || cron.split(/\s+/).length !== 5) {
+        warnings.push(`定时任务 ${id} 的 cron 表达式必须是 5 段格式，已拒载`);
+        continue;
+      }
+      let validatedParams: Record<string, unknown>;
+      try {
+        validatedParams = validatePlaybookParams(pb, so.params ?? {});
+      } catch (e) {
+        warnings.push(`定时任务 ${id} 参数校验失败（${(e as Error).message}），已拒载`);
+        continue;
+      }
+      const sched: CockpitScheduleConfig = {
+        id,
+        name: name || id,
+        cron,
+        playbookId,
+        params: validatedParams,
+        misfirePolicy: 'skip',
+        graceWindowSec: clampInt(so.graceWindowSec, 60, 10, 3600),
+        notifyOnSuccess: Boolean(so.notifyOnSuccess),
+        enabled: so.enabled !== false,
+      };
+      schedules.push(sched);
+      schedulesById.set(id, sched);
+    }
+  }
+
+  return {
+    configPath,
+    hasCockpitConfig: true,
+    warnings,
+    timezone,
+    ...(projectsRegistry ? { projectsRegistry } : {}),
+    registryProjects,
+    aliasToPrimaryPath,
+    connectors,
+    playbooks,
+    playbooksById,
+    schedules,
+    schedulesById,
+  };
+}
+
+// ---- Read-only project-to-track grouping (never writes back to state.json) ----
+
+function resolveGroupForRegistryEntry(
+  entry: RegistryProjectEntry,
+  registryCfg: CockpitProjectsRegistryConfig,
+): { id: string; name: string; order: number } {
+  const byId = new Map(registryCfg.groups.map(g => [g.id, g]));
+  if (entry.group) {
+    const explicit = byId.get(entry.group);
+    if (explicit) return { id: explicit.id, name: explicit.name, order: explicit.order };
+    return { id: entry.group, name: entry.group, order: registryCfg.defaultGroup.order - 1 };
+  }
+  const entryCanon = canonicalPath(entry.path);
+  for (const rule of registryCfg.groups) {
+    if (rule.matchIds?.includes(entry.id)) return { id: rule.id, name: rule.name, order: rule.order };
+    if (rule.matchTypes?.some(t => entry.types.includes(t))) return { id: rule.id, name: rule.name, order: rule.order };
+    if (
+      rule.matchPathPrefix?.some(prefix => {
+        const cp = canonicalPath(prefix);
+        return entryCanon === cp || entryCanon.startsWith(cp + path.sep);
+      })
+    ) {
+      return { id: rule.id, name: rule.name, order: rule.order };
+    }
+  }
+  return registryCfg.defaultGroup;
+}
+
+export function buildProjectGrouping(
+  shoalProjects: readonly Project[],
+  cfg: LoadedCockpitConfig,
+): {
+  hasProjectGroups: boolean;
+  groups: CockpitProjectGroup[];
+  projectLinks: Record<string, CockpitProjectGroupLink>;
+} {
+  if (!cfg.projectsRegistry || (cfg.registryProjects.length === 0 && cfg.projectsRegistry.groups.length === 0)) {
+    return { hasProjectGroups: false, groups: [], projectLinks: {} };
+  }
+
+  const regCfg = cfg.projectsRegistry;
+  const byCanonPath = new Map<string, RegistryProjectEntry>();
+  for (const entry of cfg.registryProjects) {
+    byCanonPath.set(canonicalPath(entry.path), entry);
+    for (const extra of entry.extraPaths) {
+      byCanonPath.set(canonicalPath(extra), entry);
+    }
+  }
+
+  const groupMap = new Map<string, CockpitProjectGroup>();
+  const ensureGroup = (g: { id: string; name: string; order: number }) => {
+    let cur = groupMap.get(g.id);
+    if (!cur) {
+      cur = { id: g.id, name: g.name, order: g.order, projectIds: [], unregisteredProjects: [] };
+      groupMap.set(g.id, cur);
+    }
+    return cur;
+  };
+  for (const r of regCfg.groups) ensureGroup({ id: r.id, name: r.name, order: r.order });
+
+  const matchedRegistryIds = new Set<string>();
+  const projectLinks: Record<string, CockpitProjectGroupLink> = {};
+
+  for (const proj of shoalProjects) {
+    const canon = canonicalPath(proj.path);
+    const entry = byCanonPath.get(canon);
+    let grp = regCfg.defaultGroup;
+    if (entry) {
+      matchedRegistryIds.add(entry.id);
+      grp = resolveGroupForRegistryEntry(entry, regCfg);
+    } else {
+      // Allow prefix matching even when a Shoal project is not listed in projects.yaml
+      for (const rule of regCfg.groups) {
+        if (
+          rule.matchPathPrefix?.some(prefix => {
+            const cp = canonicalPath(prefix);
+            return canon === cp || canon.startsWith(cp + path.sep);
+          })
+        ) {
+          grp = { id: rule.id, name: rule.name, order: rule.order };
+          break;
+        }
+      }
+    }
+    const bucket = ensureGroup(grp);
+    bucket.projectIds.push(proj.id);
+    projectLinks[proj.id] = {
+      projectId: proj.id,
+      groupId: bucket.id,
+      groupName: bucket.name,
+      ...(entry ? { registryId: entry.id } : {}),
+      ...(entry?.stage ? { stage: entry.stage } : {}),
+      ...(entry?.domain ? { domain: entry.domain } : {}),
+    };
+  }
+
+  for (const entry of cfg.registryProjects) {
+    if (matchedRegistryIds.has(entry.id)) continue;
+    const grp = resolveGroupForRegistryEntry(entry, regCfg);
+    const bucket = ensureGroup(grp);
+    const view: CockpitRegistryProjectView = {
+      registryId: entry.id,
+      name: entry.name,
+      groupId: bucket.id,
+      ...(entry.stage ? { stage: entry.stage } : {}),
+      ...(entry.domain ? { domain: entry.domain } : {}),
+      ...(entry.types.length ? { types: [...entry.types] } : {}),
+      path: entry.path,
+    };
+    bucket.unregisteredProjects.push(view);
+  }
+
+  const groups = [...groupMap.values()]
+    .filter(g => g.projectIds.length > 0 || g.unregisteredProjects.length > 0 || regCfg.groups.some(r => r.id === g.id))
+    .sort((a, b) => a.order - b.order || a.name.localeCompare(b.name));
+
+  return {
+    hasProjectGroups: true,
+    groups,
+    projectLinks,
+  };
+}
+
+export function toPlaybookView(pb: CockpitPlaybookConfig): CockpitPlaybookView {
+  return {
+    id: pb.id,
+    name: pb.name,
+    description: pb.description,
+    groupId: pb.groupId,
+    kind: pb.kind,
+    riskLevel: pb.riskLevel,
+    lockMode: pb.lockMode,
+    ...(pb.approvalOnly ? { approvalOnly: true } : {}),
+    allowMobile: pb.allowMobile,
+    allowMobileApprove: pb.allowMobileApprove,
+    ...(pb.agent ? { agent: pb.agent } : {}),
+    ...(pb.model ? { model: pb.model } : {}),
+    ...(pb.quotaGuard ? { quotaGuard: pb.quotaGuard } : {}),
+    paramsSchema: pb.paramsSchema,
+  };
+}

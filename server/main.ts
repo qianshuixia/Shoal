@@ -29,7 +29,7 @@ const sessions = new SessionManager({ port, token, stateDir });
 const store = createFileStore(path.join(stateDir, 'state.json'));
 sessions.restore(store.sessions());
 const usage = createUsage({ stateDir, source: store });
-const { server, mobile, taskSearcher } = createApp({ port, token, store, sessions, stateDir, usage, onShutdown: () => shutdown() });
+const { server, mobile, taskSearcher, cockpit } = createApp({ port, token, store, sessions, stateDir, usage, onShutdown: () => shutdown() });
 
 server.listen(port, '127.0.0.1', () => {
   sessions.pruneStalePeerAuthFiles();
@@ -54,7 +54,7 @@ const shutdown = () => {
   server.close();
   taskSearcher.close();
   setTimeout(() => process.exit(0), 12_000).unref();
-  void Promise.allSettled([mobile.close(), sessions.killAll()]).then(() => process.exit(0));
+  void Promise.allSettled([cockpit.shutdown(), mobile.close(), sessions.killAll()]).then(() => process.exit(0));
 };
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);

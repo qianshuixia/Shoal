@@ -400,6 +400,23 @@ function MobileSettingsSection({
                 </div>
 
                 <div className="settings-subcard-body">
+                  <label className="settings-row" style={{ marginBottom: '0.5rem' }}>
+                    <span>
+                      <strong>允许手机自由创建全权限任务</strong>
+                      <span className="mobile-admin-hint" style={{ display: 'block' }}>
+                        {cfg.hasCockpitConfig
+                          ? '已加载私有总控配置：关闭时所有手机自动收口为驾驶舱白名单与审批模式'
+                          : '开启后已授权为全权限的手机可直接自由建任务和发终端按键'}
+                      </span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      data-testid="mobile-allow-free-toggle"
+                      disabled={busy}
+                      checked={cfg.allowFreeTaskCreation ?? !cfg.hasCockpitConfig}
+                      onChange={(e) => patchMobile({ allowFreeTaskCreation: e.target.checked }, e.target.checked ? '已允许全权限手机自由建任务' : '已收口手机端为驾驶舱模式')}
+                    />
+                  </label>
                   <div className="mobile-device-list" data-testid="mobile-device-list">
                     {status.devices.length === 0 ? (
                       <div className="mobile-admin-hint">暂无已配对手机</div>
@@ -411,8 +428,25 @@ function MobileSettingsSection({
                             <span className="mobile-device-name">{d.name}</span>
                             <span className="mobile-device-sub">
                               {VIA_LABEL[d.via] ?? d.via} · {d.lastIp || '未知 IP'} · 最近活跃 {fmtClock(d.lastSeenAt)}
+                              {' · '}
+                              {d.effectiveMode === 'cockpit' ? '驾驶舱安全模式' : '全权限遥控'}
                             </span>
                           </div>
+                          <button
+                            type="button"
+                            className="ghost"
+                            data-testid="mobile-device-scope-toggle"
+                            disabled={busy}
+                            onClick={() => {
+                              const nextScope = d.scope === 'full' ? 'cockpit' : 'full';
+                              void runAction(
+                                () => post<MobileAdminStatus>(`/api/mobile/admin/devices/${encodeURIComponent(d.id)}/scope`, { scope: nextScope }),
+                                nextScope === 'cockpit' ? `已切换 ${d.name} 为驾驶舱安全模式` : `已授权 ${d.name} 为全权限设备`,
+                              );
+                            }}
+                          >
+                            {d.scope === 'full' ? '降为驾驶舱' : '设为全权限'}
+                          </button>
                           <button
                             type="button"
                             className="ghost"

@@ -17,6 +17,7 @@ import type {
   MobileAdminStatus,
   MobileConfigPatch,
   MobileConfigView,
+  MobileDeviceScope,
   MobilePairChallengeView,
   MobilePairClaimResult,
   MobilePairRedeemResult,
@@ -47,6 +48,11 @@ import { sendRawPreview } from './raw-stream.ts';
 import type { SessionManager } from './sessions.ts';
 import type { Store } from './store.ts';
 import { createCfAccessVerifier, createTunnelManager, extractTunnelToken, normalizeTeamDomain } from './tunnel.ts';
+import {
+  projectCockpitSnapshotForMobile,
+  projectRunForMobile,
+  type CockpitController,
+} from './cockpit.ts';
 
 const COOKIE_NAME = 'shoal_mobile';
 const COOKIE_MAX_AGE_S = 90 * 86400; // 90 days
@@ -98,6 +104,7 @@ interface PersistedDevice {
   lastSeenAt: number;
   lastIp: string;
   via: MobileRouteVia;
+  scope?: MobileDeviceScope;
 }
 
 interface PersistedMobileConfig {
@@ -114,6 +121,24 @@ interface PersistedMobileConfig {
   feishuWebhookUrl: string;
   feishuSecret: string;
   quietWhenDesktopActive: boolean;
+  allowFreeTaskCreation?: boolean;
+}
+
+/**
+ * Exhaustive effective-mode resolver (fail-closed when cockpit.json exists, zero-regression when clean).
+ */
+export function resolveEffectiveMobileMode(
+  device: Pick<PersistedDevice, 'scope'>,
+  config: Pick<PersistedMobileConfig, 'allowFreeTaskCreation'>,
+  hasCockpitConfig: boolean,
+): MobileDeviceScope {
+  if (hasCockpitConfig) {
+    return config.allowFreeTaskCreation === true && device.scope === 'full' ? 'full' : 'cockpit';
+  }
+  if (device.scope === 'cockpit' || config.allowFreeTaskCreation === false) {
+    return 'cockpit';
+  }
+  return 'full';
 }
 
 interface MobileDiskFile {
@@ -158,10 +183,11 @@ export interface MobileHandlers {
   renameTask(id: string, body: Record<string, unknown>): Task;
   resumeTask(id: string, body: Record<string, unknown>): ResumeResult;
   feedback(id: string, body: Record<string, unknown>): { task: Task; session: SessionInfo; card: Card };
-  switchAgent(id: string, body: Record<string, unknown>): Promise<SwitchResult>;
+  switchAgent(id: string, body: Record<string, unknown>, opts?: { assertStillAuthorized?: () => void }): Promise<SwitchResult>;
   forward(cardId: string, body: Record<string, unknown>): ForwardResult;
   setTaskPhase(task: Task, phase: 'approved' | 'active'): Task;
   archiveTask(id: string): Task;
+  cockpit?: CockpitController;
   searchTasks?(query: string, opts?: TaskSearchOptions): Promise<TaskSearchServerResponse>;
   saveAttachment(ext: string, data: Buffer): { path: string; name: string };
   listChanges(projectId: string): Promise<ProjectChanges>;
@@ -536,7 +562,8 @@ export function sanitizeCliToolForMobile(t: CliToolInfo, stateDir?: string, extr
 }
 
 export function sanitizeSnapshotForMobile(s: Snapshot, stateDir?: string, extraDirs?: Iterable<string>): Snapshot {
-  const { roles: _roles, rooms: _rooms, ...rest } = s;
+  const { roles: _roles, rooms: _rooms, cockpit: rawCockpit, ...rest } = s;
+  const scrubber = createMobileScrubber(stateDir, extraDirs, { includeGenericAbsPaths: true });
   const roomTaskIds = new Set(s.tasks.filter(t => Boolean(t.roomId)).map(t => t.id));
   const visibleTasks = s.tasks.filter(t => !t.roomId);
   const visibleSessions = s.sessions.filter(sess => !roomTaskIds.has(sess.taskId));
@@ -568,27 +595,46 @@ export function sanitizeSnapshotForMobile(s: Snapshot, stateDir?: string, extraD
     ...(activity !== undefined ? { activity } : {}),
     ...(context !== undefined ? { context } : {}),
     ...(telemetry !== undefined ? { telemetry } : {}),
+    ...(rawCockpit ? { cockpit: projectCockpitSnapshotForMobile(rawCockpit, scrubber) } : {}),
   };
 }
 
-const MOBILE_DROPPED_SERVER_MSG_TYPES = new Set<ServerMsg['t']>([
-  'role',
-  'role-removed',
-  'room',
-  'room-removed',
-  'room-message',
-  'room-checkpoint',
-  'replay',
+// Positive allowlist for mobile ServerMsg forwarding: any unknown/desktop-only message type is dropped by default.
+const MOBILE_ALLOWED_SERVER_MSG_TYPES = new Set<ServerMsg['t']>([
+  'snapshot',
+  'project',
+  'project-removed',
+  'task',
+  'task-removed',
+  'card',
+  'session',
+  'settings',
+  'clis',
+  'git',
+  'quota',
+  'telemetry',
+  'context',
+  'activity',
+  'out',
+  'pong',
+  'revoked',
+  'cockpit',
+  'error',
 ]);
 
 export function sanitizeServerMsgForMobile(m: ServerMsg, stateDir?: string, extraDirs?: Iterable<string>): ServerMsg {
+  const scrubber = createMobileScrubber(stateDir, extraDirs, { includeGenericAbsPaths: true });
   switch (m.t) {
     case 'snapshot':
       return { t: 'snapshot', state: sanitizeSnapshotForMobile(m.state, stateDir, extraDirs) };
     case 'project':
       return { t: 'project', project: sanitizeProjectForMobile(m.project) };
+    case 'project-removed':
+      return { t: 'project-removed', id: m.id };
     case 'task':
       return { t: 'task', task: sanitizeTaskForMobile(m.task, stateDir, extraDirs) };
+    case 'task-removed':
+      return { t: 'task-removed', id: m.id };
     case 'card':
       return { t: 'card', card: sanitizeCardForMobile(m.card, stateDir, extraDirs) };
     case 'session':
@@ -597,8 +643,24 @@ export function sanitizeServerMsgForMobile(m: ServerMsg, stateDir?: string, extr
       return { t: 'settings', settings: sanitizeSettingsForMobile(m.settings) };
     case 'clis':
       return { t: 'clis', agents: m.agents, cliTools: m.cliTools.map(t => sanitizeCliToolForMobile(t, stateDir, extraDirs)) };
+    case 'git':
+      return { t: 'git', projectId: m.projectId, git: m.git };
+    case 'quota':
+      return { t: 'quota', agent: m.agent, quota: m.quota };
+    case 'telemetry':
+      return { t: 'telemetry', telemetry: m.telemetry };
+    case 'context':
+      return { t: 'context', sessionId: m.sessionId, context: m.context };
     case 'activity':
       return { t: 'activity', sessionId: m.sessionId, activity: m.activity ? sanitizeActivityForMobile(m.activity, stateDir, extraDirs) : null };
+    case 'cockpit':
+      return { t: 'cockpit', cockpit: projectCockpitSnapshotForMobile(m.cockpit, scrubber) };
+    case 'error':
+      return { t: 'error', code: m.code, message: scrubErrorForMobile(m.message, stateDir, extraDirs) };
+    case 'out':
+    case 'pong':
+    case 'revoked':
+      return m;
     case 'role':
       return { t: 'role', role: { ...m.role, systemPrompt: '' } };
     case 'room-message':
@@ -632,7 +694,7 @@ export function filterAndSanitizeMobileServerMsg(
     isRoomSession?: (sessionId: string) => boolean;
   },
 ): ServerMsg | null {
-  if (MOBILE_DROPPED_SERVER_MSG_TYPES.has(m.t)) return null;
+  if (!MOBILE_ALLOWED_SERVER_MSG_TYPES.has(m.t)) return null;
   if (m.t === 'task' && m.task.roomId) return null;
   if (m.t === 'task-removed' && opts.isRoomTask?.(m.id)) return null;
   if (m.t === 'card' && opts.isRoomTask?.(m.card.taskId)) return null;
@@ -738,10 +800,16 @@ function loadDiskFile(file: string): MobileDiskFile {
       feishuWebhookUrl: str(rawCfg.feishuWebhookUrl, dflt.feishuWebhookUrl),
       feishuSecret: str(rawCfg.feishuSecret, dflt.feishuSecret),
       quietWhenDesktopActive: bool(rawCfg.quietWhenDesktopActive, dflt.quietWhenDesktopActive),
+      ...(typeof rawCfg.allowFreeTaskCreation === 'boolean' ? { allowFreeTaskCreation: rawCfg.allowFreeTaskCreation } : {}),
     };
     const devices = Array.isArray(parsed.devices)
-      ? parsed.devices.filter((d): d is PersistedDevice =>
-          !!d && typeof d.id === 'string' && typeof d.tokenHash === 'string' && typeof d.name === 'string')
+      ? parsed.devices
+          .filter((d): d is PersistedDevice =>
+            !!d && typeof d.id === 'string' && typeof d.tokenHash === 'string' && typeof d.name === 'string')
+          .map(d => ({
+            ...d,
+            ...(d.scope === 'cockpit' || d.scope === 'full' ? { scope: d.scope } : {}),
+          }))
       : [];
     return { version: 1, config: cfg, devices };
   } catch (e) {
@@ -834,7 +902,48 @@ export function createMobileController(handlers: MobileHandlers) {
   });
   notifier.seed(handlers.store.tasks().filter(t => !t.roomId), handlers.sessions.list());
 
-  const getExtraDirs = () => handlers.store.projects().map(p => p.path);
+  const hasCockpitConfig = () => handlers.cockpit?.hasCockpitConfig() ?? false;
+  const getExtraDirs = () => [
+    ...handlers.store.projects().map(p => p.path),
+    ...(handlers.cockpit?.getRegistryExtraDirs() ?? []),
+  ];
+  const effectiveModeOf = (d: PersistedDevice): MobileDeviceScope =>
+    resolveEffectiveMobileMode(d, disk.config, hasCockpitConfig());
+
+  const assertDeviceAuthorized = (deviceId: string, need: 'any' | 'full', actionName?: string): PersistedDevice => {
+    const liveDev = disk.devices.find(d => d.id === deviceId);
+    if (!liveDev) {
+      throw new MobileGatewayError(401, '设备未配对或登录已失效');
+    }
+    if (need === 'full' && effectiveModeOf(liveDev) !== 'full') {
+      handlers.cockpit?.appendAudit({
+        actor: liveDev.id,
+        source: 'mobile',
+        action: actionName || 'mobile_restricted_blocked',
+        ok: false,
+        code: 'cockpit-restricted',
+      });
+      throw new MobileGatewayError(403, '当前手机处于驾驶舱安全模式，仅允许白名单剧本与审批操作', 'cockpit-restricted');
+    }
+    return liveDev;
+  };
+
+  const syncDowngradedSockets = () => {
+    for (const [ws, meta] of wsMeta) {
+      const dev = disk.devices.find(d => d.id === meta.deviceId);
+      if (!dev) {
+        wsMeta.delete(ws);
+        try {
+          if (ws.readyState === 1) ws.send(JSON.stringify({ t: 'revoked' } satisfies ServerMsg));
+          ws.close(4001, 'revoked');
+        } catch { /* ignore */ }
+        continue;
+      }
+      if (effectiveModeOf(dev) === 'cockpit' && meta.watchedSessionId !== null) {
+        meta.watchedSessionId = null;
+      }
+    }
+  };
   const fallbackSearcher = handlers.searchTasks ? null : createTaskSearcher({ store: handlers.store, sessions: handlers.sessions });
   const runTaskSearch = (q: string, opts: TaskSearchOptions) =>
     handlers.searchTasks ? handlers.searchTasks(q, opts) : fallbackSearcher!.search(q, opts);
@@ -943,6 +1052,8 @@ export function createMobileController(handlers: MobileHandlers) {
     feishuWebhookUrlMasked: maskWebhookUrl(disk.config.feishuWebhookUrl),
     hasFeishuSecret: Boolean(disk.config.feishuSecret),
     quietWhenDesktopActive: disk.config.quietWhenDesktopActive,
+    ...(disk.config.allowFreeTaskCreation !== undefined ? { allowFreeTaskCreation: disk.config.allowFreeTaskCreation } : {}),
+    hasCockpitConfig: hasCockpitConfig(),
   });
 
   const deviceSummary = (d: PersistedDevice): PairedDeviceSummary => ({
@@ -953,6 +1064,8 @@ export function createMobileController(handlers: MobileHandlers) {
     lastIp: d.lastIp,
     via: d.via,
     online: (wsByDevice.get(d.id)?.size ?? 0) > 0,
+    ...(d.scope ? { scope: d.scope } : {}),
+    effectiveMode: effectiveModeOf(d),
   });
 
   const activePairView = (): MobilePairChallengeView | null => {
@@ -1249,7 +1362,14 @@ export function createMobileController(handlers: MobileHandlers) {
     if (method === 'GET' && pathname === '/api/mobile/session') {
       const dev = authenticateCookie(req, via, ip);
       if (!dev) return sendJson(res, 200, { authenticated: false, via });
-      return sendJson(res, 200, { authenticated: true, via, device: deviceSummary(dev) });
+      const effectiveMode = effectiveModeOf(dev);
+      return sendJson(res, 200, {
+        authenticated: true,
+        via,
+        device: deviceSummary(dev),
+        scope: dev.scope ?? effectiveMode,
+        effectiveMode,
+      });
     }
 
     if (method === 'POST' && pathname === '/api/mobile/pair/claim') {
@@ -1319,11 +1439,14 @@ export function createMobileController(handlers: MobileHandlers) {
     }
 
     if (method === 'POST' && pathname === '/api/attachments') {
+      assertDeviceAuthorized(device.id, 'full', 'mobile_attachments_blocked');
       const type = (req.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase();
       const ext = Object.hasOwn(IMAGE_EXT, type) ? IMAGE_EXT[type] : undefined;
       if (!ext) throw new MobileGatewayError(415, '只支持 PNG、JPEG、GIF、WebP 图片');
       const data = await readReqBuffer(req, MAX_MOBILE_ATTACHMENT);
       if (data.length === 0) throw new MobileGatewayError(400, '图片内容为空');
+      // Re-check device revocation/downgrade AFTER async buffer read!
+      assertDeviceAuthorized(device.id, 'full', 'mobile_attachments_blocked');
       const saved = handlers.saveAttachment(ext, data);
       // Do not expose local filesystem paths to mobile clients.
       return sendJson(res, 200, { name: saved.name });
@@ -1342,6 +1465,8 @@ export function createMobileController(handlers: MobileHandlers) {
       } catch {
         throw new MobileGatewayError(400, '请求体不是有效的 JSON 对象');
       }
+      // Re-check device revocation AFTER async JSON body read!
+      assertDeviceAuthorized(device.id, 'any');
     }
 
     const safeDecodeParam = (raw: string): string => {
@@ -1352,6 +1477,83 @@ export function createMobileController(handlers: MobileHandlers) {
       }
     };
     const extraDirs = getExtraDirs();
+    const mobileScrubber = () => createMobileScrubber(handlers.stateDir, extraDirs, { includeGenericAbsPaths: true });
+
+    // ---- Cockpit mobile routes (allowed in both 'cockpit' and 'full' modes; always positive-whitelist projected!) ----
+    if (handlers.cockpit && pathname.startsWith('/api/cockpit/')) {
+      const cockpit = handlers.cockpit;
+      if (method === 'GET' && pathname === '/api/cockpit/state') {
+        return sendJson(res, 200, projectCockpitSnapshotForMobile(cockpit.snapshot(), mobileScrubber()));
+      }
+      const runMatch = pathname.match(/^\/api\/cockpit\/runs\/([^/]+)$/);
+      if (method === 'GET' && runMatch) {
+        const view = cockpit.getRunView(safeDecodeParam(runMatch[1]));
+        return sendJson(res, 200, projectRunForMobile(view, mobileScrubber()));
+      }
+      const connRefresh = pathname.match(/^\/api\/cockpit\/connectors\/([^/]+)\/refresh$/);
+      if (method === 'POST' && connRefresh) {
+        const snap = await cockpit.refreshConnector(safeDecodeParam(connRefresh[1]));
+        assertDeviceAuthorized(device.id, 'any');
+        return sendJson(res, 200, projectCockpitSnapshotForMobile(snap, mobileScrubber()));
+      }
+      const pbTrigger = pathname.match(/^\/api\/cockpit\/playbooks\/([^/]+)\/trigger$/);
+      if (method === 'POST' && pbTrigger) {
+        assertDeviceAuthorized(device.id, 'any');
+        const resOut = cockpit.triggerPlaybook({
+          playbookId: safeDecodeParam(pbTrigger[1]),
+          body,
+          idempotencyKeyHeader: req.headers['idempotency-key'],
+          source: 'mobile',
+          actorId: device.id,
+        });
+        const projected = resOut.body && typeof resOut.body === 'object' && 'run' in resOut.body
+          ? { run: projectRunForMobile(resOut.body.run, mobileScrubber()) }
+          : resOut.body;
+        return sendJson(res, resOut.statusCode, projected);
+      }
+      const schedCatchup = pathname.match(/^\/api\/cockpit\/schedules\/([^/]+)\/catchup$/);
+      if (method === 'POST' && schedCatchup) {
+        assertDeviceAuthorized(device.id, 'any');
+        const resOut = cockpit.catchupSchedule({
+          scheduleId: safeDecodeParam(schedCatchup[1]),
+          body,
+          idempotencyKeyHeader: req.headers['idempotency-key'],
+          source: 'mobile',
+          actorId: device.id,
+        });
+        const projected = resOut.body && typeof resOut.body === 'object' && 'run' in resOut.body
+          ? { run: projectRunForMobile(resOut.body.run, mobileScrubber()) }
+          : resOut.body;
+        return sendJson(res, resOut.statusCode, projected);
+      }
+      const schedDismiss = pathname.match(/^\/api\/cockpit\/schedules\/([^/]+)\/dismiss$/);
+      if (method === 'POST' && schedDismiss) {
+        assertDeviceAuthorized(device.id, 'any');
+        const resOut = cockpit.dismissSchedule({
+          scheduleId: safeDecodeParam(schedDismiss[1]),
+          idempotencyKeyHeader: req.headers['idempotency-key'],
+          source: 'mobile',
+          actorId: device.id,
+        });
+        return sendJson(res, resOut.statusCode, resOut.body);
+      }
+      const aprDecide = pathname.match(/^\/api\/cockpit\/approvals\/([^/]+)\/decision$/);
+      if (method === 'POST' && aprDecide) {
+        assertDeviceAuthorized(device.id, 'any');
+        const resOut = cockpit.decideApproval({
+          approvalId: safeDecodeParam(aprDecide[1]),
+          body,
+          idempotencyKeyHeader: req.headers['idempotency-key'],
+          source: 'mobile',
+          actorId: device.id,
+        });
+        const projected = resOut.body && typeof resOut.body === 'object' && 'run' in resOut.body
+          ? { run: projectRunForMobile(resOut.body.run, mobileScrubber()) }
+          : resOut.body;
+        return sendJson(res, resOut.statusCode, projected);
+      }
+      throw new MobileGatewayError(403, '手机端网关已禁用此接口');
+    }
 
     if (method === 'GET' && pathname === '/api/state') {
       return sendJson(res, 200, sanitizeSnapshotForMobile(handlers.snapshot(), handlers.stateDir, extraDirs));
@@ -1408,6 +1610,7 @@ export function createMobileController(handlers: MobileHandlers) {
 
     const fixedSize = { cols: MOBILE_DEFAULT_COLS, rows: MOBILE_DEFAULT_ROWS };
     if (method === 'POST' && pathname === '/api/tasks') {
+      assertDeviceAuthorized(device.id, 'full', 'mobile_free_create_task_blocked');
       const created = handlers.createTask({ ...body, ...fixedSize });
       return sendJson(res, 200, {
         task: sanitizeTaskForMobile(created.task, handlers.stateDir, extraDirs),
@@ -1417,11 +1620,13 @@ export function createMobileController(handlers: MobileHandlers) {
 
     const patchTask = pathname.match(/^\/api\/tasks\/([^/]+)$/);
     if (method === 'PATCH' && patchTask) {
+      assertDeviceAuthorized(device.id, 'full', 'mobile_patch_task_blocked');
       return sendJson(res, 200, sanitizeTaskForMobile(handlers.renameTask(safeDecodeParam(patchTask[1]), body), handlers.stateDir, extraDirs));
     }
 
     const resumeMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/resume$/);
     if (method === 'POST' && resumeMatch) {
+      assertDeviceAuthorized(device.id, 'full', 'mobile_resume_task_blocked');
       const r = handlers.resumeTask(safeDecodeParam(resumeMatch[1]), { ...body, ...fixedSize });
       return sendJson(res, 200, {
         ...r,
@@ -1432,7 +1637,12 @@ export function createMobileController(handlers: MobileHandlers) {
 
     const switchMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/switch$/);
     if (method === 'POST' && switchMatch) {
-      const r = await handlers.switchAgent(safeDecodeParam(switchMatch[1]), { ...body, ...fixedSize });
+      assertDeviceAuthorized(device.id, 'full', 'mobile_switch_task_blocked');
+      const r = await handlers.switchAgent(
+        safeDecodeParam(switchMatch[1]),
+        { ...body, ...fixedSize },
+        { assertStillAuthorized: () => { assertDeviceAuthorized(device.id, 'full', 'mobile_switch_task_blocked'); } },
+      );
       return sendJson(res, 200, {
         ...r,
         task: sanitizeTaskForMobile(r.task, handlers.stateDir, extraDirs),
@@ -1443,6 +1653,7 @@ export function createMobileController(handlers: MobileHandlers) {
 
     const fwMatch = pathname.match(/^\/api\/cards\/([^/]+)\/forward$/);
     if (method === 'POST' && fwMatch) {
+      assertDeviceAuthorized(device.id, 'full', 'mobile_forward_card_blocked');
       const r = handlers.forward(safeDecodeParam(fwMatch[1]), { ...body, ...fixedSize });
       return sendJson(res, 200, {
         ...r,
@@ -1468,6 +1679,7 @@ export function createMobileController(handlers: MobileHandlers) {
         return view ? { view, waitSeq: w.waitSeq, outSeq: w.outSeq } : null;
       };
       if (method === 'GET') return sendJson(res, 200, { prompt: (await read())?.view ?? null });
+      assertDeviceAuthorized(device.id, 'full', 'mobile_prompt_answer_blocked');
       if (!sessionId) throw new MobileGatewayError(409, '已在别处处理', 'stale');
       const { fingerprint, data, waitSeq } = body;
       if (typeof fingerprint !== 'string' || typeof data !== 'string') throw new MobileGatewayError(400, '缺少 fingerprint 或 data');
@@ -1486,6 +1698,8 @@ export function createMobileController(handlers: MobileHandlers) {
             throw new MobileGatewayError(409, '已在别处处理', 'stale');
           }
           if (!r.view.keys.some(k => k.data === data)) throw new MobileGatewayError(400, '这个按键不在当前提示的选项里');
+          // Re-check device authorization synchronously RIGHT before writing to PTY!
+          assertDeviceAuthorized(device.id, 'full', 'mobile_prompt_answer_blocked');
           // From here on nothing awaits: the task still owns the session, and no input, delivery, new prompt or
           // output has happened since the screen was read, or the answer is refused.
           if (handlers.store.getTask(taskId)?.sessionId !== sessionId) throw new MobileGatewayError(409, '已在别处处理', 'stale');
@@ -1510,6 +1724,7 @@ export function createMobileController(handlers: MobileHandlers) {
       const taskId = safeDecodeParam(actMatch[1]);
       const action = actMatch[2];
       if (action === 'feedback') {
+        assertDeviceAuthorized(device.id, 'full', 'mobile_feedback_blocked');
         const rawId = body.clientMsgId;
         if (rawId !== undefined && (typeof rawId !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(rawId))) {
           throw new MobileGatewayError(400, 'clientMsgId 格式无效');
@@ -1538,6 +1753,9 @@ export function createMobileController(handlers: MobileHandlers) {
           }
         }
         return sendJson(res, 200, payload);
+      }
+      if (action === 'archive' || action === 'unarchive') {
+        assertDeviceAuthorized(device.id, 'full', `mobile_${action}_blocked`);
       }
       const task = handlers.store.getTask(taskId);
       if (!task) throw new MobileGatewayError(404, '任务不存在');
@@ -1711,8 +1929,38 @@ export function createMobileController(handlers: MobileHandlers) {
         if (!m || typeof m !== 'object') return;
         const meta = wsMeta.get(ws);
         if (!meta) return;
+        // Synchronously re-check live device record & effective mode on EVERY WS message!
+        const liveDev = disk.devices.find(d => d.id === meta.deviceId);
+        if (!liveDev) {
+          wsMeta.delete(ws);
+          try {
+            if (ws.readyState === 1) ws.send(JSON.stringify({ t: 'revoked' } satisfies ServerMsg));
+            ws.close(4001, 'revoked');
+          } catch { /* ignore */ }
+          return;
+        }
         if (m.t === 'ping' && typeof m.ts === 'number') {
           ws.send(JSON.stringify({ t: 'pong', ts: m.ts, via: meta.via } satisfies ServerMsg));
+          return;
+        }
+        if (effectiveModeOf(liveDev) === 'cockpit') {
+          meta.watchedSessionId = null;
+          handlers.cockpit?.appendAudit({
+            actor: liveDev.id,
+            source: 'mobile',
+            action: `ws_blocked_${String((m as { t?: unknown }).t ?? 'unknown')}`,
+            ok: false,
+            code: 'cockpit-restricted',
+          });
+          if (ws.readyState === 1) {
+            ws.send(
+              JSON.stringify({
+                t: 'error',
+                code: 'cockpit-restricted',
+                message: '驾驶舱安全模式下禁止通过 WebSocket 执行终端操作或自由任务',
+              } satisfies ServerMsg),
+            );
+          }
           return;
         }
         const isRoomSessionId = (sid: string): boolean => {
@@ -1733,6 +1981,15 @@ export function createMobileController(handlers: MobileHandlers) {
         }
         if (m.t === 'term-key' && typeof m.id === 'string' && m.id === meta.watchedSessionId && TERM_KEYS.has(m.d)) {
           if (isRoomSessionId(m.id)) return;
+          if (m.d !== '\x03' && m.d !== '\x1b') {
+            const access = handlers.sessions.checkSessionWriteAllowed(m.id);
+            if (!access.allowed) {
+              if (ws.readyState === 1) {
+                ws.send(JSON.stringify({ t: 'error', code: 'repo-locked-by-run', message: access.message } satisfies ServerMsg));
+              }
+              return;
+            }
+          }
           handlers.sessions.input(m.id, m.d, { fromMobile: true });
           return;
         }
@@ -1765,9 +2022,14 @@ export function createMobileController(handlers: MobileHandlers) {
     if (idx === -1) return false;
     disk.devices.splice(idx, 1);
     persist();
+    for (const [claimId, rec] of approvedRedeems) {
+      if (rec.device.id === id) approvedRedeems.delete(claimId);
+    }
     const sockets = wsByDevice.get(id);
     if (sockets) {
       for (const ws of sockets) {
+        // Synchronously strip wsMeta BEFORE close() so zero queued WS messages slip through!
+        wsMeta.delete(ws);
         try {
           if (ws.readyState === 1) ws.send(JSON.stringify({ t: 'revoked' } satisfies ServerMsg));
           ws.close(4001, 'revoked');
@@ -1775,15 +2037,18 @@ export function createMobileController(handlers: MobileHandlers) {
       }
       wsByDevice.delete(id);
     }
+    handlers.cockpit?.appendAudit({ actor: 'desktop', source: 'desktop', action: 'mobile_device_revoked', ok: true, detail: id });
     return true;
   }
 
   function revokeAllDevices(): number {
     const count = disk.devices.length;
     disk.devices = [];
+    approvedRedeems.clear();
     persist();
     for (const [id, sockets] of wsByDevice) {
       for (const ws of sockets) {
+        wsMeta.delete(ws);
         try {
           if (ws.readyState === 1) ws.send(JSON.stringify({ t: 'revoked' } satisfies ServerMsg));
           ws.close(4001, 'revoked');
@@ -1791,6 +2056,7 @@ export function createMobileController(handlers: MobileHandlers) {
       }
       wsByDevice.delete(id);
     }
+    handlers.cockpit?.appendAudit({ actor: 'desktop', source: 'desktop', action: 'mobile_all_devices_revoked', ok: true, detail: String(count) });
     return count;
   }
 
@@ -1896,10 +2162,20 @@ export function createMobileController(handlers: MobileHandlers) {
           if (typeof patch.quietWhenDesktopActive !== 'boolean') throw new MobileGatewayError(400, 'quietWhenDesktopActive 无效');
           next.quietWhenDesktopActive = patch.quietWhenDesktopActive;
         }
+        if (patch.allowFreeTaskCreation !== undefined) {
+          if (patch.allowFreeTaskCreation === null) {
+            delete next.allowFreeTaskCreation;
+          } else if (typeof patch.allowFreeTaskCreation === 'boolean') {
+            next.allowFreeTaskCreation = patch.allowFreeTaskCreation;
+          } else {
+            throw new MobileGatewayError(400, 'allowFreeTaskCreation 无效');
+          }
+        }
 
         if (!next.enabled) activePair = null;
         disk.config = next;
         persist();
+        syncDowngradedSockets();
         try {
           await syncSideEffects();
         } catch (err) {
@@ -1944,6 +2220,9 @@ export function createMobileController(handlers: MobileHandlers) {
       }
       const now = Date.now();
       const rawToken = crypto.randomBytes(32).toString('hex');
+      const reqScope = raw.scope === 'cockpit' || raw.scope === 'full' ? raw.scope : undefined;
+      const defaultScope: MobileDeviceScope =
+        hasCockpitConfig() || disk.config.allowFreeTaskCreation === false ? 'cockpit' : 'full';
       const device: PersistedDevice = {
         id: crypto.randomUUID(),
         name: activePair.deviceName || 'Android 手机',
@@ -1952,6 +2231,7 @@ export function createMobileController(handlers: MobileHandlers) {
         lastSeenAt: now,
         lastIp: activePair.claimedIp || '',
         via: 'lan',
+        scope: reqScope ?? defaultScope,
       };
       disk.devices.push(device);
       persist();
@@ -1971,6 +2251,23 @@ export function createMobileController(handlers: MobileHandlers) {
     revokeDevice(id: string): MobileAdminStatus {
       if (!revokeDevice(id)) throw new MobileGatewayError(404, '设备不存在');
       return adminStatus();
+    },
+    setDeviceScope(id: string, raw: Record<string, unknown>): MobileAdminStatus {
+      const scope = raw.scope;
+      if (scope !== 'cockpit' && scope !== 'full') throw new MobileGatewayError(400, 'scope 必须为 cockpit 或 full');
+      const dev = disk.devices.find(d => d.id === id);
+      if (!dev) throw new MobileGatewayError(404, '设备不存在');
+      dev.scope = scope;
+      persist();
+      syncDowngradedSockets();
+      handlers.cockpit?.appendAudit({ actor: 'desktop', source: 'desktop', action: 'mobile_device_scope_changed', ok: true, detail: `${id}:${scope}` });
+      return adminStatus();
+    },
+    onCockpitConfigChanged(): void {
+      syncDowngradedSockets();
+    },
+    sendCockpitAlert(ev: { kind: 'cockpit_approval' | 'cockpit_brief'; title: string; runId: string }): void {
+      void notifier.sendCockpitAlert(ev);
     },
     revokeAllDevices(): MobileAdminStatus {
       revokeAllDevices();

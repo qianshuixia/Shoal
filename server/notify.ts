@@ -5,7 +5,7 @@ import net from 'node:net';
 import type { SessionInfo, Task } from '../shared/protocol.ts';
 import { awaitingDelegation } from '../shared/protocol.ts';
 
-export type NotifyKind = 'needs_you' | 'review' | 'limit';
+export type NotifyKind = 'needs_you' | 'review' | 'limit' | 'cockpit_approval' | 'cockpit_brief';
 export type WebhookProvider = 'feishu' | 'discord' | 'slack' | 'telegram' | 'generic';
 
 export interface FeishuNotificationInput {
@@ -171,6 +171,8 @@ const KIND_META: Record<NotifyKind | 'test', { badge: string; hint: string; colo
   needs_you: { badge: '需要你确认', hint: '会话已暂停，正在等待你审批权限或输入下一步指示。', color: 0xf59e0b },
   review: { badge: '待验收', hint: 'Agent 已完成本轮工作，点击下方链接可查看回复与改动 Diff。', color: 0x3b82f6 },
   limit: { badge: '额度耗尽', hint: '当前 CLI 订阅额度已达上限，可在手机端一键切换其他 Agent 接力。', color: 0xef4444 },
+  cockpit_approval: { badge: '待审批', hint: '总控台生成了新的待审批卡片，请在有效期内核对产物摘要并审批。', color: 0xf59e0b },
+  cockpit_brief: { badge: '今日清单', hint: '定时只读检查已完成，打开驾驶舱查看最新卡片。', color: 0x10b981 },
   test: { badge: '测试通知', hint: 'Shoal 远程提醒通道连通正常。', color: 0x10b981 },
 };
 
@@ -181,7 +183,10 @@ function sanitizeParts(input: FeishuNotificationInput) {
   let href: string | undefined;
   if (input.deepLinkBase && /^https?:\/\//i.test(input.deepLinkBase.trim())) {
     const base = input.deepLinkBase.trim().replace(/\/+$/, '');
-    href = input.kind === 'test' ? base : `${base}/#task=${encodeURIComponent(input.taskId)}`;
+    href =
+      input.kind === 'test' || input.kind === 'cockpit_approval' || input.kind === 'cockpit_brief'
+        ? base
+        : `${base}/#task=${encodeURIComponent(input.taskId)}`;
   }
   return { meta, project, title, headerTitle: `[Shoal] ${meta.badge} · ${project}`, href };
 }
@@ -652,6 +657,22 @@ export function createMobileNotifier(cfg: MobileNotifierConfig) {
         cancelNeedsYou(task.id);
       }
       if (deferredReview.size > 0) recheckDeferredReviews();
+    },
+    async sendCockpitAlert(ev: { kind: 'cockpit_approval' | 'cockpit_brief'; title: string; runId: string }) {
+      const s = cfg.getSettings();
+      if (!s.enabled || !s.feishuEnabled || !s.feishuWebhookUrl.trim()) return;
+      void doSend({
+        webhookUrl: s.feishuWebhookUrl,
+        secret: s.feishuSecret,
+        projectName: '今日驾驶舱',
+        taskId: ev.runId,
+        taskTitle: ev.title,
+        kind: ev.kind,
+        deepLinkBase: s.deepLinkBase,
+        nowMs: now(),
+      }).catch(e => {
+        console.warn(`[notify] ${ev.kind} 通知发送失败：${(e as Error).message}`);
+      });
     },
     async sendTest() {
       const s = cfg.getSettings();

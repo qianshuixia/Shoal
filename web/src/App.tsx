@@ -28,6 +28,7 @@ import { compactQuotaHint, fmtRelativeAge, loadQuotaMode, saveQuotaMode, type Qu
 import { SettingsView, type SettingsSectionId } from './SettingsView.tsx';
 import { StatsView } from './Stats.tsx';
 import { RoomHall } from './RoomHall.tsx';
+import { CockpitView } from './CockpitView.tsx';
 import { TaskSearch } from './TaskSearch.tsx';
 import { isFlowingDelegationState, TaskFamily } from './TaskTreeLink.tsx';
 import type { DelegateView } from './DelegationHud.tsx';
@@ -45,7 +46,7 @@ type PaneSessions = [string | null, string | null];
 type LayoutMode = 1 | 2 | 'inspect';
 type Dialog = 'project' | 'task' | 'switch' | 'review' | 'forward' | 'feedback' | 'search' | null;
 type SideFilter = 'active' | 'all';
-type View = 'work' | 'rooms' | 'stats' | 'settings';
+type View = 'cockpit' | 'work' | 'rooms' | 'stats' | 'settings';
 
 const paneCount = (l: LayoutMode): 1 | 2 => (l === 2 ? 2 : 1);
 
@@ -222,6 +223,8 @@ export function App() {
   const [sideCollapsed, setSideCollapsed] = useState(loadSideCollapsed);
   const [sideW, setSideW] = useState(loadSide);
   const [filter, setFilter] = useState<SideFilter>(loadFilter);
+  const [groupByTrack, setGroupByTrack] = useState(true);
+  const [collapsedTracks, setCollapsedTracks] = useState<Set<string>>(() => new Set());
   const [expandedHistory, setExpandedHistory] = useState<Set<string>>(() => new Set());
   const [resumingAll, setResumingAll] = useState(false);
   const [archiveOpen, setArchiveOpen] = useState(() => safeStorageGet(ARCHIVE_OPEN_KEY) === '1');
@@ -475,6 +478,12 @@ export function App() {
         break;
       case 'telemetry':
         setData((d) => ({ ...d, telemetry: msg.telemetry }));
+        break;
+      case 'cockpit':
+        setData((d) => ({ ...d, cockpit: msg.cockpit }));
+        break;
+      case 'error':
+        if (msg.message) setNotice(msg.message);
         break;
       case 'context':
         setData((d) => {
@@ -1625,6 +1634,17 @@ export function App() {
             </button>
           )}
           <span className="view-tabs" role="tablist" aria-label="视图">
+            <button role="tab" aria-selected={view === 'cockpit'} className={`view-tab ${view === 'cockpit' ? 'on' : ''}`} data-testid="tab-cockpit" onClick={() => setView('cockpit')}>
+              今日驾驶舱
+              {(() => {
+                const c = data.cockpit;
+                const badge =
+                  (c?.pendingApprovals.length ?? 0) +
+                  (c?.schedules.filter((s) => s.missed && !s.missed.dismissed).length ?? 0) +
+                  (c?.runs.filter((r) => r.status === 'unknown_outcome' || r.status === 'stalled').length ?? 0);
+                return badge > 0 ? <span className="tab-live-dot">{badge}</span> : null;
+              })()}
+            </button>
             <button role="tab" aria-selected={view === 'work'} className={`view-tab ${view === 'work' ? 'on' : ''}`} data-testid="tab-work" onClick={() => setView('work')}>
               工作台
             </button>
@@ -1855,7 +1875,19 @@ export function App() {
               <span className="side-summary-left">
                 当前项目 <span className="side-summary-badge">{sortedProjects.length}</span>
               </span>
-              <span className="side-summary-right">{liveSessionsCount} 会话</span>
+              <span className="side-summary-right">
+                {data.cockpit?.hasProjectGroups && (
+                  <button
+                    type="button"
+                    className="link side-group-toggle"
+                    data-testid="sidebar-group-toggle"
+                    onClick={() => setGroupByTrack((v) => !v)}
+                  >
+                    {groupByTrack ? '平铺' : '按赛道'}
+                  </button>
+                )}
+                <span>{liveSessionsCount} 会话</span>
+              </span>
             </div>
           )}
         </div>
@@ -1870,48 +1902,96 @@ export function App() {
               当前没有进行中或未验收的任务。<button className="link" data-testid="side-show-all" onClick={() => changeFilter('all')}>查看全部</button>
             </div>
           )}
-          {projectEntries.map(({ project, tasks: projectTasks }) => (
-            <ProjectGroup
-              key={project.id}
-              project={project}
-              tasks={projectTasks}
-              sessionsById={sessionsById}
-              activityById={data.activity ?? {}}
-              contextById={data.context ?? {}}
-              visibleIds={visibleIds}
-              focusedId={focusedSessionId}
-              now={now}
-              filter={filter}
-              historyExpanded={expandedHistory.has(project.id)}
-              onToggleHistory={() => toggleProjectHistory(project.id)}
-              onArchiveStopped={() => void archiveStopped(project)}
-              collapsed={collapsed.has(project.id)}
-              pinned={pinned.has(project.id)}
-              onTogglePin={() => togglePinProject(project.id)}
-              agents={data.agents as AgentKind[]}
-              cliTools={data.cliTools}
-              defaultAgent={defaultAgentFor(data, project.id)}
-              git={data.git[project.id] ?? null}
-              onInspectChanges={() => openInspectorAt(project.id, 'changes')}
-              onInspectFiles={() => openInspectorAt(project.id, (data.git[project.id]?.dirty ?? 0) > 0 ? 'changes' : 'files')}
-              ctxActive={sidebarCtx?.projectId === project.id}
-              activeTaskCtxId={sidebarCtx?.taskId}
-              onContextMenu={(e) => openProjectMenu(e, project)}
-              onOpenContextMenuAt={(x, y) => openProjectMenuAt(x, y, project)}
-              onTaskContextMenu={openTaskMenu}
-              onOpenTaskContextMenuAt={openTaskMenuAt}
-              onToggle={() => toggleProject(project.id)}
-              onReorder={reorderProject}
-              onQuick={(agent) => void quickCreate(project.id, agent)}
-              onOpen={(id) => showSession(id)}
-              onOpenChild={openChild}
-              onRemove={removeTask}
-              onRemoveProject={() => void removeProject(project)}
-              onRename={renameTask}
-              onResume={(task) => void resumeTask(task)}
-              onNotice={setNotice}
-            />
-          ))}
+          {(() => {
+            const renderProjectRow = ({ project, tasks: projectTasks }: (typeof projectEntries)[number]) => (
+              <ProjectGroup
+                key={project.id}
+                project={project}
+                tasks={projectTasks}
+                sessionsById={sessionsById}
+                activityById={data.activity ?? {}}
+                contextById={data.context ?? {}}
+                visibleIds={visibleIds}
+                focusedId={focusedSessionId}
+                now={now}
+                filter={filter}
+                historyExpanded={expandedHistory.has(project.id)}
+                onToggleHistory={() => toggleProjectHistory(project.id)}
+                onArchiveStopped={() => void archiveStopped(project)}
+                collapsed={collapsed.has(project.id)}
+                pinned={pinned.has(project.id)}
+                onTogglePin={() => togglePinProject(project.id)}
+                agents={data.agents as AgentKind[]}
+                cliTools={data.cliTools}
+                defaultAgent={defaultAgentFor(data, project.id)}
+                git={data.git[project.id] ?? null}
+                onInspectChanges={() => openInspectorAt(project.id, 'changes')}
+                onInspectFiles={() => openInspectorAt(project.id, (data.git[project.id]?.dirty ?? 0) > 0 ? 'changes' : 'files')}
+                ctxActive={sidebarCtx?.projectId === project.id}
+                activeTaskCtxId={sidebarCtx?.taskId}
+                onContextMenu={(e) => openProjectMenu(e, project)}
+                onOpenContextMenuAt={(x, y) => openProjectMenuAt(x, y, project)}
+                onTaskContextMenu={openTaskMenu}
+                onOpenTaskContextMenuAt={openTaskMenuAt}
+                onToggle={() => toggleProject(project.id)}
+                onReorder={reorderProject}
+                onQuick={(agent) => void quickCreate(project.id, agent)}
+                onOpen={(id) => showSession(id)}
+                onOpenChild={openChild}
+                onRemove={removeTask}
+                onRemoveProject={() => void removeProject(project)}
+                onRename={renameTask}
+                onResume={(task) => void resumeTask(task)}
+                onNotice={setNotice}
+              />
+            );
+
+            if (!data.cockpit?.hasProjectGroups || !groupByTrack) {
+              return projectEntries.map(renderProjectRow);
+            }
+
+            const entryByProjectId = new Map(projectEntries.map((e) => [e.project.id, e]));
+            const used = new Set<string>();
+            const sections: Array<{ id: string; name: string; entries: typeof projectEntries }> = [];
+            for (const grp of data.cockpit.groups) {
+              const items: typeof projectEntries = [];
+              for (const pid of grp.projectIds) {
+                const hit = entryByProjectId.get(pid);
+                if (hit) {
+                  items.push(hit);
+                  used.add(pid);
+                }
+              }
+              if (items.length > 0) sections.push({ id: grp.id, name: grp.name, entries: items });
+            }
+            const rest = projectEntries.filter((e) => !used.has(e.project.id));
+            if (rest.length > 0) sections.push({ id: '__rest__', name: '其他项目', entries: rest });
+
+            return sections.map((sec) => {
+              const isFolded = collapsedTracks.has(sec.id);
+              return (
+                <div key={sec.id} className="side-track-section" data-testid={`side-track-${sec.id}`}>
+                  <button
+                    type="button"
+                    className="side-track-head"
+                    onClick={() =>
+                      setCollapsedTracks((prev) => {
+                        const next = new Set(prev);
+                        if (next.has(sec.id)) next.delete(sec.id);
+                        else next.add(sec.id);
+                        return next;
+                      })
+                    }
+                  >
+                    <span className="side-track-arrow">{isFolded ? '▸' : '▾'}</span>
+                    <span className="side-track-name">{sec.name}</span>
+                    <span className="side-track-count">{sec.entries.length}</span>
+                  </button>
+                  {!isFolded && sec.entries.map(renderProjectRow)}
+                </div>
+              );
+            });
+          })()}
           {filter === 'all' && (
             <ArchiveSection
               projects={sortedProjects}
@@ -2130,6 +2210,46 @@ export function App() {
           </>
         )}
       </main>
+      <CockpitView
+        visible={view === 'cockpit'}
+        cockpit={data.cockpit}
+        projects={sortedProjects}
+        tasks={data.tasks}
+        sessions={data.sessions}
+        git={data.git}
+        now={now}
+        onOpenSession={(sid) => {
+          setView('work');
+          showSession(sid);
+        }}
+        onOpenProject={(pid) => {
+          setView('work');
+          setCollapsed((prev) => {
+            if (!prev.has(pid)) return prev;
+            const next = new Set(prev);
+            next.delete(pid);
+            return next;
+          });
+          const firstTask = data.tasks.find((t) => !t.roomId && t.projectId === pid && t.phase !== 'archived' && t.sessionId);
+          if (firstTask?.sessionId) showSession(firstTask.sessionId);
+        }}
+        onAddProjectFromRegistry={async (name, dirPath) => {
+          const res = await fetch('/api/projects', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ name, path: dirPath }),
+          });
+          const json = (await res.json().catch(() => ({}))) as Project & { error?: string };
+          if (!res.ok) {
+            setNotice(json.error || '加入工作台失败');
+            return;
+          }
+          setData((d) => ({ ...d, projects: upsert(d.projects, json) }));
+          setNotice(`已加入工作台：${json.name}`);
+        }}
+        onCockpitUpdated={(cockpit) => setData((d) => ({ ...d, cockpit }))}
+        onNotice={setNotice}
+      />
       <RoomHall
         visible={view === 'rooms'}
         projects={sortedProjects}
