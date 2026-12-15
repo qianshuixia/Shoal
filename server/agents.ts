@@ -543,13 +543,175 @@ export const FULL_ACCESS = {
   pi: '--approve',
 } as const;
 
-// True when the user's Codex config.toml sets developer_instructions itself.
-export function codexHasUserDeveloperInstructions(): boolean {
+export type CodexUserDeveloperInstructionsResult =
+  | { status: 'none' }
+  | { status: 'ok'; value: string; configKey: string }
+  | { status: 'unparseable'; reason: string };
+
+// Guard against Windows CreateProcess 32,767 UTF-16 char full command-line limit (leaves headroom for quoting/env).
+const MAX_WIN_CMDLINE_CHARS = 30_000;
+
+export function estimateWindowsCmdLineChars(file: string, args: readonly string[]): number {
+  const quoteLen = (s: string): number => {
+    if (!s) return 2;
+    let extra = 2; // surrounding quotes
+    let bs = 0;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if (ch === '\\') {
+        bs++;
+      } else if (ch === '"') {
+        extra += bs + 1;
+        bs = 0;
+      } else {
+        bs = 0;
+      }
+    }
+    extra += bs; // trailing backslashes before closing quote
+    return s.length + extra;
+  };
+  let total = quoteLen(file);
+  for (const a of args) total += 1 + quoteLen(a);
+  return total;
+}
+
+let codexDevInstrCache: { file: string; mtimeMs: number; size: number; result: CodexUserDeveloperInstructionsResult } | null = null;
+
+function formatCodexTomlKeySegment(seg: string): string {
+  return /^[A-Za-z0-9_-]+$/.test(seg) ? seg : JSON.stringify(seg);
+}
+
+// Reads user-defined developer_instructions from ~/.codex/config.toml (top-level or active profile;
+// project-local .codex/config.toml is not merged) so Shoal can safely merge rather than silently skip
+// or clobber it. Returns 'unparseable' on malformed TOML or unsupported non-string forms (circuit-breaker).
+export function readCodexUserDeveloperInstructions(): CodexUserDeveloperInstructionsResult {
   const file = path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'config.toml');
+  let st: fs.Stats;
   try {
-    return /^[ 	]*developer_instructions[ 	]*=/m.test(fs.readFileSync(file, 'utf8'));
+    st = fs.statSync(file);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') {
+      codexDevInstrCache = null;
+      return { status: 'none' };
+    }
+    return { status: 'unparseable', reason: `无法访问 Codex config.toml：${(e as Error).message}` };
+  }
+  if (
+    codexDevInstrCache &&
+    codexDevInstrCache.file === file &&
+    codexDevInstrCache.mtimeMs === st.mtimeMs &&
+    codexDevInstrCache.size === st.size
+  ) {
+    return codexDevInstrCache.result;
+  }
+
+  let raw: string;
+  try {
+    raw = fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    return { status: 'unparseable', reason: `读取 Codex config.toml 失败：${(e as Error).message}` };
+  }
+
+  const save = (result: CodexUserDeveloperInstructionsResult): CodexUserDeveloperInstructionsResult => {
+    codexDevInstrCache = { file, mtimeMs: st.mtimeMs, size: st.size, result };
+    return result;
+  };
+
+  const { statements, malformed } = normalizeTomlStatements(raw);
+  if (malformed) {
+    return save({ status: 'unparseable', reason: 'Codex config.toml 存在语法错误或未闭合分隔符，跳过 developer_instructions 合并注入' });
+  }
+
+  let section: string[] = [];
+  let activeProfile: string | undefined;
+  let topLevelValue: string | undefined;
+  const profileValues = new Map<string, string>();
+  const unparseableProfiles = new Set<string>();
+
+  for (const stmt of statements) {
+    if (stmt.startsWith('[[')) {
+      if (!stmt.endsWith(']]')) {
+        return save({ status: 'unparseable', reason: 'Codex config.toml 存在非法数组表头，跳过 developer_instructions 合并注入' });
+      }
+      section = splitTomlPath(stmt.slice(2, -2).trim());
+      continue;
+    }
+    if (stmt.startsWith('[')) {
+      if (!stmt.endsWith(']')) {
+        return save({ status: 'unparseable', reason: 'Codex config.toml 存在非法表头，跳过 developer_instructions 合并注入' });
+      }
+      section = splitTomlPath(stmt.slice(1, -1).trim());
+      continue;
+    }
+    const pair = splitTopLevel(stmt, '=');
+    if (pair.length !== 2) {
+      return save({ status: 'unparseable', reason: 'Codex config.toml 存在无法解析的语句，跳过 developer_instructions 合并注入' });
+    }
+    const keyPath = [...section, ...splitTomlPath(pair[0].trim())];
+    const rhs = pair[1].trim();
+    if (keyPath.length === 1 && keyPath[0] === 'profile') {
+      const p = parseTomlString(rhs);
+      if (p !== null) activeProfile = p;
+      continue;
+    }
+    if (keyPath.length === 1 && keyPath[0] === 'developer_instructions') {
+      const parsed = parseTomlString(rhs);
+      if (parsed === null) {
+        return save({ status: 'unparseable', reason: 'Codex config.toml 的 developer_instructions 不是标准 TOML 字符串，跳过合并注入' });
+      }
+      topLevelValue = parsed;
+      continue;
+    }
+    if (keyPath.length === 3 && keyPath[0] === 'profiles' && keyPath[2] === 'developer_instructions') {
+      const parsed = parseTomlString(rhs);
+      if (parsed === null) {
+        unparseableProfiles.add(keyPath[1]);
+      } else {
+        profileValues.set(keyPath[1], parsed);
+      }
+    }
+  }
+
+  if (activeProfile) {
+    if (unparseableProfiles.has(activeProfile)) {
+      return save({ status: 'unparseable', reason: `Codex profile "${activeProfile}" 的 developer_instructions 无法解析，跳过合并注入` });
+    }
+    const profVal = profileValues.get(activeProfile);
+    if (profVal !== undefined) {
+      return save({
+        status: 'ok',
+        value: profVal,
+        configKey: `profiles.${formatCodexTomlKeySegment(activeProfile)}.developer_instructions`,
+      });
+    }
+  }
+  if (topLevelValue !== undefined) {
+    return save({ status: 'ok', value: topLevelValue, configKey: 'developer_instructions' });
+  }
+  return save({ status: 'none' });
+}
+
+// True when the user's Codex config.toml sets developer_instructions itself (or cannot be safely parsed).
+export function codexHasUserDeveloperInstructions(): boolean {
+  return readCodexUserDeveloperInstructions().status !== 'none';
+}
+
+function writeFileAtomicallyIfChanged(target: string, content: string): void {
+  try {
+    if (fs.existsSync(target) && fs.readFileSync(target, 'utf8') === content) return;
+  } catch { /* fall through to write */ }
+  const tmpFile = `${target}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  fs.writeFileSync(tmpFile, content, 'utf8');
+  try {
+    fs.renameSync(tmpFile, target);
   } catch {
-    return false;
+    try { fs.unlinkSync(tmpFile); } catch { /* ignore */ }
+    // On Windows renameSync may fail with EPERM/EBUSY when AV or another process holds the target.
+    // Never silently keep stale content: verify equality first, otherwise fall back to direct overwrite.
+    try {
+      if (fs.existsSync(target) && fs.readFileSync(target, 'utf8') === content) return;
+    } catch { /* fall through to direct write */ }
+    fs.writeFileSync(target, content, 'utf8');
   }
 }
 
@@ -577,12 +739,15 @@ function normalizeTomlStatements(toml: string): { statements: string[]; malforme
   let cur = '';
   let quote: '"' | "'" | '"""' | "'''" | null = null;
   let escaped = false;
-  let bracketDepth = 0;
+  let headerDepth: 0 | 1 | 2 = 0;
+  let headerClosed = false;
+  const bracketStack: Array<'[' | '{'> = [];
 
   const flush = () => {
     const trimmed = cur.trim();
     if (trimmed) statements.push(trimmed);
     cur = '';
+    headerClosed = false;
   };
 
   for (let i = 0; i < toml.length; i++) {
@@ -674,29 +839,66 @@ function normalizeTomlStatements(toml: string): { statements: string[]; malforme
     }
     if (ch === '\r') continue;
     if (ch === '\n') {
-      if (bracketDepth === 0) flush();
+      if (headerDepth !== 0) return { statements, malformed: true };
+      if (bracketStack.length === 0) flush();
       else cur += ' ';
       continue;
     }
-    if (ch === '[' && cur.trim() === '') {
-      // Table header `[...]` starts a fresh line statement.
+    if (headerClosed) {
+      if (ch === ' ' || ch === '\t') continue;
+      return { statements, malformed: true };
+    }
+    if (headerDepth === 0 && bracketStack.length === 0 && ch === '[' && cur.trim() === '') {
+      // Table header `[...]` or array-of-tables `[[...]]` starts a fresh line statement.
+      if (toml.startsWith('[[', i)) {
+        headerDepth = 2;
+        cur += '[[';
+        i += 1;
+      } else {
+        headerDepth = 1;
+        cur += '[';
+      }
+      continue;
+    }
+    if (headerDepth > 0) {
+      if (headerDepth === 2 && toml.startsWith(']]', i)) {
+        headerDepth = 0;
+        headerClosed = true;
+        cur += ']]';
+        i += 1;
+        continue;
+      }
+      if (headerDepth === 1 && ch === ']') {
+        headerDepth = 0;
+        headerClosed = true;
+        cur += ']';
+        continue;
+      }
+      if (ch === '[' || ch === ']' || ch === '{' || ch === '}') {
+        return { statements, malformed: true };
+      }
       cur += ch;
       continue;
     }
     if (ch === '[' || ch === '{') {
-      bracketDepth++;
+      bracketStack.push(ch);
       cur += ch;
       continue;
     }
     if (ch === ']' || ch === '}') {
-      if (bracketDepth > 0) bracketDepth--;
+      const expected = ch === ']' ? '[' : '{';
+      if (bracketStack.length === 0 || bracketStack[bracketStack.length - 1] !== expected) {
+        return { statements, malformed: true };
+      }
+      bracketStack.pop();
       cur += ch;
       continue;
     }
     cur += ch;
   }
+  if (headerDepth !== 0) return { statements, malformed: true };
   flush();
-  return { statements, malformed: quote !== null || bracketDepth !== 0 };
+  return { statements, malformed: quote !== null || bracketStack.length !== 0 };
 }
 
 function parseTomlString(raw: string): string | null {
@@ -1256,9 +1458,16 @@ export function buildLaunch(opts: {
         fs.mkdirSync(d, { recursive: true });
         args.push('--add-dir', d);
       }
-      if (instructions) args.push('--append-system-prompt', instructions);
-      if (prompt) args.push(prompt);
       const resolved = cliMeta?.path ?? resolveClaude() ?? 'claude';
+      if (instructions) {
+        const candidate = [...args, '--append-system-prompt', instructions, ...(prompt ? [prompt] : [])];
+        if (estimateWindowsCmdLineChars(resolved, candidate) <= MAX_WIN_CMDLINE_CHARS) {
+          args.push('--append-system-prompt', instructions);
+        } else {
+          console.warn('[agents] Claude 完整命令行预计超过 Windows CreateProcess 上限，跳过 --append-system-prompt 注入');
+        }
+      }
+      if (prompt) args.push(prompt);
       const safe = buildSafeProcessLaunch(resolved, args);
       return typeof safe.args === 'string'
         ? { file: safe.file, args: [], verbatimArgs: safe.args, nativeSessionId: native }
@@ -1269,8 +1478,7 @@ export function buildLaunch(opts: {
       if (resume) codexArgs.push('resume', resume);
       // Byte-identical to spikes/probe.mjs: Codex stores trust hashes of these strings.
       for (const ev of CODEX_EVENTS) codexArgs.push('-c', `hooks.${ev}=[{hooks=[{type="command",command='${hookCmd('codex', ev)}',timeout=5}]}]`);
-      // Not injected when the user's own Codex config defines developer_instructions: a -c override would replace it.
-      if (instructions && !codexHasUserDeveloperInstructions()) codexArgs.push('-c', `developer_instructions=${JSON.stringify(instructions)}`);
+      const devInstrInsertAt = codexArgs.length;
       codexArgs.push('-c', 'check_for_update_on_startup=false');
       if (peerAuthFile) {
         // Inject ONLY a non-secret session auth file pointer via dotted key so Codex merges into any existing
@@ -1295,6 +1503,24 @@ export function buildLaunch(opts: {
       if (process.platform === 'win32' && prefix.length === 0 && (file.toLowerCase().endsWith('.cmd') || file.toLowerCase().endsWith('.bat'))) {
         throw new Error(`Codex 启动路径 ${file} 是无法直接解包的批处理脚本，请使用标准 npm 安装或原生 codex.exe`);
       }
+      // Merge with user-defined developer_instructions when safely parseable; enforce FULL Windows argv budget (including hooks + prompt).
+      if (instructions) {
+        const userDev = readCodexUserDeveloperInstructions();
+        if (userDev.status === 'none' || userDev.status === 'ok') {
+          const merged = userDev.status === 'ok' && userDev.value.trim()
+            ? `${userDev.value.trimEnd()}\n\n${instructions}`
+            : instructions;
+          const configKey = userDev.status === 'ok' ? userDev.configKey : 'developer_instructions';
+          const candidatePair = ['-c', `${configKey}=${JSON.stringify(merged)}`];
+          if (estimateWindowsCmdLineChars(file, [...prefix, ...codexArgs, ...candidatePair]) <= MAX_WIN_CMDLINE_CHARS) {
+            codexArgs.splice(devInstrInsertAt, 0, ...candidatePair);
+          } else {
+            console.warn('[agents] Codex 完整命令行（含 hooks 与 prompt）预计超过 Windows CreateProcess 上限，已降级跳过 developer_instructions 注入');
+          }
+        } else {
+          console.warn(`[agents] ${userDev.reason}`);
+        }
+      }
       return { file, args: [...prefix, ...codexArgs], nativeSessionId: resume ?? null };
     }
     case 'agy': {
@@ -1309,11 +1535,18 @@ export function buildLaunch(opts: {
         args.push('--add-dir', d);
       }
       // agy has no system-prompt flag. It reads AGENTS.md of every workspace folder as an always-on rule, and a folder
-      // added with --add-dir is a workspace folder, so the instructions go into a folder of their own.
+      // added with --add-dir is a workspace folder, so the instructions go into an immutable content-hashed folder
+      // (<stateDir>/agy-instructions/<sha8>/AGENTS.md) unless an explicit per-role instructionsDir is provided.
+      // Same content reuses the same hash dir; different projects/sessions never overwrite each other.
       if (instructions) {
-        const dir = instructionsDir ?? path.join(stateDir, 'agy-instructions');
+        const content = `${instructions}\n`;
+        const dir = instructionsDir ?? path.join(
+          stateDir,
+          'agy-instructions',
+          crypto.createHash('sha256').update(content, 'utf8').digest('hex').slice(0, 8),
+        );
         fs.mkdirSync(dir, { recursive: true });
-        fs.writeFileSync(path.join(dir, 'AGENTS.md'), `${instructions}\n`);
+        writeFileAtomicallyIfChanged(path.join(dir, 'AGENTS.md'), content);
         args.push('--add-dir', dir);
       }
       if (fullAccess) args.push(FULL_ACCESS.agy);

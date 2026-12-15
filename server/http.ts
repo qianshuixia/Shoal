@@ -2683,6 +2683,7 @@ export function createApp(cfg: AppConfig) {
     resolveRepoKey: dir => cockpit!.locks.resolveRepoKey(dir),
     checkRepoAccess: (dir, opts) => cockpit!.locks.checkRepoAccessForSession(dir, opts),
   });
+  sessions.setCompiledMemoryProvider(dir => cockpit!.getCompiledMemoryForPath(dir));
 
   mobile = createMobileController({
     distDir: DIST,

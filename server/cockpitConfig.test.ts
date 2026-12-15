@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   buildProjectGrouping,
   loadCockpitConfig,
+  loadCompiledMemoryForProject,
   parseProjectsRegistryContent,
   validatePlaybookParams,
 } from './cockpitConfig.ts';
@@ -215,5 +216,147 @@ projects:
     expect(validatePlaybookParams(cfg.playbooksById.get('good-read')!, { date: '2026-06-01' })).toEqual({
       date: '2026-06-01',
     });
+  });
+
+  it('loads compiledMemory deterministically (global first, project second), maps extra_paths, and truncates over 6KB cleanly', () => {
+    const dir = mkTmp();
+    const repoA = path.join(dir, 'repo-a');
+    const repoAWt = path.join(dir, 'repo-a-wt');
+    const compiledDir = path.join(dir, 'compiled');
+    fs.mkdirSync(repoA, { recursive: true });
+    fs.mkdirSync(repoAWt, { recursive: true });
+    fs.mkdirSync(compiledDir, { recursive: true });
+
+    const regFile = path.join(dir, 'projects.yaml');
+    fs.writeFileSync(
+      regFile,
+      `version: 1
+projects:
+  - id: alpha-site
+    name: Alpha
+    path: ${repoA.replaceAll('\\', '/')}
+    extra_paths:
+      - ${repoAWt.replaceAll('\\', '/')}
+    types: [web-site]
+`,
+      'utf8',
+    );
+    fs.writeFileSync(path.join(compiledDir, 'global.md'), '# Global Rules\n- Rule G1\n', 'utf8');
+    fs.writeFileSync(path.join(compiledDir, 'project-alpha-site.md'), '# Alpha Rules\n- Rule A1\n', 'utf8');
+
+    fs.writeFileSync(
+      path.join(dir, 'cockpit.json'),
+      JSON.stringify({
+        version: 1,
+        projectsRegistry: { path: regFile, groups: [] },
+        compiledMemory: { dir: compiledDir, maxTotalBytes: 6144, enabled: true },
+      }),
+      'utf8',
+    );
+
+    const cfg = loadCockpitConfig(dir);
+    const m1 = loadCompiledMemoryForProject(repoAWt, cfg);
+    const m2 = loadCompiledMemoryForProject(repoA, cfg);
+    expect(m1).not.toBeNull();
+    expect(m1!.files).toEqual(['global.md', 'project-alpha-site.md']);
+    expect(m1!.projectId).toBe('alpha-site');
+    expect(m1!.truncated).toBe(false);
+    expect(m1!.text.indexOf('# Global Rules')).toBeLessThan(m1!.text.indexOf('# Alpha Rules'));
+    // Byte-identical across repeated reads (zero dynamic timestamps)
+    expect(m1!.text).toBe(m2!.text);
+
+    // Over-6KB truncation test (default 6144 bytes)
+    const bigLines = Array.from({ length: 160 }, (_, i) => `- 经验条目 ${String(i + 1).padStart(3, '0')}：中文测试内容用于验证按整行 UTF-8 截断不破坏多字节字符。`).join('\n');
+    fs.writeFileSync(path.join(compiledDir, 'project-alpha-site.md'), `# Alpha Big\n${bigLines}\n`, 'utf8');
+    const capped1 = loadCompiledMemoryForProject(repoA, cfg);
+    const capped2 = loadCompiledMemoryForProject(repoA, cfg);
+    expect(capped1).not.toBeNull();
+    expect(capped1!.truncated).toBe(true);
+    expect(capped1!.totalBytes).toBeLessThanOrEqual(6144);
+    expect(Buffer.byteLength(capped1!.text, 'utf8')).toBe(capped1!.totalBytes);
+    expect(capped1!.text).toContain('确定性截断');
+    expect(capped1!.text).toBe(capped2!.text);
+    expect(capped1!.warnings.some(w => w.includes('6144'))).toBe(true);
+  });
+
+  it('blocks symlink escape and path traversal in compiledMemory, and stays silent when unconfigured or missing', () => {
+    const dir = mkTmp();
+    const repoBad = path.join(dir, 'repo-bad');
+    const repoSym = path.join(dir, 'repo-sym');
+    const compiledDir = path.join(dir, 'compiled');
+    const secretFile = path.join(dir, 'secret-outside.md');
+    fs.mkdirSync(repoBad, { recursive: true });
+    fs.mkdirSync(repoSym, { recursive: true });
+    fs.mkdirSync(compiledDir, { recursive: true });
+    fs.writeFileSync(secretFile, 'TOP_SECRET_OUTSIDE_CONTENT', 'utf8');
+    fs.writeFileSync(path.join(compiledDir, 'global.md'), '# Global OK\n', 'utf8');
+
+    // Clean environment without cockpit.json -> 100% silent null
+    const cleanCfg = loadCockpitConfig(mkTmp());
+    expect(loadCompiledMemoryForProject(repoSym, cleanCfg)).toBeNull();
+
+    // Create symlink pointing outside compiledDir (skip assertion only if OS forbids symlinks entirely)
+    let symlinkCreated = false;
+    try {
+      fs.symlinkSync(secretFile, path.join(compiledDir, 'project-sym-proj.md'));
+      symlinkCreated = true;
+    } catch {
+      symlinkCreated = false;
+    }
+
+    const regFile = path.join(dir, 'projects.yaml');
+    fs.writeFileSync(
+      regFile,
+      `version: 1
+projects:
+  - id: ../secret-outside
+    name: TraversalAttempt
+    path: ${repoBad.replaceAll('\\', '/')}
+  - id: sym-proj
+    name: SymlinkProj
+    path: ${repoSym.replaceAll('\\', '/')}
+`,
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(dir, 'cockpit.json'),
+      JSON.stringify({
+        version: 1,
+        projectsRegistry: { path: regFile, groups: [] },
+        compiledMemory: { dir: compiledDir, enabled: true },
+      }),
+      'utf8',
+    );
+
+    const cfg = loadCockpitConfig(dir);
+    // Traversal ID rejected by strict allowlist
+    const badRes = loadCompiledMemoryForProject(repoBad, cfg);
+    expect(badRes?.text).toBe('# Global OK');
+    expect(badRes?.text).not.toContain('TOP_SECRET_OUTSIDE_CONTENT');
+    expect(badRes?.warnings.some(w => w.includes('非法字符'))).toBe(true);
+
+    if (symlinkCreated) {
+      const symRes = loadCompiledMemoryForProject(repoSym, cfg);
+      expect(symRes?.text).toBe('# Global OK');
+      expect(symRes?.text).not.toContain('TOP_SECRET_OUTSIDE_CONTENT');
+      expect(symRes?.warnings.some(w => w.includes('越界'))).toBe(true);
+    }
+
+    // Oversized single file (> 256KB) is skipped cleanly without OOM
+    fs.writeFileSync(path.join(compiledDir, 'global.md'), 'X'.repeat(300 * 1024), 'utf8');
+    const hugeRes = loadCompiledMemoryForProject(repoSym, cfg);
+    expect(hugeRes?.text).toBe('');
+    expect(hugeRes?.warnings.some(w => w.includes('体积超过'))).toBe(true);
+
+    // Missing compiled dir -> silent null
+    fs.writeFileSync(
+      path.join(dir, 'cockpit.json'),
+      JSON.stringify({
+        version: 1,
+        compiledMemory: { dir: path.join(dir, 'does-not-exist'), enabled: true },
+      }),
+      'utf8',
+    );
+    expect(loadCompiledMemoryForProject(repoSym, loadCockpitConfig(dir))).toBeNull();
   });
 });

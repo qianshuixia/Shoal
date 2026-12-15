@@ -16,14 +16,17 @@ import type {
   SessionInfo,
   Task,
 } from '../shared/protocol.ts';
+import { readCodexUserDeveloperInstructions } from './agents.ts';
 import {
   CockpitConfigError,
   buildProjectGrouping,
   loadCockpitConfig,
+  loadCompiledMemoryForProject,
   toPlaybookView,
   validatePlaybookParams,
   type CockpitPlaybookConfig,
   type LoadedCockpitConfig,
+  type LoadedCompiledMemory,
 } from './cockpitConfig.ts';
 import { CockpitConnectorManager } from './cockpitConnectors.ts';
 import { CockpitLockError, CockpitLockManager, type ActiveSessionRef } from './cockpitLock.ts';
@@ -382,6 +385,7 @@ export interface CockpitControllerOptions {
 export function createCockpitController(opts: CockpitControllerOptions) {
   const now = opts.now ?? (() => Date.now());
   let config: LoadedCockpitConfig = loadCockpitConfig(opts.stateDir);
+  const runtimeWarnings: string[] = [];
   let broadcastTimer: ReturnType<typeof setTimeout> | null = null;
 
   const scheduleBroadcast = () => {
@@ -516,11 +520,19 @@ export function createCockpitController(opts: CockpitControllerOptions) {
 
     const pendingApprovals = runs.listPendingApprovals().map(toApprovalView);
     const quotaPools = buildQuotaPoolsView(opts.getQuotas(), curNow);
+    const extraWarnings: string[] = [...runtimeWarnings];
+    if (config.compiledMemory?.enabled) {
+      const codexDev = readCodexUserDeveloperInstructions();
+      if (codexDev.status === 'unparseable') {
+        const w = `Codex 编译记忆注入已降级跳过（${codexDev.reason}）；Claude 与 agy 仍正常注入`;
+        if (!extraWarnings.includes(w)) extraWarnings.push(w);
+      }
+    }
 
     return {
       configured: config.hasCockpitConfig,
       ...(config.configError ? { configError: config.configError } : {}),
-      configWarnings: [...config.warnings],
+      configWarnings: [...config.warnings, ...extraWarnings],
       timezone: config.timezone,
       hasProjectGroups: grouping.hasProjectGroups,
       groups: grouping.groups,
@@ -916,6 +928,7 @@ export function createCockpitController(opts: CockpitControllerOptions) {
 
   function reloadConfig(): CockpitSnapshot {
     config = loadCockpitConfig(opts.stateDir);
+    runtimeWarnings.length = 0;
     locks.updateAliases(config.aliasToPrimaryPath);
     connectors.setConfigs(config.connectors);
     if (opts.startTimers !== false) {
@@ -966,6 +979,22 @@ export function createCockpitController(opts: CockpitControllerOptions) {
     return dirs;
   }
 
+  function getCompiledMemoryForPath(cwd: string): LoadedCompiledMemory | null {
+    const res = loadCompiledMemoryForProject(cwd, config);
+    if (res?.warnings?.length) {
+      let added = false;
+      for (const w of res.warnings) {
+        if (!runtimeWarnings.includes(w)) {
+          runtimeWarnings.push(w);
+          if (runtimeWarnings.length > 20) runtimeWarnings.shift();
+          added = true;
+        }
+      }
+      if (added) scheduleBroadcast();
+    }
+    return res;
+  }
+
   function forwardCockpitError(err: unknown): { status: number; message: string; code?: string; extra?: Record<string, unknown> } | null {
     if (err instanceof CockpitConfigError) return { status: err.status, message: err.message, code: err.code };
     if (err instanceof CockpitRunError) return { status: err.status, message: err.message, code: err.code, extra: err.extra };
@@ -995,6 +1024,7 @@ export function createCockpitController(opts: CockpitControllerOptions) {
     getAudit: (limit?: number): CockpitAuditEntry[] => runs.readAudit(limit),
     appendAudit: (entry: Omit<CockpitAuditEntry, 'ts'> & { ts?: number }) => runs.appendAudit(entry),
     getRegistryExtraDirs,
+    getCompiledMemoryForPath,
     forwardCockpitError,
     async shutdown() {
       if (broadcastTimer) {

@@ -578,8 +578,15 @@ export function agyPrimaryWorkspaces(
     ...normExtras,
   ];
   if (anchorDirs.length === 0 || !anchorDirs.some(d => have.has(d))) return false;
-  const ours = new Set([hooks, normPath(path.join(stateDir, 'agy-instructions')), ...anchorDirs]);
-  return [...have].every(p => ours.has(p));
+  const instrBase = normPath(path.join(stateDir, 'agy-instructions'));
+  const isOwnInstructionsDir = (p: string): boolean => {
+    if (p === instrBase) return true;
+    if (!p.startsWith(`${instrBase}${path.sep}`)) return false;
+    const child = p.slice(instrBase.length + 1);
+    return /^[0-9a-f]{8}$/.test(child);
+  };
+  const ours = new Set([hooks, instrBase, ...anchorDirs]);
+  return [...have].every(p => ours.has(p) || isOwnInstructionsDir(p));
 }
 
 // agy emits Stop with `fullyIdle: false` (or `continuationActive: true`) when the main agent pauses its turn solely to
@@ -1289,6 +1296,7 @@ export class SessionManager {
   private dead = new Map<string, SessionInfo>(); // restored from disk, no process
   private closingSessions = new Map<string, ActiveSessionRef>(); // dropped sessions awaiting real proc.onExit
   private repoGuard: SessionRepoGuard | null = null;
+  private compiledMemoryProvider: ((cwd: string) => { text: string; warnings: string[] } | null) | null = null;
   private peerTokens = new Map<string, string>(); // peerToken -> sessionId
   private listeners = new Set<(m: ServerMsg) => void>();
   private cfg: SessionManagerConfig;
@@ -1309,6 +1317,10 @@ export class SessionManager {
         if (!s.repoLockKey) s.repoLockKey = guard.resolveRepoKey(s.cwd);
       }
     }
+  }
+
+  setCompiledMemoryProvider(provider: ((cwd: string) => { text: string; warnings: string[] } | null) | null) {
+    this.compiledMemoryProvider = provider;
   }
 
   activeRepoSessions(): ActiveSessionRef[] {
@@ -1626,9 +1638,16 @@ export class SessionManager {
     const allowPeer = deep && !o.disablePeerToken;
     const peerToken = allowPeer ? crypto.randomBytes(32).toString('hex') : '';
     const collabDir = allowPeer && o.projectId ? path.join(this.cfg.stateDir, 'collab', o.projectId) : undefined;
+    const compiledMem = deep && this.compiledMemoryProvider ? this.compiledMemoryProvider(o.cwd) : null;
+    if (compiledMem?.warnings?.length) {
+      for (const w of compiledMem.warnings) console.warn('[cockpit-memory]', w);
+    }
+    const effectiveInstructions = deep
+      ? [o.instructions?.trim(), compiledMem?.text?.trim()].filter(Boolean).join('\n\n') || undefined
+      : undefined;
     const extraDirs = [
       ...(o.extraDirs ?? []),
-      ...(o.instructionsDir && o.instructions ? [o.instructionsDir] : []),
+      ...(o.instructionsDir && effectiveInstructions ? [o.instructionsDir] : []),
     ].filter(Boolean);
     const codexPolicy = allowPeer && o.agent === 'codex' ? codexPeerAuthPolicy(o.cwd) : null;
     const peerAuthFile = codexPolicy?.allowSet && codexPolicy.needsAuthFile
@@ -1643,7 +1662,7 @@ export class SessionManager {
         agent: o.agent, sessionId: id, prompt: o.prompt, stateDir: this.cfg.stateDir,
         resume: o.resume, model: o.model, reasoningEffort: o.reasoningEffort, collabDir,
         extraDirs: o.extraDirs, instructionsDir: o.instructionsDir,
-        instructions: deep ? o.instructions : undefined,
+        instructions: effectiveInstructions,
         readOnly: o.readOnly,
         permissionMode, peerAuthFile, cliMeta: o.cliMeta,
       });

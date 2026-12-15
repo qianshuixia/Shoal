@@ -89,6 +89,21 @@ export interface RegistryProjectEntry {
   docs: string[];
 }
 
+export interface CockpitCompiledMemoryConfig {
+  dir: string;
+  maxTotalBytes: number;
+  enabled: boolean;
+}
+
+export interface LoadedCompiledMemory {
+  text: string;
+  projectId?: string;
+  files: string[];
+  totalBytes: number;
+  truncated: boolean;
+  warnings: string[];
+}
+
 export interface LoadedCockpitConfig {
   configPath: string;
   hasCockpitConfig: boolean; // fail-closed: true whenever cockpit.json exists on disk (even if JSON is malformed)
@@ -96,8 +111,10 @@ export interface LoadedCockpitConfig {
   warnings: string[];
   timezone: string;
   projectsRegistry?: CockpitProjectsRegistryConfig;
+  compiledMemory?: CockpitCompiledMemoryConfig;
   registryProjects: RegistryProjectEntry[];
   aliasToPrimaryPath: Map<string, string>; // canonical extra_path -> canonical primary path
+  pathToRegistryId: Map<string, string>; // canonical primary/extra path -> registry project.id
   connectors: CockpitConnectorConfig[];
   playbooks: CockpitPlaybookConfig[];
   playbooksById: Map<string, CockpitPlaybookConfig>;
@@ -106,7 +123,13 @@ export interface LoadedCockpitConfig {
 }
 
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/;
+const COMPILED_MEMORY_PROJECT_ID_RE = /^[a-z0-9-]+$/;
+const COMPILED_MEMORY_FILENAME_RE = /^(?:global|project-[a-z0-9-]+)\.md$/;
 const DEFAULT_GROUP = { id: 'ungrouped', name: '其他项目', order: 99 };
+const DEFAULT_COMPILED_MEMORY_MAX_BYTES = 6144;
+const MIN_COMPILED_MEMORY_MAX_BYTES = 512;
+const MAX_COMPILED_MEMORY_MAX_BYTES = 16384;
+const MAX_COMPILED_MEMORY_SINGLE_FILE_BYTES = 256 * 1024;
 const DEFAULT_CONNECTOR_TIMEOUT_MS = 30_000;
 const MAX_CONNECTOR_TIMEOUT_MS = 120_000;
 const DEFAULT_CONNECTOR_MAX_BYTES = 512 * 1024;
@@ -580,6 +603,7 @@ export function loadCockpitConfig(stateDir: string): LoadedCockpitConfig {
     timezone: defaultTz,
     registryProjects: [],
     aliasToPrimaryPath: new Map(),
+    pathToRegistryId: new Map(),
     connectors: [],
     playbooks: [],
     playbooksById: new Map(),
@@ -624,6 +648,7 @@ export function loadCockpitConfig(stateDir: string): LoadedCockpitConfig {
   let projectsRegistry: CockpitProjectsRegistryConfig | undefined;
   let registryProjects: RegistryProjectEntry[] = [];
   const aliasToPrimaryPath = new Map<string, string>();
+  const pathToRegistryId = new Map<string, string>();
   if (rawObj.projectsRegistry && typeof rawObj.projectsRegistry === 'object' && !Array.isArray(rawObj.projectsRegistry)) {
     const pr = rawObj.projectsRegistry as Record<string, unknown>;
     const regPath = typeof pr.path === 'string' ? pr.path.trim() : '';
@@ -669,13 +694,41 @@ export function loadCockpitConfig(stateDir: string): LoadedCockpitConfig {
         registryProjects = parseProjectsRegistryContent(regText, regPath);
         for (const entry of registryProjects) {
           const primaryCanon = canonicalPath(entry.path);
+          pathToRegistryId.set(primaryCanon, entry.id);
           for (const extra of entry.extraPaths) {
-            aliasToPrimaryPath.set(canonicalPath(extra), primaryCanon);
+            const extraCanon = canonicalPath(extra);
+            aliasToPrimaryPath.set(extraCanon, primaryCanon);
+            pathToRegistryId.set(extraCanon, entry.id);
           }
         }
       } catch (e) {
         warnings.push(`外部项目注册表读取失败（已降级为空映射）：${(e as Error).message}`);
       }
+    }
+  }
+
+  // 1b) Optional read-only compiledMemory (never hardcodes personal paths; silent no-op when unconfigured/missing)
+  let compiledMemory: CockpitCompiledMemoryConfig | undefined;
+  if (rawObj.compiledMemory !== undefined) {
+    if (rawObj.compiledMemory && typeof rawObj.compiledMemory === 'object' && !Array.isArray(rawObj.compiledMemory)) {
+      const cm = rawObj.compiledMemory as Record<string, unknown>;
+      const dir = typeof cm.dir === 'string' ? cm.dir.trim() : '';
+      if (!dir) {
+        warnings.push('compiledMemory 缺少合法 dir 路径，已跳过编译记忆注入');
+      } else {
+        compiledMemory = {
+          dir: path.isAbsolute(dir) ? dir : path.resolve(stateDir, dir),
+          maxTotalBytes: clampInt(
+            cm.maxTotalBytes,
+            DEFAULT_COMPILED_MEMORY_MAX_BYTES,
+            MIN_COMPILED_MEMORY_MAX_BYTES,
+            MAX_COMPILED_MEMORY_MAX_BYTES,
+          ),
+          enabled: cm.enabled !== false,
+        };
+      }
+    } else if (rawObj.compiledMemory !== null) {
+      warnings.push('compiledMemory 必须为 JSON 对象，已忽略');
     }
   }
 
@@ -907,8 +960,10 @@ export function loadCockpitConfig(stateDir: string): LoadedCockpitConfig {
     warnings,
     timezone,
     ...(projectsRegistry ? { projectsRegistry } : {}),
+    ...(compiledMemory ? { compiledMemory } : {}),
     registryProjects,
     aliasToPrimaryPath,
+    pathToRegistryId,
     connectors,
     playbooks,
     playbooksById,
@@ -1056,5 +1111,197 @@ export function toPlaybookView(pb: CockpitPlaybookConfig): CockpitPlaybookView {
     ...(pb.model ? { model: pb.model } : {}),
     ...(pb.quotaGuard ? { quotaGuard: pb.quotaGuard } : {}),
     paramsSchema: pb.paramsSchema,
+  };
+}
+
+// ---- Read-only compiled memory loader (deterministic, Prompt-Cache-safe, traversal-hardened) ----
+
+export function resolveRegistryProjectIdByPath(
+  projectPath: string,
+  cfg: LoadedCockpitConfig,
+): string | undefined {
+  if (!projectPath || cfg.pathToRegistryId.size === 0) return undefined;
+  const canon = canonicalPath(projectPath);
+  const direct = cfg.pathToRegistryId.get(canon);
+  if (direct) return direct;
+  const primary = cfg.aliasToPrimaryPath.get(canon);
+  if (primary) return cfg.pathToRegistryId.get(primary);
+  return undefined;
+}
+
+function truncateUtf8ByCodePoints(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return '';
+  let out = '';
+  let used = 0;
+  for (const ch of text) {
+    const b = Buffer.byteLength(ch, 'utf8');
+    if (used + b > maxBytes) break;
+    out += ch;
+    used += b;
+  }
+  return out;
+}
+
+/**
+ * Deterministically truncates text to fit strictly within `maxTotalBytes` UTF-8 bytes,
+ * cutting only on whole-line boundaries whenever possible and appending a static marker
+ * (zero dynamic timestamps to preserve LLM prompt caching).
+ */
+export function truncateCompiledMemoryDeterministically(
+  text: string,
+  maxTotalBytes: number,
+): { text: string; truncated: boolean; totalBytes: number } {
+  const normalized = text.replace(/\r\n/g, '\n').trim();
+  const initialBytes = Buffer.byteLength(normalized, 'utf8');
+  if (initialBytes <= maxTotalBytes) {
+    return { text: normalized, truncated: false, totalBytes: initialBytes };
+  }
+  const marker = `\n\n> [已按 ${maxTotalBytes}B 上限确定性截断]`;
+  const markerBytes = Buffer.byteLength(marker, 'utf8');
+  const bodyBudget = Math.max(0, maxTotalBytes - markerBytes);
+  const lines = normalized.split('\n');
+  const kept: string[] = [];
+  let used = 0;
+  for (const line of lines) {
+    const sepBytes = kept.length > 0 ? 1 : 0;
+    const lineBytes = Buffer.byteLength(line, 'utf8');
+    if (used + sepBytes + lineBytes > bodyBudget) break;
+    kept.push(line);
+    used += sepBytes + lineBytes;
+  }
+  let body = kept.join('\n').trimEnd();
+  if (!body && bodyBudget > 0) {
+    body = truncateUtf8ByCodePoints(lines[0] ?? '', bodyBudget).trimEnd();
+  }
+  const finalText = body ? `${body}${marker}` : truncateUtf8ByCodePoints(marker.trim(), maxTotalBytes);
+  return {
+    text: finalText,
+    truncated: true,
+    totalBytes: Buffer.byteLength(finalText, 'utf8'),
+  };
+}
+
+function readSafeCompiledMemoryFile(
+  dirReal: string,
+  dirCanonPrefix: string,
+  fileName: string,
+  warnings: string[],
+): string | null {
+  if (!COMPILED_MEMORY_FILENAME_RE.test(fileName)) {
+    warnings.push(`跳过非法编译记忆文件名：${fileName}`);
+    return null;
+  }
+  const candidate = path.join(dirReal, fileName);
+  try {
+    fs.lstatSync(candidate);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    warnings.push(`无法读取编译记忆文件 ${fileName}：${(e as Error).message}`);
+    return null;
+  }
+
+  let realFile: string;
+  try {
+    realFile = fs.realpathSync(candidate);
+  } catch (e) {
+    warnings.push(`编译记忆文件 ${fileName} 符号链接解析失败，已跳过：${(e as Error).message}`);
+    return null;
+  }
+
+  const realCanon = canonicalPath(realFile);
+  if (!realCanon.startsWith(dirCanonPrefix)) {
+    warnings.push(`拦截越界编译记忆文件（符号链接或路径穿越）：${fileName}`);
+    return null;
+  }
+
+  let st: fs.Stats;
+  try {
+    st = fs.statSync(realFile);
+  } catch (e) {
+    warnings.push(`无法检查编译记忆文件 ${fileName}：${(e as Error).message}`);
+    return null;
+  }
+  if (!st.isFile()) {
+    warnings.push(`跳过非常规文件编译记忆目标：${fileName}`);
+    return null;
+  }
+  if (st.size > MAX_COMPILED_MEMORY_SINGLE_FILE_BYTES) {
+    warnings.push(`编译记忆文件 ${fileName} 体积超过 ${MAX_COMPILED_MEMORY_SINGLE_FILE_BYTES} 字节上限，已跳过`);
+    return null;
+  }
+
+  try {
+    const content = fs.readFileSync(realFile, 'utf8').replace(/\r\n/g, '\n').trim();
+    return content || null;
+  } catch (e) {
+    warnings.push(`读取编译记忆文件 ${fileName} 失败：${(e as Error).message}`);
+    return null;
+  }
+}
+
+export function loadCompiledMemoryForProject(
+  projectPath: string,
+  cfg: LoadedCockpitConfig,
+): LoadedCompiledMemory | null {
+  const memCfg = cfg.compiledMemory;
+  if (!memCfg || !memCfg.enabled) return null;
+
+  let dirReal: string;
+  try {
+    dirReal = fs.realpathSync(memCfg.dir);
+    if (!fs.statSync(dirReal).isDirectory()) return null;
+  } catch {
+    // Missing directory or offline disk -> silent no-op (zero regression)
+    return null;
+  }
+
+  const dirCanon = canonicalPath(dirReal);
+  const dirCanonPrefix = dirCanon.endsWith(path.sep) ? dirCanon : `${dirCanon}${path.sep}`;
+  const warnings: string[] = [];
+  const sections: string[] = [];
+  const files: string[] = [];
+
+  // Fixed order: global.md first, then project-<id>.md
+  const globalText = readSafeCompiledMemoryFile(dirReal, dirCanonPrefix, 'global.md', warnings);
+  if (globalText) {
+    sections.push(globalText);
+    files.push('global.md');
+  }
+
+  const projectId = resolveRegistryProjectIdByPath(projectPath, cfg);
+  if (projectId) {
+    if (!COMPILED_MEMORY_PROJECT_ID_RE.test(projectId)) {
+      warnings.push(`跳过含非法字符的项目编译记忆 ID：${projectId}`);
+    } else {
+      const projFile = `project-${projectId}.md`;
+      const projText = readSafeCompiledMemoryFile(dirReal, dirCanonPrefix, projFile, warnings);
+      if (projText) {
+        sections.push(projText);
+        files.push(projFile);
+      }
+    }
+  }
+
+  if (sections.length === 0) {
+    if (warnings.length > 0) {
+      return { text: '', projectId, files: [], totalBytes: 0, truncated: false, warnings };
+    }
+    return null;
+  }
+
+  const combined = sections.join('\n\n');
+  const capped = truncateCompiledMemoryDeterministically(combined, memCfg.maxTotalBytes);
+  if (capped.truncated) {
+    warnings.push(
+      `编译记忆（${files.join(' + ')}）超过 ${memCfg.maxTotalBytes} 字节上限，已按整行确定性截断`,
+    );
+  }
+  return {
+    text: capped.text,
+    ...(projectId ? { projectId } : {}),
+    files,
+    totalBytes: capped.totalBytes,
+    truncated: capped.truncated,
+    warnings,
   };
 }

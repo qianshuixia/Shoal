@@ -2,11 +2,12 @@ import { describe, it, expect } from 'vitest';
 import { execFileSync, spawn } from 'node:child_process';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { agyConversationState, agyResumeId, agyTranscriptFile, agyUsable, agyUserStatusLine, buildGenerator, buildLaunch, claudeResumeId, codexHasUserDeveloperInstructions, codexLaunch, codexPeerAuthPolicy, evaluateCodexShellEnvPolicy, formatHookCommand, formatStatusLineCommand, FULL_ACCESS, NODE, NOTIFY, shortPath, userStatusLine, writeHookFiles } from './agents.ts';
-import { prependEnvPath } from './sessions.ts';
+import { agyConversationState, agyResumeId, agyTranscriptFile, agyUsable, agyUserStatusLine, buildGenerator, buildLaunch, claudeResumeId, codexHasUserDeveloperInstructions, codexLaunch, codexPeerAuthPolicy, estimateWindowsCmdLineChars, evaluateCodexShellEnvPolicy, formatHookCommand, formatStatusLineCommand, FULL_ACCESS, NODE, NOTIFY, readCodexUserDeveloperInstructions, shortPath, userStatusLine, writeHookFiles } from './agents.ts';
+import { agyPrimaryWorkspaces, prependEnvPath } from './sessions.ts';
 import { pickColor } from './store.ts';
 import { TASK_COLORS } from '../shared/protocol.ts';
 
@@ -33,13 +34,13 @@ describe('buildLaunch', () => {
     expect(args.join(' ')).not.toContain('--dangerously-bypass-hook-trust');
   });
 
-  it('instructions: claude appends a system prompt, codex sets developer_instructions unless the user config has its own, agy gets an always-on AGENTS.md folder', () => {
+  it('instructions: claude appends a system prompt, codex merges user developer_instructions (degrading on unparseable TOML), agy uses immutable sha8 AGENTS.md folders', () => {
     const prevHome = process.env.CODEX_HOME;
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-codex-home-'));
     process.env.CODEX_HOME = home;
     try {
-      const withInstr = (agent: 'claude' | 'codex' | 'agy' | 'fake') =>
-        buildLaunch({ agent, sessionId: 's', prompt: 'do it', stateDir, instructions: 'be nice "quoted"' }).args;
+      const withInstr = (agent: 'claude' | 'codex' | 'agy' | 'fake', text = 'be nice "quoted"') =>
+        buildLaunch({ agent, sessionId: 's', prompt: 'do it', stateDir, instructions: text }).args;
 
       const c = withInstr('claude');
       const ci = c.indexOf('--append-system-prompt');
@@ -54,10 +55,11 @@ describe('buildLaunch', () => {
       expect(x.filter(a => a.startsWith('hooks.'))).toEqual(plain.filter(a => a.startsWith('hooks.')));
       expect(x[x.findIndex(a => a.startsWith('developer_instructions')) - 1]).toBe('-c');
 
-      // agy has no flag for it: the text is an AGENTS.md in a folder added to the workspace, only when given.
+      // agy uses an immutable content-hashed folder (<stateDir>/agy-instructions/<sha8>/AGENTS.md).
       const plainAgy = build('agy', 'do it').args;
       const a = withInstr('agy');
-      const ruleDir = path.join(stateDir, 'agy-instructions');
+      const expectedHash = crypto.createHash('sha256').update('be nice "quoted"\n', 'utf8').digest('hex').slice(0, 8);
+      const ruleDir = path.join(stateDir, 'agy-instructions', expectedHash);
       expect(a.filter((v, i) => a[i - 1] === '--add-dir')).toEqual([...plainAgy.filter((v, i) => plainAgy[i - 1] === '--add-dir'), ruleDir]);
       expect(fs.readFileSync(path.join(ruleDir, 'AGENTS.md'), 'utf8')).toBe('be nice "quoted"\n');
       expect(a.slice(-2)).toEqual(['-i', 'do it']);
@@ -66,14 +68,88 @@ describe('buildLaunch', () => {
       expect(plain.join(' ')).not.toContain('developer_instructions');
       expect(build('claude', 'do it').args).not.toContain('--append-system-prompt');
 
+      // Codex merges user-defined developer_instructions instead of silently skipping
       expect(codexHasUserDeveloperInstructions()).toBe(false); // no config.toml
+      expect(readCodexUserDeveloperInstructions()).toEqual({ status: 'none' });
       fs.writeFileSync(path.join(home, 'config.toml'), 'model = "x"\n  developer_instructions = "mine"\n');
       expect(codexHasUserDeveloperInstructions()).toBe(true);
+      expect(readCodexUserDeveloperInstructions()).toEqual({ status: 'ok', value: 'mine', configKey: 'developer_instructions' });
+      expect(withInstr('codex')).toContain(`developer_instructions=${JSON.stringify('mine\n\nbe nice "quoted"')}`);
+
+      // Active profile developer_instructions writes back to the same profiles.<p>.developer_instructions key
+      fs.writeFileSync(path.join(home, 'config.toml'), 'profile = "work"\n[profiles.work]\ndeveloper_instructions = "prof"\n');
+      expect(readCodexUserDeveloperInstructions()).toEqual({ status: 'ok', value: 'prof', configKey: 'profiles.work.developer_instructions' });
+      expect(withInstr('codex')).toContain(`profiles.work.developer_instructions=${JSON.stringify('prof\n\nbe nice "quoted"')}`);
+
+      // Multi-line TOML developer_instructions also merges cleanly
+      fs.writeFileSync(path.join(home, 'config.toml'), 'developer_instructions = """\nline1\nline2\n"""\n');
+      expect(readCodexUserDeveloperInstructions()).toEqual({ status: 'ok', value: 'line1\nline2\n', configKey: 'developer_instructions' });
+      expect(withInstr('codex')).toContain(`developer_instructions=${JSON.stringify('line1\nline2\n\nbe nice "quoted"')}`);
+
+      // Malformed / unparseable TOML (including unmatched closing bracket after valid key) triggers circuit-breaker
+      fs.writeFileSync(path.join(home, 'config.toml'), 'developer_instructions = "unterminated\n');
+      expect(readCodexUserDeveloperInstructions().status).toBe('unparseable');
       expect(withInstr('codex').join(' ')).not.toContain('developer_instructions');
+
+      fs.writeFileSync(path.join(home, 'config.toml'), 'developer_instructions = "mine"\nfoo = ]\n');
+      expect(readCodexUserDeveloperInstructions().status).toBe('unparseable');
+      expect(withInstr('codex').join(' ')).not.toContain('developer_instructions');
+
+      fs.writeFileSync(path.join(home, 'config.toml'), 'developer_instructions = "mine"\ngarbage statement\n');
+      expect(readCodexUserDeveloperInstructions().status).toBe('unparseable');
+      expect(withInstr('codex').join(' ')).not.toContain('developer_instructions');
+
+      // Commented out developer_instructions counts as none
       fs.writeFileSync(path.join(home, 'config.toml'), '# developer_instructions = "commented"\nmodel = "x"\n');
       expect(codexHasUserDeveloperInstructions()).toBe(false);
+      expect(withInstr('codex')).toContain(`developer_instructions=${JSON.stringify('be nice "quoted"')}`);
+
+      // Full Windows argv budget circuit-breaker: 8000-char inline prompt + 24KB instructions must NOT exceed 32767 chars
+      const hugeLaunch = buildLaunch({
+        agent: 'codex',
+        sessionId: 's-huge',
+        prompt: 'P'.repeat(8000),
+        stateDir,
+        instructions: 'M'.repeat(24_000),
+      });
+      expect(hugeLaunch.args.join(' ')).not.toContain('developer_instructions');
+      expect(estimateWindowsCmdLineChars(hugeLaunch.file, hugeLaunch.args)).toBeLessThan(32_767);
     } finally {
       if (prevHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = prevHome;
+    }
+  });
+
+  it('concurrent agy launches on different projects isolate AGENTS.md by content hash and stay recognized by agyPrimaryWorkspaces', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-agy-hash-'));
+    try {
+      const a1 = buildLaunch({ agent: 'agy', sessionId: 's1', prompt: 'p1', stateDir: tmp, instructions: '# Project A rules' }).args;
+      const a2 = buildLaunch({ agent: 'agy', sessionId: 's2', prompt: 'p2', stateDir: tmp, instructions: '# Project B rules' }).args;
+      const a1Again = buildLaunch({ agent: 'agy', sessionId: 's3', prompt: 'p3', stateDir: tmp, instructions: '# Project A rules' }).args;
+
+      const dir1 = a1[a1.lastIndexOf('--add-dir') + 1];
+      const dir2 = a2[a2.lastIndexOf('--add-dir') + 1];
+      const dir1Again = a1Again[a1Again.lastIndexOf('--add-dir') + 1];
+
+      expect(dir1).not.toBe(dir2);
+      expect(dir1).toBe(dir1Again); // identical content reuses same immutable directory
+      expect(fs.readFileSync(path.join(dir1, 'AGENTS.md'), 'utf8')).toBe('# Project A rules\n');
+      expect(fs.readFileSync(path.join(dir2, 'AGENTS.md'), 'utf8')).toBe('# Project B rules\n');
+
+      // agyPrimaryWorkspaces recognizes strictly 8-hex hashed instruction folders, rejecting non-hex and foreign paths
+      const hooks = path.join(tmp, 'agy-hooks');
+      const collab = path.join(tmp, 'collab', 'proj-a');
+      expect(agyPrimaryWorkspaces('/proj-a', tmp, [hooks, collab, dir1], collab)).toBe(true);
+      expect(agyPrimaryWorkspaces('/proj-a', tmp, [hooks, collab, path.join(tmp, 'agy-instructions', 'evil')], collab)).toBe(false);
+      expect(agyPrimaryWorkspaces('/proj-a', tmp, [hooks, collab, dir1, '/foreign-branch'], collab)).toBe(false);
+
+      // Explicit instructionsDir (e.g., room roles) updates stale AGENTS.md even when content changes
+      const roleDir = path.join(tmp, 'room-roles', 'reviewer');
+      buildLaunch({ agent: 'agy', sessionId: 'r1', prompt: 'p', stateDir: tmp, instructions: 'v1 role', instructionsDir: roleDir });
+      expect(fs.readFileSync(path.join(roleDir, 'AGENTS.md'), 'utf8')).toBe('v1 role\n');
+      buildLaunch({ agent: 'agy', sessionId: 'r2', prompt: 'p', stateDir: tmp, instructions: 'v2 role updated', instructionsDir: roleDir });
+      expect(fs.readFileSync(path.join(roleDir, 'AGENTS.md'), 'utf8')).toBe('v2 role updated\n');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
 
