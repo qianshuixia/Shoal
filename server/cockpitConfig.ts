@@ -14,6 +14,7 @@ import type {
   CockpitRiskLevel,
   Project,
 } from '../shared/protocol.ts';
+import { atomicWriteJsonFile } from './cockpitLock.ts';
 
 export interface CockpitGroupRule {
   id: string;
@@ -95,6 +96,14 @@ export interface CockpitCompiledMemoryConfig {
   enabled: boolean;
 }
 
+export interface CockpitAssistantConfig {
+  name: string;
+  briefingAgent: 'claude' | 'codex'; // strictly claude or codex (NEVER headless agy)
+  briefingAiEnabled: boolean;
+  ideaCaptureCommand?: string[];
+  ideaCaptureCwd?: string;
+}
+
 export interface LoadedCompiledMemory {
   text: string;
   projectId?: string;
@@ -112,6 +121,7 @@ export interface LoadedCockpitConfig {
   timezone: string;
   projectsRegistry?: CockpitProjectsRegistryConfig;
   compiledMemory?: CockpitCompiledMemoryConfig;
+  assistant: CockpitAssistantConfig;
   registryProjects: RegistryProjectEntry[];
   aliasToPrimaryPath: Map<string, string>; // canonical extra_path -> canonical primary path
   pathToRegistryId: Map<string, string>; // canonical primary/extra path -> registry project.id
@@ -130,6 +140,11 @@ const DEFAULT_COMPILED_MEMORY_MAX_BYTES = 6144;
 const MIN_COMPILED_MEMORY_MAX_BYTES = 512;
 const MAX_COMPILED_MEMORY_MAX_BYTES = 16384;
 const MAX_COMPILED_MEMORY_SINGLE_FILE_BYTES = 256 * 1024;
+const DEFAULT_ASSISTANT_CONFIG: CockpitAssistantConfig = {
+  name: '管家',
+  briefingAgent: 'claude',
+  briefingAiEnabled: true,
+};
 const DEFAULT_CONNECTOR_TIMEOUT_MS = 30_000;
 const MAX_CONNECTOR_TIMEOUT_MS = 120_000;
 const DEFAULT_CONNECTOR_MAX_BYTES = 512 * 1024;
@@ -601,6 +616,7 @@ export function loadCockpitConfig(stateDir: string): LoadedCockpitConfig {
     ...(configError ? { configError } : {}),
     warnings,
     timezone: defaultTz,
+    assistant: { ...DEFAULT_ASSISTANT_CONFIG, briefingAiEnabled: false },
     registryProjects: [],
     aliasToPrimaryPath: new Map(),
     pathToRegistryId: new Map(),
@@ -729,6 +745,39 @@ export function loadCockpitConfig(stateDir: string): LoadedCockpitConfig {
       }
     } else if (rawObj.compiledMemory !== null) {
       warnings.push('compiledMemory 必须为 JSON 对象，已忽略');
+    }
+  }
+
+  // 1c) Optional assistant (personal butler display name, on-demand AI briefing engine & idea capture bridge)
+  const assistant: CockpitAssistantConfig = { ...DEFAULT_ASSISTANT_CONFIG };
+  if (rawObj.assistant !== undefined) {
+    if (rawObj.assistant && typeof rawObj.assistant === 'object' && !Array.isArray(rawObj.assistant)) {
+      const ao = rawObj.assistant as Record<string, unknown>;
+      if (typeof ao.name === 'string' && ao.name.trim()) {
+        assistant.name = [...ao.name.trim()].slice(0, 24).join('');
+      }
+      if (ao.briefingAgent !== undefined) {
+        if (ao.briefingAgent === 'claude' || ao.briefingAgent === 'codex') {
+          assistant.briefingAgent = ao.briefingAgent;
+        } else {
+          warnings.push(`assistant.briefingAgent 仅支持 'claude' 或 'codex'（严禁无头 agy），已回退为 'claude'`);
+        }
+      }
+      if (ao.briefingAiEnabled === false) {
+        assistant.briefingAiEnabled = false;
+      }
+      if (ao.ideaCaptureCommand !== undefined) {
+        if (isNonEmptyStringArray(ao.ideaCaptureCommand)) {
+          assistant.ideaCaptureCommand = [...ao.ideaCaptureCommand];
+        } else {
+          warnings.push('assistant.ideaCaptureCommand 必须为非空字符串数组，已忽略');
+        }
+      }
+      if (typeof ao.ideaCaptureCwd === 'string' && ao.ideaCaptureCwd.trim()) {
+        assistant.ideaCaptureCwd = ao.ideaCaptureCwd.trim();
+      }
+    } else if (rawObj.assistant !== null) {
+      warnings.push('assistant 必须为 JSON 对象，已忽略');
     }
   }
 
@@ -961,6 +1010,7 @@ export function loadCockpitConfig(stateDir: string): LoadedCockpitConfig {
     timezone,
     ...(projectsRegistry ? { projectsRegistry } : {}),
     ...(compiledMemory ? { compiledMemory } : {}),
+    assistant,
     registryProjects,
     aliasToPrimaryPath,
     pathToRegistryId,
@@ -1000,19 +1050,263 @@ function resolveGroupForRegistryEntry(
   return registryCfg.defaultGroup;
 }
 
+export interface CockpitGroupOverrideDef {
+  id: string;
+  name: string;
+  order: number;
+}
+
+export interface CockpitGroupOverrides {
+  version: 1;
+  groups: CockpitGroupOverrideDef[];
+  hiddenGroupIds: string[];
+  /** canonicalPath(project.path) -> target groupId */
+  projectGroupMap: Record<string, string>;
+  /** groupId -> ordered Shoal projectIds */
+  groupProjectOrder: Record<string, string[]>;
+}
+
+const EMPTY_GROUP_OVERRIDES: CockpitGroupOverrides = {
+  version: 1,
+  groups: [],
+  hiddenGroupIds: [],
+  projectGroupMap: {},
+  groupProjectOrder: {},
+};
+
+export class CockpitGroupOverrideStore {
+  private readonly filePath: string;
+  private data: CockpitGroupOverrides = {
+    version: 1,
+    groups: [],
+    hiddenGroupIds: [],
+    projectGroupMap: {},
+    groupProjectOrder: {},
+  };
+
+  constructor(stateDir: string) {
+    this.filePath = path.join(stateDir, 'cockpit', 'group-overrides.json');
+    this.load();
+  }
+
+  private load(): void {
+    let rawText: string;
+    try {
+      rawText = fs.readFileSync(this.filePath, 'utf8');
+    } catch {
+      return;
+    }
+    try {
+      const parsed = JSON.parse(rawText) as Partial<CockpitGroupOverrides>;
+      if (!parsed || parsed.version !== 1) return;
+      const groups: CockpitGroupOverrideDef[] = Array.isArray(parsed.groups)
+        ? parsed.groups
+            .filter(
+              (g): g is CockpitGroupOverrideDef =>
+                Boolean(g && typeof g === 'object' && typeof g.id === 'string' && ID_RE.test(g.id) && typeof g.name === 'string' && g.name.trim()),
+            )
+            .map((g, i) => ({
+              id: g.id.trim(),
+              name: g.name.trim().slice(0, 40),
+              order: typeof g.order === 'number' && Number.isFinite(g.order) ? Math.round(g.order) : i + 1,
+            }))
+        : [];
+      const hiddenGroupIds = Array.isArray(parsed.hiddenGroupIds)
+        ? parsed.hiddenGroupIds.filter((x): x is string => typeof x === 'string' && ID_RE.test(x))
+        : [];
+      const projectGroupMap: Record<string, string> = {};
+      if (parsed.projectGroupMap && typeof parsed.projectGroupMap === 'object' && !Array.isArray(parsed.projectGroupMap)) {
+        for (const [k, v] of Object.entries(parsed.projectGroupMap)) {
+          if (typeof k === 'string' && k.trim() && typeof v === 'string' && ID_RE.test(v)) {
+            projectGroupMap[k] = v;
+          }
+        }
+      }
+      const groupProjectOrder: Record<string, string[]> = {};
+      if (parsed.groupProjectOrder && typeof parsed.groupProjectOrder === 'object' && !Array.isArray(parsed.groupProjectOrder)) {
+        for (const [k, v] of Object.entries(parsed.groupProjectOrder)) {
+          if (ID_RE.test(k) && Array.isArray(v)) {
+            groupProjectOrder[k] = v.filter((id): id is string => typeof id === 'string' && Boolean(id.trim()));
+          }
+        }
+      }
+      this.data = { version: 1, groups, hiddenGroupIds, projectGroupMap, groupProjectOrder };
+    } catch {
+      try { fs.copyFileSync(this.filePath, `${this.filePath}.corrupt-${Date.now()}`); } catch { /* ignore */ }
+    }
+  }
+
+  private persistNext(next: CockpitGroupOverrides): void {
+    atomicWriteJsonFile(this.filePath, next);
+    this.data = next;
+  }
+
+  get(): CockpitGroupOverrides {
+    return this.data;
+  }
+
+  private snapshotBaseDefs(currentGroups: readonly CockpitProjectGroup[]): CockpitGroupOverrideDef[] {
+    const byId = new Map<string, CockpitGroupOverrideDef>();
+    for (const g of currentGroups) {
+      if (!this.data.hiddenGroupIds.includes(g.id)) {
+        byId.set(g.id, { id: g.id, name: g.name, order: g.order });
+      }
+    }
+    for (const g of this.data.groups) {
+      if (!this.data.hiddenGroupIds.includes(g.id)) {
+        byId.set(g.id, { ...g });
+      }
+    }
+    return [...byId.values()].sort((a, b) => a.order - b.order || a.name.localeCompare(b.name));
+  }
+
+  createGroup(nameRaw: string, currentGroups: readonly CockpitProjectGroup[]): CockpitGroupOverrideDef {
+    const name = nameRaw.trim().slice(0, 40);
+    if (!name) throw new CockpitConfigError(400, '分类名称不能为空', 'invalid-group');
+    const existing = this.snapshotBaseDefs(currentGroups);
+    if (existing.some(g => g.name.toLowerCase() === name.toLowerCase())) {
+      throw new CockpitConfigError(409, `已存在同名分类：${name}`, 'duplicate-group');
+    }
+    const id = `grp-${crypto.randomBytes(4).toString('hex')}`;
+    const maxOrder = existing.reduce((m, g) => Math.max(m, g.order), 0);
+    const created: CockpitGroupOverrideDef = { id, name, order: maxOrder + 1 };
+    const next: CockpitGroupOverrides = {
+      ...this.data,
+      groups: [...existing, created],
+      hiddenGroupIds: this.data.hiddenGroupIds.filter(x => x !== id),
+    };
+    this.persistNext(next);
+    return created;
+  }
+
+  renameGroup(groupId: string, nameRaw: string, currentGroups: readonly CockpitProjectGroup[]): CockpitGroupOverrideDef {
+    const name = nameRaw.trim().slice(0, 40);
+    if (!name) throw new CockpitConfigError(400, '分类名称不能为空', 'invalid-group');
+    const existing = this.snapshotBaseDefs(currentGroups);
+    const target = existing.find(g => g.id === groupId);
+    if (!target) throw new CockpitConfigError(404, '未找到该分类', 'group-not-found');
+    if (existing.some(g => g.id !== groupId && g.name.toLowerCase() === name.toLowerCase())) {
+      throw new CockpitConfigError(409, `已存在同名分类：${name}`, 'duplicate-group');
+    }
+    const updated = existing.map(g => (g.id === groupId ? { ...g, name } : g));
+    this.persistNext({ ...this.data, groups: updated });
+    return { ...target, name };
+  }
+
+  deleteGroup(groupId: string, currentGroups: readonly CockpitProjectGroup[]): void {
+    const existing = this.snapshotBaseDefs(currentGroups);
+    if (!existing.some(g => g.id === groupId)) {
+      throw new CockpitConfigError(404, '未找到该分类', 'group-not-found');
+    }
+    if (existing.length <= 1) {
+      throw new CockpitConfigError(409, '至少需保留 1 个分类', 'last-group');
+    }
+    const remaining = existing.filter(g => g.id !== groupId);
+    const fallbackId = remaining[remaining.length - 1].id;
+    const nextMap: Record<string, string> = {};
+    for (const [k, v] of Object.entries(this.data.projectGroupMap)) {
+      nextMap[k] = v === groupId ? fallbackId : v;
+    }
+    const nextOrder = { ...this.data.groupProjectOrder };
+    delete nextOrder[groupId];
+    const hidden = new Set(this.data.hiddenGroupIds);
+    hidden.add(groupId);
+    this.persistNext({
+      version: 1,
+      groups: remaining,
+      hiddenGroupIds: [...hidden],
+      projectGroupMap: nextMap,
+      groupProjectOrder: nextOrder,
+    });
+  }
+
+  reorderGroups(orderedIds: string[], currentGroups: readonly CockpitProjectGroup[]): void {
+    const existing = this.snapshotBaseDefs(currentGroups);
+    const byId = new Map(existing.map(g => [g.id, g]));
+    const nextGroups: CockpitGroupOverrideDef[] = [];
+    const seen = new Set<string>();
+    let order = 1;
+    for (const id of orderedIds) {
+      const hit = byId.get(id);
+      if (hit && !seen.has(id)) {
+        seen.add(id);
+        nextGroups.push({ ...hit, order: order++ });
+      }
+    }
+    for (const g of existing) {
+      if (!seen.has(g.id)) {
+        nextGroups.push({ ...g, order: order++ });
+      }
+    }
+    this.persistNext({ ...this.data, groups: nextGroups });
+  }
+
+  assignProject(input: {
+    projectId: string;
+    projectPath: string;
+    targetGroupId: string;
+    beforeProjectId?: string;
+    afterProjectId?: string;
+    currentGroups: readonly CockpitProjectGroup[];
+  }): void {
+    const existing = this.snapshotBaseDefs(input.currentGroups);
+    if (!existing.some(g => g.id === input.targetGroupId)) {
+      throw new CockpitConfigError(404, '目标分类不存在', 'group-not-found');
+    }
+    const canon = canonicalPath(input.projectPath);
+    const nextMap = { ...this.data.projectGroupMap, [canon]: input.targetGroupId };
+    const nextOrder: Record<string, string[]> = {};
+    for (const [gid, ids] of Object.entries(this.data.groupProjectOrder)) {
+      nextOrder[gid] = ids.filter(id => id !== input.projectId);
+    }
+    const targetGrp = input.currentGroups.find(g => g.id === input.targetGroupId);
+    const baseIds = (targetGrp ? targetGrp.projectIds : nextOrder[input.targetGroupId] ?? []).filter(
+      id => id !== input.projectId,
+    );
+    let insertAt = baseIds.length;
+    if (input.beforeProjectId) {
+      const idx = baseIds.indexOf(input.beforeProjectId);
+      if (idx >= 0) insertAt = idx;
+    } else if (input.afterProjectId) {
+      const idx = baseIds.indexOf(input.afterProjectId);
+      if (idx >= 0) insertAt = idx + 1;
+    }
+    baseIds.splice(insertAt, 0, input.projectId);
+    nextOrder[input.targetGroupId] = baseIds;
+    this.persistNext({
+      ...this.data,
+      groups: existing,
+      projectGroupMap: nextMap,
+      groupProjectOrder: nextOrder,
+    });
+  }
+}
+
 export function buildProjectGrouping(
   shoalProjects: readonly Project[],
   cfg: LoadedCockpitConfig,
+  overrides: CockpitGroupOverrides = EMPTY_GROUP_OVERRIDES,
 ): {
   hasProjectGroups: boolean;
   groups: CockpitProjectGroup[];
   projectLinks: Record<string, CockpitProjectGroupLink>;
 } {
-  if (!cfg.projectsRegistry || (cfg.registryProjects.length === 0 && cfg.projectsRegistry.groups.length === 0)) {
+  const hasBaseRegistry = Boolean(
+    cfg.projectsRegistry && (cfg.registryProjects.length > 0 || cfg.projectsRegistry.groups.length > 0),
+  );
+  const hasCustomGroups = overrides.groups.length > 0 || Object.keys(overrides.projectGroupMap).length > 0;
+  if (!hasBaseRegistry && !hasCustomGroups) {
     return { hasProjectGroups: false, groups: [], projectLinks: {} };
   }
 
-  const regCfg = cfg.projectsRegistry;
+  const regCfg: CockpitProjectsRegistryConfig = cfg.projectsRegistry ?? {
+    path: '',
+    defaultGroup: DEFAULT_GROUP,
+    groups: [],
+  };
+  const hiddenSet = new Set(overrides.hiddenGroupIds);
+  const overrideDefsById = new Map(overrides.groups.map(g => [g.id, g]));
+
   const byCanonPath = new Map<string, RegistryProjectEntry>();
   for (const entry of cfg.registryProjects) {
     byCanonPath.set(canonicalPath(entry.path), entry);
@@ -1023,27 +1317,49 @@ export function buildProjectGrouping(
 
   const groupMap = new Map<string, CockpitProjectGroup>();
   const ensureGroup = (g: { id: string; name: string; order: number }) => {
+    const ov = overrideDefsById.get(g.id);
+    const name = ov ? ov.name : g.name;
+    const order = ov ? ov.order : g.order;
     let cur = groupMap.get(g.id);
     if (!cur) {
-      cur = { id: g.id, name: g.name, order: g.order, projectIds: [], unregisteredProjects: [] };
+      cur = { id: g.id, name, order, projectIds: [], unregisteredProjects: [] };
       groupMap.set(g.id, cur);
     }
     return cur;
   };
-  for (const r of regCfg.groups) ensureGroup({ id: r.id, name: r.name, order: r.order });
+  for (const r of regCfg.groups) {
+    if (!hiddenSet.has(r.id)) ensureGroup({ id: r.id, name: r.name, order: r.order });
+  }
+  for (const ov of overrides.groups) {
+    if (!hiddenSet.has(ov.id)) ensureGroup(ov);
+  }
+  if (groupMap.size === 0) {
+    ensureGroup(regCfg.defaultGroup);
+  }
 
-  const matchedRegistryIds = new Set<string>();
-  const projectLinks: Record<string, CockpitProjectGroupLink> = {};
+  const resolveFallbackGroup = (): { id: string; name: string; order: number } => {
+    if (!hiddenSet.has(regCfg.defaultGroup.id)) {
+      const ov = overrideDefsById.get(regCfg.defaultGroup.id);
+      return ov ?? regCfg.defaultGroup;
+    }
+    const first = [...groupMap.values()].sort((a, b) => a.order - b.order)[0];
+    return first ? { id: first.id, name: first.name, order: first.order } : regCfg.defaultGroup;
+  };
+  const fallbackGrp = resolveFallbackGroup();
 
-  for (const proj of shoalProjects) {
-    const canon = canonicalPath(proj.path);
-    const entry = byCanonPath.get(canon);
-    let grp = regCfg.defaultGroup;
+  const resolveEffectiveGroup = (
+    canon: string,
+    entry?: RegistryProjectEntry,
+  ): { id: string; name: string; order: number } => {
+    const manualId = overrides.projectGroupMap[canon];
+    if (manualId && !hiddenSet.has(manualId) && groupMap.has(manualId)) {
+      const hit = groupMap.get(manualId)!;
+      return { id: hit.id, name: hit.name, order: hit.order };
+    }
+    let grp: { id: string; name: string; order: number } = fallbackGrp;
     if (entry) {
-      matchedRegistryIds.add(entry.id);
       grp = resolveGroupForRegistryEntry(entry, regCfg);
     } else {
-      // Allow prefix matching even when a Shoal project is not listed in projects.yaml
       for (const rule of regCfg.groups) {
         if (
           rule.matchPathPrefix?.some(prefix => {
@@ -1056,6 +1372,19 @@ export function buildProjectGrouping(
         }
       }
     }
+    if (hiddenSet.has(grp.id)) return fallbackGrp;
+    const ov = overrideDefsById.get(grp.id);
+    return ov ?? grp;
+  };
+
+  const matchedRegistryIds = new Set<string>();
+  const projectLinks: Record<string, CockpitProjectGroupLink> = {};
+
+  for (const proj of shoalProjects) {
+    const canon = canonicalPath(proj.path);
+    const entry = byCanonPath.get(canon);
+    if (entry) matchedRegistryIds.add(entry.id);
+    const grp = resolveEffectiveGroup(canon, entry);
     const bucket = ensureGroup(grp);
     bucket.projectIds.push(proj.id);
     projectLinks[proj.id] = {
@@ -1070,7 +1399,8 @@ export function buildProjectGrouping(
 
   for (const entry of cfg.registryProjects) {
     if (matchedRegistryIds.has(entry.id)) continue;
-    const grp = resolveGroupForRegistryEntry(entry, regCfg);
+    const canon = canonicalPath(entry.path);
+    const grp = resolveEffectiveGroup(canon, entry);
     const bucket = ensureGroup(grp);
     const view: CockpitRegistryProjectView = {
       registryId: entry.id,
@@ -1084,8 +1414,30 @@ export function buildProjectGrouping(
     bucket.unregisteredProjects.push(view);
   }
 
+  for (const grp of groupMap.values()) {
+    const customOrder = overrides.groupProjectOrder[grp.id];
+    if (customOrder && customOrder.length > 0 && grp.projectIds.length > 1) {
+      const rank = new Map(customOrder.map((id, idx) => [id, idx]));
+      grp.projectIds.sort((a, b) => {
+        const ra = rank.get(a);
+        const rb = rank.get(b);
+        if (ra !== undefined && rb !== undefined) return ra - rb;
+        if (ra !== undefined) return -1;
+        if (rb !== undefined) return 1;
+        return 0;
+      });
+    }
+  }
+
   const groups = [...groupMap.values()]
-    .filter(g => g.projectIds.length > 0 || g.unregisteredProjects.length > 0 || regCfg.groups.some(r => r.id === g.id))
+    .filter(
+      g =>
+        !hiddenSet.has(g.id) &&
+        (g.projectIds.length > 0 ||
+          g.unregisteredProjects.length > 0 ||
+          overrideDefsById.has(g.id) ||
+          regCfg.groups.some(r => r.id === g.id)),
+    )
     .sort((a, b) => a.order - b.order || a.name.localeCompare(b.name));
 
   return {

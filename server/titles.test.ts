@@ -40,6 +40,11 @@ describe('cleanTitle', () => {
     expect(cleanTitle('C:\Users\Administrat…')).toBe('C:\Users\Administrat…');
     expect(cleanTitle('改 a/b 的比例')).toBe('改 a/b 的比例');
   });
+  it('strips embedded NUL and C0 control bytes that would truncate Windows CreateProcessW argv', () => {
+    expect(titleFromPrompt('我要把 \u0000Shoal 演进为个人 \u0000AI 底座')).toBe('我要把 Shoal 演进为个人 AI 底座');
+    expect(cleanTitle('我要把 \u0000Shoal 演进为我的「个人 \u0000A\u0000I…')).toBe('我要把 Shoal 演进为我的「个人 AI…');
+    expect(promptPreview('hello\u0000world\u0007!')).toBe('helloworld!');
+  });
 });
 
 describe('titlePrompt', () => {

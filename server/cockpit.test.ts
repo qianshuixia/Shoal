@@ -5,6 +5,7 @@ import net from 'node:net';
 import type { AddressInfo } from 'node:net';
 import { WebSocket } from 'ws';
 import { afterEach, describe, expect, it } from 'vitest';
+import { projectActionForMobile, projectTodoForMobile } from './cockpit.ts';
 import { createApp } from './http.ts';
 import { SessionManager } from './sessions.ts';
 import { createMemoryStore } from './store.ts';
@@ -16,7 +17,7 @@ afterEach(async () => {
   while (cleanups.length) {
     await cleanups.pop()!();
   }
-});
+}, 25_000);
 
 async function getFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -64,7 +65,9 @@ async function bootTestWorkbench(opts?: { writeCockpitConfig?: (stateDir: string
     await app.mobile.close();
     await sessions.killAll();
     await new Promise<void>(resolve => app.server.close(() => resolve()));
-    fs.rmSync(stateDir, { recursive: true, force: true });
+    try {
+      fs.rmSync(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    } catch { /* Windows ConPTY handle release race on temp dir */ }
     if (prevFake === undefined) delete process.env.WORKBENCH_FAKE_AGENT;
     else process.env.WORKBENCH_FAKE_AGENT = prevFake;
   });
@@ -514,4 +517,806 @@ process.stdout.write(JSON.stringify({
     expect(deniedMob.status).toBe(403);
     expect(((await deniedMob.json()) as { code: string }).code).toBe('approval-desktop-only');
   });
+
+  it('T7: mobile 47801 cockpit allows Butler todos, ideas & briefing refresh while keeping legacy task creation blocked and scrubbing local paths & playbookParams', async () => {
+    const { mainOrigin, mobOrigin, pairDevice } = await bootTestWorkbench({
+      writeCockpitConfig: (sDir, rDir) => {
+        const script = path.join(sDir, 'scan.mjs');
+        fs.writeFileSync(script, `process.stdout.write(JSON.stringify({ summary: 'ok', cards: [] }));`, 'utf8');
+        fs.writeFileSync(
+          path.join(sDir, 'cockpit.json'),
+          JSON.stringify({
+            version: 1,
+            timezone: 'Asia/Shanghai',
+            assistant: { name: '小管家', briefingAiEnabled: false },
+            playbooks: [
+              { id: 'scan', name: 'Scan', kind: 'script', riskLevel: 'read', command: [process.execPath, script], cwd: rDir, allowMobile: true },
+              { id: 'desk-only-pb', name: 'Desktop Only', kind: 'script', riskLevel: 'write-local', lockMode: 'exclusive', lockTarget: 'cwd', command: [process.execPath, script], cwd: rDir, allowMobile: false },
+              { id: 'desk-only-read', name: 'Desktop Only Read', kind: 'script', riskLevel: 'read', command: [process.execPath, script], cwd: rDir, allowMobile: false },
+            ],
+            schedules: [
+              { id: 'desk-sched', name: 'Desk Schedule', cron: '15 9 * * *', playbookId: 'desk-only-read' },
+            ],
+          }),
+          'utf8',
+        );
+      },
+    });
+
+    const dev = await pairDevice('Butler Phone');
+    const mobHeaders = {
+      'content-type': 'application/json',
+      'x-shoal-mobile': '1',
+      origin: mobOrigin,
+      cookie: dev.cookie,
+    };
+
+    // Legacy free task creation MUST remain blocked in cockpit mode
+    const blockedTask = await fetch(`${mobOrigin}/api/tasks`, {
+      method: 'POST',
+      headers: mobHeaders,
+      body: JSON.stringify({ projectId: 'p1', title: 'free task', agent: 'codex', prompt: 'hi' }),
+    });
+    expect(blockedTask.status).toBe(403);
+
+    // Mobile catchup on a schedule bound to a desktop-only playbook MUST be rejected with 403
+    const blockedCatchup = await fetch(`${mobOrigin}/api/cockpit/schedules/desk-sched/catchup`, {
+      method: 'POST',
+      headers: { ...mobHeaders, 'idempotency-key': 'mob-catchup-desk-only-1' },
+      body: JSON.stringify({ missedSlotKey: '2026-12-15T09:15' }),
+    });
+    expect(blockedCatchup.status).toBe(403);
+
+    // Desktop creates a todo linked to a desktop-only playbook + secret path params
+    const deskAdd = await fetch(`${mainOrigin}/api/cockpit/todos`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: mainOrigin },
+      body: JSON.stringify({
+        title: '桌面专属待办',
+        playbookId: 'desk-only-pb',
+        playbookParams: { secretDir: 'C:\\secret\\private-repo' },
+      }),
+    });
+    expect(deskAdd.status).toBe(201);
+    const deskTodo = ((await deskAdd.json()) as { todo: { id: string } }).todo;
+
+    // Mobile PATCH on that desktop todo MUST strip desk-only playbookId and raw playbookParams!
+    const mobPatchDesk = await fetch(`${mobOrigin}/api/cockpit/todos/${deskTodo.id}`, {
+      method: 'PATCH',
+      headers: mobHeaders,
+      body: JSON.stringify({ status: 'done' }),
+    });
+    expect(mobPatchDesk.status).toBe(200);
+    const mobPatchText = await mobPatchDesk.text();
+    const mobPatchJson = JSON.parse(mobPatchText) as { todo: { playbookId?: string; playbookParams?: unknown } };
+    expect(mobPatchJson.todo.playbookId).toBeUndefined();
+    expect(mobPatchJson.todo.playbookParams).toBeUndefined();
+    expect(mobPatchText).not.toContain('desk-only-pb');
+    expect(mobPatchText).not.toContain('private-repo');
+
+    // Create, complete, and delete a Butler todo from mobile
+    const addRes = await fetch(`${mobOrigin}/api/cockpit/todos`, {
+      method: 'POST',
+      headers: mobHeaders,
+      body: JSON.stringify({ title: '核对今天增长数据', playbookId: 'desk-only-pb', playbookParams: { p: 'C:\\leak' } }),
+    });
+    expect(addRes.status).toBe(201);
+    const addText = await addRes.text();
+    expect(addText).not.toContain('desk-only-pb');
+    expect(addText).not.toContain('leak');
+    const createdTodo = (JSON.parse(addText) as { todo: { id: string; title: string } }).todo;
+    expect(createdTodo.title).toBe('核对今天增长数据');
+
+    const patchRes = await fetch(`${mobOrigin}/api/cockpit/todos/${createdTodo.id}`, {
+      method: 'PATCH',
+      headers: mobHeaders,
+      body: JSON.stringify({ status: 'done' }),
+    });
+    expect(patchRes.status).toBe(200);
+
+    // Capture a quick idea from mobile
+    const ideaRes = await fetch(`${mobOrigin}/api/cockpit/ideas`, {
+      method: 'POST',
+      headers: mobHeaders,
+      body: JSON.stringify({ text: '把站点复盘结果自动推晨报' }),
+    });
+    expect(ideaRes.status).toBe(200);
+    const ideaBody = (await ideaRes.json()) as { ok: boolean; id: string };
+    expect(ideaBody.ok).toBe(true);
+    expect(ideaBody.id).toBeTruthy();
+
+    // Refresh deterministic briefing from mobile
+    const briefRes = await fetch(`${mobOrigin}/api/cockpit/briefing/refresh`, {
+      method: 'POST',
+      headers: mobHeaders,
+      body: JSON.stringify({ forceAi: false }),
+    });
+    expect(briefRes.status).toBe(200);
+    const briefSnap = (await briefRes.json()) as { briefing?: { mode: string; headline: string } };
+    expect(briefSnap.briefing?.mode).toBe('deterministic');
+    expect((briefSnap.briefing?.headline ?? '').length).toBeGreaterThan(0);
+
+    // Check mobile snapshot has assistantName, todos, briefing, and ZERO leaked local paths or commands
+    const snapRes = await fetch(`${mobOrigin}/api/state`, { headers: { cookie: dev.cookie } });
+    expect(snapRes.status).toBe(200);
+    const snapText = await snapRes.text();
+    const snap = JSON.parse(snapText) as { cockpit?: { assistantName?: string; todos?: Array<{ id: string }>; briefing?: { headline: string } } };
+    expect(snap.cockpit?.assistantName).toBe('小管家');
+    expect(snap.cockpit?.todos?.some(t => t.id === createdTodo.id)).toBe(true);
+    expect(snap.cockpit?.briefing?.headline).toBeTruthy();
+    expect(snapText).not.toMatch(/[A-Z]:\\\\/i);
+    expect(snapText).not.toContain('scan.mjs');
+
+    const delRes = await fetch(`${mobOrigin}/api/cockpit/todos/${createdTodo.id}`, {
+      method: 'DELETE',
+      headers: mobHeaders,
+    });
+    expect(delRes.status).toBe(200);
+  });
+
+  it('T8: desktop group editing APIs & live card status overlay when a project launches/finishes today (while mobile strips projectPath)', async () => {
+    const { mainOrigin, mobOrigin, pairDevice, app } = await bootTestWorkbench({
+      writeCockpitConfig: (sDir, rDir) => {
+        const script = path.join(sDir, 'growth.mjs');
+        fs.writeFileSync(
+          script,
+          `process.stdout.write(JSON.stringify({
+            summary: 'growth ready',
+            cards: [{
+              id: 'daily-growth-test',
+              title: '每日增长开局清单',
+              summary: 'test',
+              metrics: [{ label: '待开局', value: '1', tone: 'warn' }],
+              items: [{ title: 'Alpha Site', subtitle: '待执行', badge: '待开局', tone: 'warn', projectPath: ${JSON.stringify(rDir)} }],
+              suggestedPlaybook: { playbookId: 'launch-growth', label: '发车' }
+            }]
+          }));`,
+          'utf8',
+        );
+        fs.writeFileSync(
+          path.join(sDir, 'cockpit.json'),
+          JSON.stringify({
+            version: 1,
+            timezone: 'Asia/Shanghai',
+            playbooks: [
+              { id: 'growth-scan', name: 'Growth Scan', kind: 'script', riskLevel: 'read', command: [process.execPath, script], cwd: rDir, allowMobile: true },
+              {
+                id: 'launch-growth',
+                name: 'Launch Growth',
+                kind: 'cli_session',
+                riskLevel: 'read',
+                agent: 'fake',
+                promptTemplate: 'run growth for {{projectName}}',
+                allowMobile: true,
+                paramsSchema: [{ name: 'projectId', label: '项目', type: 'projectId', required: true }],
+              },
+            ],
+          }),
+          'utf8',
+        );
+      },
+    });
+
+    const deskHeaders = { 'content-type': 'application/json', origin: mainOrigin };
+    const dev = await pairDevice('Overlay Phone');
+
+    // Trigger growth-scan -> card starts with badge '待开局' and metric '待开局'=1
+    const trig = await fetch(`${mainOrigin}/api/cockpit/playbooks/growth-scan/trigger`, {
+      method: 'POST',
+      headers: { ...deskHeaders, 'idempotency-key': 't8-scan-1' },
+      body: JSON.stringify({ params: {} }),
+    });
+    expect(trig.status).toBe(202);
+
+    let cardItem: { badge?: string; projectId?: string; liveStatus?: string } | undefined;
+    for (let i = 0; i < 60; i++) {
+      const c = app.cockpit.snapshot().cards.find(x => x.id === 'daily-growth-test');
+      if (c?.items?.[0]) {
+        cardItem = c.items[0];
+        break;
+      }
+      await new Promise(r => setTimeout(r, 30));
+    }
+    expect(cardItem?.badge).toBe('待开局');
+    expect(cardItem?.projectId).toBeTruthy();
+
+    // Launch a session on that project -> card item status MUST dynamically update away from '待开局' AND metric drops to '0'!
+    const launchRes = await fetch(`${mainOrigin}/api/cockpit/playbooks/launch-growth/trigger`, {
+      method: 'POST',
+      headers: { ...deskHeaders, 'idempotency-key': 't8-launch-1' },
+      body: JSON.stringify({ params: { projectId: cardItem!.projectId } }),
+    });
+    expect(launchRes.status).toBe(202);
+
+    let updatedCard: { items?: Array<{ badge?: string; liveStatus?: string }>; metrics?: Array<{ label: string; value: string }> } | undefined;
+    for (let i = 0; i < 40; i++) {
+      const c = app.cockpit.snapshot().cards.find(x => x.id === 'daily-growth-test');
+      if (c?.items?.[0]?.badge && c.items[0].badge !== '待开局') {
+        updatedCard = c;
+        break;
+      }
+      await new Promise(r => setTimeout(r, 40));
+    }
+    expect(updatedCard?.items?.[0]?.badge).not.toBe('待开局');
+    expect(updatedCard?.metrics?.find(m => m.label === '待开局')?.value).toBe('0');
+
+    // Mobile snapshot MUST strip projectPath from card items!
+    const mobStateText = await (await fetch(`${mobOrigin}/api/state`, { headers: { cookie: dev.cookie } })).text();
+    expect(mobStateText).not.toContain('projectPath');
+
+    // Desktop group CRUD APIs: create 2 custom groups, assign project, rename, reorder
+    const g1Res = await fetch(`${mainOrigin}/api/cockpit/groups`, { method: 'POST', headers: deskHeaders, body: JSON.stringify({ name: '分类甲' }) });
+    expect(g1Res.status).toBe(201);
+    const g2Res = await fetch(`${mainOrigin}/api/cockpit/groups`, { method: 'POST', headers: deskHeaders, body: JSON.stringify({ name: '分类乙' }) });
+    expect(g2Res.status).toBe(201);
+    const g2Snap = (await g2Res.json()) as { groups: Array<{ id: string; name: string }> };
+    const g1 = g2Snap.groups.find(g => g.name === '分类甲')!;
+    const g2 = g2Snap.groups.find(g => g.name === '分类乙')!;
+
+    const assignRes = await fetch(`${mainOrigin}/api/cockpit/groups/assign`, {
+      method: 'POST',
+      headers: deskHeaders,
+      body: JSON.stringify({ projectId: cardItem!.projectId, groupId: g2.id }),
+    });
+    expect(assignRes.status).toBe(200);
+    const assignedSnap = (await assignRes.json()) as { projectLinks: Record<string, { groupId: string }> };
+    expect(assignedSnap.projectLinks[cardItem!.projectId!]?.groupId).toBe(g2.id);
+
+    const renRes = await fetch(`${mainOrigin}/api/cockpit/groups/${g2.id}`, {
+      method: 'PATCH',
+      headers: deskHeaders,
+      body: JSON.stringify({ name: '底层底座与工具' }),
+    });
+    expect(renRes.status).toBe(200);
+    const reorderedRes = await fetch(`${mainOrigin}/api/cockpit/groups/reorder`, {
+      method: 'POST',
+      headers: deskHeaders,
+      body: JSON.stringify({ groupIds: [g2.id, g1.id] }),
+    });
+    expect(reorderedRes.status).toBe(200);
+    const finalSnap = (await reorderedRes.json()) as { groups: Array<{ id: string; name: string }> };
+    expect(finalSnap.groups[0].name).toBe('底层底座与工具');
+  });
+
+  it('T9: card deduplication, exact actionKey isolation (unrelated session never lights routine), todo-to-session live loop + auto-close + mobile lanes redaction', async () => {
+    const { mainOrigin, mobOrigin, pairDevice, app, project, repoDir } = await bootTestWorkbench({
+      writeCockpitConfig: (sDir, rDir) => {
+        const yamlPath = path.join(sDir, 'projects-t9.yaml');
+        fs.writeFileSync(
+          yamlPath,
+          `version: 1\nprojects:\n  - id: site-t9\n    name: Site T9\n    path: ${rDir.replaceAll('\\', '/')}\n    types: [web-site, growth]\n`,
+          'utf8',
+        );
+        const oldRunCardScript = path.join(sDir, 't9-run-card.mjs');
+        fs.writeFileSync(
+          oldRunCardScript,
+          `process.stdout.write(JSON.stringify({
+            summary: 'old run',
+            cards: [
+              {
+                id: 'site-review-due-2026-12-15',
+                title: '站点到期复盘提醒',
+                summary: '旧版 12-15 报告（44天）',
+                severity: 'warn',
+                updatedAt: 1700000001000
+              },
+              {
+                id: 'daily-growth-t9',
+                title: '每日增长清单',
+                summary: '1 站待开局',
+                severity: 'info',
+                metrics: [{ label: '待开局', value: '1', tone: 'warn' }],
+                items: [{ title: 'Site T9', subtitle: '待执行', badge: '待开局', tone: 'warn', projectPath: ${JSON.stringify(rDir)} }],
+                suggestedPlaybook: { playbookId: 'launch-growth-t9', label: '启动今日增长' }
+              }
+            ]
+          }));`,
+          'utf8',
+        );
+        const freshConnScript = path.join(sDir, 't9-conn.mjs');
+        fs.writeFileSync(
+          freshConnScript,
+          `process.stdout.write(JSON.stringify({
+            version: 0,
+            ttlSec: 300,
+            cards: [{
+              id: 'site-review-due-2026-12-16',
+              title: '站点到期复盘提醒',
+              summary: '新版 12-16 报告（43天）',
+              severity: 'warn',
+              updatedAt: 1799999999000
+            }]
+          }));`,
+          'utf8',
+        );
+
+        fs.writeFileSync(
+          path.join(sDir, 'cockpit.json'),
+          JSON.stringify({
+            version: 1,
+            timezone: 'Asia/Shanghai',
+            projectsRegistry: {
+              path: yamlPath,
+              defaultGroup: { id: 'other', name: '其他', order: 99 },
+              groups: [{ id: 'growth', name: '出海站与增长', order: 1, matchTypes: ['web-site', 'growth'] }],
+            },
+            connectors: [
+              { id: 'rev-conn', name: '复盘连接器', groupId: 'growth', command: [process.execPath, freshConnScript], timeoutMs: 10000 },
+            ],
+            playbooks: [
+              {
+                id: 'scan-t9',
+                name: '扫描 T9',
+                groupId: 'growth',
+                kind: 'script',
+                riskLevel: 'read',
+                command: [process.execPath, oldRunCardScript],
+                cwd: rDir,
+                allowMobile: true,
+                paramsSchema: [],
+              },
+              {
+                id: 'launch-growth-t9',
+                name: '启动今日增长',
+                groupId: 'growth',
+                kind: 'cli_session',
+                riskLevel: 'read',
+                agent: 'codex',
+                promptTemplate: 'Run growth for {{projectName}}',
+                allowMobile: false,
+                paramsSchema: [{ name: 'projectId', label: '项目', type: 'projectId', required: true }],
+              },
+            ],
+          }),
+          'utf8',
+        );
+      },
+    });
+
+    const projId = project.id;
+    const deskHeaders = { 'content-type': 'application/json', origin: mainOrigin };
+    const dev = await pairDevice('T9 Phone');
+
+    // Run scan-t9 and refresh connector -> 12-15 run card & 12-16 connector card MUST dedupe to 1 newer card!
+    await fetch(`${mainOrigin}/api/cockpit/playbooks/scan-t9/trigger`, {
+      method: 'POST',
+      headers: { ...deskHeaders, 'idempotency-key': 't9-scan-1' },
+      body: JSON.stringify({ params: {} }),
+    });
+    await app.cockpit.refreshConnector('all');
+    for (let i = 0; i < 60; i++) {
+      if (app.cockpit.snapshot().cards.some(c => c.id === 'daily-growth-t9')) break;
+      await new Promise(r => setTimeout(r, 30));
+    }
+    const snap1 = app.cockpit.snapshot();
+    const reviewCards = snap1.cards.filter(c => c.title === '站点到期复盘提醒');
+    expect(reviewCards).toHaveLength(1);
+    expect(reviewCards[0].id).toBe('site-review-due-2026-12-16');
+    expect(reviewCards[0].summary).toContain('43天');
+
+    // Start an UNRELATED ordinary task on repoDir -> growth routine item MUST stay '待开局' / 'idle'!
+    const unrelatedRes = await fetch(`${mainOrigin}/api/tasks`, {
+      method: 'POST',
+      headers: deskHeaders,
+      body: JSON.stringify({ projectId: projId, agent: 'codex', title: '普通调试任务', prompt: 'just debug' }),
+    });
+    expect(unrelatedRes.status).toBe(200);
+    const snapAfterUnrelated = app.cockpit.snapshot();
+    const growthCard1 = snapAfterUnrelated.cards.find(c => c.id === 'daily-growth-t9');
+    expect(growthCard1?.items?.[0]?.badge).toBe('待开局');
+    const growthLane1 = snapAfterUnrelated.lanes.find(l => l.groupId === 'growth')!;
+    const routineAct1 = growthLane1.actions.find(a => a.kind === 'routine' && a.projectId === projId);
+    expect(routineAct1?.liveState).toBe('idle');
+
+    // Create a Todo bound to launch-growth-t9 and trigger with origin -> live state updates + returns linkedSessionId + auto-closes on approve
+    const todoRes = await fetch(`${mainOrigin}/api/cockpit/todos`, {
+      method: 'POST',
+      headers: deskHeaders,
+      body: JSON.stringify({
+        title: '推进 Site T9 今日增长',
+        groupId: 'growth',
+        projectId: projId,
+        playbookId: 'launch-growth-t9',
+        playbookParams: { projectId: projId },
+      }),
+    });
+    const createdTodo = ((await todoRes.json()) as { todo: { id: string } }).todo;
+
+    const trigRes = await fetch(`${mainOrigin}/api/cockpit/playbooks/launch-growth-t9/trigger`, {
+      method: 'POST',
+      headers: { ...deskHeaders, 'idempotency-key': 't9-trig-1' },
+      body: JSON.stringify({
+        params: { projectId: projId },
+        origin: { kind: 'todo', todoId: createdTodo.id, actionKey: `launch-growth-t9::${projId}` },
+      }),
+    });
+    expect(trigRes.status).toBe(202);
+    const trigJson = (await trigRes.json()) as { run: { runId: string; linkedTaskId?: string; linkedSessionId?: string } };
+    expect(trigJson.run.linkedSessionId).toBeTruthy();
+    expect(trigJson.run.linkedTaskId).toBeTruthy();
+
+    // Verify lane action linked immediately
+    const snapAfterLaunch = app.cockpit.snapshot();
+    const growthLane2 = snapAfterLaunch.lanes.find(l => l.groupId === 'growth')!;
+    const todoAct = growthLane2.actions.find(a => a.todoId === createdTodo.id);
+    expect(todoAct?.linkedTaskId).toBe(trigJson.run.linkedTaskId);
+    expect(todoAct?.linkedSessionId).toBe(trigJson.run.linkedSessionId);
+    expect(['running', 'needs_you', 'review']).toContain(todoAct?.liveState);
+
+    // Archive linked task -> cli_session reconciles to 'succeeded' & todo auto-closes with closedBy='auto'
+    const approveRes = await fetch(`${mainOrigin}/api/tasks/${encodeURIComponent(trigJson.run.linkedTaskId!)}/archive`, {
+      method: 'POST',
+      headers: deskHeaders,
+      body: '{}',
+    });
+    expect(approveRes.status).toBe(200);
+    const snapAfterApprove = app.cockpit.snapshot();
+    const reconciledRun = snapAfterApprove.runs.find(r => r.runId === trigJson.run.runId);
+    expect(reconciledRun?.status).toBe('succeeded');
+    const closedTodo = snapAfterApprove.todos.find(t => t.id === createdTodo.id)!;
+    expect(closedTodo.status).toBe('done');
+    expect(closedTodo.closedBy).toBe('auto');
+
+    // User manually reopens todo -> stays open AND lane action resets to liveState='idle' (not stale 'done'!)
+    const reopenRes = await fetch(`${mainOrigin}/api/cockpit/todos/${encodeURIComponent(createdTodo.id)}`, {
+      method: 'PATCH',
+      headers: deskHeaders,
+      body: JSON.stringify({ status: 'open' }),
+    });
+    expect(reopenRes.status).toBe(200);
+    const snapAfterReopen = app.cockpit.snapshot();
+    const reopenedTodo = snapAfterReopen.todos.find(t => t.id === createdTodo.id)!;
+    expect(reopenedTodo.status).toBe('open');
+    const reopenedLaneAct = snapAfterReopen.lanes
+      .find(l => l.groupId === 'growth')!
+      .actions.find(a => a.todoId === createdTodo.id)!;
+    expect(reopenedLaneAct.liveState).toBe('idle');
+
+    // Mobile GET /api/cockpit/runs/:id MUST also strip desktop-only playbookId & linkedSessionId!
+    const mobRunRes = await fetch(`${mobOrigin}/api/cockpit/runs/${encodeURIComponent(trigJson.run.runId)}`, {
+      headers: { cookie: dev.cookie },
+    });
+    expect(mobRunRes.status).toBe(200);
+    const mobRunText = await mobRunRes.text();
+    expect(mobRunText).not.toContain('launch-growth-t9');
+    expect(mobRunText).not.toContain(trigJson.run.linkedSessionId!);
+
+    // Mobile 47801 cockpit snapshot MUST strip desktop-only playbookId ('launch-growth-t9'), linkedSessionId in lanes/todos/cards/runs, and repoDir path!
+    const mobStateJson = (await (await fetch(`${mobOrigin}/api/state`, { headers: { cookie: dev.cookie } })).json()) as {
+      cockpit?: { lanes?: unknown; personalActions?: unknown; todos?: unknown; cards?: unknown; runs?: unknown };
+    };
+    const mobCockpitText = JSON.stringify(mobStateJson.cockpit);
+    expect(mobCockpitText).not.toContain('launch-growth-t9');
+    expect(mobCockpitText).not.toContain(repoDir.replaceAll('\\', '/'));
+    const mobLanesAndTodosText = JSON.stringify({
+      lanes: mobStateJson.cockpit?.lanes,
+      personalActions: mobStateJson.cockpit?.personalActions,
+      todos: mobStateJson.cockpit?.todos,
+      cards: mobStateJson.cockpit?.cards,
+      runs: mobStateJson.cockpit?.runs,
+    });
+    expect(mobLanesAndTodosText).not.toContain(trigJson.run.linkedSessionId!);
+  }, 15_000);
+
+  it('T10: guards B1-B6 (fallback lane without projectsRegistry, sibling same-project item isolation, cross-project modal retargeting, mobile hashed actionKey redaction, and exited session actionKey release)', async () => {
+    const { mainOrigin, mobOrigin, pairDevice, app, project, repoDir } = await bootTestWorkbench({
+      writeCockpitConfig: (sDir, rDir) => {
+        const secretPathTitle = path.join(rDir, 'secret-sub', 'task-b').replaceAll('\\', '/');
+        const dualConn = path.join(sDir, 'dual-conn.mjs');
+        fs.writeFileSync(
+          dualConn,
+          `process.stdout.write(JSON.stringify({
+            version: 0,
+            ttlSec: 300,
+            cards: [{
+              id: 'dual-items-card',
+              title: '同仓双条目脉搏',
+              summary: '2 条同项目例行',
+              severity: 'warn',
+              items: [
+                { title: '条目A', subtitle: '待执行 A', badge: '待开局', tone: 'warn', projectPath: ${JSON.stringify(rDir)} },
+                { title: ${JSON.stringify(secretPathTitle)}, subtitle: '待执行 B', badge: '待开局', tone: 'warn', projectPath: ${JSON.stringify(rDir)} }
+              ],
+              suggestedPlaybook: { playbookId: 'dual-pb', label: '启动例行' }
+            }]
+          }));`,
+          'utf8',
+        );
+        // Intentionally NO projectsRegistry -> groups is empty -> fallback lane MUST preserve cards & actions (B6)
+        fs.writeFileSync(
+          path.join(sDir, 'cockpit.json'),
+          JSON.stringify({
+            version: 1,
+            timezone: 'Asia/Shanghai',
+            connectors: [
+              { id: 'dual-conn', name: '双条目连接器', groupId: 'ungrouped', command: [process.execPath, dualConn], timeoutMs: 10000 },
+            ],
+            playbooks: [
+              {
+                id: 'dual-pb',
+                name: '双条目例行',
+                groupId: 'ungrouped',
+                kind: 'cli_session',
+                riskLevel: 'read',
+                agent: 'codex',
+                promptTemplate: 'Run {{projectName}}',
+                allowMobile: true,
+                paramsSchema: [{ name: 'projectId', label: '项目', type: 'projectId', required: true }],
+              },
+            ],
+          }),
+          'utf8',
+        );
+      },
+    });
+
+    const deskHeaders = { 'content-type': 'application/json', origin: mainOrigin };
+    const dev = await pairDevice('T10 Phone');
+    await app.cockpit.refreshConnector('all');
+
+    // B6: Unconfigured projectsRegistry still renders fallback lane with pulse card AND both sibling actions A & B (B2)
+    const snap0 = app.cockpit.snapshot();
+    const fallbackLane = snap0.lanes.find(l => l.groupId === 'ungrouped');
+    expect(fallbackLane).toBeTruthy();
+    expect(fallbackLane!.pulseCards.some(c => c.id === 'dual-items-card')).toBe(true);
+    expect(fallbackLane!.actions).toHaveLength(2);
+    const actA = fallbackLane!.actions.find(a => a.title.startsWith('条目A'))!;
+    const actB = fallbackLane!.actions.find(a => a.title.includes('secret-sub'))!;
+    expect(actA).toBeTruthy();
+    expect(actB).toBeTruthy();
+
+    // B1: Mobile snapshot MUST scrub local path in title AND never leak raw path inside actionKey or id!
+    const mobSnapText = await (await fetch(`${mobOrigin}/api/cockpit/state`, { headers: { cookie: dev.cookie } })).text();
+    expect(mobSnapText).not.toContain('secret-sub');
+    expect(mobSnapText).not.toContain(repoDir.replaceAll('\\', '/'));
+
+    // B2: Trigger ONLY item B -> item B turns active while sibling item A on the SAME project stays 'idle'/'待开局'!
+    const trigB = await fetch(`${mainOrigin}/api/cockpit/playbooks/dual-pb/trigger`, {
+      method: 'POST',
+      headers: { ...deskHeaders, 'idempotency-key': 't10-item-b-1' },
+      body: JSON.stringify({
+        params: { projectId: project.id },
+        origin: { kind: 'routine', cardId: 'dual-items-card', cardItemKey: actB.cardItemKey },
+      }),
+    });
+    expect(trigB.status).toBe(202);
+    const snapAfterB = app.cockpit.snapshot();
+    const cardAfterB = snapAfterB.cards.find(c => c.id === 'dual-items-card')!;
+    expect(cardAfterB.items![0].badge).toBe('待开局'); // item A untouched!
+    expect(cardAfterB.items![1].badge).not.toBe('待开局'); // item B updated!
+    const laneAfterB = snapAfterB.lanes.find(l => l.groupId === 'ungrouped')!;
+    expect(laneAfterB.actions.find(a => a.id === actA.id)?.liveState).toBe('idle');
+    expect(laneAfterB.actions.find(a => a.id === actB.id)?.liveState).not.toBe('idle');
+
+    // B3: Create a second project B2; open todo bound to project A, but trigger targeting project B2 -> todo A MUST NOT be linked!
+    const repoB2 = path.join(path.dirname(repoDir), 'repo-b2');
+    fs.mkdirSync(repoB2, { recursive: true });
+    const projB2 = (await (
+      await fetch(`${mainOrigin}/api/projects`, {
+        method: 'POST',
+        headers: deskHeaders,
+        body: JSON.stringify({ name: 'Repo B2', path: repoB2 }),
+      })
+    ).json()) as { id: string };
+    const todoA = (
+      (await (
+        await fetch(`${mainOrigin}/api/cockpit/todos`, {
+          method: 'POST',
+          headers: deskHeaders,
+          body: JSON.stringify({ title: '项目A专属待办', projectId: project.id, playbookId: 'dual-pb' }),
+        })
+      ).json()) as { todo: { id: string } }
+    ).todo;
+    const crossTrig = await fetch(`${mainOrigin}/api/cockpit/playbooks/dual-pb/trigger`, {
+      method: 'POST',
+      headers: { ...deskHeaders, 'idempotency-key': 't10-cross-1' },
+      body: JSON.stringify({
+        params: { projectId: projB2.id },
+        origin: { kind: 'todo', todoId: todoA.id, actionKey: `dual-pb::${project.id}` },
+      }),
+    });
+    expect(crossTrig.status).toBe(202);
+    const todoAAfter = app.cockpit.snapshot().todos.find(t => t.id === todoA.id)!;
+    expect(todoAAfter.links).toBeUndefined();
+
+    // B4: Simulate exited session (exitCode=0) while task remains active -> reconcile releases actionKey so re-trigger succeeds (202, not 409)
+    const runB2Id = ((await crossTrig.json()) as { run: { runId: string; linkedTaskId: string } }).run;
+    app.cockpit.runs.reconcileCliSessionRuns(
+      [{ id: runB2Id.linkedTaskId, projectId: projB2.id, title: 'x', prompt: 'x', agent: 'codex', createdAt: 1, phase: 'active', phaseSince: 1, sessionId: 'gone-sess' } as any],
+      [{ id: 'gone-sess', taskId: runB2Id.linkedTaskId, agent: 'codex', status: 'exited', statusSince: Date.now(), exitCode: 0 } as any],
+      Date.now(),
+    );
+    // Legacy unhashed actionKey persisted in todos.json MUST be re-hashed before leaving mobile 47801 (Codex B1)
+    const legacyProjectedTodo = projectTodoForMobile(
+      {
+        id: 'todo_legacy',
+        title: '旧版待办',
+        priority: 'normal',
+        status: 'open',
+        source: 'manual',
+        projectId: project.id,
+        playbookId: 'dual-pb',
+        links: { actionKey: `dual-pb::${project.id}::C:/Users/secret/legacy-path` },
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      new Set(['dual-pb']),
+    );
+    expect(legacyProjectedTodo.links?.actionKey).toMatch(new RegExp(`^dual-pb::${project.id}::h_[0-9a-f]{12}$`));
+    expect(JSON.stringify(legacyProjectedTodo)).not.toContain('legacy-path');
+    const legacyProjectedAction = projectActionForMobile(
+      {
+        id: 'todo:todo_legacy',
+        kind: 'todo',
+        groupId: 'ungrouped',
+        title: '旧版待办',
+        priority: 'normal',
+        liveState: 'idle',
+        projectId: project.id,
+        playbookId: 'dual-pb',
+        actionKey: `dual-pb::${project.id}::C:/Users/secret/legacy-path`,
+      },
+      new Set(['dual-pb']),
+    );
+    expect(legacyProjectedAction.actionKey).toMatch(new RegExp(`^dual-pb::${project.id}::h_[0-9a-f]{12}$`));
+    expect(JSON.stringify(legacyProjectedAction)).not.toContain('legacy-path');
+
+    const reTrigB2 = await fetch(`${mainOrigin}/api/cockpit/playbooks/dual-pb/trigger`, {
+      method: 'POST',
+      headers: { ...deskHeaders, 'idempotency-key': 't10-cross-2' },
+      body: JSON.stringify({ params: { projectId: projB2.id }, agent: 'claude' }),
+    });
+    expect(reTrigB2.status).toBe(202);
+    const reTrigJson = (await reTrigB2.json()) as { run: { summary?: string; linkedTaskId?: string } };
+    expect(reTrigJson.run.summary).toContain('claude');
+
+    // Invalid/unknown agent override MUST be rejected with 400 invalid-agent
+    const badAgentRes = await fetch(`${mainOrigin}/api/cockpit/playbooks/dual-pb/trigger`, {
+      method: 'POST',
+      headers: { ...deskHeaders, 'idempotency-key': 't10-bad-agent-1' },
+      body: JSON.stringify({ params: { projectId: projB2.id }, agent: 'unknown-cli-xyz' }),
+    });
+    expect(badAgentRes.status).toBe(400);
+  }, 15_000);
+
+  it('T11: multi-project batch trigger supports per-project agent override, partial skip, write-local confirmation, and mobile projection', async () => {
+    const { mainOrigin, mobOrigin, pairDevice, project, repoDir } = await bootTestWorkbench({
+      writeCockpitConfig: (sDir) => {
+        fs.writeFileSync(
+          path.join(sDir, 'cockpit.json'),
+          JSON.stringify({
+            version: 1,
+            timezone: 'Asia/Shanghai',
+            playbooks: [
+              {
+                id: 'batch-growth',
+                name: '每日增长批量发车',
+                groupId: 'growth',
+                kind: 'cli_session',
+                riskLevel: 'write-local',
+                agent: 'codex',
+                promptTemplate: '开始今天的增长任务：{{projectName}}',
+                allowMobile: true,
+                paramsSchema: [{ name: 'projectId', label: '项目', type: 'projectId', required: true }],
+              },
+            ],
+          }),
+          'utf8',
+        );
+      },
+    });
+
+    const deskHeaders = { 'content-type': 'application/json', origin: mainOrigin };
+    const dev = await pairDevice('T11 Phone');
+
+    // Add 2 more projects
+    const repo2 = path.join(path.dirname(repoDir), 'site-2');
+    const repo3 = path.join(path.dirname(repoDir), 'site-3');
+    fs.mkdirSync(repo2, { recursive: true });
+    fs.mkdirSync(repo3, { recursive: true });
+    const proj2 = (await (
+      await fetch(`${mainOrigin}/api/projects`, {
+        method: 'POST',
+        headers: deskHeaders,
+        body: JSON.stringify({ name: 'Site 2', path: repo2 }),
+      })
+    ).json()) as { id: string };
+    const proj3 = (await (
+      await fetch(`${mainOrigin}/api/projects`, {
+        method: 'POST',
+        headers: deskHeaders,
+        body: JSON.stringify({ name: 'Site 3', path: repo3 }),
+      })
+    ).json()) as { id: string };
+
+    // 1. Missing write-local confirmation -> 409 confirmation-required
+    const unconfirmedRes = await fetch(`${mainOrigin}/api/cockpit/playbooks/batch-growth/trigger-batch`, {
+      method: 'POST',
+      headers: { ...deskHeaders, 'idempotency-key': 't11-unconf' },
+      body: JSON.stringify({
+        agent: 'codex',
+        items: [{ params: { projectId: project.id } }, { params: { projectId: proj2.id } }],
+      }),
+    });
+    expect(unconfirmedRes.status).toBe(409);
+
+    // 2. Duplicate project in same batch -> 400
+    const dupRes = await fetch(`${mainOrigin}/api/cockpit/playbooks/batch-growth/trigger-batch`, {
+      method: 'POST',
+      headers: { ...deskHeaders, 'idempotency-key': 't11-dup' },
+      body: JSON.stringify({
+        agent: 'codex',
+        confirmed: true,
+        items: [{ params: { projectId: project.id } }, { params: { projectId: project.id } }],
+      }),
+    });
+    expect(dupRes.status).toBe(400);
+
+    // 3. Valid desktop batch with mixed per-project agents (project1 -> default codex, proj2 -> claude)
+    const batch1Res = await fetch(`${mainOrigin}/api/cockpit/playbooks/batch-growth/trigger-batch`, {
+      method: 'POST',
+      headers: { ...deskHeaders, 'idempotency-key': 't11-batch-1' },
+      body: JSON.stringify({
+        agent: 'codex',
+        confirmed: true,
+        items: [
+          { params: { projectId: project.id } },
+          { params: { projectId: proj2.id }, agent: 'claude' },
+        ],
+      }),
+    });
+    expect(batch1Res.status).toBe(202);
+    const batch1 = (await batch1Res.json()) as {
+      startedCount: number;
+      skippedCount: number;
+      failedCount: number;
+      results: Array<{ projectId: string; agent: string; status: string; sessionId?: string; run?: { summary?: string } }>;
+    };
+    expect(batch1.startedCount).toBe(2);
+    expect(batch1.skippedCount).toBe(0);
+    expect(batch1.failedCount).toBe(0);
+    expect(batch1.results[0].agent).toBe('codex');
+    expect(batch1.results[0].sessionId).toBeTruthy();
+    expect(batch1.results[1].agent).toBe('claude');
+    expect(batch1.results[1].run?.summary).toContain('claude');
+
+    // 4. Mobile batch with 1 already-running project (proj2) + 1 fresh project (proj3) -> partial skip + mobile projection strips sessionId!
+    const mobBatchRes = await fetch(`${mobOrigin}/api/cockpit/playbooks/batch-growth/trigger-batch`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-shoal-mobile': '1',
+        origin: mobOrigin,
+        cookie: dev.cookie,
+        'idempotency-key': 't11-mob-batch-1',
+      },
+      body: JSON.stringify({
+        agent: 'agy',
+        confirmed: true,
+        items: [
+          { params: { projectId: proj2.id } },
+          { params: { projectId: proj3.id } },
+        ],
+      }),
+    });
+    expect(mobBatchRes.status).toBe(202);
+    const mobBatchText = await mobBatchRes.text();
+    const mobBatch = JSON.parse(mobBatchText) as {
+      startedCount: number;
+      skippedCount: number;
+      failedCount: number;
+      results: Array<{ projectId: string; status: string; sessionId?: string; run?: { linkedSessionId?: string } }>;
+    };
+    expect(mobBatch.startedCount).toBe(1);
+    expect(mobBatch.skippedCount).toBe(1);
+    expect(mobBatch.failedCount).toBe(0);
+    expect(mobBatch.results.find(r => r.projectId === proj2.id)?.status).toBe('skipped');
+    expect(mobBatch.results.find(r => r.projectId === proj3.id)?.status).toBe('started');
+    // Mobile MUST NOT leak sessionId or linkedSessionId or local paths
+    for (const item of mobBatch.results) {
+      expect(item.sessionId).toBeUndefined();
+      expect(item.run?.linkedSessionId).toBeUndefined();
+    }
+    expect(mobBatchText).not.toContain(repo3.replaceAll('\\', '/'));
+  }, 20_000);
 });

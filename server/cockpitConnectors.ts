@@ -90,10 +90,14 @@ export function sanitizeCardInputList(rawCards: unknown): { cards: CockpitCardIn
         if (!iTitle) continue;
         const subtitle = cut(io.subtitle, 200);
         const badge = cut(io.badge, 32);
+        const projectId = typeof io.projectId === 'string' && io.projectId.trim() ? io.projectId.trim().slice(0, 80) : undefined;
+        const projectPath = typeof io.projectPath === 'string' && io.projectPath.trim() ? io.projectPath.trim().slice(0, 400) : undefined;
         items.push({
           title: iTitle,
           ...(subtitle ? { subtitle } : {}),
           ...(badge ? { badge } : {}),
+          ...(projectId ? { projectId } : {}),
+          ...(projectPath ? { projectPath } : {}),
           tone: asTone(io.tone),
         });
       }
@@ -113,8 +117,10 @@ export function sanitizeCardInputList(rawCards: unknown): { cards: CockpitCardIn
       }
     }
 
+    const rawDedupeKey = typeof o.dedupeKey === 'string' ? o.dedupeKey.trim().slice(0, 80) : '';
     out.push({
       id,
+      ...(rawDedupeKey ? { dedupeKey: rawDedupeKey } : {}),
       title,
       summary,
       severity: asSeverity(o.severity),

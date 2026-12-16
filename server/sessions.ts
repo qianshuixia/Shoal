@@ -7,7 +7,7 @@ import xtermHeadless from '@xterm/headless';
 import type { AgentKind, HookBody, InteractiveInputReason, InteractiveKey, PendingInputReason, PendingInputState, PermissionMode, ReasoningEffort, ServerMsg, SessionInfo } from '../shared/protocol.ts';
 
 const { Terminal: HeadlessTerminal } = xtermHeadless;
-import { formatCoalescedDelegations, isDeepAgent, isSingleLineSlashCommand, MAX_INTERACTIVE_TEXT } from '../shared/protocol.ts';
+import { formatCoalescedDelegations, isDeepAgent, isSingleLineSlashCommand, MAX_INTERACTIVE_TEXT, stripUnsafeControlChars } from '../shared/protocol.ts';
 import { agyConversationState, agyUserStatusLine, buildLaunch, codexPeerAuthPolicy, userStatusLine } from './agents.ts';
 import type { LaunchCliMeta } from './agents.ts';
 import { getRefreshedWinPathDirs } from './cliRegistry.ts';
@@ -3564,7 +3564,7 @@ export class SessionManager {
       group === 'delegation'
         ? formatCoalescedDelegations(texts)
         : texts.map(t => t.trim()).filter(Boolean).join('\n\n---\n\n');
-    let text = item.text;
+    let text = stripUnsafeControlChars(item.text);
     if (item.system && !item.silent && item.coalesceGroup) {
       let extraPruned = 0;
       while (s.queue.length > 0) {
@@ -3576,7 +3576,7 @@ export class SessionManager {
           extraPruned++;
           continue;
         }
-        const candidateText = formatBatch(item.coalesceGroup, [...batch.map(b => b.text), next.text]);
+        const candidateText = stripUnsafeControlChars(formatBatch(item.coalesceGroup, [...batch.map(b => b.text), next.text]));
         if (candidateText.length > MAX_COALESCE_CHARS) break;
         s.queue.shift();
         batch.push(next);

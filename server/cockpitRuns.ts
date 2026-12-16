@@ -11,9 +11,12 @@ import type {
   CockpitLockMode,
   CockpitLockTarget,
   CockpitRiskLevel,
+  CockpitRunOrigin,
   CockpitRunStatus,
   CockpitRunView,
   Project,
+  SessionInfo,
+  Task,
 } from '../shared/protocol.ts';
 import {
   CockpitConfigError,
@@ -107,6 +110,8 @@ export interface CockpitRunRecord {
     slotKey?: string;
     idempotencyKey?: string;
   };
+  origin?: CockpitRunOrigin;
+  actionKey?: string;
   params: Record<string, unknown>;
   groupId?: string;
   projectId?: string;
@@ -331,6 +336,8 @@ export function toRunView(r: CockpitRunRecord): CockpitRunView {
       ...(r.trigger.scheduleId ? { scheduleId: r.trigger.scheduleId } : {}),
       ...(r.trigger.slotKey ? { slotKey: r.trigger.slotKey } : {}),
     },
+    ...(r.origin ? { origin: { ...r.origin } } : {}),
+    ...(r.actionKey ? { actionKey: r.actionKey } : {}),
     ...(r.groupId ? { groupId: r.groupId } : {}),
     ...(r.projectId ? { projectId: r.projectId } : {}),
     status: r.status,
@@ -459,6 +466,73 @@ export class CockpitRunManager {
     return [...this.runs.values()]
       .sort((a, b) => b.createdAt - a.createdAt)
       .slice(0, limit);
+  }
+
+  getAllRuns(): CockpitRunRecord[] {
+    return [...this.runs.values()].sort((a, b) => b.createdAt - a.createdAt);
+  }
+
+  findActiveRunByActionKey(actionKey: string): CockpitRunRecord | undefined {
+    for (const r of this.runs.values()) {
+      if (r.actionKey !== actionKey) continue;
+      if (r.status === 'claimed' || r.status === 'running' || r.status === 'approved_executing') {
+        return r;
+      }
+    }
+    return undefined;
+  }
+
+  reconcileCliSessionRuns(tasks: readonly Task[], sessions: readonly SessionInfo[], curNow: number): boolean {
+    const taskById = new Map(tasks.map(t => [t.id, t]));
+    const sessById = new Map(sessions.map(s => [s.id, s]));
+    let changed = false;
+    for (const run of this.runs.values()) {
+      if (run.kind !== 'cli_session' || !run.linkedTaskId) continue;
+      if (
+        run.status === 'succeeded' ||
+        run.status === 'failed' ||
+        run.status === 'rejected' ||
+        run.status === 'expired' ||
+        run.status === 'invalidated'
+      ) {
+        continue;
+      }
+      const task = taskById.get(run.linkedTaskId);
+      if (!task) {
+        // Task was deleted -> invalidate run so routine is NOT falsely marked completed today
+        run.status = 'invalidated';
+        run.finishedAt = run.finishedAt ?? curNow;
+        run.summary = '关联任务已删除';
+        this.saveRun(run);
+        changed = true;
+        continue;
+      }
+      if (task.sessionId && task.sessionId !== run.linkedSessionId) {
+        run.linkedSessionId = task.sessionId;
+        this.saveRun(run);
+        changed = true;
+      }
+      if (task.phase === 'approved' || task.phase === 'archived') {
+        run.status = 'succeeded';
+        run.finishedAt = task.phaseSince || curNow;
+        this.saveRun(run);
+        changed = true;
+        continue;
+      }
+      const sess = run.linkedSessionId ? sessById.get(run.linkedSessionId) : undefined;
+      // If Task is still 'active' (never reached review/approved) and its session exited (any exitCode including 0 or null after restart)
+      // or no longer exists, release the actionKey so relaunching never gets permanently wedged on 409.
+      if (task.phase === 'active' && (!sess || sess.status === 'exited')) {
+        const exitCode = sess?.exitCode ?? null;
+        run.status = exitCode !== null && exitCode !== 0 ? 'failed' : 'invalidated';
+        run.exitCode = exitCode;
+        run.finishedAt = sess?.statusSince || curNow;
+        run.summary = exitCode !== null && exitCode !== 0 ? `会话异常退出 (code ${exitCode})` : '关联会话已结束';
+        this.saveRun(run);
+        changed = true;
+      }
+    }
+    return changed;
   }
 
   listPendingApprovals(): CockpitApprovalRecord[] {
@@ -745,6 +819,10 @@ export class CockpitRunManager {
     for (const run of this.runs.values()) {
       if (handledRunIds.has(run.runId)) continue;
       if (run.status === 'claimed' || run.status === 'running' || run.status === 'approved_executing') {
+        // cli_session runs follow their linked Task/Session via reconcileCliSessionRuns rather than being falsely marked unknown_outcome on restart
+        if (run.kind === 'cli_session' && run.linkedTaskId) {
+          continue;
+        }
         if (run.lockMode === 'exclusive') {
           run.status = 'stalled';
           run.errorCode = 'restarted_while_running';
@@ -903,6 +981,8 @@ export class CockpitRunManager {
     playbook: CockpitPlaybookConfig;
     params: Record<string, unknown>;
     trigger: CockpitRunRecord['trigger'];
+    origin?: CockpitRunOrigin;
+    actionKey?: string;
     runId?: string;
   }): CockpitRunRecord {
     const { playbook, params, trigger } = opts;
@@ -931,6 +1011,8 @@ export class CockpitRunManager {
       riskLevel: playbook.riskLevel,
       lockMode: playbook.lockMode,
       trigger,
+      ...(opts.origin ? { origin: opts.origin } : {}),
+      ...(opts.actionKey ? { actionKey: opts.actionKey } : {}),
       params,
       groupId: playbook.groupId,
       ...(projectId ? { projectId } : {}),

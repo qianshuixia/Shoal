@@ -313,9 +313,15 @@ const SYSTEM_PROMPT_TAG = /^\s*<(?:task-notification|system-reminder|command-mes
 
 export const isSystemPromptText = (text: string): boolean => SYSTEM_PROMPT_TAG.test(text);
 
+// Strip NUL (\u0000) and unsafe C0/DEL control bytes (preserving \t, \n, \r) so Windows CreateProcessW argv
+// and PTY bracketed pastes can never be truncated mid-string by an embedded NUL byte.
+const UNSAFE_CTRL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
+
+export const stripUnsafeControlChars = (text: string): string => text.replace(UNSAFE_CTRL_RE, '');
+
 // Display-time sanitizer for stored prompt previews (drops legacy system XML payloads and leading markdown '# ').
 export const cleanPreviewText = (text: string): string => {
-  const trimmed = text.trim();
+  const trimmed = stripUnsafeControlChars(text).trim();
   if (!trimmed || isSystemPromptText(trimmed)) return '';
   return trimmed.replace(/^#+\s+/, '').trim();
 };
@@ -1902,9 +1908,11 @@ export function composeSessionInstructions(opts: {
 
 // First prompt of a delegated task; `review` makes it a read-only reviewer, `plan` a read-only advisor.
 export function delegationPrompt(parent: { title: string; agent: AgentKind }, brief: string, opts?: { mode?: DelegationMode }): string {
+  const safeTitle = stripUnsafeControlChars(parent.title).replace(/\s+/g, ' ').trim() || '主任务';
+  const safeBrief = stripUnsafeControlChars(brief).trim();
   if (opts?.mode === 'plan') {
     return [
-      `你是任务「${parent.title}」（${agentLabel(parent.agent)}）请来的独立方案顾问。只按下面「任务」里给的问题和背景出方案。`,
+      `你是任务「${safeTitle}」（${agentLabel(parent.agent)}）请来的独立方案顾问。只按下面「任务」里给的问题和背景出方案。`,
       '',
       '- 只读：不修改、创建或删除项目文件，不提交，不安装依赖，不运行会改动工作区或外部状态的命令；可以读文件、搜索、运行只读检查（若任务说明禁用工具则不调工具）。',
       '- 独立出方案：不要猜主任务倾向哪种做法；需要时自己读代码和资料核实现状。任务给了现有版本请你改进的（例如界面文案），在回复里给出替代版本和理由，不直接改文件。',
@@ -1913,12 +1921,12 @@ export function delegationPrompt(parent: { title: string; agent: AgentKind }, br
       '- 不要调用 `shoal` 向其他会话发送、委派或转发消息（本 CLI 内部只读子代理不受限）。',
       '',
       '## 任务',
-      brief.trim(),
+      safeBrief,
     ].join('\n');
   }
   if (opts?.mode === 'review') {
     return [
-      `你是任务「${parent.title}」（${agentLabel(parent.agent)}）请来的独立评审者。只按下面「任务」里给的评审对象和角度评审。`,
+      `你是任务「${safeTitle}」（${agentLabel(parent.agent)}）请来的独立评审者。只按下面「任务」里给的评审对象和角度评审。`,
       '',
       '- 只读：不修改、创建或删除项目文件，不提交，不安装依赖，不运行会改动工作区或外部状态的命令；可以读文件、搜索、运行只读检查（若任务说明明确要求不使用工具，则严禁调用任何工具）。',
       '- 用一条回复交付：默认第一行写「结论：PASS」或「结论：FAIL」，然后列 BLOCKING 和 NON-BLOCKING；若下面「任务」指定了专门输出格式（例如 `VERDICT: PASS` / `FAIL`），严格以任务说明为准。有 BLOCKING 就是 FAIL。每条写依据（文件:行号、命令输出或来源链接），没核实的标「未验证」。这条回复会自动送回主任务，不需要你自己回传。',
@@ -1927,11 +1935,11 @@ export function delegationPrompt(parent: { title: string; agent: AgentKind }, br
       '- 不要调用 `shoal` 向其他会话发送、委派或转发消息（本 CLI 内部只读子代理不受限）。',
       '',
       '## 任务',
-      brief.trim(),
+      safeBrief,
     ].join('\n');
   }
   return [
-    `你是任务「${parent.title}」（${agentLabel(parent.agent)}）委派的子任务执行者。只做下面「任务」里的事。`,
+    `你是任务「${safeTitle}」（${agentLabel(parent.agent)}）委派的子任务执行者。只做下面「任务」里的事。`,
     '',
     '- 完成后用一条回复交付：做了什么、改了哪些文件、跑了哪些检查和结果、还有什么没解决。若交付报告很长（超数千字），请在回复最开头写一段不超过 1500 字的 `## 交付摘要` 概括关键改动与验证结果，正文放其后。这条回复会自动送回主任务验收，不需要你自己回传。',
     '- 需求不清楚时直接在回复里提问并结束本轮，主任务会补充。',
@@ -1939,7 +1947,7 @@ export function delegationPrompt(parent: { title: string; agent: AgentKind }, br
     '- 不要再用 `shoal` 把任务委派或转发给其他 CLI。',
     '',
     '## 任务',
-    brief.trim(),
+    safeBrief,
   ].join('\n');
 }
 
@@ -2591,7 +2599,7 @@ export type CockpitRiskLevel = 'read' | 'write-local' | 'external';
 export type CockpitLockMode = 'none' | 'exclusive';
 export type CockpitLockTarget = 'cwd' | 'param:projectId' | { path: string };
 export type CockpitCardSeverity = 'info' | 'ok' | 'warn' | 'urgent';
-export type CockpitTone = 'neutral' | 'ok' | 'warn' | 'danger';
+export type CockpitTone = 'neutral' | 'info' | 'ok' | 'warn' | 'danger';
 
 export type CockpitRunStatus =
   | 'claimed'
@@ -2620,6 +2628,10 @@ export interface CockpitCardItem {
   subtitle?: string;
   badge?: string;
   tone?: CockpitTone;
+  projectId?: string;
+  projectPath?: string; // desktop-only hint resolved via canonicalPath; omitted on mobile
+  sessionId?: string; // dynamically overlaid live session id when linked project has activity today
+  liveStatus?: 'running' | 'needs_you' | 'review' | 'done';
 }
 
 export interface CockpitSuggestedPlaybook {
@@ -2630,6 +2642,7 @@ export interface CockpitSuggestedPlaybook {
 
 export interface CockpitCardInput {
   id: string;
+  dedupeKey?: string;
   title: string;
   summary: string;
   severity?: CockpitCardSeverity;
@@ -2645,6 +2658,7 @@ export interface CockpitCardView extends CockpitCardInput {
   sourceKind: 'connector' | 'run';
   sourceId: string;
   sourceName: string;
+  playbookId?: string; // set for run-sourced cards to allow one-click rescan
   groupId: string;
   stale?: boolean;
   degraded?: boolean;
@@ -2781,6 +2795,15 @@ export interface CockpitApprovalView {
   invalidReason?: string;
 }
 
+export interface CockpitRunOrigin {
+  kind: 'todo' | 'routine' | 'suggestion' | 'card' | 'launcher';
+  todoId?: string;
+  cardId?: string;
+  cardItemKey?: string;
+  suggestionId?: string;
+  actionKey?: string;
+}
+
 export interface CockpitRunView {
   runId: string;
   playbookId: string;
@@ -2792,6 +2815,8 @@ export interface CockpitRunView {
     scheduleId?: string;
     slotKey?: string;
   };
+  origin?: CockpitRunOrigin;
+  actionKey?: string;
   groupId?: string;
   projectId?: string;
   status: CockpitRunStatus;
@@ -2812,6 +2837,26 @@ export interface CockpitRunView {
     note: string;
     releasedLock?: boolean;
   };
+}
+
+export interface CockpitBatchTriggerItemResult {
+  projectId: string;
+  projectName: string;
+  agent: AgentKind;
+  status: 'started' | 'skipped' | 'failed';
+  run?: CockpitRunView;
+  code?: string;
+  message?: string;
+  /** Desktop only; never populated on mobile (47801) responses. */
+  sessionId?: string;
+}
+
+export interface CockpitBatchTriggerResponse {
+  playbookId: string;
+  startedCount: number;
+  skippedCount: number;
+  failedCount: number;
+  results: CockpitBatchTriggerItemResult[];
 }
 
 export interface CockpitQuotaPoolView {
@@ -2852,8 +2897,142 @@ export interface CockpitAuditEntry {
   detail?: string;
 }
 
+export type ButlerTodoStatus = 'open' | 'done' | 'snoozed' | 'dismissed';
+export type ButlerTodoPriority = 'high' | 'normal' | 'low';
+
+export interface ButlerTodoLinks {
+  runId?: string;
+  taskId?: string;
+  sessionId?: string;
+  actionKey?: string;
+}
+
+export interface ButlerTodoItem {
+  id: string;
+  title: string;
+  note?: string;
+  priority: ButlerTodoPriority;
+  status: ButlerTodoStatus;
+  source: 'manual' | 'brief' | 'playbook';
+  groupId?: string;
+  projectId?: string;
+  playbookId?: string;
+  playbookParams?: Record<string, unknown>;
+  suggestionKey?: string;
+  links?: ButlerTodoLinks;
+  closedBy?: 'user' | 'auto';
+  manualOverrideAt?: number;
+  snoozeUntilDate?: string; // YYYY-MM-DD in configured timezone
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type ButlerLiveState = 'idle' | 'running' | 'needs_you' | 'review' | 'done' | 'failed';
+
+export interface ButlerActionView {
+  id: string;
+  kind: 'todo' | 'routine' | 'suggestion';
+  groupId: string;
+  title: string;
+  subtitle?: string;
+  note?: string;
+  priority: ButlerTodoPriority;
+  liveState: ButlerLiveState;
+  liveBadge?: string;
+  projectId?: string;
+  projectName?: string;
+  playbookId?: string;
+  playbookLabel?: string;
+  playbookParams?: Record<string, unknown>;
+  todoId?: string;
+  suggestionId?: string;
+  cardId?: string;
+  cardItemKey?: string;
+  actionKey?: string;
+  linkedTaskId?: string;
+  linkedSessionId?: string;
+  linkedRunId?: string;
+  closedBy?: 'user' | 'auto';
+  updatedAt?: number;
+}
+
+export interface ButlerLaneView {
+  groupId: string;
+  name: string;
+  order: number;
+  summary: string;
+  collapsedByDefault: boolean;
+  counts: {
+    needsYou: number;
+    running: number;
+    openActions: number;
+    doneToday: number;
+    activeProjects: number;
+  };
+  actions: ButlerActionView[];
+  doneTodayActions: ButlerActionView[];
+  pulseCards: CockpitCardView[];
+  activeProjects: string[];
+  backlog: {
+    staleReviewCount: number;
+    dirtyRepoCount: number;
+  };
+}
+
+export interface ButlerProjectSignal {
+  projectId: string;
+  source: 'status_file' | 'tasks_file' | 'git' | 'shoal';
+  stage?: string;
+  summary?: string;
+  nextStep?: string;
+  blocker?: string;
+  branch?: string;
+  dirtyCount?: number;
+  lastCommitAt?: number;
+  lastCommitSubject?: string;
+  activeTaskCount: number;
+  needsAttentionCount: number;
+  updatedAt: number;
+  activeScore: number;
+}
+
+export interface ButlerBriefPriority {
+  id: string;
+  title: string;
+  reason: string;
+  urgency: 'high' | 'normal';
+  projectId?: string;
+  playbookId?: string;
+  playbookParams?: Record<string, unknown>;
+}
+
+export interface ButlerSuggestion {
+  id: string;
+  title: string;
+  rationale: string;
+  category: 'focus' | 'risk' | 'growth' | 'cleanup';
+  projectId?: string;
+  suggestedPlaybook?: CockpitSuggestedPlaybook;
+  status: 'open' | 'accepted' | 'dismissed' | 'snoozed';
+}
+
+export interface ButlerBriefing {
+  date: string; // YYYY-MM-DD in configured timezone
+  mode: 'ai' | 'deterministic';
+  provider?: 'claude' | 'codex';
+  generatedAt: number;
+  greeting: string;
+  headline: string;
+  paragraphs: string[];
+  priorities: ButlerBriefPriority[];
+  suggestions: ButlerSuggestion[];
+  factPackBytes: number;
+  error?: string;
+}
+
 export interface CockpitSnapshot {
   configured: boolean; // true whenever <stateDir>/cockpit.json file exists (fail-closed)
+  assistantName: string; // display name for personal assistant home tab (default '管家')
   configError?: string;
   configWarnings: string[];
   timezone: string;
@@ -2868,6 +3047,16 @@ export interface CockpitSnapshot {
   pendingApprovals: CockpitApprovalView[];
   locks: CockpitLockView[]; // desktop-only; empty on mobile
   quotaPools: CockpitQuotaPoolView[];
+  briefing: ButlerBriefing;
+  briefingGenerating: boolean;
+  briefingAiEnabled: boolean;
+  briefingProvider: 'claude' | 'codex';
+  todos: ButlerTodoItem[];
+  lanes: ButlerLaneView[];
+  personalActions: ButlerActionView[];
+  personalDoneToday: ButlerActionView[];
+  projectSignals: Record<string, ButlerProjectSignal>;
+  ideaCaptureEnabled: boolean;
   updatedAt: number;
 }
 

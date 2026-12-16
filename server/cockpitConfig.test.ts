@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  CockpitGroupOverrideStore,
   buildProjectGrouping,
   loadCockpitConfig,
   loadCompiledMemoryForProject,
@@ -358,5 +359,62 @@ projects:
       'utf8',
     );
     expect(loadCompiledMemoryForProject(repoSym, loadCockpitConfig(dir))).toBeNull();
+  });
+
+  it('supports editable & draggable project group overrides without modifying read-only projects.yaml', () => {
+    const dir = mkTmp();
+    const repoA = path.join(dir, 'site-a');
+    const repoB = path.join(dir, 'miner-b');
+    fs.mkdirSync(repoA, { recursive: true });
+    fs.mkdirSync(repoB, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, 'cockpit.json'),
+      JSON.stringify({
+        version: 1,
+        projectsRegistry: {
+          path: path.join(dir, 'projects.yaml'),
+          defaultGroup: { id: 'infra', name: '底座工具', order: 2 },
+          groups: [
+            { id: 'growth', name: '出海站', order: 1, matchPathPrefix: [repoA, repoB] },
+            { id: 'infra', name: '底座工具', order: 2 },
+          ],
+        },
+      }),
+      'utf8',
+    );
+    fs.writeFileSync(path.join(dir, 'projects.yaml'), 'version: 1\nprojects: []\n', 'utf8');
+
+    const cfg = loadCockpitConfig(dir);
+    const projects = [
+      { id: 'pA', name: 'Site A', path: repoA, createdAt: 1 },
+      { id: 'pB', name: 'Miner B', path: repoB, createdAt: 2 },
+    ];
+    const store = new CockpitGroupOverrideStore(dir);
+
+    // Initially both match 'growth'
+    let grp = buildProjectGrouping(projects, cfg, store.get());
+    expect(grp.projectLinks.pB.groupId).toBe('growth');
+
+    // Drag pB into 'infra', rename 'infra' -> '底层底座与工具', create custom group, reorder, and reload from disk
+    store.assignProject({ projectId: 'pB', projectPath: repoB, targetGroupId: 'infra', currentGroups: grp.groups });
+    grp = buildProjectGrouping(projects, cfg, store.get());
+    expect(grp.projectLinks.pB.groupId).toBe('infra');
+
+    store.renameGroup('infra', '底层底座与工具', grp.groups);
+    const custom = store.createGroup('实验孵化', grp.groups);
+    grp = buildProjectGrouping(projects, cfg, store.get());
+    store.reorderGroups([custom.id, 'infra', 'growth'], grp.groups);
+
+    // Reload store from disk to verify persistence
+    const reloaded = new CockpitGroupOverrideStore(dir);
+    const grp2 = buildProjectGrouping(projects, cfg, reloaded.get());
+    expect(grp2.groups.map(g => g.name)).toEqual(['实验孵化', '底层底座与工具', '出海站']);
+    expect(grp2.projectLinks.pB.groupId).toBe('infra');
+    expect(grp2.projectLinks.pB.groupName).toBe('底层底座与工具');
+
+    // Deleting custom group succeeds cleanly
+    reloaded.deleteGroup(custom.id, grp2.groups);
+    const grp3 = buildProjectGrouping(projects, cfg, reloaded.get());
+    expect(grp3.groups.map(g => g.id)).toEqual(['infra', 'growth']);
   });
 });

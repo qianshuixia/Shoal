@@ -43,6 +43,15 @@ export async function mobilePatch<T>(url: string, body: unknown): Promise<T> {
   return handleResponse<T>(res);
 }
 
+export async function mobileDelete<T>(url: string): Promise<T> {
+  const res = await fetch(url, {
+    method: 'DELETE',
+    credentials: 'same-origin',
+    headers: { 'x-shoal-mobile': '1' },
+  });
+  return handleResponse<T>(res);
+}
+
 export async function mobileUploadImage(file: File): Promise<string> {
   const type = file.type || 'image/png';
   const res = await fetch('/api/attachments', {

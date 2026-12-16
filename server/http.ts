@@ -523,6 +523,16 @@ export function createApp(cfg: AppConfig) {
     const raw = JSON.stringify(m);
     for (const c of clients) if (c.readyState === 1) c.send(raw);
     mobile?.onServerMsg(m);
+    if (
+      m.t === 'task' ||
+      m.t === 'task-removed' ||
+      m.t === 'session' ||
+      m.t === 'project' ||
+      m.t === 'project-removed' ||
+      m.t === 'git'
+    ) {
+      cockpit?.notifyWorkbenchChanged();
+    }
   };
   const streamWatcher = createStreamWatcher({
     getSession: id => sessions.list().find(s => s.id === id),
@@ -1785,6 +1795,17 @@ export function createApp(cfg: AppConfig) {
         });
         return send(res, r.statusCode, r.body);
       }
+      const pbTriggerBatch = pathname.match(/^\/api\/cockpit\/playbooks\/([^/]+)\/trigger-batch$/);
+      if (method === 'POST' && pbTriggerBatch) {
+        const r = cockpit.triggerPlaybookBatch({
+          playbookId: safeDecode(pbTriggerBatch[1]),
+          body,
+          idempotencyKeyHeader: req.headers['idempotency-key'],
+          source: 'desktop',
+          actorId: 'desktop',
+        });
+        return send(res, r.statusCode, r.body);
+      }
       const schedCatchup = pathname.match(/^\/api\/cockpit\/schedules\/([^/]+)\/catchup$/);
       if (method === 'POST' && schedCatchup) {
         const r = cockpit.catchupSchedule({
@@ -1835,6 +1856,55 @@ export function createApp(cfg: AppConfig) {
           actorId: 'desktop',
         });
         return send(res, r.statusCode, r.body);
+      }
+      if (method === 'POST' && pathname === '/api/cockpit/briefing/refresh') {
+        const snap = await cockpit.refreshBriefing({
+          forceAi: Boolean(body.forceAi),
+          refreshData: Boolean(body.refreshData),
+          source: 'desktop',
+          actorId: 'desktop',
+        });
+        return send(res, 200, snap);
+      }
+      if (method === 'POST' && pathname === '/api/cockpit/todos') {
+        return send(res, 201, cockpit.addTodo({ body, source: 'desktop', actorId: 'desktop' }));
+      }
+      const todoMatch = pathname.match(/^\/api\/cockpit\/todos\/([^/]+)$/);
+      if (method === 'PATCH' && todoMatch) {
+        return send(res, 200, cockpit.updateTodo({ id: safeDecode(todoMatch[1]), body, source: 'desktop', actorId: 'desktop' }));
+      }
+      if (method === 'DELETE' && todoMatch) {
+        return send(res, 200, cockpit.deleteTodo({ id: safeDecode(todoMatch[1]), source: 'desktop', actorId: 'desktop' }));
+      }
+      const sugAct = pathname.match(/^\/api\/cockpit\/suggestions\/([^/]+)\/action$/);
+      if (method === 'POST' && sugAct) {
+        return send(res, 200, cockpit.actOnSuggestion({ suggestionId: safeDecode(sugAct[1]), body, source: 'desktop', actorId: 'desktop' }));
+      }
+      if (method === 'POST' && pathname === '/api/cockpit/ideas') {
+        return send(res, 200, await cockpit.captureIdea({ body, source: 'desktop', actorId: 'desktop' }));
+      }
+      if (method === 'POST' && pathname === '/api/cockpit/groups') {
+        const name = typeof body.name === 'string' ? body.name : '';
+        return send(res, 201, cockpit.createGroup(name));
+      }
+      if (method === 'POST' && pathname === '/api/cockpit/groups/reorder') {
+        const groupIds = Array.isArray(body.groupIds) ? body.groupIds.filter((x): x is string => typeof x === 'string') : [];
+        return send(res, 200, cockpit.reorderGroups(groupIds));
+      }
+      if (method === 'POST' && pathname === '/api/cockpit/groups/assign') {
+        const projectId = typeof body.projectId === 'string' ? body.projectId : '';
+        const groupId = typeof body.groupId === 'string' ? body.groupId : '';
+        const beforeProjectId = typeof body.beforeProjectId === 'string' ? body.beforeProjectId : undefined;
+        const afterProjectId = typeof body.afterProjectId === 'string' ? body.afterProjectId : undefined;
+        return send(res, 200, cockpit.assignProjectGroup({ projectId, groupId, beforeProjectId, afterProjectId }));
+      }
+      const grpMatch = pathname.match(/^\/api\/cockpit\/groups\/([^/]+)$/);
+      if (method === 'PATCH' && grpMatch) {
+        const name = typeof body.name === 'string' ? body.name : '';
+        return send(res, 200, cockpit.renameGroup(safeDecode(grpMatch[1]), name));
+      }
+      if (method === 'DELETE' && grpMatch) {
+        return send(res, 200, cockpit.deleteGroup(safeDecode(grpMatch[1])));
       }
       throw new HttpError(404, '未找到总控台接口');
     }
@@ -2672,7 +2742,13 @@ export function createApp(cfg: AppConfig) {
   cockpit = createCockpitController({
     stateDir: cfg.stateDir,
     getProjects: () => store.projects(),
+    getTasks: () => store.tasks(),
+    getSessions: () => sessions.list(),
+    getCards: () => store.cards(),
+    getActivity: () => activity.all(),
+    getGitMap: () => Object.fromEntries(gitMap),
     getQuotas: () => quota.all(),
+    getAvailableAgents: currentAgents,
     getActiveSessions: () => sessions.activeRepoSessions(),
     createTask: body => createTask(body),
     broadcastCockpit: snap => broadcast({ t: 'cockpit', cockpit: snap }),
@@ -2783,7 +2859,7 @@ export function createApp(cfg: AppConfig) {
   server.headersTimeout = 65_000;
 
   // Poll git, live usage, and transcript activity only while somebody is looking; unref so timers never keep the process alive.
-  const gitTimer = setInterval(() => { if (clients.size) void refreshAllGit(); }, 10_000);
+  const gitTimer = setInterval(() => { if (hasConnectedClients()) void refreshAllGit(); }, 10_000);
   gitTimer.unref();
   let lastCodexQuotaPollAt = 0;
   let lastAgyQuotaPollAt = 0;

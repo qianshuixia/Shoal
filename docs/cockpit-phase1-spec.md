@@ -98,7 +98,7 @@
   "version": 1,
   "timezone": "Asia/Shanghai",
   "projectsRegistry": {
-    "path": "G:/Workspace/example-kb/work/projects.yaml",
+    "path": "/path/to/example-kb/work/projects.yaml",
     "defaultGroup": { "id": "ungrouped", "name": "其他项目", "order": 99 },
     "groups": [
       { "id": "web", "name": "出海站群", "order": 1, "matchTypes": ["web-site", "seo", "tool-site", "ai-saas"] },
@@ -109,11 +109,11 @@
   },
   "connectors": [
     {
-      "id": "linkbase-summary",
+      "id": "queue-summary",
       "name": "外链进度总览",
       "groupId": "web",
-      "command": ["python", "G:/path/to/private-connectors/linkbase_cards.py"],
-      "cwd": "G:/path/to/linkbase",
+      "command": ["python", "/path/to/private-connectors/queue_cards.py"],
+      "cwd": "/path/to/queue-tool",
       "timeoutMs": 30000,
       "maxOutputBytes": 524288,
       "cacheTtlSec": 300,
@@ -129,8 +129,8 @@
       "kind": "script",
       "riskLevel": "read",
       "lockMode": "none",
-      "command": ["node", "G:/path/to/private-scripts/daily_growth_brief.mjs"],
-      "cwd": "G:/path/to/workspace",
+      "command": ["node", "/path/to/private-scripts/daily_growth_brief.mjs"],
+      "cwd": "/path/to/workspace",
       "timeoutMs": 60000,
       "allowMobile": true,
       "paramsSchema": [
@@ -145,8 +145,8 @@
       "kind": "script",
       "riskLevel": "read",
       "lockMode": "none",
-      "command": ["node", "G:/path/to/private-scripts/site_review_due_scan.mjs"],
-      "cwd": "G:/path/to/workspace",
+      "command": ["node", "/path/to/private-scripts/site_review_due_scan.mjs"],
+      "cwd": "/path/to/workspace",
       "timeoutMs": 60000,
       "allowMobile": true,
       "paramsSchema": []
@@ -178,8 +178,8 @@
       "approvalOnly": true,
       "lockMode": "exclusive",
       "lockTarget": "param:projectId",
-      "command": ["node", "G:/path/to/private-scripts/push_draft.mjs"],
-      "cwd": "G:/path/to/workspace",
+      "command": ["node", "/path/to/private-scripts/push_draft.mjs"],
+      "cwd": "/path/to/workspace",
       "timeoutMs": 60000,
       "allowMobile": false,
       "allowMobileApprove": true,
@@ -236,7 +236,7 @@
 
 - 执行：`spawn(cmd[0], cmd.slice(1), { cwd, shell: false, windowsHide: true, detached: process.platform !== 'win32', env })`，注入 `SHOAL_CONNECTOR_PROTOCOL=0`、`SHOAL_CONNECTOR_ID=<id>`。
 - 硬限制：超时 `timeoutMs`（默认 `30_000`，上限 `120_000`）；`stdout` 上限 `maxOutputBytes`（默认 `512 KB`，上限 `2 MB`）；`stderr` 截断保留最后 `8 KB`（手机端下发使用白名单错误码 + 强力脱敏，不透传任意原始路径）。
-- 租约红线：队列型连接器（如 `linkbase`）只能调用只读查询接口（如 `python lb.py report --json`），严禁调用会占租约的 `lb next`。
+- 租约红线：队列型连接器只能调用只读汇总查询接口（如 `report --json`），严禁调用会占用或推进任务租约的消费命令。
 - 输出 Schema：`{ version: 0, generatedAt?: number, ttlSec?: number, cards: CockpitCardInput[] }`（最多 50 张卡；每卡 `id`, `title <= 120`, `summary <= 600`, `severity`, `groupId`, `projectKey`, `metrics <= 6`, `items <= 20`, `suggestedPlaybook?`）。单连接器异常时保留旧缓存（标 `stale: true`）并附独立降级错误卡，绝不影响主进程。
 
 ---

@@ -136,7 +136,7 @@ process.stdout.write(JSON.stringify({
         ],
       },
       connectors: [
-        { id: 'linkbase-ro', name: '外链只读连接器', groupId: 'web', command: [process.execPath, connOk], timeoutMs: 10000 },
+        { id: 'queue-ro', name: '队列只读连接器', groupId: 'web', command: [process.execPath, connOk], timeoutMs: 10000 },
         { id: 'broken-conn', name: '离线测试连接器', groupId: 'tools', command: [process.execPath, connBad], timeoutMs: 10000 },
       ],
       playbooks: [
@@ -245,27 +245,56 @@ process.stdout.write(JSON.stringify({
     const page = await desktopCtx.newPage();
     await page.goto(mainOrigin);
 
-    // Sidebar should show track grouping toggle and '出海站群' track header
+    // Configured Shoal auto-lands on the '管家' home view
+    await expect(page.getByTestId('cockpit-view')).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByTestId('butler-brief')).toBeVisible();
+    await expect(page.getByTestId('butler-cmdbar')).toBeVisible();
+
+    // Quick-add a today todo via the command bar
+    await page.getByTestId('butler-cmd-input').fill('核对今日增长指标');
+    await page.getByTestId('butler-cmd-submit').click();
+    await expect(page.getByTestId('butler-todos').getByText('核对今日增长指标')).toBeVisible({ timeout: 10_000 });
+
+    // Open Projects Drawer to verify read-only track grouping across all tracks
+    await page.getByTestId('butler-open-projects-drawer').click();
+    await expect(page.getByTestId('butler-drawer-projects')).toBeVisible();
+    await expect(page.getByTestId('cockpit-track-web')).toBeVisible();
+    await expect(page.getByTestId('cockpit-track-tools')).toBeVisible();
+    await page.getByTestId('butler-drawer-projects').getByRole('button', { name: '关闭' }).click();
+
+    // Switch to '工作台' to verify sidebar track grouping still works cleanly
+    await page.getByTestId('tab-work').click();
     await expect(page.getByTestId('sidebar-group-toggle')).toBeVisible({ timeout: 10_000 });
     await expect(page.getByTestId('side-track-web')).toBeVisible();
 
-    // Switch to '今日驾驶舱'
+    // Switch back to '管家'
     await page.getByTestId('tab-cockpit').click();
     await expect(page.getByTestId('cockpit-view')).toBeVisible();
-    await expect(page.getByTestId('cockpit-quota-strip')).toBeVisible();
-    await expect(page.getByTestId('cockpit-track-web')).toBeVisible();
-    await expect(page.getByTestId('cockpit-track-tools')).toBeVisible();
 
-    // Refresh connectors -> healthy card + isolated degraded card appear
+    // Refresh connectors -> healthy pulse card + isolated degraded card appear inside their respective theme lanes
     await page.getByTestId('cockpit-refresh-connectors').click();
-    await expect(page.getByText('外链进度总览（只读）')).toBeVisible({ timeout: 10_000 });
-    await expect(page.getByText('离线测试连接器 · 连接器异常降级')).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByTestId('butler-lane-web').getByText('外链进度总览（只读）').first()).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByTestId('butler-lane-tools').getByText('离线测试连接器 · 连接器异常降级')).toBeVisible({ timeout: 10_000 });
 
-    // Trigger daily-growth-brief playbook -> generates daily card + pending approval card
-    await page.getByTestId('playbook-btn-daily-growth-brief').click();
+    // Open pulse detail drawer to verify 2-line stacked items never get squished
+    await page.getByTestId('cockpit-card-backlinks-summary').click();
+    await expect(page.getByTestId('butler-drawer-card')).toBeVisible();
+    await expect(page.getByTestId('butler-drawer-card').getByText('Alpha Site · 目录补链')).toBeVisible();
+    await page.getByTestId('butler-drawer-card').getByRole('button', { name: '关闭' }).click();
+
+    // Trigger daily-growth-brief playbook directly from the theme ActionRow -> generates pending approval card
+    await page.getByTestId('playbook-btn-daily-growth-brief').first().click();
     await page.getByRole('button', { name: '确认发车' }).click();
     await expect(page.getByText('确认归档今日增长草稿')).toBeVisible({ timeout: 10_000 });
-    await expect(page.getByText('Alpha Site · 到期复盘提醒')).toBeVisible({ timeout: 10_000 });
+
+    // Verify zero horizontal overflow at both 1440px and 1200px desktop viewports
+    const overflow1440 = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1);
+    expect(overflow1440).toBe(false);
+    await page.setViewportSize({ width: 1200, height: 800 });
+    await page.waitForTimeout(150);
+    const overflow1200 = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1);
+    expect(overflow1200).toBe(false);
+    await page.setViewportSize({ width: 1440, height: 900 });
 
     // Capture desktop screenshot for visual inspection
     await page.screenshot({ path: path.join(OUT, '01-desktop-cockpit.png'), fullPage: false });
@@ -291,10 +320,13 @@ process.stdout.write(JSON.stringify({
     });
 
     await expect(mobPage.getByTestId('mobile-cockpit')).toBeVisible({ timeout: 10_000 });
+    await expect(mobPage.getByTestId('mobile-butler-brief')).toBeVisible();
+    await expect(mobPage.getByTestId('mobile-capture-bar')).toBeVisible();
     // Free task creation button MUST be hidden in cockpit mode
     await expect(mobPage.getByTestId('mobile-new-task-btn')).toHaveCount(0);
     await expect(mobPage.getByText('确认归档今日增长草稿')).toBeVisible();
-    await expect(mobPage.getByText('外链进度总览（只读）')).toBeVisible();
+    await expect(mobPage.getByText('核对今日增长指标')).toBeVisible();
+    await expect(mobPage.getByText('外链进度总览（只读）').first()).toBeVisible();
 
     // Check zero horizontal overflow on 390px viewport
     const overflow = await mobPage.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1);

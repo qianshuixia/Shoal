@@ -821,4 +821,16 @@ describe('codex shell_environment_policy compatibility', () => {
       expect(l.args.join(' ')).not.toContain('shell_environment_policy');
     }
   });
+
+  it('strips embedded NUL bytes from prompt and instructions so Windows CreateProcessW never truncates delegated prompts', () => {
+    const poisoned = '你是任务「我要把 \u0000Shoal 演进为我的「个人 \u0000A\u0000I…」请来的独立评审者。\n\n## 任务\n完整正文';
+    for (const a of ['claude', 'codex', 'agy'] as const) {
+      const l = buildLaunch({ agent: a, sessionId: 'sid-nul', prompt: poisoned, instructions: '规则\u0000正文', stateDir });
+      for (const arg of l.args) {
+        expect(arg).not.toContain('\u0000');
+      }
+      if (l.verbatimArgs) expect(l.verbatimArgs).not.toContain('\u0000');
+      expect(l.args.join('\n')).toContain('完整正文');
+    }
+  });
 });

@@ -4,7 +4,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import os from 'node:os';
 import type { AgentKind, CliToolInfo, PermissionMode, ReasoningEffort } from '../shared/protocol.ts';
-import { isValidAgyModel, isValidModelForAgent, isValidReasoningEffort } from '../shared/protocol.ts';
+import { isValidAgyModel, isValidModelForAgent, isValidReasoningEffort, stripUnsafeControlChars } from '../shared/protocol.ts';
 import { buildSafeProcessLaunch, findExecutableWin, isCmdBatchPath, unwrapNpmCmdShim } from './cliRegistry.ts';
 import { findExecutable } from './platform.ts';
 
@@ -517,7 +517,7 @@ export function writeHookFiles(stateDir: string): void {
 }
 
 export function preparePrompt(prompt: string, sessionId: string, stateDir: string): string {
-  let p = prompt;
+  let p = stripUnsafeControlChars(prompt);
   if (p.length > 8000) {
     const file = path.join(stateDir, 'prompts', `${sessionId}.md`);
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -1437,7 +1437,8 @@ export function buildLaunch(opts: {
   peerAuthFile?: string; // session-scoped ephemeral peer auth file path (non-secret pointer for Codex shell_environment_policy)
   cliMeta?: LaunchCliMeta; // resolved executable & args for generic/custom CLIs (or fallback path for built-ins)
 }): Launch {
-  const { agent, sessionId, stateDir, resume, model, reasoningEffort, collabDir, extraDirs, instructionsDir, instructions, readOnly, peerAuthFile, cliMeta } = opts;
+  const { agent, sessionId, stateDir, resume, model, reasoningEffort, collabDir, extraDirs, instructionsDir, readOnly, peerAuthFile, cliMeta } = opts;
+  const instructions = opts.instructions !== undefined ? stripUnsafeControlChars(opts.instructions) : undefined;
   const fullAccess = opts.permissionMode !== 'normal' && !readOnly;
   const prompt = resume ? '' : preparePrompt(opts.prompt, sessionId, stateDir);
   const dirs = (extraDirs ?? []).filter(Boolean);

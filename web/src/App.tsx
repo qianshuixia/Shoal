@@ -104,6 +104,8 @@ const PINNED_KEY = 'wb.pinnedProjects';
 const SIDE_COLLAPSED_KEY = 'wb.sideCollapsed';
 const PROJECT_DRAG_PINNED = 'application/x-wb-project-pinned';
 const PROJECT_DRAG_UNPINNED = 'application/x-wb-project-unpinned';
+const PROJECT_DRAG_ANY = 'application/x-wb-project-any';
+const TRACK_DRAG_TYPE = 'application/x-wb-track';
 function loadOrder(): string[] {
   try {
     const v = JSON.parse(safeStorageGet(ORDER_KEY) ?? '[]');
@@ -197,6 +199,12 @@ export function App() {
   const [collapsed, setCollapsed] = useState<Set<string>>(loadCollapsed);
   const [notice, setNotice] = useState('');
   const [view, setView] = useState<View>('work');
+  const didAutoSelectHomeRef = useRef(false);
+  const userSwitchedViewRef = useRef(false);
+  const switchView = useCallback((next: View) => {
+    userSwitchedViewRef.current = true;
+    setView(next);
+  }, []);
   const [scale, setScale] = useState(loadScale);
   const zoomBy = (dir: 1 | -1) => setScale((v) => Math.min(SCALE_MAX, Math.max(SCALE_MIN, v + dir * SCALE_STEP)));
   const privacy = usePrivacy();
@@ -205,16 +213,23 @@ export function App() {
   const [backdropPopoverOpen, setBackdropPopoverOpen] = useState(false);
   const [settingsFocusSec, setSettingsFocusSec] = useState<{ id: SettingsSectionId; seq: number } | null>(null);
   const settingsFocusSeqRef = useRef(0);
+  useEffect(() => {
+    if (!didAutoSelectHomeRef.current && !userSwitchedViewRef.current && data.cockpit?.configured) {
+      didAutoSelectHomeRef.current = true;
+      setView('cockpit');
+    }
+  }, [data.cockpit?.configured]);
+
   const openSettingsAt = useCallback((id: SettingsSectionId) => {
-    setView('settings');
+    switchView('settings');
     setSettingsFocusSec({ id, seq: ++settingsFocusSeqRef.current });
-  }, []);
+  }, [switchView]);
   const [statsFocusTask, setStatsFocusTask] = useState<{ taskId: string; seq: number } | null>(null);
   const statsFocusSeqRef = useRef(0);
   const openUsageDetail = useCallback((taskId: string) => {
-    setView('stats');
+    switchView('stats');
     setStatsFocusTask({ taskId, seq: ++statsFocusSeqRef.current });
-  }, []);
+  }, [switchView]);
   const [liveRoomMessages, setLiveRoomMessages] = useState<Record<string, RoomMessage[]>>({});
   const [liveRoomCheckpoints, setLiveRoomCheckpoints] = useState<Record<string, RoomCheckpoint[]>>({});
   const [roomEventTick, setRoomEventTick] = useState<{ roomId: string; seq: number } | null>(null);
@@ -225,6 +240,7 @@ export function App() {
   const [filter, setFilter] = useState<SideFilter>(loadFilter);
   const [groupByTrack, setGroupByTrack] = useState(true);
   const [collapsedTracks, setCollapsedTracks] = useState<Set<string>>(() => new Set());
+  const [trackDropTarget, setTrackDropTarget] = useState<string | null>(null);
   const [expandedHistory, setExpandedHistory] = useState<Set<string>>(() => new Set());
   const [resumingAll, setResumingAll] = useState(false);
   const [archiveOpen, setArchiveOpen] = useState(() => safeStorageGet(ARCHIVE_OPEN_KEY) === '1');
@@ -984,13 +1000,15 @@ export function App() {
     }
   };
 
-  const setPhase = async (task: Task, action: 'approve' | 'archive' | 'unarchive') => {
+  const setPhase = async (task: Task, action: 'approve' | 'archive' | 'unarchive'): Promise<boolean> => {
     try {
       const payload = action === 'approve' ? { phaseSince: task.phaseSince } : {};
       const t = await post<Task>(`/api/tasks/${encodeURIComponent(task.id)}/${action}`, payload);
       setData((d) => ({ ...d, tasks: upsert(d.tasks, t) }));
+      return true;
     } catch (e) {
       setNotice(`${{ approve: '通过', archive: '归档', unarchive: '恢复' }[action]}失败：${(e as Error).message}`);
+      return false;
     }
   };
 
@@ -1199,6 +1217,99 @@ export function App() {
       : `已转发到「${r.task.title}」${tail}`);
   };
 
+  const applyCockpitSnap = useCallback((cockpit: Snapshot['cockpit']) => {
+    if (!cockpit) return;
+    setData((d) => ({ ...d, cockpit }));
+  }, []);
+
+  const createProjectGroup = useCallback(async (name: string): Promise<Snapshot['cockpit'] | null> => {
+    try {
+      const snap = await post<NonNullable<Snapshot['cockpit']>>('/api/cockpit/groups', { name });
+      applyCockpitSnap(snap);
+      setGroupByTrack(true);
+      setNotice(`已新建分类：${name}`);
+      return snap;
+    } catch (e) {
+      setNotice(`新建分类失败：${(e as Error).message}`);
+      return null;
+    }
+  }, [applyCockpitSnap]);
+
+  const renameProjectGroup = useCallback(async (groupId: string, name: string) => {
+    try {
+      const res = await fetch(`/api/cockpit/groups/${encodeURIComponent(groupId)}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name }),
+      });
+      const json = (await res.json().catch(() => ({}))) as NonNullable<Snapshot['cockpit']> & { error?: string };
+      if (!res.ok) throw new Error(json.error || `重命名失败 (${res.status})`);
+      applyCockpitSnap(json);
+      setNotice(`分类已重命名为「${name}」`);
+    } catch (e) {
+      setNotice(`重命名分类失败：${(e as Error).message}`);
+    }
+  }, [applyCockpitSnap]);
+
+  const deleteProjectGroup = useCallback(async (groupId: string, groupName: string) => {
+    try {
+      const res = await fetch(`/api/cockpit/groups/${encodeURIComponent(groupId)}`, { method: 'DELETE' });
+      const json = (await res.json().catch(() => ({}))) as NonNullable<Snapshot['cockpit']> & { error?: string };
+      if (!res.ok) throw new Error(json.error || `删除失败 (${res.status})`);
+      applyCockpitSnap(json);
+      setNotice(`已删除分类「${groupName}」（项目已移入其他分类）`);
+    } catch (e) {
+      setNotice(`删除分类失败：${(e as Error).message}`);
+    }
+  }, [applyCockpitSnap]);
+
+  const reorderProjectGroups = useCallback(async (groupIds: string[]) => {
+    try {
+      const snap = await post<NonNullable<Snapshot['cockpit']>>('/api/cockpit/groups/reorder', { groupIds });
+      applyCockpitSnap(snap);
+    } catch (e) {
+      setNotice(`调整分类顺序失败：${(e as Error).message}`);
+    }
+  }, [applyCockpitSnap]);
+
+  const assignProjectToGroup = useCallback(async (
+    projectId: string,
+    groupId: string,
+    pos?: { beforeProjectId?: string; afterProjectId?: string },
+  ) => {
+    try {
+      const snap = await post<NonNullable<Snapshot['cockpit']>>('/api/cockpit/groups/assign', {
+        projectId,
+        groupId,
+        ...(pos?.beforeProjectId ? { beforeProjectId: pos.beforeProjectId } : {}),
+        ...(pos?.afterProjectId ? { afterProjectId: pos.afterProjectId } : {}),
+      });
+      applyCockpitSnap(snap);
+    } catch (e) {
+      setNotice(`移动项目分类失败：${(e as Error).message}`);
+    }
+  }, [applyCockpitSnap]);
+
+  const openCreateGroupPrompt = useCallback((thenAssignProjectId?: string) => {
+    setRenamePrompt({
+      title: '新建项目分类',
+      label: '分类名称',
+      initialValue: '',
+      submitLabel: '创建',
+      onSubmit: async (nextName) => {
+        const name = nextName.trim();
+        if (!name) return '分类名称不能为空';
+        const snap = await createProjectGroup(name);
+        if (!snap) return '创建失败，请重试';
+        if (thenAssignProjectId) {
+          const created = snap.groups.find((g) => g.name === name);
+          if (created) await assignProjectToGroup(thenAssignProjectId, created.id);
+        }
+        return null;
+      },
+    });
+  }, [assignProjectToGroup, createProjectGroup]);
+
   const toggleProject = (id: string) =>
     setCollapsed((c) => {
       const next = new Set(c);
@@ -1346,6 +1457,42 @@ export function App() {
         onSelect: () => sendPathToTerminal(project.path),
       },
       ...pasteItems,
+      ...(data.cockpit && data.cockpit.groups.length > 0
+        ? [
+            { kind: 'sep' as const },
+            {
+              id: 'project-move-group',
+              label: '移动到分类',
+              submenu: {
+                items: [
+                  ...data.cockpit.groups.map((g): ContextMenuEntry => {
+                    const isCur = data.cockpit?.projectLinks[project.id]?.groupId === g.id;
+                    return {
+                      id: `project-move-group-${g.id}`,
+                      label: g.name,
+                      hint: isCur ? '当前' : undefined,
+                      disabled: isCur,
+                      onSelect: () => void assignProjectToGroup(project.id, g.id),
+                    };
+                  }),
+                  { kind: 'sep' as const },
+                  {
+                    id: 'project-move-group-new',
+                    label: '+ 新建分类并移入...',
+                    onSelect: () => openCreateGroupPrompt(project.id),
+                  },
+                ],
+              },
+            } as ContextMenuEntry,
+          ]
+        : [
+            { kind: 'sep' as const },
+            {
+              id: 'project-create-group',
+              label: '+ 新建分类并移入...',
+              onSelect: () => openCreateGroupPrompt(project.id),
+            } as ContextMenuEntry,
+          ]),
       { kind: 'sep' },
       {
         id: 'project-remove',
@@ -1634,8 +1781,8 @@ export function App() {
             </button>
           )}
           <span className="view-tabs" role="tablist" aria-label="视图">
-            <button role="tab" aria-selected={view === 'cockpit'} className={`view-tab ${view === 'cockpit' ? 'on' : ''}`} data-testid="tab-cockpit" onClick={() => setView('cockpit')}>
-              今日驾驶舱
+            <button role="tab" aria-selected={view === 'cockpit'} className={`view-tab ${view === 'cockpit' ? 'on' : ''}`} data-testid="tab-cockpit" onClick={() => switchView('cockpit')}>
+              {data.cockpit?.assistantName || '管家'}
               {(() => {
                 const c = data.cockpit;
                 const badge =
@@ -1645,10 +1792,10 @@ export function App() {
                 return badge > 0 ? <span className="tab-live-dot">{badge}</span> : null;
               })()}
             </button>
-            <button role="tab" aria-selected={view === 'work'} className={`view-tab ${view === 'work' ? 'on' : ''}`} data-testid="tab-work" onClick={() => setView('work')}>
+            <button role="tab" aria-selected={view === 'work'} className={`view-tab ${view === 'work' ? 'on' : ''}`} data-testid="tab-work" onClick={() => switchView('work')}>
               工作台
             </button>
-            <button role="tab" aria-selected={view === 'rooms'} className={`view-tab ${view === 'rooms' ? 'on' : ''}`} data-testid="tab-rooms" onClick={() => setView('rooms')}>
+            <button role="tab" aria-selected={view === 'rooms'} className={`view-tab ${view === 'rooms' ? 'on' : ''}`} data-testid="tab-rooms" onClick={() => switchView('rooms')}>
               群聊大厅
               {(() => {
                 const liveRooms = (data.rooms ?? []).reduce(
@@ -1658,10 +1805,10 @@ export function App() {
                 return liveRooms > 0 ? <span className="tab-live-dot">{liveRooms}</span> : null;
               })()}
             </button>
-            <button role="tab" aria-selected={view === 'stats'} className={`view-tab ${view === 'stats' ? 'on' : ''}`} data-testid="tab-stats" onClick={() => setView('stats')}>
+            <button role="tab" aria-selected={view === 'stats'} className={`view-tab ${view === 'stats' ? 'on' : ''}`} data-testid="tab-stats" onClick={() => switchView('stats')}>
               用量与配额
             </button>
-            <button role="tab" aria-selected={view === 'settings'} className={`view-tab ${view === 'settings' ? 'on' : ''}`} data-testid="tab-settings" onClick={() => setView('settings')}>
+            <button role="tab" aria-selected={view === 'settings'} className={`view-tab ${view === 'settings' ? 'on' : ''}`} data-testid="tab-settings" onClick={() => switchView('settings')}>
               设置
             </button>
           </span>
@@ -1883,9 +2030,18 @@ export function App() {
                     data-testid="sidebar-group-toggle"
                     onClick={() => setGroupByTrack((v) => !v)}
                   >
-                    {groupByTrack ? '平铺' : '按赛道'}
+                    {groupByTrack ? '平铺' : '按分类'}
                   </button>
                 )}
+                <button
+                  type="button"
+                  className="link side-group-toggle"
+                  data-testid="sidebar-add-group"
+                  title="新建项目分类"
+                  onClick={() => openCreateGroupPrompt()}
+                >
+                  + 分类
+                </button>
                 <span>{liveSessionsCount} 会话</span>
               </span>
             </div>
@@ -1903,7 +2059,8 @@ export function App() {
             </div>
           )}
           {(() => {
-            const renderProjectRow = ({ project, tasks: projectTasks }: (typeof projectEntries)[number]) => (
+            const isGroupedMode = Boolean(data.cockpit?.hasProjectGroups && groupByTrack);
+            const renderProjectRow = ({ project, tasks: projectTasks }: (typeof projectEntries)[number], groupId?: string) => (
               <ProjectGroup
                 key={project.id}
                 project={project}
@@ -1920,6 +2077,7 @@ export function App() {
                 onArchiveStopped={() => void archiveStopped(project)}
                 collapsed={collapsed.has(project.id)}
                 pinned={pinned.has(project.id)}
+                groupedMode={isGroupedMode}
                 onTogglePin={() => togglePinProject(project.id)}
                 agents={data.agents as AgentKind[]}
                 cliTools={data.cliTools}
@@ -1934,7 +2092,17 @@ export function App() {
                 onTaskContextMenu={openTaskMenu}
                 onOpenTaskContextMenuAt={openTaskMenuAt}
                 onToggle={() => toggleProject(project.id)}
-                onReorder={reorderProject}
+                onReorder={(dragged, target, after) => {
+                  if (isGroupedMode && groupId && groupId !== '__rest__') {
+                    void assignProjectToGroup(
+                      dragged,
+                      groupId,
+                      after ? { afterProjectId: target } : { beforeProjectId: target },
+                    );
+                  } else {
+                    reorderProject(dragged, target, after);
+                  }
+                }}
                 onQuick={(agent) => void quickCreate(project.id, agent)}
                 onOpen={(id) => showSession(id)}
                 onOpenChild={openChild}
@@ -1946,8 +2114,8 @@ export function App() {
               />
             );
 
-            if (!data.cockpit?.hasProjectGroups || !groupByTrack) {
-              return projectEntries.map(renderProjectRow);
+            if (!isGroupedMode || !data.cockpit) {
+              return projectEntries.map((entry) => renderProjectRow(entry));
             }
 
             const entryByProjectId = new Map(projectEntries.map((e) => [e.project.id, e]));
@@ -1962,32 +2130,125 @@ export function App() {
                   used.add(pid);
                 }
               }
-              if (items.length > 0) sections.push({ id: grp.id, name: grp.name, entries: items });
+              if (items.length > 0 || filter === 'all') {
+                sections.push({ id: grp.id, name: grp.name, entries: items });
+              }
             }
             const rest = projectEntries.filter((e) => !used.has(e.project.id));
             if (rest.length > 0) sections.push({ id: '__rest__', name: '其他项目', entries: rest });
 
+            const canDeleteGroup = data.cockpit.groups.length > 1;
             return sections.map((sec) => {
               const isFolded = collapsedTracks.has(sec.id);
+              const isRealGroup = sec.id !== '__rest__';
+              const isDropOver = trackDropTarget === sec.id;
               return (
-                <div key={sec.id} className="side-track-section" data-testid={`side-track-${sec.id}`}>
-                  <button
-                    type="button"
-                    className="side-track-head"
-                    onClick={() =>
-                      setCollapsedTracks((prev) => {
-                        const next = new Set(prev);
-                        if (next.has(sec.id)) next.delete(sec.id);
-                        else next.add(sec.id);
-                        return next;
-                      })
-                    }
+                <div
+                  key={sec.id}
+                  className={`side-track-section ${isDropOver ? 'is-drop-target' : ''}`}
+                  data-testid={`side-track-${sec.id}`}
+                >
+                  <div
+                    className={`side-track-head ${isDropOver ? 'is-drop-target' : ''}`}
+                    draggable={isRealGroup}
+                    onDragStart={(e) => {
+                      if (!isRealGroup) return;
+                      e.dataTransfer.setData(TRACK_DRAG_TYPE, sec.id);
+                      e.dataTransfer.effectAllowed = 'move';
+                    }}
+                    onDragOver={(e) => {
+                      if (!isRealGroup) return;
+                      const types = e.dataTransfer.types;
+                      if (!types.includes(PROJECT_DRAG_ANY) && !types.includes(TRACK_DRAG_TYPE)) return;
+                      e.preventDefault();
+                      e.dataTransfer.dropEffect = 'move';
+                      setTrackDropTarget(sec.id);
+                    }}
+                    onDragLeave={(e) => {
+                      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                        setTrackDropTarget((cur) => (cur === sec.id ? null : cur));
+                      }
+                    }}
+                    onDrop={(e) => {
+                      if (!isRealGroup) return;
+                      setTrackDropTarget(null);
+                      const draggedProj = e.dataTransfer.getData(PROJECT_DRAG_ANY);
+                      if (draggedProj) {
+                        e.preventDefault();
+                        void assignProjectToGroup(draggedProj, sec.id);
+                        return;
+                      }
+                      const draggedTrack = e.dataTransfer.getData(TRACK_DRAG_TYPE);
+                      if (draggedTrack && draggedTrack !== sec.id && data.cockpit) {
+                        e.preventDefault();
+                        const ids = data.cockpit.groups.map((g) => g.id).filter((id) => id !== draggedTrack);
+                        const at = ids.indexOf(sec.id);
+                        if (at >= 0) {
+                          ids.splice(at, 0, draggedTrack);
+                          void reorderProjectGroups(ids);
+                        }
+                      }
+                    }}
                   >
-                    <span className="side-track-arrow">{isFolded ? '▸' : '▾'}</span>
-                    <span className="side-track-name">{sec.name}</span>
+                    <button
+                      type="button"
+                      className="side-track-toggle"
+                      onClick={() =>
+                        setCollapsedTracks((prev) => {
+                          const next = new Set(prev);
+                          if (next.has(sec.id)) next.delete(sec.id);
+                          else next.add(sec.id);
+                          return next;
+                        })
+                      }
+                    >
+                      <span className="side-track-arrow">{isFolded ? '▸' : '▾'}</span>
+                      <span className="side-track-name">{sec.name}</span>
+                    </button>
+                    {isRealGroup && (
+                      <span className="side-track-tools">
+                        <button
+                          type="button"
+                          className="side-track-act"
+                          title="重命名分类"
+                          aria-label={`重命名分类：${sec.name}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setRenamePrompt({
+                              title: '重命名分类',
+                              label: '新名称',
+                              initialValue: sec.name,
+                              submitLabel: '保存',
+                              onSubmit: async (nextName) => {
+                                const trimmed = nextName.trim();
+                                if (!trimmed) return '分类名称不能为空';
+                                if (trimmed !== sec.name) await renameProjectGroup(sec.id, trimmed);
+                                return null;
+                              },
+                            });
+                          }}
+                        >
+                          ✎
+                        </button>
+                        {canDeleteGroup && (
+                          <button
+                            type="button"
+                            className="side-track-act is-danger"
+                            title="删除分类"
+                            aria-label={`删除分类：${sec.name}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void deleteProjectGroup(sec.id, sec.name);
+                            }}
+                          >
+                            ×
+                          </button>
+                        )}
+                      </span>
+                    )}
                     <span className="side-track-count">{sec.entries.length}</span>
-                  </button>
-                  {!isFolded && sec.entries.map(renderProjectRow)}
+                  </div>
+                  {!isFolded && sec.entries.map((entry) => renderProjectRow(entry, sec.id))}
                 </div>
               );
             });
@@ -2216,14 +2477,17 @@ export function App() {
         projects={sortedProjects}
         tasks={data.tasks}
         sessions={data.sessions}
+        cards={data.cards}
+        activity={data.activity ?? {}}
+        agents={data.agents}
         git={data.git}
         now={now}
         onOpenSession={(sid) => {
-          setView('work');
+          switchView('work');
           showSession(sid);
         }}
         onOpenProject={(pid) => {
-          setView('work');
+          switchView('work');
           setCollapsed((prev) => {
             if (!prev.has(pid)) return prev;
             const next = new Set(prev);
@@ -2232,6 +2496,35 @@ export function App() {
           });
           const firstTask = data.tasks.find((t) => !t.roomId && t.projectId === pid && t.phase !== 'archived' && t.sessionId);
           if (firstTask?.sessionId) showSession(firstTask.sessionId);
+        }}
+        onApproveTask={async (taskId) => {
+          const target = tasksById.get(taskId);
+          if (!target) {
+            setNotice('未找到该待验收任务');
+            return;
+          }
+          const ok = await setPhase(target, 'approve');
+          if (ok) setNotice(`已通过验收：${target.title}`);
+        }}
+        onQuickCreateTask={async (projectId, agent, prompt) => {
+          const res = await fetch('/api/tasks', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ projectId, agent, prompt }),
+          });
+          const json = (await res.json().catch(() => ({}))) as { task?: Task; session?: SessionInfo; error?: string };
+          if (!res.ok || !json.task || !json.session) {
+            setNotice(json.error || '拉起任务失败');
+            return;
+          }
+          setData((d) => ({
+            ...d,
+            tasks: upsert(d.tasks, json.task!),
+            sessions: upsert(d.sessions, json.session!),
+          }));
+          setNotice(`已发车：${json.task.title}`);
+          switchView('work');
+          showSession(json.session.id);
         }}
         onAddProjectFromRegistry={async (name, dirPath) => {
           const res = await fetch('/api/projects', {
@@ -2437,7 +2730,7 @@ function BranchChip({ git, onInspect }: { git: GitInfo; onInspect?: () => void }
   );
 }
 
-function ProjectGroup({ project, tasks, sessionsById, activityById, contextById, visibleIds, focusedId, now, filter, historyExpanded, onToggleHistory, onArchiveStopped, collapsed, pinned, onTogglePin, agents, cliTools, defaultAgent, git, onInspectChanges, onInspectFiles, ctxActive, activeTaskCtxId, onContextMenu, onOpenContextMenuAt, onTaskContextMenu, onOpenTaskContextMenuAt, onToggle, onReorder, onQuick, onOpen, onOpenChild, onRemove, onRemoveProject, onRename, onResume, onNotice }: {
+function ProjectGroup({ project, tasks, sessionsById, activityById, contextById, visibleIds, focusedId, now, filter, historyExpanded, onToggleHistory, onArchiveStopped, collapsed, pinned, groupedMode, onTogglePin, agents, cliTools, defaultAgent, git, onInspectChanges, onInspectFiles, ctxActive, activeTaskCtxId, onContextMenu, onOpenContextMenuAt, onTaskContextMenu, onOpenTaskContextMenuAt, onToggle, onReorder, onQuick, onOpen, onOpenChild, onRemove, onRemoveProject, onRename, onResume, onNotice }: {
   project: Project;
   tasks: Task[];
   sessionsById: Map<string, SessionInfo>;
@@ -2452,6 +2745,7 @@ function ProjectGroup({ project, tasks, sessionsById, activityById, contextById,
   onArchiveStopped(): void;
   collapsed: boolean;
   pinned: boolean;
+  groupedMode?: boolean;
   onTogglePin(): void;
   agents: AgentKind[];
   cliTools?: CliToolInfo[];
@@ -2635,12 +2929,13 @@ function ProjectGroup({ project, tasks, sessionsById, activityById, contextById,
         }}
         onDragStart={(e) => {
           e.dataTransfer.setData(pinned ? PROJECT_DRAG_PINNED : PROJECT_DRAG_UNPINNED, project.id);
+          e.dataTransfer.setData(PROJECT_DRAG_ANY, project.id);
           e.dataTransfer.effectAllowed = 'move';
           setDragging(true);
         }}
         onDragEnd={() => setDragging(false)}
         onDragOver={(e) => {
-          const dragType = pinned ? PROJECT_DRAG_PINNED : PROJECT_DRAG_UNPINNED;
+          const dragType = groupedMode ? PROJECT_DRAG_ANY : pinned ? PROJECT_DRAG_PINNED : PROJECT_DRAG_UNPINNED;
           if (!e.dataTransfer.types.includes(dragType)) return;
           e.preventDefault();
           e.dataTransfer.dropEffect = 'move';
@@ -2651,13 +2946,13 @@ function ProjectGroup({ project, tasks, sessionsById, activityById, contextById,
           if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setEdge(null);
         }}
         onDrop={(e) => {
-          const dragType = pinned ? PROJECT_DRAG_PINNED : PROJECT_DRAG_UNPINNED;
+          const dragType = groupedMode ? PROJECT_DRAG_ANY : pinned ? PROJECT_DRAG_PINNED : PROJECT_DRAG_UNPINNED;
           if (!e.dataTransfer.types.includes(dragType)) return;
           e.preventDefault();
           const after = edge === 'after';
           setEdge(null);
           const id = e.dataTransfer.getData(dragType);
-          if (id) onReorder(id, project.id, after);
+          if (id && id !== project.id) onReorder(id, project.id, after);
         }}
       >
         <button className="group-toggle" data-testid="project-toggle" title={privacy ? undefined : project.path} aria-expanded={!collapsed} onClick={onToggle}>

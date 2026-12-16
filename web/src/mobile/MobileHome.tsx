@@ -719,7 +719,7 @@ export function MobileHome({
                 ? ([
                     [
                       'cockpit',
-                      '今日',
+                      state.cockpit?.assistantName || '管家',
                       (state.cockpit?.pendingApprovals.length ?? 0) +
                         (state.cockpit?.schedules.filter((s) => s.missed && !s.missed.dismissed).length ?? 0),
                     ],
@@ -977,6 +977,7 @@ export function MobileHome({
               <MobileCockpit
                 cockpit={state.cockpit}
                 projects={state.projects}
+                agents={state.agents}
                 now={now}
                 restricted={effectiveMode === 'cockpit'}
                 onNotify={onNotify}

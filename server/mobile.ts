@@ -49,8 +49,10 @@ import type { SessionManager } from './sessions.ts';
 import type { Store } from './store.ts';
 import { createCfAccessVerifier, createTunnelManager, extractTunnelToken, normalizeTeamDomain } from './tunnel.ts';
 import {
+  projectBatchTriggerResponseForMobile,
   projectCockpitSnapshotForMobile,
   projectRunForMobile,
+  projectTodoForMobile,
   type CockpitController,
 } from './cockpit.ts';
 
@@ -1482,13 +1484,20 @@ export function createMobileController(handlers: MobileHandlers) {
     // ---- Cockpit mobile routes (allowed in both 'cockpit' and 'full' modes; always positive-whitelist projected!) ----
     if (handlers.cockpit && pathname.startsWith('/api/cockpit/')) {
       const cockpit = handlers.cockpit;
+      const getMobilePlaybookIds = () =>
+        new Set(
+          cockpit
+            .getConfig()
+            .playbooks.filter(p => p.allowMobile && !p.approvalOnly)
+            .map(p => p.id),
+        );
       if (method === 'GET' && pathname === '/api/cockpit/state') {
         return sendJson(res, 200, projectCockpitSnapshotForMobile(cockpit.snapshot(), mobileScrubber()));
       }
       const runMatch = pathname.match(/^\/api\/cockpit\/runs\/([^/]+)$/);
       if (method === 'GET' && runMatch) {
         const view = cockpit.getRunView(safeDecodeParam(runMatch[1]));
-        return sendJson(res, 200, projectRunForMobile(view, mobileScrubber()));
+        return sendJson(res, 200, projectRunForMobile(view, mobileScrubber(), getMobilePlaybookIds()));
       }
       const connRefresh = pathname.match(/^\/api\/cockpit\/connectors\/([^/]+)\/refresh$/);
       if (method === 'POST' && connRefresh) {
@@ -1507,8 +1516,24 @@ export function createMobileController(handlers: MobileHandlers) {
           actorId: device.id,
         });
         const projected = resOut.body && typeof resOut.body === 'object' && 'run' in resOut.body
-          ? { run: projectRunForMobile(resOut.body.run, mobileScrubber()) }
+          ? { run: projectRunForMobile(resOut.body.run, mobileScrubber(), getMobilePlaybookIds()) }
           : resOut.body;
+        return sendJson(res, resOut.statusCode, projected);
+      }
+      const pbTriggerBatch = pathname.match(/^\/api\/cockpit\/playbooks\/([^/]+)\/trigger-batch$/);
+      if (method === 'POST' && pbTriggerBatch) {
+        assertDeviceAuthorized(device.id, 'any');
+        const resOut = cockpit.triggerPlaybookBatch({
+          playbookId: safeDecodeParam(pbTriggerBatch[1]),
+          body,
+          idempotencyKeyHeader: req.headers['idempotency-key'],
+          source: 'mobile',
+          actorId: device.id,
+        });
+        const projected =
+          resOut.body && typeof resOut.body === 'object' && 'results' in resOut.body
+            ? projectBatchTriggerResponseForMobile(resOut.body, mobileScrubber(), getMobilePlaybookIds())
+            : resOut.body;
         return sendJson(res, resOut.statusCode, projected);
       }
       const schedCatchup = pathname.match(/^\/api\/cockpit\/schedules\/([^/]+)\/catchup$/);
@@ -1522,7 +1547,7 @@ export function createMobileController(handlers: MobileHandlers) {
           actorId: device.id,
         });
         const projected = resOut.body && typeof resOut.body === 'object' && 'run' in resOut.body
-          ? { run: projectRunForMobile(resOut.body.run, mobileScrubber()) }
+          ? { run: projectRunForMobile(resOut.body.run, mobileScrubber(), getMobilePlaybookIds()) }
           : resOut.body;
         return sendJson(res, resOut.statusCode, projected);
       }
@@ -1548,9 +1573,67 @@ export function createMobileController(handlers: MobileHandlers) {
           actorId: device.id,
         });
         const projected = resOut.body && typeof resOut.body === 'object' && 'run' in resOut.body
-          ? { run: projectRunForMobile(resOut.body.run, mobileScrubber()) }
+          ? { run: projectRunForMobile(resOut.body.run, mobileScrubber(), getMobilePlaybookIds()) }
           : resOut.body;
         return sendJson(res, resOut.statusCode, projected);
+      }
+      if (method === 'POST' && pathname === '/api/cockpit/briefing/refresh') {
+        assertDeviceAuthorized(device.id, 'any');
+        const snap = await cockpit.refreshBriefing({
+          forceAi: Boolean(body.forceAi),
+          refreshData: Boolean(body.refreshData),
+          source: 'mobile',
+          actorId: device.id,
+          beforeAi: () => assertDeviceAuthorized(device.id, 'any'),
+        });
+        assertDeviceAuthorized(device.id, 'any');
+        return sendJson(res, 200, projectCockpitSnapshotForMobile(snap, mobileScrubber()));
+      }
+      if (method === 'POST' && pathname === '/api/cockpit/todos') {
+        assertDeviceAuthorized(device.id, 'any');
+        const out = cockpit.addTodo({ body, source: 'mobile', actorId: device.id });
+        const scrubber = mobileScrubber();
+        const mobilePlaybookIds = new Set(out.cockpit.playbooks.filter(p => p.allowMobile && !p.approvalOnly).map(p => p.id));
+        return sendJson(res, 201, {
+          todo: projectTodoForMobile(out.todo, mobilePlaybookIds, scrubber),
+          cockpit: projectCockpitSnapshotForMobile(out.cockpit, scrubber),
+        });
+      }
+      const todoMatch = pathname.match(/^\/api\/cockpit\/todos\/([^/]+)$/);
+      if (method === 'PATCH' && todoMatch) {
+        assertDeviceAuthorized(device.id, 'any');
+        const out = cockpit.updateTodo({ id: safeDecodeParam(todoMatch[1]), body, source: 'mobile', actorId: device.id });
+        const scrubber = mobileScrubber();
+        const mobilePlaybookIds = new Set(out.cockpit.playbooks.filter(p => p.allowMobile && !p.approvalOnly).map(p => p.id));
+        return sendJson(res, 200, {
+          todo: projectTodoForMobile(out.todo, mobilePlaybookIds, scrubber),
+          cockpit: projectCockpitSnapshotForMobile(out.cockpit, scrubber),
+        });
+      }
+      if (method === 'DELETE' && todoMatch) {
+        assertDeviceAuthorized(device.id, 'any');
+        const out = cockpit.deleteTodo({ id: safeDecodeParam(todoMatch[1]), source: 'mobile', actorId: device.id });
+        return sendJson(res, 200, { ok: true, cockpit: projectCockpitSnapshotForMobile(out.cockpit, mobileScrubber()) });
+      }
+      const sugAct = pathname.match(/^\/api\/cockpit\/suggestions\/([^/]+)\/action$/);
+      if (method === 'POST' && sugAct) {
+        assertDeviceAuthorized(device.id, 'any');
+        const out = cockpit.actOnSuggestion({ suggestionId: safeDecodeParam(sugAct[1]), body, source: 'mobile', actorId: device.id });
+        const scrubber = mobileScrubber();
+        return sendJson(res, 200, {
+          cockpit: projectCockpitSnapshotForMobile(out.cockpit, scrubber),
+        });
+      }
+      if (method === 'POST' && pathname === '/api/cockpit/ideas') {
+        assertDeviceAuthorized(device.id, 'any');
+        const out = await cockpit.captureIdea({ body, source: 'mobile', actorId: device.id });
+        assertDeviceAuthorized(device.id, 'any');
+        return sendJson(res, 200, {
+          ok: true,
+          storedExternally: out.storedExternally,
+          message: out.storedExternally ? '已同步写入外部知识库' : '已保存至本机闪念记录',
+          id: out.id,
+        });
       }
       throw new MobileGatewayError(403, '手机端网关已禁用此接口');
     }
