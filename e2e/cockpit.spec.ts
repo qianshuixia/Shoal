@@ -355,3 +355,48 @@ process.stdout.write(JSON.stringify({
     fs.rmSync(stateDir, { recursive: true, force: true });
   }
 });
+
+test('Clean install without cockpit.json hides Butler tab by default and toggles via Settings', async ({ browser }) => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shoal-clean-e2e-'));
+  const port = await getFreePort();
+  const origin = `http://127.0.0.1:${port}`;
+  const child = spawn(process.execPath, ['server/main.ts', '--port', String(port)], {
+    cwd: process.cwd(),
+    env: { ...process.env, WORKBENCH_STATE_DIR: stateDir, WORKBENCH_FAKE_AGENT: '1' },
+    stdio: 'pipe',
+  });
+
+  try {
+    await waitReady(`${origin}/api/state`);
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await ctx.newPage();
+    await page.goto(origin);
+
+    // Clean install: Workbench is active and Butler tab is hidden
+    await expect(page.getByTestId('tab-work')).toHaveAttribute('aria-selected', 'true', { timeout: 10_000 });
+    await expect(page.getByTestId('tab-cockpit')).toHaveCount(0);
+
+    // Open Settings -> toggle "显示个人管家页签" on -> Butler tab appears immediately
+    await page.getByTestId('tab-settings').click();
+    const toggle = page.getByTestId('setting-show-cockpit');
+    await expect(toggle).toBeVisible();
+    await expect(toggle).not.toBeChecked();
+    await page.screenshot({ path: path.join(OUT, '03-clean-settings-toggle.png'), fullPage: false });
+
+    await toggle.click();
+    await expect(page.getByTestId('tab-cockpit')).toBeVisible({ timeout: 5_000 });
+    await page.getByTestId('tab-cockpit').click();
+    await expect(page.getByTestId('cockpit-view')).toBeVisible();
+
+    // Turn it back off -> Butler tab disappears and view returns cleanly
+    await page.getByTestId('tab-settings').click();
+    await toggle.click();
+    await expect(page.getByTestId('tab-cockpit')).toHaveCount(0, { timeout: 5_000 });
+
+    await ctx.close();
+  } finally {
+    child.kill();
+    await new Promise(r => setTimeout(r, 300));
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});

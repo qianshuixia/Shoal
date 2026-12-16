@@ -750,6 +750,10 @@ export interface Settings {
   // Inject a concise visual formatting & chart guide (Mermaid / ECharts / GitHub Alerts / KaTeX) into new sessions
   // so CLI agents proactively use charts and callouts where helpful. Missing = on.
   richOutputHints?: boolean;
+  // Show the personal Butler ("管家") tab in top navigation.
+  // undefined = auto (hidden when no cockpit.json exists; shown automatically when cockpit.json is configured).
+  // true = always show (even without cockpit.json); false = hide tab on desktop & full-mode mobile.
+  showCockpit?: boolean;
   // Which kind of work goes to which CLI and when to ask the other two for a joint review; appended to the standing
   // delegation instructions. undefined = the built-in DEFAULT_DELEGATION_RULES, '' = inject no rules.
   delegationRules?: string;

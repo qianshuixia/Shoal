@@ -715,7 +715,7 @@ export function MobileHome({
         {!isSearching ? (
           <div className="mob-seg" role="tablist" aria-label="任务视图切换" data-testid="mobile-filter-tabs">
             {([
-              ...(effectiveMode === 'cockpit' || state.cockpit?.configured
+              ...(effectiveMode === 'cockpit' || (state.settings.showCockpit ?? Boolean(state.cockpit?.configured))
                 ? ([
                     [
                       'cockpit',

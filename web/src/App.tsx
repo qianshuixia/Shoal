@@ -213,12 +213,18 @@ export function App() {
   const [backdropPopoverOpen, setBackdropPopoverOpen] = useState(false);
   const [settingsFocusSec, setSettingsFocusSec] = useState<{ id: SettingsSectionId; seq: number } | null>(null);
   const settingsFocusSeqRef = useRef(0);
+  const showCockpitTab = data.settings.showCockpit ?? Boolean(data.cockpit?.configured);
   useEffect(() => {
-    if (!didAutoSelectHomeRef.current && !userSwitchedViewRef.current && data.cockpit?.configured) {
+    if (!didAutoSelectHomeRef.current && !userSwitchedViewRef.current && showCockpitTab && data.cockpit?.configured) {
       didAutoSelectHomeRef.current = true;
       setView('cockpit');
     }
-  }, [data.cockpit?.configured]);
+  }, [showCockpitTab, data.cockpit?.configured]);
+  useEffect(() => {
+    if (!showCockpitTab && view === 'cockpit') {
+      setView('work');
+    }
+  }, [showCockpitTab, view]);
 
   const openSettingsAt = useCallback((id: SettingsSectionId) => {
     switchView('settings');
@@ -1781,17 +1787,19 @@ export function App() {
             </button>
           )}
           <span className="view-tabs" role="tablist" aria-label="视图">
-            <button role="tab" aria-selected={view === 'cockpit'} className={`view-tab ${view === 'cockpit' ? 'on' : ''}`} data-testid="tab-cockpit" onClick={() => switchView('cockpit')}>
-              {data.cockpit?.assistantName || '管家'}
-              {(() => {
-                const c = data.cockpit;
-                const badge =
-                  (c?.pendingApprovals.length ?? 0) +
-                  (c?.schedules.filter((s) => s.missed && !s.missed.dismissed).length ?? 0) +
-                  (c?.runs.filter((r) => r.status === 'unknown_outcome' || r.status === 'stalled').length ?? 0);
-                return badge > 0 ? <span className="tab-live-dot">{badge}</span> : null;
-              })()}
-            </button>
+            {showCockpitTab && (
+              <button role="tab" aria-selected={view === 'cockpit'} className={`view-tab ${view === 'cockpit' ? 'on' : ''}`} data-testid="tab-cockpit" onClick={() => switchView('cockpit')}>
+                {data.cockpit?.assistantName || '管家'}
+                {(() => {
+                  const c = data.cockpit;
+                  const badge =
+                    (c?.pendingApprovals.length ?? 0) +
+                    (c?.schedules.filter((s) => s.missed && !s.missed.dismissed).length ?? 0) +
+                    (c?.runs.filter((r) => r.status === 'unknown_outcome' || r.status === 'stalled').length ?? 0);
+                  return badge > 0 ? <span className="tab-live-dot">{badge}</span> : null;
+                })()}
+              </button>
+            )}
             <button role="tab" aria-selected={view === 'work'} className={`view-tab ${view === 'work' ? 'on' : ''}`} data-testid="tab-work" onClick={() => switchView('work')}>
               工作台
             </button>
@@ -2585,6 +2593,7 @@ export function App() {
         visible={view === 'settings'}
         settings={data.settings}
         cliTools={data.cliTools}
+        cockpitConfigured={Boolean(data.cockpit?.configured)}
         focusSection={settingsFocusSec}
         onClisUpdated={(agents, cliTools) => setData((d) => ({ ...d, agents, cliTools }))}
       />

@@ -2086,6 +2086,9 @@ export function createApp(cfg: AppConfig) {
       if (body.closeAction !== undefined && body.closeAction !== 'tray' && body.closeAction !== 'quit') throw new HttpError(400, '设置值无效');
       if (body.autoDelegate !== undefined && typeof body.autoDelegate !== 'boolean') throw new HttpError(400, '设置值无效');
       if (body.richOutputHints !== undefined && typeof body.richOutputHints !== 'boolean') throw new HttpError(400, '设置值无效');
+      if (body.showCockpit !== undefined && body.showCockpit !== null && typeof body.showCockpit !== 'boolean') {
+        throw new HttpError(400, '设置值无效');
+      }
       if (body.delegationRules !== undefined && body.delegationRules !== null) {
         if (typeof body.delegationRules !== 'string') throw new HttpError(400, '设置值无效');
         if ([...body.delegationRules].length > DELEGATION_RULES_MAX) throw new HttpError(400, `分工规则过长（上限 ${DELEGATION_RULES_MAX} 字）`);
@@ -2111,7 +2114,9 @@ export function createApp(cfg: AppConfig) {
         ...(body.closeAction === 'tray' || body.closeAction === 'quit' ? { closeAction: body.closeAction } : {}),
         ...(typeof body.autoDelegate === 'boolean' ? { autoDelegate: body.autoDelegate } : {}),
         ...(typeof body.richOutputHints === 'boolean' ? { richOutputHints: body.richOutputHints } : {}),
+        ...(typeof body.showCockpit === 'boolean' ? { showCockpit: body.showCockpit } : {}),
       };
+      if (body.showCockpit === null) delete settings.showCockpit;
       if (typeof body.delegationRules === 'string') settings.delegationRules = body.delegationRules;
       else if (body.delegationRules === null) delete settings.delegationRules;
       if (typeof body.agyModel === 'string') {

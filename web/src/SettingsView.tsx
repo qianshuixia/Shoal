@@ -1526,12 +1526,14 @@ export function SettingsView({
   visible,
   settings,
   cliTools,
+  cockpitConfigured,
   focusSection,
   onClisUpdated,
 }: {
   visible: boolean;
   settings: Settings;
   cliTools?: CliToolInfo[];
+  cockpitConfigured?: boolean;
   focusSection?: { id: SettingsSectionId; seq: number } | null;
   onClisUpdated(agents: AgentKind[], cliTools: CliToolInfo[]): void;
 }) {
@@ -1588,6 +1590,18 @@ export function SettingsView({
     post<Settings>('/api/settings', { richOutputHints: value }).catch((e) => {
       setError((e as Error).message);
       setRichOutputHints(serverRichOutputHints);
+    });
+  };
+
+  const serverShowCockpit = settings.showCockpit ?? Boolean(cockpitConfigured);
+  const [showCockpit, setShowCockpit] = useState(serverShowCockpit);
+  useEffect(() => setShowCockpit(serverShowCockpit), [serverShowCockpit]);
+  const setShowCockpitNow = (value: boolean) => {
+    setShowCockpit(value);
+    setError('');
+    post<Settings>('/api/settings', { showCockpit: value }).catch((e) => {
+      setError((e as Error).message);
+      setShowCockpit(serverShowCockpit);
     });
   };
 
@@ -1786,6 +1800,27 @@ export function SettingsView({
                   data-testid="setting-rich-output-hints"
                   checked={richOutputHints}
                   onChange={(e) => setRichOutputHintsNow(e.target.checked)}
+                />
+              </div>
+
+              <div className="settings-item">
+                <div className="settings-item-info">
+                  <div className="settings-item-title setting-row">
+                    <label htmlFor="setting-show-cockpit-input" className="settings-item-label">显示个人管家页签</label>
+                  </div>
+                  <span className="settings-item-desc">
+                    {cockpitConfigured
+                      ? '已检测到 cockpit.json，默认开启；关闭后可隐藏顶栏「管家」页签，退回纯净工作台'
+                      : '未配置 cockpit.json 时默认隐藏，保持原版工作台；开启后可在顶栏使用轻量今日待办与待处理聚合'}
+                  </span>
+                </div>
+                <input
+                  id="setting-show-cockpit-input"
+                  type="checkbox"
+                  className="switch-input"
+                  data-testid="setting-show-cockpit"
+                  checked={showCockpit}
+                  onChange={(e) => setShowCockpitNow(e.target.checked)}
                 />
               </div>
             </div>

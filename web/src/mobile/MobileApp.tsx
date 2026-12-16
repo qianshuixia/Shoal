@@ -575,7 +575,12 @@ export function MobileApp() {
         lastSyncAt={lastSyncAt}
         now={now}
         viewState={{
-          tab: homeTab,
+          tab:
+            homeTab === 'cockpit' &&
+            effectiveMode !== 'cockpit' &&
+            !(state.settings.showCockpit ?? Boolean(state.cockpit?.configured))
+              ? 'active'
+              : homeTab,
           query: homeQuery,
           searchScope: homeSearchScope,
           serverSearch: homeServerSearch,

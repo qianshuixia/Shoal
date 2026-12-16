@@ -391,11 +391,35 @@ process.stdout.write(JSON.stringify({
   it('T6: clean environment without cockpit.json boots with zero errors, flat projects, and full legacy mobile compatibility', async () => {
     const { mainOrigin, mobOrigin, pairDevice } = await bootTestWorkbench();
     const state = (await (await fetch(`${mainOrigin}/api/state`)).json()) as {
+      settings?: { showCockpit?: boolean };
       cockpit?: { configured: boolean; hasProjectGroups: boolean; configError?: string };
     };
     expect(state.cockpit?.configured).toBe(false);
     expect(state.cockpit?.hasProjectGroups).toBe(false);
     expect(state.cockpit?.configError).toBeUndefined();
+    expect(state.settings?.showCockpit).toBeUndefined();
+
+    // Toggling showCockpit via /api/settings persists and validates boolean | null
+    const badRes = await fetch(`${mainOrigin}/api/settings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: mainOrigin },
+      body: JSON.stringify({ showCockpit: 'yes' }),
+    });
+    expect(badRes.status).toBe(400);
+    const onRes = await fetch(`${mainOrigin}/api/settings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: mainOrigin },
+      body: JSON.stringify({ showCockpit: true }),
+    });
+    expect(onRes.status).toBe(200);
+    expect(((await onRes.json()) as { showCockpit?: boolean }).showCockpit).toBe(true);
+    const resetRes = await fetch(`${mainOrigin}/api/settings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', origin: mainOrigin },
+      body: JSON.stringify({ showCockpit: null }),
+    });
+    expect(resetRes.status).toBe(200);
+    expect(((await resetRes.json()) as { showCockpit?: boolean }).showCockpit).toBeUndefined();
 
     const dev = await pairDevice('Clean Phone');
     const sess = (await (await fetch(`${mobOrigin}/api/mobile/session`, { headers: { cookie: dev.cookie } })).json()) as {

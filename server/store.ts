@@ -65,6 +65,7 @@ function createStore(onChange: (s: Store) => void, init?: Partial<StateFile>): S
   if (init?.settings?.closeAction === 'tray' || init?.settings?.closeAction === 'quit') settings.closeAction = init.settings.closeAction;
   if (typeof init?.settings?.autoDelegate === 'boolean') settings.autoDelegate = init.settings.autoDelegate;
   if (typeof init?.settings?.richOutputHints === 'boolean') settings.richOutputHints = init.settings.richOutputHints;
+  if (typeof init?.settings?.showCockpit === 'boolean') settings.showCockpit = init.settings.showCockpit;
   if (typeof init?.settings?.delegationRules === 'string') settings.delegationRules = init.settings.delegationRules;
   if (isValidAgyModel(init?.settings?.agyModel) && init.settings.agyModel) settings.agyModel = init.settings.agyModel;
   const restoredPrefs = sanitizeCliPrefs(init?.settings?.cliPrefs);
