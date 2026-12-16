@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import type { BotRole, Card, ChatRoom, Project, SessionInfo, Settings, Task } from '../shared/protocol.ts';
 import { CARDS_PER_TASK, DEFAULT_SETTINGS, isValidAgyModel, TASK_COLORS } from '../shared/protocol.ts';
 import { sanitizeCliPrefs, sanitizeStoredCustomClis } from './cliRegistry.ts';
@@ -22,8 +23,11 @@ export interface Store {
   getProject(id: string): Project | undefined;
   getTask(id: string): Task | undefined;
   getSession(id: string): SessionInfo | undefined;
+  getCard(id: string): Card | undefined;
+  getTaskCards(taskId: string): Card[];
   getRole(id: string): BotRole | undefined;
   getRoom(id: string): ChatRoom | undefined;
+  flushSync?(): void;
   addProject(p: Project): void;
   addTask(t: Task): void;
   updateTask(t: Task): void;
@@ -58,6 +62,12 @@ function createStore(onChange: (s: Store) => void, init?: Partial<StateFile>): S
   const tasks = new Map<string, Task>((init?.tasks ?? []).map(t => [t.id, t]));
   const sessions = new Map<string, SessionInfo>((init?.sessions ?? []).map(s => [s.id, s]));
   const cards = new Map<string, Card>((init?.cards ?? []).map(c => [c.id, c]));
+  const cardsByTask = new Map<string, string[]>();
+  for (const c of cards.values()) {
+    const list = cardsByTask.get(c.taskId);
+    if (list) list.push(c.id);
+    else cardsByTask.set(c.taskId, [c.id]);
+  }
   const roles = new Map<string, BotRole>((init?.roles ?? []).map(r => [r.id, r]));
   const rooms = new Map<string, ChatRoom>((init?.rooms ?? []).map(r => [r.id, r]));
   let settings: Settings = { ...DEFAULT_SETTINGS };
@@ -84,6 +94,17 @@ function createStore(onChange: (s: Store) => void, init?: Partial<StateFile>): S
     getProject: id => projects.get(id),
     getTask: id => tasks.get(id),
     getSession: id => sessions.get(id),
+    getCard: id => cards.get(id),
+    getTaskCards: taskId => {
+      const ids = cardsByTask.get(taskId);
+      if (!ids?.length) return [];
+      const out: Card[] = [];
+      for (const cid of ids) {
+        const c = cards.get(cid);
+        if (c) out.push(c);
+      }
+      return out;
+    },
     getRole: id => roles.get(id),
     getRoom: id => rooms.get(id),
     addProject: p => { projects.set(p.id, p); onChange(store); },
@@ -97,14 +118,24 @@ function createStore(onChange: (s: Store) => void, init?: Partial<StateFile>): S
     removeTask: id => {
       tasks.delete(id);
       for (const [sid, s] of sessions) if (s.taskId === id) sessions.delete(sid);
-      for (const [cid, c] of cards) if (c.taskId === id) cards.delete(cid);
+      const taskCards = cardsByTask.get(id);
+      if (taskCards) {
+        for (const cid of taskCards) cards.delete(cid);
+        cardsByTask.delete(id);
+      }
       onChange(store);
     },
     removeProject: id => {
       const gone = new Set<string>();
       for (const [tid, t] of tasks) if (t.projectId === id) { gone.add(tid); tasks.delete(tid); }
       for (const [sid, s] of sessions) if (gone.has(s.taskId)) sessions.delete(sid);
-      for (const [cid, c] of cards) if (gone.has(c.taskId)) cards.delete(cid);
+      for (const tid of gone) {
+        const taskCards = cardsByTask.get(tid);
+        if (taskCards) {
+          for (const cid of taskCards) cards.delete(cid);
+          cardsByTask.delete(tid);
+        }
+      }
       for (const [rid, r] of rooms) if (r.projectId === id) rooms.delete(rid);
       projects.delete(id);
       onChange(store);
@@ -127,10 +158,23 @@ function createStore(onChange: (s: Store) => void, init?: Partial<StateFile>): S
     },
     removeSession: id => { if (sessions.delete(id)) onChange(store); },
     addCard: c => {
+      const existed = cards.has(c.id);
       cards.set(c.id, c);
-      const mine = [...cards.values()].filter(x => x.taskId === c.taskId);
-      // Map keeps insertion order, so the oldest come first.
-      for (const old of mine.slice(0, Math.max(0, mine.length - CARDS_PER_TASK))) cards.delete(old.id);
+      let list = cardsByTask.get(c.taskId);
+      if (!list) {
+        list = [c.id];
+        cardsByTask.set(c.taskId, list);
+      } else {
+        if (existed) {
+          const idx = list.indexOf(c.id);
+          if (idx >= 0) list.splice(idx, 1);
+        }
+        list.push(c.id);
+      }
+      if (list.length > CARDS_PER_TASK) {
+        const dropCount = list.length - CARDS_PER_TASK;
+        for (const oldId of list.splice(0, dropCount)) cards.delete(oldId);
+      }
       onChange(store);
     },
   };
@@ -141,8 +185,11 @@ export function createMemoryStore(): Store {
   return createStore(() => {});
 }
 
-// File-backed store: loads `file` once, rewrites it atomically (tmp + rename) after every mutation.
-export function createFileStore(file: string): Store {
+// File-backed store: loads `file` once, rewrites it atomically (tmp + rename) after mutations.
+// When `debounceMs > 0` (used by the live server), burst mutations coalesce into a single serialized async atomic write
+// so multi-MB state files never block the Node.js event loop; call `flushSync()` on shutdown to persist immediately.
+export function createFileStore(file: string, opts?: { debounceMs?: number }): Store {
+  const debounceMs = Math.max(0, opts?.debounceMs ?? 0);
   let init: StateFile | undefined;
   let raw: string | undefined;
   try {
@@ -197,29 +244,109 @@ export function createFileStore(file: string): Store {
     });
     if (markedInterrupted) migrated = true;
   }
-  const flush = (store: Store) => {
-    const sessions = store.sessions().map(({ queued: _q, hasTerminalDraft: _d, terminalDraftSeq: _ds, ...s }) => s);
-    const rooms = store.rooms().map(({ writeLock: _wl, externalWriteWarning: _ew, ...r }) => r);
+  const serialize = (s: Store): string => {
+    const sessions = s.sessions().map(({ queued: _q, hasTerminalDraft: _d, terminalDraftSeq: _ds, ...rest }) => rest);
+    const rooms = s.rooms().map(({ writeLock: _wl, externalWriteWarning: _ew, ...r }) => r);
     const data: StateFile = {
       version: 1,
-      projects: store.projects(),
-      tasks: store.tasks(),
+      projects: s.projects(),
+      tasks: s.tasks(),
       sessions,
-      cards: store.cards(),
-      roles: store.roles(),
+      cards: s.cards(),
+      roles: s.roles(),
       rooms,
-      settings: store.settings(),
+      settings: s.settings(),
     };
+    return JSON.stringify(data);
+  };
+
+  let dirty = false;
+  let flushTimer: NodeJS.Timeout | null = null;
+  let writing = false;
+  let writeSeq = 0;
+  let syncGen = 0;
+  let asyncFailures = 0;
+
+  const scheduleNextAsync = (s: Store, delayMs: number) => {
+    if (flushTimer || writing || !dirty) return;
+    flushTimer = setTimeout(() => {
+      flushTimer = null;
+      pumpAsync(s);
+    }, delayMs);
+    flushTimer.unref?.();
+  };
+
+  const flushSyncNow = (s: Store) => {
+    if (flushTimer) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    syncGen++;
+    dirty = false;
+    asyncFailures = 0;
     const tmp = `${file}.tmp`;
     try {
-      fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
+      fs.writeFileSync(tmp, serialize(s));
       fs.renameSync(tmp, file);
     } catch (e) {
+      dirty = true;
+      try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
       console.error(`[store] 写入 ${file} 失败：`, (e as Error).message);
     }
   };
-  const store = createStore(flush, init);
-  if (migrated) flush(store);
+
+  const pumpAsync = (s: Store) => {
+    if (writing || !dirty) return;
+    writing = true;
+    dirty = false;
+    const gen = syncGen;
+    const tmp = `${file}.tmp.${++writeSeq}`;
+    const payload = serialize(s);
+    void (async () => {
+      let failed = false;
+      try {
+        await fsp.writeFile(tmp, payload);
+        if (gen !== syncGen) {
+          await fsp.rm(tmp, { force: true }).catch(() => {});
+          return;
+        }
+        // Check generation and commit rename synchronously in one turn so a concurrent flushSync() cannot interleave.
+        fs.renameSync(tmp, file);
+        asyncFailures = 0;
+      } catch (e) {
+        failed = true;
+        if (gen === syncGen) {
+          dirty = true;
+          asyncFailures++;
+        }
+        console.error(`[store] 异步写入 ${file} 失败：`, (e as Error).message);
+        await fsp.rm(tmp, { force: true }).catch(() => {});
+      } finally {
+        writing = false;
+        if (dirty && !flushTimer) {
+          const delay = failed
+            ? Math.min(30_000, Math.max(debounceMs, 500) * 2 ** Math.min(asyncFailures - 1, 6))
+            : debounceMs;
+          scheduleNextAsync(s, delay);
+        }
+      }
+    })();
+  };
+
+  const scheduleFlush = (s: Store) => {
+    if (debounceMs <= 0) {
+      flushSyncNow(s);
+      return;
+    }
+    dirty = true;
+    scheduleNextAsync(s, debounceMs);
+  };
+
+  const store = createStore(scheduleFlush, init);
+  store.flushSync = () => {
+    if (dirty || flushTimer || writing) flushSyncNow(store);
+  };
+  if (migrated) flushSyncNow(store);
   return store;
 }
 

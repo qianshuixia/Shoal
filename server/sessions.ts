@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import pty from 'node-pty';
@@ -489,6 +490,8 @@ interface Live {
   tail: string; // end of the previous PTY chunk, so a mode switch split across chunks is still seen
   trimmed: boolean; // buf has lost its start
   scrollDirty: boolean; // buf changed since it was last written to disk
+  scrollWriting: boolean; // async scrollback write currently in flight
+  scrollSaveGen: number; // bumped on sync save or removal so stale async writes never overwrite newer data
   firstOutAt: number; // 0 until the PTY first writes
   lastOutAt: number; // 0 until the PTY writes non-empty output
   initialPromptPending: boolean; // true until the launch prompt's first hook arrives, so spawn jitter cannot reorder tasks
@@ -1358,15 +1361,48 @@ export class SessionManager {
 
   private saveScrollback(s: Live) {
     s.scrollDirty = false;
+    s.scrollSaveGen++;
     if (!s.buf) return;
     const file = this.scrollFile(s.info.id);
+    const tmp = `${file}.tmp`;
     try {
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      fs.writeFileSync(`${file}.tmp`, (s.trimmed ? modePrefix(s.modes) : '') + s.buf);
-      fs.renameSync(`${file}.tmp`, file);
+      fs.writeFileSync(tmp, (s.trimmed ? modePrefix(s.modes) : '') + s.buf);
+      fs.renameSync(tmp, file);
     } catch (e) {
+      s.scrollDirty = true;
+      try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
       console.warn('[scrollback]', (e as Error).message);
     }
+  }
+
+  private saveScrollbackAsync(s: Live) {
+    if (s.scrollWriting || !s.scrollDirty || s.removed) return;
+    s.scrollDirty = false;
+    if (!s.buf) return;
+    s.scrollWriting = true;
+    const gen = ++s.scrollSaveGen;
+    const file = this.scrollFile(s.info.id);
+    const tmp = `${file}.tmp.${gen}`;
+    const payload = (s.trimmed ? modePrefix(s.modes) : '') + s.buf;
+    void (async () => {
+      try {
+        await fsp.mkdir(path.dirname(file), { recursive: true });
+        await fsp.writeFile(tmp, payload);
+        if (s.removed || s.scrollSaveGen !== gen) {
+          await fsp.rm(tmp, { force: true }).catch(() => {});
+          return;
+        }
+        // Check generation and commit rename synchronously in one turn so killAll()/onExit sync saves cannot be overwritten.
+        fs.renameSync(tmp, file);
+      } catch (e) {
+        if (!s.removed && s.scrollSaveGen === gen) s.scrollDirty = true;
+        console.warn('[scrollback]', (e as Error).message);
+        await fsp.rm(tmp, { force: true }).catch(() => {});
+      } finally {
+        s.scrollWriting = false;
+      }
+    })();
   }
 
   private deleteScrollback(id: string) {
@@ -1378,7 +1414,7 @@ export class SessionManager {
     this.scrollTimer = setInterval(() => {
       const now = Date.now();
       for (const s of this.live.values()) {
-        if (s.scrollDirty && !s.removed) this.saveScrollback(s);
+        if (s.scrollDirty && !s.removed) this.saveScrollbackAsync(s);
         this.pruneDeliveries(s, now);
       }
     }, SCROLL_SAVE_MS);
@@ -1724,7 +1760,7 @@ export class SessionManager {
       screenFlushWaiters: [],
       pasteWriter: null,
       systemInjectedPending: 0, systemInjectedUntil: 0, subagentWait: false,
-      modes: new Map(), appCursorKeys: false, interactiveSteps: [], interactiveTimer: null, interactiveActive: null, tail: '', trimmed: false, scrollDirty: false, firstOutAt: 0, lastOutAt: 0,
+      modes: new Map(), appCursorKeys: false, interactiveSteps: [], interactiveTimer: null, interactiveActive: null, tail: '', trimmed: false, scrollDirty: false, scrollWriting: false, scrollSaveGen: 0, firstOutAt: 0, lastOutAt: 0,
       initialPromptPending: deep && Boolean(o.prompt && !o.resume),
     };
     this.live.set(id, s);
@@ -3973,6 +4009,7 @@ export class SessionManager {
     this.removePeerAuthFile(s.peerAuthFile);
     s.peerAuthFile = undefined;
     s.removed = true;
+    s.scrollSaveGen++;
     this.dropQueue(s);
     this.clearEscInterrupt(s);
     this.clearLastPtyInterrupt(s);
@@ -4024,7 +4061,7 @@ export class SessionManager {
     if (this.scrollTimer) clearInterval(this.scrollTimer);
     this.scrollTimer = null;
     // Saved before the kill, so the output survives a restart (onExit skips removed sessions).
-    for (const s of this.live.values()) if (s.scrollDirty) this.saveScrollback(s);
+    for (const s of this.live.values()) if (s.scrollDirty || s.scrollWriting) this.saveScrollback(s);
     await Promise.all([...this.live.keys()].map(id => this.drop(id)));
   }
 }

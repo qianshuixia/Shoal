@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createFileStore } from './store.ts';
@@ -163,5 +164,73 @@ describe('file store', () => {
     expect(createFileStore(file).settings().autoDelegate).toBe(true);
     expect(createFileStore(file).settings().richOutputHints).toBe(true);
     expect(createFileStore(file).settings().closeAction).toBe('tray');
+  });
+
+  it('debounces async writes when debounceMs > 0 and persists immediately on flushSync', async () => {
+    const a = createFileStore(file, { debounceMs: 50 });
+    a.addProject({ id: 'p1', name: 'P', path: dir, createdAt: 1 });
+    a.addTask(task('t1'));
+    a.addCard(card('c1', 't1'));
+    expect(a.getCard('c1')?.id).toBe('c1');
+    expect(a.getTaskCards('t1').map(c => c.id)).toEqual(['c1']);
+    expect(fs.existsSync(file)).toBe(false);
+    a.flushSync?.();
+    expect(fs.existsSync(file)).toBe(true);
+    const b = createFileStore(file);
+    expect(b.tasks().map(t => t.id)).toEqual(['t1']);
+    expect(b.getTaskCards('t1').map(c => c.id)).toEqual(['c1']);
+
+    a.addTask(task('t2'));
+    await new Promise(r => setTimeout(r, 120));
+    expect(createFileStore(file).tasks().map(t => t.id)).toEqual(['t1', 't2']);
+  });
+
+  it('retains dirty flag after async rename EPERM and persists on flushSync without tight-looping', async () => {
+    const a = createFileStore(file, { debounceMs: 20 });
+    const renameSpy = vi.spyOn(fs, 'renameSync').mockImplementation(() => {
+      throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
+    });
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      a.addTask(task('t-fail'));
+      await new Promise(r => setTimeout(r, 120));
+      // Backoff prevents tight retry loops (should only have attempted once within 120ms since min backoff is 500ms).
+      expect(renameSpy).toHaveBeenCalledTimes(1);
+      expect(fs.existsSync(file)).toBe(false);
+    } finally {
+      renameSpy.mockRestore();
+      errSpy.mockRestore();
+    }
+    // flushSync must still see dirty=true and recover cleanly.
+    a.flushSync?.();
+    expect(createFileStore(file).tasks().map(t => t.id)).toEqual(['t-fail']);
+  });
+
+  it('never lets an older in-flight async write overwrite a newer flushSync commit', async () => {
+    const a = createFileStore(file, { debounceMs: 10 });
+    let releaseFirstWrite!: () => void;
+    const origWriteFile = fsp.writeFile.bind(fsp);
+    let intercepted = false;
+    const writeSpy = vi.spyOn(fsp, 'writeFile').mockImplementation(async (p, data, ...rest) => {
+      if (!intercepted) {
+        intercepted = true;
+        await new Promise<void>(resolve => { releaseFirstWrite = resolve; });
+      }
+      return origWriteFile(p, data, ...(rest as []));
+    });
+    try {
+      a.addTask(task('tA'));
+      await new Promise(r => setTimeout(r, 40));
+      expect(intercepted).toBe(true);
+      a.addTask(task('tB'));
+      a.flushSync?.();
+      expect(createFileStore(file).tasks().map(t => t.id)).toEqual(['tA', 'tB']);
+      releaseFirstWrite();
+      await new Promise(r => setTimeout(r, 40));
+      expect(createFileStore(file).tasks().map(t => t.id)).toEqual(['tA', 'tB']);
+      expect(fs.readdirSync(dir).filter(n => n.includes('.tmp'))).toEqual([]);
+    } finally {
+      writeSpy.mockRestore();
+    }
   });
 });

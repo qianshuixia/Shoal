@@ -1211,7 +1211,7 @@ export function createApp(cfg: AppConfig) {
     let next: Task;
     let session: SessionInfo;
     if (body.mode === 'new') {
-      const lastResult = store.cards().filter(c => c.taskId === task.id && c.kind === 'result').at(-1);
+      const lastResult = store.getTaskCards(task.id).filter(c => c.kind === 'result').at(-1);
       ({ task: next, session } = replaceSession(task, project, prev, { prompt: feedbackPrompt(task, lastResult?.body, text), ...size }, active));
     } else {
       const immediate = opts?.allowImmediate === true && body.fromStream === true;
@@ -1275,7 +1275,7 @@ export function createApp(cfg: AppConfig) {
       const healedAgyId = from === 'agy' && before ? agyResumeId(before.nativeSessionId, before.transcriptPath) : undefined;
       const tp = (healedAgyId ? agyTranscriptFile(healedAgyId) : undefined) ?? before?.transcriptPath;
       const input: HandoffInput = {
-        task: first, from, to: agent, cards: store.cards().filter(c => c.taskId === id),
+        task: first, from, to: agent, cards: store.getTaskCards(id),
         turns: tp ? readTranscript(from, tp) : [],
         transcriptPath: tp, note, limit: before?.limit,
       };
@@ -1345,7 +1345,7 @@ export function createApp(cfg: AppConfig) {
       const cardText = buildDeterministicCheckpointCard({
         task: first,
         cwd: project.path,
-        cards: store.cards().filter(c => c.taskId === id),
+        cards: store.getTaskCards(id),
         turns: tp ? readTranscript(agent, tp) : [],
         transcriptPath: tp,
         children: collab.listChildSnapshots(id),
@@ -1437,7 +1437,7 @@ export function createApp(cfg: AppConfig) {
   // Sends a card to another task (queued like feedback 'same') or to a new task.
   function forward(cardId: string, b: Record<string, unknown>): ForwardResult {
     const body = b as Partial<ForwardBody>;
-    const card = store.cards().find(c => c.id === cardId);
+    const card = store.getCard(cardId);
     if (!card) throw new HttpError(404, '卡片不存在');
     if (!card.body.trim()) throw new HttpError(400, '卡片内容为空');
     const source = store.getTask(card.taskId);
@@ -1928,6 +1928,11 @@ export function createApp(cfg: AppConfig) {
       const q = new URL(req.url ?? '/', 'http://x').searchParams;
       sendRawPreview(req, res, openLocalMedia(q.get('path') ?? ''), '[local-media]');
       return;
+    }
+    if (method === 'GET' && pathname === '/api/health') {
+      let liveSessions = 0;
+      for (const s of sessions.list()) if (s.status !== 'exited') liveSessions++;
+      return send(res, 200, { ok: true, closeAction: store.settings().closeAction, liveSessions });
     }
     if (method === 'GET' && pathname === '/api/state') return send(res, 200, snapshot());
     if (method === 'POST' && pathname === '/api/shutdown' && cfg.onShutdown) {

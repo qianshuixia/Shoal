@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import path from 'node:path';
 import type { AgentKind, DelegationMode, Project, SessionContext, SessionInfo, Task, TaskMetrics, TelemetrySummary, UsageCounts, UsageReport, UsageRow } from '../shared/protocol.ts';
 import { AGENT_LABEL, usageTotal, vendorOf } from '../shared/protocol.ts';
@@ -76,6 +77,35 @@ interface FileState {
   records?: boolean; // codex: has token_usage_record lines, so token_count events are duplicates
   lastTotal?: number; // codex token_count: cumulative total of the last counted event
   lastPromptAt?: number; // ms epoch of preceding user prompt / tool result for step speed
+  agyRanges?: [number, number][]; // sorted disjoint closed [lo, hi] intervals of counted AGY step_index compacted out of `st.seen`
+}
+
+function hasStepInRanges(ranges: readonly [number, number][] | undefined, step: number): boolean {
+  if (!ranges?.length) return false;
+  let lo = 0;
+  let hi = ranges.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const [a, b] = ranges[mid];
+    if (step < a) hi = mid - 1;
+    else if (step > b) lo = mid + 1;
+    else return true;
+  }
+  return false;
+}
+
+function mergeStepsIntoRanges(existing: readonly [number, number][] | undefined, steps: number[]): [number, number][] {
+  if (!steps.length) return existing ? existing.map(([a, b]) => [a, b]) : [];
+  const intervals: [number, number][] = existing ? existing.map(([a, b]) => [a, b]) : [];
+  for (const s of steps) intervals.push([s, s]);
+  intervals.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+  const out: [number, number][] = [];
+  for (const [a, b] of intervals) {
+    const last = out.at(-1);
+    if (!last || a > last[1] + 1) out.push([a, b]);
+    else if (b > last[1]) last[1] = b;
+  }
+  return out;
 }
 
 interface TaskSpeedState {
@@ -99,6 +129,7 @@ interface UsageFile {
 export interface UsageHit {
   t: number;
   key?: string; // dedupe key (claude message id, codex response id, agy step)
+  agyStep?: number; // non-negative integer AGY step_index for high-water deduplication
   model?: string;
   c: UsageCounts;
   coarseTime?: boolean; // agy created_at has 1s granularity
@@ -378,7 +409,12 @@ export function parseUsageLine(v: Obj, file: FileState, fileKey: string): UsageH
   if (v.type === 'PLANNER_RESPONSE' && (num(v.input_tokens) || num(v.output_tokens))) {
     // input_tokens excludes cache reads (cache_read_tokens is often larger than it).
     const c: UsageCounts = { ...zero(), input: num(v.input_tokens), cacheRead: num(v.cache_read_tokens), output: num(v.output_tokens), requests: 1 };
-    return { t: Date.parse(str(v.created_at)), key: `a:${fileKey}:${String(v.step_index)}`, c, coarseTime: true };
+    const rawStep = v.step_index;
+    const stepStr = String(rawStep);
+    const agyStep = typeof rawStep === 'number' && Number.isInteger(rawStep) && rawStep >= 0
+      ? rawStep
+      : (/^\d+$/.test(stepStr) ? Number(stepStr) : undefined);
+    return { t: Date.parse(str(v.created_at)), key: `a:${fileKey}:${stepStr}`, ...(agyStep !== undefined ? { agyStep } : {}), c, coarseTime: true };
   }
   if (v.type === 'model_change' && str(v.modelId)) {
     const prov = str(v.provider);
@@ -467,16 +503,24 @@ function loadFile(file: string): UsageFile {
   }
 }
 
-export function createUsage(o: { stateDir: string; source: UsageSource; now?: () => number }) {
+export function createUsage(o: { stateDir: string; source: UsageSource; now?: () => number; asyncSave?: boolean }) {
   const now = o.now ?? Date.now;
+  const asyncSave = o.asyncSave === true;
   const file = path.join(o.stateDir, 'usage.json');
   const eventsFile = path.join(o.stateDir, 'events.jsonl');
   const st = loadFile(file);
   const seen = new Set(st.seen);
+  let seenDirty = false;
+  let prunedInitial = false;
   const liveContexts = new Map<string, SessionContext>();
   const fileContextSize = new Map<string, number>();
   let lastScan = 0;
   let savePending = false;
+  let writingAsync = false;
+  let asyncWriteSeq = 0;
+  let syncGen = 0;
+  let asyncFailures = 0;
+  let retryTimer: NodeJS.Timeout | null = null;
 
   const sess = (id: string, agent: AgentKind, at: number) =>
     (st.sessions[id] ??= { agent, start: at - START_SLACK, lastAt: at, files: [], models: [] });
@@ -523,7 +567,7 @@ export function createUsage(o: { stateDir: string; source: UsageSource; now?: ()
       if (fs.statSync(eventsFile).size !== st.eventsOffset) return; // a partial last line: wait for the next scan
       const offset = st.eventsOffset;
       st.eventsOffset = 0;
-      if (!save()) { st.eventsOffset = offset; return; }
+      if (!saveSync()) { st.eventsOffset = offset; return; }
       try {
         fs.renameSync(eventsFile, path.join(o.stateDir, 'events.1.jsonl'));
       } catch (e) {
@@ -600,10 +644,11 @@ export function createUsage(o: { stateDir: string; source: UsageSource; now?: ()
       if (pt !== null) { fs0.lastPromptAt = pt; continue; }
       const hit = parseUsageLine(v, fs0, f);
       if (!hit || !Number.isFinite(hit.t) || usageTotal(hit.c) === 0) continue;
+      if (hit.agyStep !== undefined && hasStepInRanges(fs0.agyRanges, hit.agyStep)) continue;
       if (hit.key && seen.has(hit.key)) continue;
       const own = owner(ids, hit.t, live);
       if (!own) continue; // outside every workbench run of this conversation (e.g. resumed in a plain terminal)
-      if (hit.key) seen.add(hit.key);
+      if (hit.key) { seen.add(hit.key); seenDirty = true; }
       const [sid, s] = own;
       const model = hit.model ?? modelAt(s, hit.t) ?? '';
       const k = `${Math.floor(hit.t / HOUR) * HOUR}|${s.agent}|${model}|${s.taskId ?? ''}`;
@@ -691,30 +736,157 @@ export function createUsage(o: { stateDir: string; source: UsageSource; now?: ()
       if (r.changed) changed = true;
       if (!r.complete) for (const id of ids) incomplete.add(id);
     }
-    for (const [id, s] of settled) if (!incomplete.has(id)) { s.done = true; changed = true; }
+    let newlySettled = false;
+    for (const [id, s] of settled) if (!incomplete.has(id)) { s.done = true; changed = true; newlySettled = true; }
+    if (newlySettled || !prunedInitial) {
+      prunedInitial = true;
+      if (pruneSettledSeen()) changed = true;
+    }
     if ((changed || savePending) && !save()) return;
     rotateEvents();
   }
 
-  function save(): boolean {
-    let keep = [...seen];
-    if (keep.length > SEEN_MAX) {
-      keep = keep.slice(-SEEN_MAX);
-      seen.clear();
-      for (const k of keep) seen.add(k);
+  // Compact integer AGY per-step dedupe keys (`a:<file>:<step>`) into exact disjoint intervals `st.files[f].agyRanges`
+  // once every session touching `<file>` is settled (`done: true`). Preserves exact step membership so even if `<file>`
+  // is truncated and re-scanned from offset 0, counted steps are skipped while any never-counted step is still counted.
+  function pruneSettledSeen(): boolean {
+    if (seen.size === 0) return false;
+    let hasAgyKeys = false;
+    for (const k of seen) {
+      if (k.startsWith('a:')) { hasAgyKeys = true; break; }
     }
-    st.seen = keep;
+    if (!hasAgyKeys) return false;
+    const activeFiles = new Set<string>();
+    for (const s of Object.values(st.sessions)) {
+      if (!s.done) for (const f of s.files) activeFiles.add(f);
+    }
+    const pendingSteps = new Map<string, number[]>();
+    const toDelete: string[] = [];
+    for (const k of seen) {
+      if (!k.startsWith('a:')) continue;
+      const lastColon = k.lastIndexOf(':');
+      if (lastColon <= 2) continue;
+      const f = k.slice(2, lastColon);
+      const stepStr = k.slice(lastColon + 1);
+      if (!f || activeFiles.has(f) || !/^\d+$/.test(stepStr)) continue;
+      if (!st.files[f]) continue;
+      const stepNum = Number(stepStr);
+      if (!Number.isSafeInteger(stepNum)) continue;
+      const list = pendingSteps.get(f);
+      if (list) list.push(stepNum);
+      else pendingSteps.set(f, [stepNum]);
+      toDelete.push(k);
+    }
+    if (!toDelete.length) return false;
+    for (const [f, steps] of pendingSteps) {
+      const fs0 = st.files[f];
+      fs0.agyRanges = mergeStepsIntoRanges(fs0.agyRanges, steps);
+    }
+    for (const k of toDelete) seen.delete(k);
+    seenDirty = true;
+    return true;
+  }
+
+  function prepareStateForSave(): string {
+    if (seenDirty || seen.size > SEEN_MAX) {
+      let keep = [...seen];
+      if (keep.length > SEEN_MAX) {
+        keep = keep.slice(-SEEN_MAX);
+        seen.clear();
+        for (const k of keep) seen.add(k);
+      }
+      st.seen = keep;
+      seenDirty = false;
+    }
+    return JSON.stringify(st);
+  }
+
+  function clearRetryTimer(): void {
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+  }
+
+  function saveSync(): boolean {
+    clearRetryTimer();
+    syncGen++;
+    asyncFailures = 0;
+    const payload = prepareStateForSave();
     const tmp = `${file}.tmp`;
     try {
-      fs.writeFileSync(tmp, JSON.stringify(st));
+      fs.writeFileSync(tmp, payload);
       fs.renameSync(tmp, file);
       savePending = false;
       return true;
     } catch (e) {
       savePending = true;
+      try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
       console.error(`[usage] 写入 ${file} 失败：`, (e as Error).message);
       return false;
     }
+  }
+
+  function scheduleAsyncRetry(delayMs: number): void {
+    if (retryTimer || writingAsync || !savePending) return;
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      pumpAsyncSave();
+    }, delayMs);
+    retryTimer.unref?.();
+  }
+
+  function pumpAsyncSave(): void {
+    if (writingAsync || !savePending || retryTimer) return;
+    writingAsync = true;
+    savePending = false;
+    const gen = syncGen;
+    const tmp = `${file}.tmp.${++asyncWriteSeq}`;
+    const payload = prepareStateForSave();
+    void (async () => {
+      let failed = false;
+      try {
+        await fsp.writeFile(tmp, payload);
+        if (gen !== syncGen) {
+          await fsp.rm(tmp, { force: true }).catch(() => {});
+          return;
+        }
+        // Check generation and commit rename synchronously in one turn so saveSync()/rotateEvents() cannot be overwritten.
+        fs.renameSync(tmp, file);
+        asyncFailures = 0;
+      } catch (e) {
+        failed = true;
+        if (gen === syncGen) {
+          savePending = true;
+          asyncFailures++;
+        }
+        console.error(`[usage] 异步写入 ${file} 失败：`, (e as Error).message);
+        await fsp.rm(tmp, { force: true }).catch(() => {});
+      } finally {
+        writingAsync = false;
+        if (savePending) {
+          if (failed) {
+            const backoffMs = Math.min(30_000, 1_000 * 2 ** Math.min(asyncFailures - 1, 5));
+            scheduleAsyncRetry(backoffMs);
+          } else {
+            pumpAsyncSave();
+          }
+        }
+      }
+    })();
+  }
+
+  function save(): boolean {
+    if (!asyncSave) return saveSync();
+    savePending = true;
+    // Respect an active failure backoff timer; only timer expiry or explicit saveSync()/flushSync() should fire.
+    if (!retryTimer) pumpAsyncSave();
+    return true;
+  }
+
+  function flushSync(): void {
+    clearRetryTimer();
+    if (savePending || writingAsync) saveSync();
   }
 
   function report(from: number | null, to: number | null): UsageReport {
@@ -986,7 +1158,7 @@ export function createUsage(o: { stateDir: string; source: UsageSource; now?: ()
     };
   }
 
-  return { scan, report, telemetry, contexts, taskSnapshot };
+  return { scan, report, telemetry, contexts, taskSnapshot, flushSync };
 }
 
 export type Usage = ReturnType<typeof createUsage>;

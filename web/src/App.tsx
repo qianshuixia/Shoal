@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import type {
@@ -6,7 +6,7 @@ import type {
 } from '../../shared/protocol.ts';
 import { agentLabel, awaitingDelegation, cleanPreviewText, DEFAULT_SETTINGS, DELEGATION_LABEL, DELEGATION_MODE_LABEL, DELEGATION_MODE_SHORT, canResume, delegationDisplayTitle, delegationState, isActionableReview, isDeepAgent, quotaVendorOf, resolveCopyableSessionId, shortSessionId } from '../../shared/protocol.ts';
 import { connect, send } from './ws.ts';
-import { disposeExcept, dispose, fitEntry, focusOnly, forgetSentSizes, isInspectKey, isJumpKey, isModeKey, isNewTaskKey, isPaneKey, isSearchKey, pasteToTerminal, replay, resendWantedReplays, zoomKey, setTermFileLinkHandler, setTermNotice, setTermScale, sizeOf, syncServerSize, termFontSize, termGlDebug, termText, writeOut } from './terms.ts';
+import { disposeExcept, dispose, fitEntry, focusOnly, forgetSentSizes, isInspectKey, isJumpKey, isModeKey, isNewTaskKey, isPaneKey, isSearchKey, pasteToTerminal, pruneDetachedTerminals, replay, resendWantedReplays, zoomKey, setTermFileLinkHandler, setTermNotice, setTermScale, sizeOf, syncServerSize, termFontSize, termGlDebug, termText, writeOut } from './terms.ts';
 import type { TermGlDebug } from './terms.ts';
 import { ACTIVITY_STALL_MS, Pane, SESSION_DRAG_TYPE } from './Pane.tsx';
 import { Inspector, type InspectOpenRequest, type InspectorTab } from './Inspector.tsx';
@@ -38,6 +38,14 @@ import { emitInteractiveInputResult } from './stream/interactiveActions.ts';
 import { sameDelegates } from './stream/delegates.ts';
 import { reconcileStreamState } from './stream/reconcile.ts';
 import { activeFilterTasks, formatSessionIdCopyNotice, needsList, nestDelegated, redactSessionIdNotice, reviewList, sessionIdTooltip, sortProjectTasks, taskActivityAt, taskBand } from './util.ts';
+
+// Skip re-rendering hidden top-level views on every per-second `now` tick while preserving their local state.
+const keepWhileHidden = (prev: { visible: boolean }, next: { visible: boolean }) => !prev.visible && !next.visible;
+const MemoCockpitView = memo(CockpitView, keepWhileHidden);
+const MemoRoomHall = memo(RoomHall, keepWhileHidden);
+const MemoStatsView = memo(StatsView, keepWhileHidden);
+const MemoSettingsView = memo(SettingsView, keepWhileHidden);
+const EMPTY_TASKS: readonly Task[] = [];
 
 // File kinds the Inspector Files panel can show; anything else (binary, too large, missing) opens externally.
 const INSPECTABLE_KINDS: ReadonlySet<FilePayload['kind']> = new Set(['text', 'image', 'video', 'audio', 'pdf']);
@@ -344,8 +352,8 @@ export function App() {
     if (projectId) setCollapsed((c) => (c.has(projectId) ? new Set([...c].filter((x) => x !== projectId)) : c));
   }, []);
 
-  const needsYou = needsList(data);
-  const reviewing = reviewList(data);
+  const needsYou = useMemo(() => needsList(data), [data.tasks, data.sessions]);
+  const reviewing = useMemo(() => reviewList(data), [data.tasks, data.sessions]);
   // "(3) Shoal" in the tab / taskbar; the desktop shell also flashes the taskbar button when the number grows.
   const waitingCount = needsYou.length + reviewing.length;
   useEffect(() => {
@@ -615,8 +623,30 @@ export function App() {
   );
 
   useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
+    let timer = 0;
+    const arm = () => {
+      if (timer || document.visibilityState === 'hidden') return;
+      timer = window.setInterval(() => setNow(Date.now()), 1000);
+    };
+    const disarm = () => {
+      if (!timer) return;
+      window.clearInterval(timer);
+      timer = 0;
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        disarm();
+      } else {
+        setNow(Date.now());
+        arm();
+      }
+    };
+    arm();
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      disarm();
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, []);
 
   const switchLayout = useCallback((next: LayoutMode, focusTerminal = true) => {
@@ -1671,18 +1701,74 @@ export function App() {
   const focusedTask = focusedTaskId ? tasksById.get(focusedTaskId) : undefined;
   const focusedProjectId = focusedTask?.projectId;
   const focusedAgent = focusedTask?.agent ?? focusedSession?.agent;
-  const runningSessionsCount = data.sessions.filter((s) => s.status === 'working').length;
-  const liveSessionsCount = data.sessions.filter((s) => s.status !== 'exited').length;
+  const { runningSessionsCount, liveSessionsCount, liveSessionIds } = useMemo(() => {
+    let running = 0;
+    const liveIds = new Set<string>();
+    for (const s of data.sessions) {
+      if (s.status !== 'exited') {
+        liveIds.add(s.id);
+        if (s.status === 'working') running++;
+      }
+    }
+    return { runningSessionsCount: running, liveSessionsCount: liveIds.size, liveSessionIds: liveIds };
+  }, [data.sessions]);
+  useEffect(() => {
+    pruneDetachedTerminals(liveSessionIds);
+  }, [panes, liveSessionIds]);
+
+  const { latestResultCardByTaskId, latestHandoffCardByTaskId } = useMemo(() => {
+    const resMap = new Map<string, Card>();
+    const hoMap = new Map<string, Card>();
+    for (const c of data.cards) {
+      if (c.kind === 'result') resMap.set(c.taskId, c);
+      else if (c.kind === 'handoff' && !c.meta?.checkpoint) hoMap.set(c.taskId, c);
+    }
+    return { latestResultCardByTaskId: resMap, latestHandoffCardByTaskId: hoMap };
+  }, [data.cards]);
+
+  const delegatesByParentId = useMemo(() => {
+    const byParent = new Map<string, Task[]>();
+    for (const t of data.tasks) {
+      const pid = t.delegation?.parentTaskId;
+      if (!pid) continue;
+      const list = byParent.get(pid);
+      if (list) list.push(t);
+      else byParent.set(pid, [t]);
+    }
+    return byParent;
+  }, [data.tasks]);
+
   const visibleIds = panes.slice(0, paneCount(layout));
   const sortedProjects = useMemo(() => sortProjects(data.projects, order, pinned), [data.projects, order, pinned]);
   // A closed delegated task stays listed under its main task while that task is listed, instead of in 已归档.
-  const listedTaskIds = new Set(data.tasks.filter((t) => !t.roomId && t.phase !== 'archived').map((t) => t.id));
-  const closedKid = (t: Task) => !t.roomId && t.phase === 'archived' && !!t.delegation && listedTaskIds.has(t.delegation.parentTaskId);
-  const projectEntries = sortedProjects.flatMap((project) => {
-    const projectTasks = data.tasks.filter((t) => !t.roomId && t.projectId === project.id && (t.phase !== 'archived' || closedKid(t)));
-    if (filter === 'active' && activeFilterTasks(projectTasks, sessionsById).top.length === 0) return [];
-    return [{ project, tasks: projectTasks }];
-  });
+  const { projectEntries, archivedTasks, interruptedCount } = useMemo(() => {
+    const listedIds = new Set<string>();
+    for (const t of data.tasks) if (!t.roomId && t.phase !== 'archived') listedIds.add(t.id);
+    const byProject = new Map<string, Task[]>();
+    const archived: Task[] = [];
+    let interrupted = 0;
+    for (const t of data.tasks) {
+      if (t.roomId) continue;
+      const isClosedKid = t.phase === 'archived' && !!t.delegation && listedIds.has(t.delegation.parentTaskId);
+      if (t.phase !== 'archived' || isClosedKid) {
+        const list = byProject.get(t.projectId);
+        if (list) list.push(t);
+        else byProject.set(t.projectId, [t]);
+      } else {
+        archived.push(t);
+      }
+      if (t.phase !== 'archived' && t.sessionId) {
+        const s = sessionsById.get(t.sessionId);
+        if (s && s.status === 'exited' && s.interrupted === true && canResume(s)) interrupted++;
+      }
+    }
+    const entries = sortedProjects.flatMap((project) => {
+      const projectTasks = byProject.get(project.id) ?? [];
+      if (filter === 'active' && activeFilterTasks(projectTasks, sessionsById).top.length === 0) return [];
+      return [{ project, tasks: projectTasks }];
+    });
+    return { projectEntries: entries, archivedTasks: archived, interruptedCount: interrupted };
+  }, [data.tasks, sortedProjects, filter, sessionsById]);
   // A delegated row opens beside its main task when that one is on screen, like the main pane's 委派 HUD does.
   const openChild = (sessionId: string, parentTaskId: string) => {
     const parentSession = tasksById.get(parentTaskId)?.sessionId;
@@ -1706,11 +1792,7 @@ export function App() {
   };
   const forwardCard = dialog === 'forward' ? data.cards.find((c) => c.id === dialogTarget) : undefined;
   const forwardSource = forwardCard ? tasksById.get(forwardCard.taskId) : undefined;
-  const interruptedCount = data.tasks.filter((t) => {
-    if (t.roomId || t.phase === 'archived' || !t.sessionId) return false;
-    const s = sessionsById.get(t.sessionId);
-    return !!s && s.status === 'exited' && s.interrupted === true && canResume(s);
-  }).length;
+  const toggleArchive = useCallback(() => setArchiveOpen((v) => !v), []);
 
   // Delegates are rebuilt each second (linger window depends on `now`); reuse the previous array while its items are
   // unchanged so the memoized StreamView does not re-render. The cache is written in a layout effect.
@@ -1719,10 +1801,10 @@ export function App() {
     const id = panes[i];
     const session = id ? sessionsById.get(id) : undefined;
     const task = session ? tasksById.get(session.taskId) : undefined;
-    const next: DelegateView[] = task
-      ? data.tasks
-          .filter((t) => t.delegation?.parentTaskId === task.id
-            && (t.phase !== 'archived' || now - (t.delegation.settledAt ?? 0) < DELEGATION_LINGER_MS))
+    const kids = task ? delegatesByParentId.get(task.id) : undefined;
+    const next: DelegateView[] = kids?.length
+      ? kids
+          .filter((t) => t.phase !== 'archived' || now - (t.delegation!.settledAt ?? 0) < DELEGATION_LINGER_MS)
           .sort((a, b) => a.delegation!.createdAt - b.delegation!.createdAt)
           .map((t) => {
             const ses = t.sessionId ? sessionsById.get(t.sessionId) : undefined;
@@ -2264,14 +2346,14 @@ export function App() {
           {filter === 'all' && (
             <ArchiveSection
               projects={sortedProjects}
-              tasks={data.tasks.filter((t) => !t.roomId && t.phase === 'archived' && !closedKid(t))}
+              tasks={archivedTasks}
               sessionsById={sessionsById}
               visibleIds={visibleIds}
               focusedId={focusedSessionId}
               now={now}
               open={archiveOpen}
               activeTaskCtxId={sidebarCtx?.taskId}
-              onToggle={() => setArchiveOpen((v) => !v)}
+              onToggle={toggleArchive}
               onOpen={(id) => showSession(id)}
               onRemove={removeTask}
               onRename={renameTask}
@@ -2343,7 +2425,7 @@ export function App() {
           const session = id ? sessionsById.get(id) : undefined;
           const task = session ? tasksById.get(session.taskId) : undefined;
           const project = task ? projectsById.get(task.projectId) : undefined;
-          const card = task ? data.cards.filter((c) => c.taskId === task.id && c.kind === 'result').at(-1) : undefined;
+          const card = task ? latestResultCardByTaskId.get(task.id) : undefined;
           const delegates = stableDelegates[i];
           const cbs = paneCallbacks[i];
           const parentTask = task?.delegation ? tasksById.get(task.delegation.parentTaskId) : undefined;
@@ -2400,10 +2482,10 @@ export function App() {
                 setDialogTarget(card.id);
                 setDialog('forward');
               }}
-              handoff={task ? data.cards.filter((c) => c.taskId === task.id && c.kind === 'handoff' && !c.meta?.checkpoint).at(-1) : undefined}
+              handoff={task ? latestHandoffCardByTaskId.get(task.id) : undefined}
               onDropSession={layout === 2 ? (sid) => showSession(sid, i) : undefined}
               delegates={delegates}
-              awaitingDeleg={task ? awaitingDelegation(task, data.tasks, sessionsById) : null}
+              awaitingDeleg={task ? awaitingDelegation(task, delegatesByParentId.get(task.id) ?? EMPTY_TASKS, sessionsById) : null}
               onOpenDelegate={cbs.onOpenDelegate}
               parentTask={parentTask}
               onOpenParent={parentTask?.sessionId ? () => showSession(parentTask.sessionId!) : undefined}
@@ -2479,7 +2561,7 @@ export function App() {
           </>
         )}
       </main>
-      <CockpitView
+      <MemoCockpitView
         visible={view === 'cockpit'}
         cockpit={data.cockpit}
         projects={sortedProjects}
@@ -2551,7 +2633,7 @@ export function App() {
         onCockpitUpdated={(cockpit) => setData((d) => ({ ...d, cockpit }))}
         onNotice={setNotice}
       />
-      <RoomHall
+      <MemoRoomHall
         visible={view === 'rooms'}
         projects={sortedProjects}
         roles={data.roles ?? []}
@@ -2573,7 +2655,7 @@ export function App() {
         onOpenUsageDetail={openUsageDetail}
         onNotice={setNotice}
       />
-      <StatsView
+      <MemoStatsView
         visible={view === 'stats'}
         projects={sortedProjects}
         quota={data.quota}
@@ -2589,7 +2671,7 @@ export function App() {
         onRelayTask={relayTask}
         onNotice={setNotice}
       />
-      <SettingsView
+      <MemoSettingsView
         visible={view === 'settings'}
         settings={data.settings}
         cliTools={data.cliTools}
@@ -3081,7 +3163,7 @@ function ProjectGroup({ project, tasks, sessionsById, activityById, contextById,
 }
 
 // All archived tasks in one folded section at the bottom of the sidebar, grouped by project in sidebar order.
-function ArchiveSection({ projects, tasks, sessionsById, visibleIds, focusedId, now, open, activeTaskCtxId, onToggle, onOpen, onRemove, onRename, onUnarchive, onTaskContextMenu, onOpenTaskContextMenuAt, onNotice }: {
+const ArchiveSection = memo(function ArchiveSection({ projects, tasks, sessionsById, visibleIds, focusedId, now, open, activeTaskCtxId, onToggle, onOpen, onRemove, onRename, onUnarchive, onTaskContextMenu, onOpenTaskContextMenuAt, onNotice }: {
   projects: Project[];
   tasks: Task[];
   sessionsById: Map<string, SessionInfo>;
@@ -3099,6 +3181,17 @@ function ArchiveSection({ projects, tasks, sessionsById, visibleIds, focusedId, 
   onOpenTaskContextMenuAt(x: number, y: number, task: Task): void;
   onNotice(message: string): void;
 }) {
+  const byProject = useMemo(() => {
+    if (!open) return null;
+    const grouped = new Map<string, Task[]>();
+    for (const t of tasks) {
+      const list = grouped.get(t.projectId);
+      if (list) list.push(t);
+      else grouped.set(t.projectId, [t]);
+    }
+    for (const list of grouped.values()) list.sort((a, b) => b.phaseSince - a.phaseSince);
+    return grouped;
+  }, [open, tasks]);
   if (!tasks.length) return null;
   return (
     <section className="archive" data-testid="archive-section">
@@ -3107,9 +3200,9 @@ function ArchiveSection({ projects, tasks, sessionsById, visibleIds, focusedId, 
         <span>已归档</span>
         <span className="group-count">{tasks.length}</span>
       </button>
-      {open && projects.map((project) => {
-        const mine = tasks.filter((t) => t.projectId === project.id).sort((a, b) => b.phaseSince - a.phaseSince);
-        if (!mine.length) return null;
+      {open && byProject && projects.map((project) => {
+        const mine = byProject.get(project.id);
+        if (!mine?.length) return null;
         return (
           <div key={project.id} className="archive-group" data-project-id={project.id}>
             <div className="archive-project" data-private="">{project.name}</div>
@@ -3139,7 +3232,7 @@ function ArchiveSection({ projects, tasks, sessionsById, visibleIds, focusedId, 
       })}
     </section>
   );
-}
+}, (prev, next) => !prev.open && !next.open && prev.tasks.length === next.tasks.length && prev.onToggle === next.onToggle);
 
 function QuickMenu({ anchor, agents, cliTools, defaultAgent, onPick, onClose }: {
   anchor: RefObject<HTMLElement | null>; // the + button's wrapper: the menu hangs below it and a click on it toggles

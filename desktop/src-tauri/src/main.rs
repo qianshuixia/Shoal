@@ -285,16 +285,27 @@ fn request(port: u16, method: &str, path: &str) -> Option<(u16, String)> {
 }
 
 fn server_ready(port: u16) -> bool {
-    matches!(request(port, "GET", "/api/state"), Some((200, _)))
+    matches!(request(port, "GET", "/api/health"), Some((200, _)))
+        || matches!(request(port, "GET", "/api/state"), Some((200, _)))
 }
 
 fn parse_live_sessions(state: &serde_json::Value) -> Option<usize> {
+    if let Some(n) = state.get("liveSessions").and_then(|v| v.as_u64()) {
+        return usize::try_from(n).ok();
+    }
     let sessions = state.get("sessions")?.as_array()?;
     Some(sessions.iter().filter(|s| s.get("status").and_then(|v| v.as_str()) != Some("exited")).count())
 }
 
 // Agent sessions still running; None when the server is not reachable.
 fn live_sessions(port: u16) -> Option<usize> {
+    if let Some((200, body)) = request(port, "GET", "/api/health") {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+            if let Some(n) = parse_live_sessions(&v) {
+                return Some(n);
+            }
+        }
+    }
     let (status, body) = request(port, "GET", "/api/state")?;
     if status != 200 {
         return None;
@@ -309,12 +320,19 @@ enum CloseAction {
     Quit,
 }
 
-fn parse_close_action_value(v: &serde_json::Value) -> Option<CloseAction> {
-    match v.get("settings")?.get("closeAction")?.as_str()? {
+fn parse_close_action_str(s: &str) -> Option<CloseAction> {
+    match s {
         "quit" => Some(CloseAction::Quit),
         "tray" => Some(CloseAction::Tray),
         _ => None,
     }
+}
+
+fn parse_close_action_value(v: &serde_json::Value) -> Option<CloseAction> {
+    if let Some(s) = v.get("closeAction").and_then(|x| x.as_str()) {
+        return parse_close_action_str(s);
+    }
+    parse_close_action_str(v.get("settings")?.get("closeAction")?.as_str()?)
 }
 
 fn parse_close_action(raw: &str) -> Option<CloseAction> {
@@ -329,15 +347,19 @@ fn parse_state_for_close(raw: &str) -> (Option<CloseAction>, Option<usize>) {
     }
 }
 
-// Reads the user's preferred window close action and live session count in a single `/api/state` round-trip,
-// falling back to `state.json` on disk for closeAction and defaulting to Tray when unset or unreadable.
+// Reads the user's preferred window close action and live session count via the lightweight `/api/health` endpoint
+// (falling back to `/api/state` and `state.json` on disk; defaulting to Tray when unset or unreadable).
 fn read_close_snapshot(port: u16) -> (CloseAction, Option<usize>) {
-    if let Some((200, body)) = request(port, "GET", "/api/state") {
-        let (action, live) = parse_state_for_close(&body);
-        if let Some(action) = action {
-            return (action, live);
+    for path in ["/api/health", "/api/state"] {
+        if let Some((200, body)) = request(port, "GET", path) {
+            let (action, live) = parse_state_for_close(&body);
+            if let Some(action) = action {
+                return (action, live);
+            }
+            if live.is_some() {
+                return (CloseAction::Tray, live);
+            }
         }
-        return (CloseAction::Tray, live);
     }
     if let Ok(raw) = std::fs::read_to_string(state_dir().join("state.json")) {
         if let Some(action) = parse_close_action(&raw) {
@@ -596,6 +618,20 @@ fn spawn_watchdog(app: AppHandle) {
                 continue;
             }
             let ok = if !QUITTING.load(Ordering::SeqCst) && !port_taken(port) {
+                let prev_pid = SERVER_PID.load(Ordering::SeqCst);
+                let prev_status = if prev_pid != 0 { own_child_status(prev_pid) } else { None };
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let log_path = state_dir().join("watchdog.log");
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+                    let status_desc = match prev_status {
+                        Some(st) => format!("{st}"),
+                        None => "unknown/external".to_string(),
+                    };
+                    let _ = writeln!(f, "[{ts}] watchdog restarting server: prev_pid={prev_pid} exit={status_desc}");
+                }
                 start_server(&app, port).is_ok()
             } else {
                 true
@@ -940,6 +976,10 @@ mod tests {
         assert_eq!(
             parse_state_for_close(r#"{"settings":{},"sessions":[{"status":"exited"}]}"#),
             (None, Some(0))
+        );
+        assert_eq!(
+            parse_state_for_close(r#"{"ok":true,"closeAction":"quit","liveSessions":3}"#),
+            (Some(CloseAction::Quit), Some(3))
         );
         assert_eq!(parse_state_for_close("broken"), (None, None));
     }

@@ -26,9 +26,9 @@ writeHookFiles(stateDir);
 
 const token = crypto.randomBytes(24).toString('hex');
 const sessions = new SessionManager({ port, token, stateDir });
-const store = createFileStore(path.join(stateDir, 'state.json'));
+const store = createFileStore(path.join(stateDir, 'state.json'), { debounceMs: 250 });
 sessions.restore(store.sessions());
-const usage = createUsage({ stateDir, source: store });
+const usage = createUsage({ stateDir, source: store, asyncSave: true });
 const { server, mobile, taskSearcher, cockpit } = createApp({ port, token, store, sessions, stateDir, usage, onShutdown: () => shutdown() });
 
 server.listen(port, '127.0.0.1', () => {
@@ -48,13 +48,27 @@ process.on('uncaughtExceptionMonitor', (e, origin) => console.error(`[${new Date
 
 // A second signal exits at once, without waiting for young claude sessions (see SessionManager.killAll).
 let stopping = false;
+const flushPersistence = () => {
+  store.flushSync?.();
+  usage.flushSync?.();
+};
 const shutdown = () => {
-  if (stopping) process.exit(0);
+  if (stopping) {
+    flushPersistence();
+    process.exit(0);
+  }
   stopping = true;
   server.close();
   taskSearcher.close();
-  setTimeout(() => process.exit(0), 12_000).unref();
-  void Promise.allSettled([cockpit.shutdown(), mobile.close(), sessions.killAll()]).then(() => process.exit(0));
+  setTimeout(() => {
+    flushPersistence();
+    process.exit(0);
+  }, 12_000).unref();
+  void Promise.allSettled([cockpit.shutdown(), mobile.close(), sessions.killAll()]).then(() => {
+    flushPersistence();
+    process.exit(0);
+  });
 };
+process.on('beforeExit', flushPersistence);
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);

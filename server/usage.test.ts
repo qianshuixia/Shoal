@@ -305,4 +305,84 @@ describe('usage', () => {
     expect(restarted.byTask.t1.tps).toBe(150);
     expect(restarted.today.requests).toBe(3);
   });
+
+  it('compacts settled agy seen keys into exact step ranges and survives truncation without mis-counting', () => {
+    addTask('t1', 'agy 清理', 's1', 'agy', T0);
+    // Deliberately count steps 1 and 3 (leaving step 2 uncounted) so interval compaction must preserve the gap.
+    const f = write('agy/settled.jsonl', lines(
+      { step_index: 1, type: 'PLANNER_RESPONSE', created_at: iso(T0 + MIN), input_tokens: 100, cache_read_tokens: 200, output_tokens: 30 },
+      { step_index: 3, type: 'PLANNER_RESPONSE', created_at: iso(T0 + 2 * MIN), input_tokens: 50, cache_read_tokens: 100, output_tokens: 15 },
+    ));
+    const oldSize = fs.statSync(f).size;
+    hook('s1', 'agy', T0 + 10_000, { transcriptPath: f, modelName: 'gemini-4-neon', conversationId: 'c1' });
+    let now = T0 + 3 * MIN;
+    const u = createUsage({ stateDir: dir, source, now: () => now, asyncSave: true });
+    u.scan();
+    u.flushSync();
+    const before = JSON.parse(fs.readFileSync(path.join(dir, 'usage.json'), 'utf8')) as { seen: string[] };
+    expect(before.seen.some(k => k.startsWith('a:'))).toBe(true);
+
+    // Session exits and settles (>1h later): its agy seen keys compact into exact intervals [[1,1],[3,3]].
+    event({ kind: 'exit', sessionId: 's1', agent: 'agy', exitCode: 0, at: T0 + 4 * MIN });
+    src.sessions[0].status = 'exited';
+    now = T0 + 120 * MIN;
+    u.scan();
+    u.flushSync();
+    const after = JSON.parse(fs.readFileSync(path.join(dir, 'usage.json'), 'utf8')) as {
+      seen: string[];
+      files: Record<string, { offset: number; agyRanges?: [number, number][] }>;
+    };
+    expect(after.seen.some(k => k.startsWith('a:'))).toBe(false);
+    const fileEntry = Object.values(after.files).find(x => x.agyRanges);
+    expect(fileEntry?.agyRanges).toEqual([[1, 1], [3, 3]]);
+
+    // Re-opening and rescanning must not double-count.
+    const u2 = createUsage({ stateDir: dir, source, now: () => now });
+    expect(u2.report(null, null).total).toMatchObject({ input: 150, cacheRead: 300, output: 45, requests: 2 });
+
+    // Truncate file strictly smaller than old offset so readNew() MUST rewind to offset 0, rewriting step 1 (counted)
+    // and step 2 (never counted). Step 1 must be skipped while step 2 must be counted.
+    addTask('t1', 'agy 清理', 's2', 'agy', T0 + 124 * MIN);
+    fs.writeFileSync(f, lines(
+      { step_index: 1, type: 'PLANNER_RESPONSE', created_at: iso(T0 + 125 * MIN), input_tokens: 1, output_tokens: 1 },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: iso(T0 + 125 * MIN), input_tokens: 20, output_tokens: 5 },
+    ));
+    expect(fs.statSync(f).size).toBeLessThan(oldSize);
+    hook('s2', 'agy', T0 + 125 * MIN, { transcriptPath: f, modelName: 'gemini-4-neon', conversationId: 'c1' });
+    now = T0 + 126 * MIN;
+    expect(u2.report(null, null).total).toMatchObject({ input: 170, cacheRead: 300, output: 50, requests: 3 });
+
+    // Appending a new step 4 must also be counted.
+    write('agy/settled.jsonl', lines(
+      { step_index: 4, type: 'PLANNER_RESPONSE', created_at: iso(T0 + 127 * MIN), input_tokens: 40, cache_read_tokens: 50, output_tokens: 10 },
+    ));
+    now = T0 + 128 * MIN;
+    expect(u2.report(null, null).total).toMatchObject({ input: 210, cacheRead: 350, output: 60, requests: 4 });
+  });
+
+  it('backs off async usage saves on EPERM across repeated scan() calls and flushes cleanly on flushSync', async () => {
+    addTask('t1', '异步退避', 's1', 'claude', T0);
+    const f = write('claude/backoff.jsonl', lines(claudeLine('m1', T0 + MIN, { input_tokens: 10, output_tokens: 5 })));
+    hook('s1', 'claude', T0 + 10_000, { transcript_path: f });
+    const renameSpy = vi.spyOn(fs, 'renameSync').mockImplementation(() => {
+      throw Object.assign(new Error('EPERM'), { code: 'EPERM' });
+    });
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const u = createUsage({ stateDir: dir, source, now: () => T0 + 2 * MIN, asyncSave: true });
+    try {
+      u.scan();
+      await new Promise(r => setTimeout(r, 60));
+      // Repeated scan() calls inside the 1s backoff window must NOT cancel retryTimer or re-attempt rename.
+      u.scan();
+      u.scan();
+      await new Promise(r => setTimeout(r, 60));
+      expect(renameSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      renameSpy.mockRestore();
+      errSpy.mockRestore();
+    }
+    u.flushSync();
+    expect(fs.existsSync(path.join(dir, 'usage.json'))).toBe(true);
+    expect(createUsage({ stateDir: dir, source, now: () => T0 + 2 * MIN }).report(null, null).total).toMatchObject({ input: 10, output: 5, requests: 1 });
+  });
 });

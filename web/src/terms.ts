@@ -22,9 +22,13 @@ interface Entry {
   glSuspendedSig: string | null;
   suspendedYdisp: number;
   replaying: boolean; // writing the server's replay of earlier output
+  lastUsedAt: number; // monotonic counter for LRU eviction of detached exited terminals
 }
 
 const registry = new Map<string, Entry>();
+let useSeq = 0;
+let knownLiveSessionIds: ReadonlySet<string> | null = null;
+const DEFAULT_MAX_DETACHED_EXITED = 8;
 const serverSizes = new Map<string, { cols: number; rows: number }>();
 
 // Keeps off-screen (not yet opened or currently detached in Dialog mode) xterm buffers aligned with the
@@ -294,6 +298,7 @@ function getEntry(id: string): Entry {
     glSuspendedSig: null,
     suspendedYdisp: 0,
     replaying: false,
+    lastUsedAt: ++useSeq,
   };
   const self = entry;
   term.onScroll(() => {
@@ -385,6 +390,9 @@ export function replay(id: string, d: string): void {
       if (entry.gl) entry.term.refresh(0, entry.term.rows - 1);
     }
     notifyOutListeners(id);
+    if (!entry.el.isConnected && knownLiveSessionIds) {
+      pruneDetachedTerminals(knownLiveSessionIds);
+    }
   });
 }
 
@@ -413,6 +421,22 @@ export function disposeExcept(keep: Set<string>): void {
   for (const id of [...serverSizes.keys()]) if (!keep.has(id)) serverSizes.delete(id);
 }
 
+// Bounds renderer memory during long sessions by evicting the oldest detached EXITED terminals beyond `maxDetached`.
+// Mounted terminals (`el.isConnected`) and live (non-exited) sessions are never evicted; evicted exited sessions
+// reload seamlessly from `<stateDir>/scrollback/<id>.log` via `requestReplay()` when reopened.
+export function pruneDetachedTerminals(liveSessionIds: ReadonlySet<string>, maxDetached = DEFAULT_MAX_DETACHED_EXITED): void {
+  knownLiveSessionIds = liveSessionIds;
+  const candidates: Entry[] = [];
+  for (const entry of registry.values()) {
+    if (entry.el.isConnected || liveSessionIds.has(entry.id) || entry.replaying) continue;
+    candidates.push(entry);
+  }
+  if (candidates.length <= maxDetached) return;
+  candidates.sort((a, b) => a.lastUsedAt - b.lastUsedAt);
+  const dropCount = candidates.length - maxDetached;
+  for (let i = 0; i < dropCount; i++) dispose(candidates[i].id);
+}
+
 // Sends plain text to a live terminal via xterm's paste channel (uses bracketed paste when supported).
 export function pasteToTerminal(id: string | null, text: string): boolean {
   if (!id || !text) return false;
@@ -426,6 +450,7 @@ export function pasteToTerminal(id: string | null, text: string): boolean {
 // Move the terminal's element into `host`; term.open() runs only once per terminal.
 export function attach(id: string, host: HTMLElement): void {
   const entry = getEntry(id);
+  entry.lastUsedAt = ++useSeq;
   host.replaceChildren(entry.el);
   if (!entry.opened) {
     entry.term.open(entry.el);
@@ -444,10 +469,12 @@ export function detach(id: string, host?: HTMLElement): void {
   const entry = registry.get(id);
   if (!entry) return;
   if (!host || entry.el.parentElement === host) {
+    entry.lastUsedAt = ++useSeq;
     entry.el.remove();
     dropGl(entry);
   }
   glRecent = glRecent.filter((e) => e !== entry);
+  if (knownLiveSessionIds) pruneDetachedTerminals(knownLiveSessionIds);
 }
 
 export function isAttachedTo(id: string, host: HTMLElement): boolean {
