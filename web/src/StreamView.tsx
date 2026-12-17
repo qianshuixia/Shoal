@@ -34,6 +34,12 @@ import { SlashCommandMenu } from './stream/SlashCommandMenu.tsx';
 import { extractSlashQuery, filterSlashCommands, resolveSlashExecution, shouldAutoFillArgsOnEnter } from './stream/slashCommands.ts';
 import { StepBlockView, StepGroup, type StepBgBadgeState } from './stream/StepGroup.tsx';
 import { StreamComposer } from './stream/StreamComposer.tsx';
+import {
+  createSceneSignalTracker,
+  reduceSceneSignals,
+  type ComposerSceneActivity,
+  type ComposerSceneState,
+} from './composerScene.ts';
 import { TermDraftBar, type TermGuard } from './stream/TermDraftBar.tsx';
 import { UserBubble, type UserBlock } from './stream/UserBubble.tsx';
 import { fileBase, redactLocalPaths } from './stream/format.ts';
@@ -1677,6 +1683,112 @@ function StreamViewImpl({
     .find((b): b is Extract<StreamBlock, { kind: 'assistant' | 'step' }> => (b.kind === 'assistant' || b.kind === 'step') && !!b.model)?.model;
   const modelLabel = activity?.model || context?.model || blockModel || task?.model || '';
   const hasDraftBlock = termGuard !== null;
+
+  // Track clean turn completions & deduplicated context compactions for the Lantern Fair composer scene
+  const [sceneCompleteSeq, setSceneCompleteSeq] = useState(0);
+  const [sceneCompactSeq, setSceneCompactSeq] = useState(0);
+  const userInterruptedRef = useRef(false);
+  const compactBlockCount = useMemo(
+    () => blocks.reduce((acc, b) => (b.kind === 'compact' ? acc + 1 : acc), 0),
+    [blocks],
+  );
+  const hasStreamState = streamState !== null;
+  const sceneTrackerRef = useRef(
+    createSceneSignalTracker({
+      sessionId,
+      hasStreamState,
+      working: Boolean(working),
+      compactCount: compactBlockCount,
+      compacting: activity?.phase === 'compacting',
+    }),
+  );
+  useEffect(() => {
+    const isWorking = Boolean(working);
+    // Reset user-interrupt latch only when a fresh turn transitions into working (not on mid-turn re-renders)
+    if (!sceneTrackerRef.current.working && isWorking) {
+      userInterruptedRef.current = false;
+    }
+    const result = reduceSceneSignals(sceneTrackerRef.current, {
+      sessionId,
+      hasStreamState,
+      working: isWorking,
+      exited,
+      blocked: Boolean(session?.blocked),
+      hasTurnError: Boolean(session?.turnError),
+      hasLimit: Boolean(session?.limit),
+      sessionInterrupted: Boolean(session?.interrupted),
+      userInterrupted: userInterruptedRef.current,
+      hasPromptOrQuestion: Boolean(prompt || activeQuestion),
+      compactCount: compactBlockCount,
+      compacting: activity?.phase === 'compacting',
+      nowMs: performance.now(),
+    });
+    sceneTrackerRef.current = result.next;
+    if (result.emitComplete) setSceneCompleteSeq((n) => n + 1);
+    if (result.emitCompact) setSceneCompactSeq((n) => n + 1);
+  }, [
+    sessionId,
+    hasStreamState,
+    working,
+    exited,
+    session?.blocked,
+    session?.turnError,
+    session?.limit,
+    session?.interrupted,
+    prompt,
+    activeQuestion,
+    compactBlockCount,
+    activity?.phase,
+  ]);
+
+  const handleComposerInterrupt = useCallback(() => {
+    userInterruptedRef.current = true;
+    onInterrupt?.();
+  }, [onInterrupt]);
+
+  const composerSceneState = useMemo<ComposerSceneState>(() => {
+    let sceneActivity: ComposerSceneActivity = 'idle';
+    if (sending) sceneActivity = 'sending';
+    else if (working) {
+      if (activity?.phase === 'compacting') sceneActivity = 'compacting';
+      else if (activity?.phase === 'tool') sceneActivity = 'tool';
+      else if (activity?.phase === 'subagent') sceneActivity = 'subagent';
+      else sceneActivity = 'thinking';
+    }
+    const yieldHeadroom = Boolean(
+      hasDraftBlock ||
+      activeQuestion ||
+      prompt ||
+      Boolean(session?.queued) ||
+      Boolean(sendErr),
+    );
+    const obstructed = Boolean(slashMenuOpen || yieldHeadroom);
+    return {
+      activity: sceneActivity,
+      usedPercent: context?.usedPercent ?? 0,
+      cacheHitRate: context?.cacheHitRate ?? null,
+      completeSeq: sceneCompleteSeq,
+      compactSeq: sceneCompactSeq,
+      obstructed,
+      yieldHeadroom,
+      typingDense: input.length > 90 || input.includes('\n'),
+    };
+  }, [
+    sending,
+    working,
+    activity?.phase,
+    slashMenuOpen,
+    hasDraftBlock,
+    activeQuestion,
+    prompt,
+    session?.queued,
+    sendErr,
+    context?.usedPercent,
+    context?.cacheHitRate,
+    sceneCompleteSeq,
+    sceneCompactSeq,
+    input,
+  ]);
   const canPullTermDraft = termGuard?.mode === 'draft' && !termGuard.draft.hasOpaqueToken && !input.trim();
 
   const flow = useMemo(() => buildFlow(blocks), [blocks]);
@@ -2033,7 +2145,7 @@ function StreamViewImpl({
                     : '在此输入消息，或粘贴/拖入文件…（Enter 发送，Shift+Enter 换行）'
             }
             working={!!working}
-            onInterrupt={onInterrupt}
+            onInterrupt={onInterrupt ? handleComposerInterrupt : undefined}
             sendDisabled={sending || termBusy || uploadingCount > 0 || (!input.trim() && attachments.length === 0)}
             sendTitle={
               hasDraftBlock
@@ -2045,6 +2157,7 @@ function StreamViewImpl({
             onSend={() => void submit()}
             modelLabel={modelLabel || session?.agent || task?.agent || ''}
             onSwitchToTerminal={onSwitchToTerminal}
+            sceneState={composerSceneState}
           />
         )}
       </div>

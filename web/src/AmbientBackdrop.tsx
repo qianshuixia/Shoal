@@ -32,6 +32,8 @@ import {
 } from './ambientAudio.ts';
 import { setUiTheme, useUiTheme, type UiTheme } from './theme.ts';
 import { refreshAllTerminalCanvases } from './terms.ts';
+import { setComposerScenePreview } from './composerScene.ts';
+import { ComposerSceneQuickStrip, ComposerSceneSettingsCard } from './composerScenes/ComposerSceneSettings.tsx';
 
 // Lazily probed display refresh rate (Hz) so target FPS quantizes cleanly to integer divisors (e.g. 144Hz -> 28.8/24/18/12).
 // Strictly bounded (<= 20 frames) and cancellable when the last animated canvas unmounts so disabled backdrops never retain rAFs.
@@ -858,6 +860,7 @@ export function BackdropPopover({
     window.addEventListener('keydown', onKey, true);
     return () => {
       setBackdropPreview(null);
+      setComposerScenePreview(null);
       document.removeEventListener('mousedown', away);
       window.removeEventListener('keydown', onKey, true);
     };
@@ -870,9 +873,15 @@ export function BackdropPopover({
       data-testid="backdrop-popover"
       role="dialog"
       aria-label="背景氛围快捷选择"
-      onMouseLeave={() => setBackdropPreview(null)}
+      onMouseLeave={() => {
+        setBackdropPreview(null);
+        setComposerScenePreview(null);
+      }}
       onBlur={(e) => {
-        if (!ref.current?.contains(e.relatedTarget as Node | null)) setBackdropPreview(null);
+        if (!ref.current?.contains(e.relatedTarget as Node | null)) {
+          setBackdropPreview(null);
+          setComposerScenePreview(null);
+        }
       }}
     >
       <div className="bp-head">
@@ -963,6 +972,8 @@ export function BackdropPopover({
         </div>
       )}
 
+      <ComposerSceneQuickStrip />
+
       <div className="bp-foot">
         <div className="bp-intensity-row">
           <span className="bp-foot-label">强度</span>
@@ -990,6 +1001,7 @@ export function BackdropPopover({
           data-testid="backdrop-open-settings"
           onClick={() => {
             setBackdropPreview(null);
+            setComposerScenePreview(null);
             onClose();
             onOpenSettings();
           }}
@@ -1215,6 +1227,8 @@ export function AppearanceSettingsSection({ visible }: { visible: boolean }) {
           </span>
         </div>
       </div>
+
+      <ComposerSceneSettingsCard visible={visible} />
     </div>
   );
 }

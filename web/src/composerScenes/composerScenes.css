@@ -1,0 +1,625 @@
+/* ============================================================================
+ * Shoal Composer Lantern Fair Scene (上元灯市 · 元宵节)
+ * Adapted from Games55k/antigravity-lantern-fair (MIT License)
+ *
+ * Dual-layer overlay:
+ *  - Inside composer card (z-index: 0): nocturnal sky, eaves & iron-flower sparks
+ *  - Above composer top rim (z-index: 2): click-through miniature street & context firecracker strand
+ * ============================================================================ */
+
+/* Reserve dedicated headroom inside .sv-dock so the frieze never overlaps DockTray or chat text.
+ * Collapse headroom when an in-flow banner/card (PromptBanner, QuestionCard, etc.) occupies the space above composer. */
+.sv-dock > .sv-composer[data-composer-scene="lantern-fair"] {
+  margin-top: 3.5rem;
+}
+
+.sv-dock > .sv-composer[data-composer-scene="lantern-fair"][data-scene-yield] {
+  margin-top: 0;
+}
+
+/* Strict z-index pyramid within .stream-view:
+ * 0: inner composer backdrop (.cs-lf-stage)
+ * 2: top-rim miniature frieze (.cs-lf-frieze)
+ * 3: composer controls (textarea, toolbar, meta)
+ * 4: message scroll area (.sv-scroll) — always above frieze
+ * 5: DockTray / PromptBanner / QuestionCard / queued hints — always above frieze (explicit allowlist)
+ * 8: Jump-to-bottom pill (.sv-jump-btn)
+ * 30: Slash command menu (.sv-slash-menu)
+ */
+.stream-view:has(.sv-composer[data-composer-scene]) > .sv-scroll {
+  position: relative;
+  z-index: 4;
+}
+
+.sv-dock:has(> .sv-composer[data-composer-scene]) > :is(.sv-dock-tray, .sv-prompt-card, .sv-qcard, .sv-queued-hint, .sv-send-err, .sv-exited-bar) {
+  position: relative;
+  z-index: 5;
+}
+
+.sv-dock:has(> .sv-composer[data-composer-scene]) > .sv-jump-btn {
+  z-index: 8;
+}
+
+.sv-composer[data-composer-scene] {
+  overflow: visible;
+  transition: border-color 0.22s ease, box-shadow 0.22s ease, background-color 0.22s ease, margin-top 0.18s ease;
+}
+
+/* Keep composer interactive children above internal stage without trapping absolute .sv-slash-menu */
+.sv-composer[data-composer-scene] > :not(.cs-lf-stage):not(.cs-lf-frieze):not(.sv-slash-menu) {
+  position: relative;
+  z-index: 3;
+}
+
+/* Warm nocturnal lantern palette tint (preserves crisp readability on Midnight & Obsidian) */
+.sv-composer[data-composer-scene="lantern-fair"] {
+  border-color: color-mix(in srgb, #c77b43 68%, var(--line-2));
+  background: linear-gradient(112deg, #2b1a17, #1f1717 58%, #251916);
+  box-shadow: 0 0 0 1px rgba(178, 114, 62, 0.36), 0 6px 22px rgba(0, 0, 0, 0.3);
+}
+
+/* ============================================================================
+ * Lantern Fair Inner Stage & Top-Rim Frieze
+ * ============================================================================ */
+
+.cs-lf-stage {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  overflow: hidden;
+  contain: strict;
+  pointer-events: none;
+  user-select: none;
+  z-index: 0;
+  --cs-lf-cut: 56px;
+}
+
+.cs-lf-painting {
+  position: absolute;
+  right: 0;
+  top: calc(var(--cs-lf-cut) - 1px);
+  transform: translateY(-100%);
+  overflow: hidden;
+  background: #331819;
+  mask-image: linear-gradient(to right, transparent 0%, rgba(0, 0, 0, 0.35) 7%, #000 16%);
+  transition: opacity 0.42s cubic-bezier(0.25, 0.1, 0.25, 1);
+  opacity: 0.74;
+}
+
+.cs-lf-painting > * {
+  position: absolute;
+  height: 100%;
+  top: 0;
+}
+
+.cs-lf-sky,
+.cs-lf-eaves {
+  background-image: url("/composer-scenes/lantern-fair/moon-city.webp");
+  background-repeat: no-repeat;
+}
+
+.cs-lf-sky {
+  left: 0;
+  width: 55%;
+  background-size: cover;
+  background-position: center 16%;
+}
+
+.cs-lf-eaves {
+  left: 26%;
+  width: 51%;
+  background-size: 200% 145%;
+  background-position: right 58%;
+  mask-image: linear-gradient(to right, transparent, #000 23%);
+}
+
+.cs-lf-market {
+  right: 0;
+  background: url("/composer-scenes/lantern-fair/lantern-fair.webp") center / 100% 100% no-repeat;
+  mask-image: linear-gradient(to right, transparent, #000 32%);
+}
+
+.cs-lf-sparks {
+  width: 100%;
+  left: 0;
+}
+
+.cs-lf-stage[data-small] .cs-lf-painting {
+  mask-image: linear-gradient(to right, transparent, #000 26%);
+}
+
+.cs-lf-stage[data-tall] .cs-lf-painting {
+  mask-image: linear-gradient(to right, transparent, #000 20%), linear-gradient(transparent, #000 40%);
+  mask-composite: intersect;
+}
+
+.cs-lf-stage[data-filled] .cs-lf-painting {
+  opacity: 0.15;
+  transition-duration: 0.14s;
+}
+
+.cs-lf-rail {
+  position: absolute;
+  inset: var(--cs-lf-cut) 0 0;
+  background: linear-gradient(110deg, #2a1c19, #1d1717 64%, #251b18);
+  box-shadow: inset 0 1px rgba(196, 134, 78, 0.35);
+}
+
+.cs-lf-stage[data-state="complete"] .cs-lf-market {
+  animation: cs-lf-flower 1.15s ease-out;
+}
+
+@keyframes cs-lf-flower {
+  0% { filter: brightness(1.65); }
+  100% { filter: brightness(1); }
+}
+
+.cs-lf-frieze {
+  position: absolute;
+  bottom: calc(100% - 1px);
+  left: 0;
+  right: 0;
+  height: 56px;
+  z-index: 2;
+  container: cs-lf-rim / inline-size;
+  pointer-events: none;
+  user-select: none;
+}
+
+.cs-lf-frieze * {
+  position: absolute;
+  bottom: 0;
+  pointer-events: none;
+}
+
+.cs-lf-parade,
+.cs-lf-garden {
+  width: 256px;
+  height: 56px;
+  background: url("/composer-scenes/lantern-fair/market-rim.webp") left bottom / 512px 56px no-repeat;
+}
+
+.cs-lf-parade {
+  left: 5px;
+  transform-origin: left bottom;
+}
+
+.cs-lf-garden {
+  right: 3px;
+  transform-origin: right bottom;
+  background-position: right bottom;
+}
+
+.cs-lf-parade,
+.cs-lf-garden,
+.cs-lf-passage {
+  transition: opacity 0.44s cubic-bezier(0.24, 0.08, 0.25, 1) 0.06s;
+}
+
+.cs-lf-frieze [data-obstructed] {
+  opacity: 0;
+  transition: opacity 0.16s cubic-bezier(0.4, 0, 0.4, 1);
+}
+
+.cs-lf-embers {
+  left: 156px;
+  width: 64px;
+  height: 56px;
+}
+
+.cs-lf-walkers,
+.cs-lf-visitors {
+  left: 0;
+  width: 256px;
+  height: 56px;
+  max-width: none;
+}
+
+.cs-lf-frieze .cs-lf-garland {
+  visibility: hidden;
+  opacity: 0;
+  transition: opacity 0.17s ease-out, visibility 0s linear 0.17s;
+  left: calc(100% - 16px);
+  top: 0;
+  bottom: auto;
+  width: 64px;
+  height: 134px;
+  max-width: none;
+}
+
+.cs-lf-frieze .cs-lf-garland[data-clipped] {
+  display: none;
+}
+
+.cs-lf-frieze .cs-lf-garland[data-visible] {
+  opacity: 1;
+  visibility: visible;
+  transition: opacity 0.36s ease-out;
+}
+
+.cs-lf-tablet {
+  left: 26px;
+  bottom: 8.5px;
+  width: 70px;
+  height: 19px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2.5px;
+  font: 650 11px/1 "Songti SC", "Noto Serif SC", "SimSun", serif;
+  color: #ffdfa1;
+  text-shadow: 0 1px #2c0f04, 0 0 5px rgba(255, 155, 48, 0.3);
+  white-space: nowrap;
+}
+
+.cs-lf-tablet[data-counting]::before { content: "\8ddd\6625\8282"; }
+.cs-lf-tablet[data-counting]::after { content: "\5929"; }
+
+.cs-lf-tablet .cs-lf-days {
+  position: static;
+  font: 700 13px/1.1 "Songti SC", "SimSun", serif;
+  letter-spacing: 1px;
+  color: #fff5c8;
+}
+
+.cs-lf-tablet[data-counting] .cs-lf-days {
+  font: 700 13.5px/1 "Times New Roman", serif;
+  font-variant-numeric: lining-nums tabular-nums;
+  letter-spacing: 0;
+  color: #ffe298;
+}
+
+.cs-lf-days::before { content: attr(data-value); }
+
+.cs-lf-parade::before,
+.cs-lf-garden::before,
+.cs-lf-parade::after,
+.cs-lf-garden::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.cs-lf-parade::before,
+.cs-lf-garden::before {
+  will-change: opacity;
+  animation: cs-lf-candle 3.8s ease-in-out infinite alternate;
+}
+
+.cs-lf-parade::before {
+  background:
+    radial-gradient(circle 12px at 16px 32px, rgba(255, 191, 82, 0.49), rgba(254, 101, 16, 0.24) 44%, transparent),
+    radial-gradient(circle 12px at 106px 32px, rgba(255, 189, 80, 0.49), rgba(254, 101, 16, 0.24) 44%, transparent),
+    radial-gradient(ellipse 18px 12px at 147px 40px, rgba(255, 149, 53, 0.27), transparent);
+}
+
+.cs-lf-garden::before {
+  animation-delay: -2.2s;
+  background:
+    radial-gradient(circle 11px at 56px 32px, rgba(255, 168, 70, 0.65), rgba(255, 99, 25, 0.22) 42%, transparent),
+    radial-gradient(circle 10px at 128px 32px, rgba(255, 178, 76, 0.62), rgba(255, 104, 28, 0.28) 39%, transparent),
+    radial-gradient(ellipse 48px 13px at 184px 38px, rgba(255, 149, 41, 0.4), transparent);
+}
+
+.cs-lf-parade::after,
+.cs-lf-garden::after {
+  opacity: 0.54;
+  transition: opacity 0.55s;
+}
+
+.cs-lf-parade::after {
+  background: radial-gradient(ellipse 24px 24px at 188px 33px, rgba(255, 223, 141, 0.62), rgba(255, 123, 15, 0.4) 44%, transparent);
+}
+
+.cs-lf-garden::after {
+  background: radial-gradient(ellipse 24px 20px at 171px 41px, rgba(255, 178, 87, 0.5), transparent);
+}
+
+.cs-lf-stage:is([data-state="sending"], [data-busy]) ~ .cs-lf-frieze :is(.cs-lf-parade, .cs-lf-garden)::after {
+  animation: cs-lf-candle 1.05s ease-in-out infinite alternate;
+}
+
+.cs-lf-stage[data-busy] ~ .cs-lf-frieze .cs-lf-garden::after {
+  animation-delay: -0.84s;
+}
+
+.cs-lf-stage[data-state="complete"] ~ .cs-lf-frieze :is(.cs-lf-parade, .cs-lf-garden)::before {
+  animation: cs-lf-flare 1.2s ease-out;
+}
+
+@keyframes cs-lf-candle {
+  0% { opacity: 0.43; }
+  41% { opacity: 0.82; }
+  56% { opacity: 0.68; }
+  100% { opacity: 1; }
+}
+
+@keyframes cs-lf-flare {
+  0%, 21% { filter: brightness(1.9); opacity: 1; }
+  100% { filter: none; opacity: 0.45; }
+}
+
+.cs-lf-passage {
+  left: 0;
+  width: 100%;
+  height: 56px;
+}
+
+@container cs-lf-rim (max-width: 575px) {
+  .cs-lf-garden { transform: scale(0.83); }
+  .cs-lf-parade { transform: scale(0.94); }
+}
+
+@container cs-lf-rim (max-width: 465px) {
+  .cs-lf-garden { transform: scale(0.69); }
+  .cs-lf-parade { transform: scale(0.78); }
+}
+
+@container cs-lf-rim (max-width: 385px) {
+  .cs-lf-passage { display: none; }
+  .cs-lf-parade { transform: scale(0.94); width: 122px; }
+  .cs-lf-embers, .cs-lf-visitors, .cs-lf-parade::after { display: none; }
+  .cs-lf-garden { transform: scale(0.81); }
+}
+
+@container cs-lf-rim (max-width: 331px) {
+  .cs-lf-garden { display: none; }
+  .cs-lf-parade { width: 256px; transform: scale(0.82); }
+  .cs-lf-embers, .cs-lf-visitors, .cs-lf-parade::after { display: block; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cs-lf-market,
+  .cs-lf-frieze *,
+  .cs-lf-frieze *::before,
+  .cs-lf-frieze *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+/* ============================================================================
+ * Settings Interactive Preview Stage & Quick Toggle Row
+ * ============================================================================ */
+
+.cs-settings-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.875rem;
+}
+
+.cs-preview-wrap {
+  position: relative;
+  border-radius: 0.75rem;
+  border: 1px solid var(--line);
+  background: radial-gradient(ellipse 90% 100% at 50% 0%, rgba(255, 255, 255, 0.03), transparent 72%), var(--term);
+  padding: 5.25rem 3.75rem 1.25rem 1.25rem;
+  overflow: visible;
+  min-height: 12.75rem;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+
+.cs-preview-badge-row {
+  position: absolute;
+  top: 0.625rem;
+  left: 0.875rem;
+  right: 0.875rem;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  pointer-events: none;
+}
+
+.cs-preview-title {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--text-2);
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+}
+
+.cs-preview-dot {
+  width: 0.4375rem;
+  height: 0.4375rem;
+  border-radius: 999px;
+}
+
+.cs-preview-credit {
+  font-size: 0.6875rem;
+  color: var(--text-3);
+  font-family: var(--mono);
+}
+
+.cs-preview-composer {
+  min-height: 5.25rem;
+}
+
+.cs-preview-fake-input {
+  min-height: 1.75rem;
+  font-size: 0.8125rem;
+  color: var(--text-2);
+  padding: 0.125rem 0.125rem 0.25rem;
+  user-select: none;
+}
+
+.cs-preview-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 5.25rem;
+  border-radius: 0.75rem;
+  border: 1px dashed var(--line-2);
+  color: var(--text-3);
+  font-size: 0.78125rem;
+}
+
+.cs-sandbox-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.625rem;
+  padding: 0.5rem 0.75rem;
+  border-radius: 0.625rem;
+  border: 1px solid var(--line);
+  background: var(--raised);
+}
+
+.cs-sandbox-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.375rem;
+}
+
+.cs-sandbox-btn {
+  height: 1.75rem;
+  padding: 0 0.625rem;
+  border-radius: 0.4375rem;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 0.75rem;
+  cursor: pointer;
+  transition: background-color 0.14s, border-color 0.14s, color 0.14s;
+}
+
+@media (hover: hover) {
+  .cs-sandbox-btn:hover:not(:disabled) {
+    background: var(--active);
+    color: var(--text);
+    border-color: var(--line-2);
+  }
+}
+
+.cs-sandbox-btn.on {
+  border-color: color-mix(in srgb, var(--c) 65%, var(--line));
+  background: color-mix(in srgb, var(--c) 16%, var(--surface));
+  color: var(--text);
+  font-weight: 500;
+}
+
+.cs-sandbox-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.cs-sandbox-slider {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.75rem;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.cs-sandbox-slider input[type="range"] {
+  width: 6.5rem;
+  accent-color: var(--c);
+  cursor: pointer;
+}
+
+.cs-story-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.5rem;
+}
+
+@media (max-width: 720px) {
+  .cs-story-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.cs-story-item {
+  padding: 0.5rem 0.625rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.02);
+  display: flex;
+  flex-direction: column;
+  gap: 0.1875rem;
+}
+
+.cs-story-k {
+  font-size: 0.6875rem;
+  color: var(--text-3);
+  font-weight: 500;
+}
+
+.cs-story-v {
+  font-size: 0.75rem;
+  color: var(--text-2);
+  line-height: 1.4;
+}
+
+/* Quick popover single-row toggle */
+.bp-lantern-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.625rem;
+  padding-top: 0.5rem;
+  border-top: 1px solid var(--line);
+}
+
+.bp-lantern-info {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4375rem;
+  min-width: 0;
+  font-size: 0.75rem;
+  color: var(--text-2);
+}
+
+.bp-lantern-dot {
+  width: 0.4375rem;
+  height: 0.4375rem;
+  border-radius: 999px;
+  background: #ef6b39;
+  box-shadow: 0 0 6px rgba(239, 107, 57, 0.55);
+  flex: none;
+}
+
+.bp-lantern-dot.off {
+  background: var(--text-3);
+  box-shadow: none;
+}
+
+.bp-lantern-sub {
+  font-size: 0.6875rem;
+  color: var(--text-3);
+}
+
+.bp-lantern-toggle {
+  height: 1.625rem;
+  padding: 0 0.625rem;
+  border-radius: 0.4375rem;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 0.71875rem;
+  cursor: pointer;
+  flex: none;
+  transition: background-color 0.14s, border-color 0.14s, color 0.14s;
+}
+
+@media (hover: hover) {
+  .bp-lantern-toggle:hover {
+    background: var(--active);
+    color: var(--text);
+  }
+}
+
+.bp-lantern-toggle.on {
+  border-color: color-mix(in srgb, #ef6b39 70%, var(--line));
+  background: color-mix(in srgb, #ef6b39 16%, var(--surface));
+  color: var(--text);
+  font-weight: 600;
+}

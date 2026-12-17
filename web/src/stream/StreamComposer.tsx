@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ClipboardEvent, KeyboardEvent, ReactNode, RefObject } from 'react';
+import { useEffectiveComposerScene, type ComposerSceneState } from '../composerScene.ts';
+import { ComposerSceneBridge } from '../composerScenes/ComposerSceneOverlay.tsx';
 import type { StreamAttachment } from '../streamDrafts.ts';
 import { AttachmentIcon } from './AttachmentIcon.tsx';
 import { attachmentCategoryOf } from './attachments.ts';
@@ -31,6 +33,7 @@ export function StreamComposer({
   onSend,
   modelLabel,
   onSwitchToTerminal,
+  sceneState,
 }: {
   termBar: ReactNode;
   slashMenu?: ReactNode;
@@ -57,7 +60,10 @@ export function StreamComposer({
   onSend: () => void;
   modelLabel: string;
   onSwitchToTerminal: () => void;
+  sceneState?: ComposerSceneState;
 }) {
+  const cardRef = useRef<HTMLDivElement>(null);
+  const composerScene = useEffectiveComposerScene();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [brokenThumbs, setBrokenThumbs] = useState<ReadonlySet<string>>(() => new Set());
   const localThumbRevRef = useRef<Map<string, number>>(new Map());
@@ -84,7 +90,14 @@ export function StreamComposer({
     return `${r}-${imageEpoch}`;
   };
   return (
-    <div className={`sv-composer ${hasTermDraft ? 'has-term-draft' : ''}`} data-testid="sv-composer">
+    <div
+      ref={cardRef}
+      className={`sv-composer ${hasTermDraft ? 'has-term-draft' : ''}`}
+      data-testid="sv-composer"
+    >
+      {sceneState && composerScene !== 'none' && (
+        <ComposerSceneBridge cardRef={cardRef} sceneId={composerScene} state={sceneState} />
+      )}
       {slashMenu}
       {termBar}
       {(attachments.length > 0 || uploadingCount > 0) && (
