@@ -29,6 +29,7 @@ export interface Store {
   getRoom(id: string): ChatRoom | undefined;
   flushSync?(): void;
   addProject(p: Project): void;
+  updateProject(p: Project): void;
   addTask(t: Task): void;
   updateTask(t: Task): void;
   updateTasks(ts: Task[]): void;
@@ -108,6 +109,7 @@ function createStore(onChange: (s: Store) => void, init?: Partial<StateFile>): S
     getRole: id => roles.get(id),
     getRoom: id => rooms.get(id),
     addProject: p => { projects.set(p.id, p); onChange(store); },
+    updateProject: p => { projects.set(p.id, p); onChange(store); },
     addTask: t => { tasks.set(t.id, t); onChange(store); },
     updateTask: t => { tasks.set(t.id, t); onChange(store); },
     updateTasks: ts => {

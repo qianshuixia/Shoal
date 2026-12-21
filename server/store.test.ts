@@ -233,4 +233,17 @@ describe('file store', () => {
       writeSpy.mockRestore();
     }
   });
+
+  it('updateProject persists renamed name and privacyPublic flag across reload', () => {
+    const a = createFileStore(file);
+    a.addProject({ id: 'p1', name: 'OldName', path: dir, createdAt: 1 });
+    a.updateProject({ id: 'p1', name: 'NewName', path: dir, createdAt: 1, privacyPublic: true });
+
+    const b = createFileStore(file);
+    expect(b.getProject('p1')).toEqual({ id: 'p1', name: 'NewName', path: dir, createdAt: 1, privacyPublic: true });
+
+    b.updateProject({ id: 'p1', name: 'NewName', path: dir, createdAt: 1 });
+    const c = createFileStore(file);
+    expect(c.getProject('p1')?.privacyPublic).toBeUndefined();
+  });
 });

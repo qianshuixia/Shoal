@@ -525,15 +525,26 @@ test.describe('mobile P0 batch 2: confirm banner, dangerous actions, idempotent 
     await expect(cards.nth(1).locator('.mob-pill')).toHaveText('待验收');
 
     const name = cards.nth(1).locator('.mob-task-name');
-    const blur = () => name.evaluate((el) => getComputedStyle(el).filter);
-    expect(await blur()).toBe('none');
+    const projMeta = cards.nth(1).locator('.mob-task-meta span').first();
+    const blur = (loc: typeof name) => loc.evaluate((el) => getComputedStyle(el).filter);
+    expect(await blur(name)).toBe('none');
+    expect(await blur(projMeta)).toBe('none');
     await page.getByTestId('mobile-home-more-btn').click();
+    // Default lightweight privacy: project name blurs, task title stays clear.
     await page.getByTestId('mobile-privacy-toggle').click();
     await expect(page.getByTestId('mobile-privacy-toggle')).toHaveAttribute('aria-pressed', 'true');
     await page.goBack(); // closes the menu sheet, stays on home
     await expect(page.getByTestId('mobile-home-more-sheet')).toHaveCount(0);
-    expect(await blur()).toContain('blur');
+    expect(await blur(projMeta)).toContain('blur');
+    expect(await blur(name)).toBe('none');
     await page.screenshot({ path: path.join(OUT, 'privacy-01-home.png') });
+
+    // Switch to full privacy: task titles & conversation details also blur and survive reload.
+    await page.getByTestId('mobile-home-more-btn').click();
+    await page.getByTestId('mobile-privacy-mode-full').click();
+    await page.goBack();
+    await expect(page.getByTestId('mobile-home-more-sheet')).toHaveCount(0);
+    expect(await blur(name)).toContain('blur');
 
     await page.reload();
     await expect(page.getByTestId('mobile-home')).toBeVisible({ timeout: 10_000 });

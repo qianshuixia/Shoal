@@ -236,7 +236,7 @@ export function StreamComposer({
         </div>
       </div>
       <div className="sv-composer-meta">
-        <span className="sv-meta-model" data-private="">{modelLabel}</span>
+        <span className="sv-meta-model">{modelLabel}</span>
         <span className="sv-meta-right">
           <span className="sv-meta-badge">原生 CLI 双源视图</span>
           <button type="button" className="sv-meta-link" onClick={onSwitchToTerminal}>

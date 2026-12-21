@@ -56,7 +56,7 @@ function DirBrowser({ start, onSelect }: { start: string; onSelect(dir: string):
       <div className="dir-bar">
         <button type="button" data-testid="dir-up" disabled={!canUp} onClick={up}>上一级</button>
         <button type="button" data-testid="dir-drives" onClick={() => load('?drives=1')}>{IS_MAC ? '根目录' : '磁盘'}</button>
-        <span className="dir-current" data-testid="dir-current" data-private="" title={privacy ? undefined : listing?.path ?? ''}>
+        <span className="dir-current" data-testid="dir-current" data-private="path" title={privacy ? undefined : listing?.path ?? ''}>
           {listing ? (listing.path ?? (IS_MAC ? '根目录 / 卷' : '此电脑')) : ''}
         </span>
       </div>
@@ -67,7 +67,7 @@ function DirBrowser({ start, onSelect }: { start: string; onSelect(dir: string):
             type="button"
             key={en.path}
             data-testid="dir-entry"
-            data-private=""
+            data-private="path"
             data-path={en.path}
             onClick={() => load(`?path=${encodeURIComponent(en.path)}`)}
           >{en.name}</button>
@@ -199,7 +199,7 @@ export function ProjectDialog({
         <FolderIcon />
         <input
           data-testid="project-name"
-          data-private=""
+          data-private="project"
           value={name}
           placeholder="输入项目名称，如 my-app"
           onChange={(e) => setName(e.target.value)}
@@ -209,7 +209,7 @@ export function ProjectDialog({
         <span>位置</span>
         <input
           data-testid="project-path"
-          data-private=""
+          data-private="path"
           value={path}
           placeholder={IS_MAC ? '/Users/you/Projects/my-app' : 'C:\\Projects\\my-app'}
           onChange={(e) => setPath(e.target.value)}

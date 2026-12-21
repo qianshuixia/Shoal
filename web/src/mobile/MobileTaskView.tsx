@@ -26,7 +26,7 @@ import { useAutoResizeTextarea } from '../autoResizeTextarea.ts';
 import { CheckIcon, CopyIdIcon } from '../bits.tsx';
 import { copyText } from '../ContextMenu.tsx';
 import { MarkdownPreview } from '../MarkdownPreview.tsx';
-import { usePrivacy } from '../privacy.ts';
+import { projectPrivacyAttr, usePrivacyState } from '../privacy.ts';
 import { formatSessionIdCopyNotice, isTitleShimmering, sessionIdTooltip, STATUS_LABEL } from '../util.ts';
 import { mobileGet, mobilePost, mobileUploadImage, newClientMsgId } from './api.ts';
 import { ConfirmSheet } from './ConfirmSheet.tsx';
@@ -112,7 +112,7 @@ export function MobileTaskView({
     [state.sessions],
   );
   const session = task.sessionId ? sessionsById.get(task.sessionId) : undefined;
-  const privacy = usePrivacy();
+  const privacy = usePrivacyState();
   const [copiedSid, setCopiedSid] = useState(false);
   const copySidTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => () => {
@@ -122,13 +122,13 @@ export function MobileTaskView({
   const handleCopySessionId = useCallback(async () => {
     if (!copyableSid) return;
     const ok = await copyText(copyableSid.id);
-    onNotify(formatSessionIdCopyNotice(copyableSid, ok, privacy));
+    onNotify(formatSessionIdCopyNotice(copyableSid, ok, privacy.full));
     if (ok) {
       setCopiedSid(true);
       if (copySidTimerRef.current) clearTimeout(copySidTimerRef.current);
       copySidTimerRef.current = setTimeout(() => setCopiedSid(false), 1600);
     }
-  }, [copyableSid, onNotify, privacy]);
+  }, [copyableSid, onNotify, privacy.full]);
   const awaiting = useMemo(
     () => awaitingDelegation(task, state.tasks, sessionsById),
     [task, state.tasks, sessionsById],
@@ -507,7 +507,7 @@ export function MobileTaskView({
         <div className="mob-title-wrap">
           <span className={titleShimmer ? 'mob-title is-shimmer' : 'mob-title'} data-private="">{displayTitle}</span>
           <span className="mob-sub">
-            <span data-private="">{project?.name ?? '项目'}</span> · {agentLabel(session?.agent ?? task.agent, state.cliTools)} · {delegSt ? DELEGATION_LABEL[delegSt] : statusText}
+            <span data-private={projectPrivacyAttr(project)}>{project?.name ?? '项目'}</span> · {agentLabel(session?.agent ?? task.agent, state.cliTools)} · {delegSt ? DELEGATION_LABEL[delegSt] : statusText}
             {!delegSt && (
               awaiting
                 ? (awaiting.needsYou > 0 ? ' · 子任务需要你' : awaiting.open > 0 ? (awaiting.open > 1 ? ` · 等委派 ${awaiting.open}` : ' · 等委派') : ' · 等回传')
@@ -528,7 +528,7 @@ export function MobileTaskView({
             data-testid="mobile-header-copy-id"
             data-session-id-value={copyableSid.id}
             aria-label={copiedSid ? '已复制会话 ID' : '复制会话 ID'}
-            title={sessionIdTooltip(copyableSid, privacy)}
+            title={sessionIdTooltip(copyableSid, privacy.full)}
             onClick={() => void handleCopySessionId()}
           >
             {copiedSid ? <CheckIcon /> : <CopyIdIcon />}

@@ -1,5 +1,6 @@
 import type { PtyPromptDraft } from '../../../shared/ptyLive.ts';
 import { clipPreview } from './format.ts';
+import { usePrivacyState } from '../privacy.ts';
 
 export type TermGuard =
   | { mode: 'draft'; draft: PtyPromptDraft }
@@ -32,8 +33,9 @@ export function TermDraftBar({
   onDismiss: () => void;
   onGoto: () => void;
 }) {
+  const privacyFull = usePrivacyState().full;
   const draftTitle =
-    privacy || guard.mode !== 'draft'
+    (privacy && privacyFull) || guard.mode !== 'draft'
       ? undefined
       : guard.draft.hasOpaqueToken
         ? `含图片或粘贴块，只能在终端里编辑：${guard.draft.text}`

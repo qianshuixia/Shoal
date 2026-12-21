@@ -7,8 +7,11 @@
   -webkit-tap-highlight-color: transparent;
 }
 
-.mob-privacy [data-private] { filter: blur(0.3rem); }
+.mob-privacy [data-private="project"],
+.mob-privacy [data-private="path"],
+.mob-privacy-full [data-private] { filter: blur(0.3rem); }
 .mob-privacy input[data-private]:focus, .mob-privacy textarea[data-private]:focus { filter: none; }
+.mob-privacy-modes { display: grid; grid-template-columns: 1fr 1fr; gap: 0.5rem; }
 
 .mob-header {
   position: relative; overflow: hidden; isolation: isolate;

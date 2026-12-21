@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ImgHTMLAttributes, KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { usePrivacy } from './privacy.ts';
+import { looksLikeLocalPath, usePrivacyState } from './privacy.ts';
 
 const MIN_ZOOM = 0.05;
 const MAX_ZOOM = 8;
@@ -446,21 +446,29 @@ export function ImageLightbox({
     };
   }, []);
 
-  const privacy = usePrivacy();
+  const privacy = usePrivacyState();
   const heading = title || alt || '图片预览';
+  const headingIsPath = looksLikeLocalPath(heading);
+  const hideHeadingTitle = privacy.full || (privacy.on && headingIsPath);
 
   return createPortal(
     <div
-      className={`sv-lightbox img-lightbox ${privacy ? 'is-privacy' : ''}`}
+      className={`sv-lightbox img-lightbox ${privacy.on ? 'is-privacy' : ''} ${privacy.full ? 'is-privacy-full' : ''}`}
       data-testid="image-lightbox"
       role="dialog"
       aria-modal="true"
-      aria-label={privacy ? '图片预览' : heading}
+      aria-label={hideHeadingTitle ? '图片预览' : heading}
       onClick={onClose}
     >
       <div ref={panelRef} className="sv-lightbox-panel img-lightbox-panel" onClick={(e) => e.stopPropagation()}>
         <div className="sv-lightbox-head">
-          <span className="sv-lightbox-title" data-private="" title={privacy ? undefined : heading}>{heading}</span>
+          <span
+            className="sv-lightbox-title"
+            data-private={headingIsPath ? 'path' : ''}
+            title={hideHeadingTitle ? undefined : heading}
+          >
+            {heading}
+          </span>
           <button ref={closeRef} type="button" className="sv-card-btn" data-testid="image-lightbox-close" onClick={onClose}>
             关闭 (Esc)
           </button>

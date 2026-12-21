@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ClientMsg, MobileDeviceScope, MobileRouteVia, ServerMsg, SessionActivity, Snapshot, Task } from '../../../shared/protocol.ts';
 import { delegationDisplayTitle } from '../../../shared/protocol.ts';
 import type { TaskSearchScope } from '../../../shared/taskSearch.ts';
-import { usePrivacy } from '../privacy.ts';
+import { usePrivacyState } from '../privacy.ts';
 import { redactSessionIdNotice } from '../util.ts';
 import { connect, send } from '../ws.ts';
 import { isTransientError, mobileGet, mobilePost, setMobileUnauthorizedHandler } from './api.ts';
@@ -178,12 +178,13 @@ export function MobileApp() {
     setShowNewTask(false);
     setNewTaskProjectId(null);
   });
-  const privacy = usePrivacy();
+  const privacy = usePrivacyState();
 
   // 隐私模式挂在 <html> 上，sheet、抽屉等不在 .mob-root 里的层也一起模糊。
   useEffect(() => {
-    document.documentElement.classList.toggle('mob-privacy', privacy);
-  }, [privacy]);
+    document.documentElement.classList.toggle('mob-privacy', privacy.on);
+    document.documentElement.classList.toggle('mob-privacy-full', privacy.full);
+  }, [privacy.on, privacy.full]);
 
   // Strip #pair= from URL bar immediately so referrer/history do not keep ephemeral tokens.
   useEffect(() => {
@@ -493,7 +494,7 @@ export function MobileApp() {
 
   const toastNode = toast ? (
     <div className="mob-toast" role="status" data-testid="mobile-toast">
-      <span className="mob-toast-text" data-private="">{privacy ? redactSessionIdNotice(toast.text) : toast.text}</span>
+      <span className="mob-toast-text" data-private="">{privacy.full ? redactSessionIdNotice(toast.text) : toast.text}</span>
       {toast.action && (
         <button
           type="button"

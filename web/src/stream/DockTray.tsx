@@ -6,6 +6,7 @@ import { DELEGATION_LABEL, DELEGATION_MODE_LABEL, delegationDisplayTitle } from 
 import { AgentIcon } from '../agentIcons.tsx';
 import type { DelegateView } from '../DelegationHud.tsx';
 import { fmtClock } from '../util.ts';
+import { usePrivacyState } from '../privacy.ts';
 import { classifyBgTasks, formatBgTrayLabel, isRecoveredBgError } from './bgTasks.ts';
 import { fileBase, fmtCompactSec } from './format.ts';
 import type { MergedSubagent } from './subagents.ts';
@@ -103,6 +104,7 @@ export const DockTray = memo(function DockTray({
   onOpenBgLog?(bgTaskId: string): void;
   onOpenTerminal?(): void;
 }) {
+  const privacyFull = usePrivacyState().full;
   const hasTodos = todos.length > 0;
   const doneCount = todos.filter((t) => t.status === 'done').length;
   const allTodosDone = hasTodos && todos.every((t) => t.status === 'done' || t.status === 'skipped');
@@ -478,7 +480,7 @@ export const DockTray = memo(function DockTray({
           )}
         </div>
         {previewLine && !isOpen && (
-          <div className="sv-sub-summary sv-bg-preview" data-private="" title={privacy ? undefined : previewLine}>
+          <div className="sv-sub-summary sv-bg-preview" data-private="" title={privacy && privacyFull ? undefined : previewLine}>
             {previewLine}
           </div>
         )}
@@ -531,13 +533,13 @@ export const DockTray = memo(function DockTray({
             {sub.role ? ` · ${sub.role}` : ''}
           </span>
           {sub.kind === 'swarm' && <span className="sv-sub-tag">Swarm</span>}
-          {sub.model && <span className="sv-sub-model" data-private="">{sub.model}</span>}
+          {sub.model && <span className="sv-sub-model">{sub.model}</span>}
           {sub.stepCount && sub.stepCount > 0 ? <span className="sv-sub-steps-n">#{sub.stepCount}</span> : null}
           {elapsed && <span className="sv-sub-time">{elapsed}</span>}
           {note && <span className={`sv-sub-note ${note.stale ? 'is-stale' : ''}`}>{note.text}</span>}
         </div>
         {sub.summary && (
-          <div className="sv-sub-summary" data-private="" title={privacy ? undefined : sub.summary}>
+          <div className="sv-sub-summary" data-private="" title={privacy && privacyFull ? undefined : sub.summary}>
             {sub.summary}
           </div>
         )}
@@ -753,7 +755,7 @@ export const DockTray = memo(function DockTray({
                   )}
                 </div>
                 {summaryLine && (
-                  <div className="sv-sub-summary" data-private="" title={privacy ? undefined : summaryLine}>
+                  <div className="sv-sub-summary" data-private="" title={privacy && privacyFull ? undefined : summaryLine}>
                     {summaryLine}
                   </div>
                 )}

@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import { marked, type Token, type Tokens } from 'marked';
 import { ImageLightbox } from './ImageViewer.tsx';
-import { usePrivacy } from './privacy.ts';
+import { usePrivacyState } from './privacy.ts';
 
 export interface MarkdownPreviewProps {
   projectId: string;
@@ -88,7 +88,7 @@ function ExternalImage({ src, alt, privacy, onZoom }: { src: string; alt: string
 export function MarkdownPreview({ projectId, filePath, content, onOpenRelPath }: MarkdownPreviewProps) {
   const tokens = useMemo(() => marked.lexer(content, { gfm: true }), [content]);
   const [zoomImg, setZoomImg] = useState<{ src: string; alt: string; title: string; external?: boolean } | null>(null);
-  const privacy = usePrivacy();
+  const privacy = usePrivacyState().full;
 
   const renderInline = (list: Token[] | undefined, keyPrefix: string, insideLink = false): ReactNode => {
     if (!list || list.length === 0) return null;

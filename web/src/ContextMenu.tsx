@@ -416,13 +416,17 @@ export interface NamePromptConfig {
 }
 
 export function NamePromptDialog({ config, onClose }: { config: NamePromptConfig | null; onClose(): void }) {
-  const [value, setValue] = useState(config?.initialValue ?? '');
+  if (!config) return null;
+  return <NamePromptModal config={config} onClose={onClose} />;
+}
+
+function NamePromptModal({ config, onClose }: { config: NamePromptConfig; onClose(): void }) {
+  const [value, setValue] = useState(config.initialValue);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (!config) return;
     setValue(config.initialValue);
     setError(null);
     setBusy(false);
@@ -440,8 +444,6 @@ export function NamePromptDialog({ config, onClose }: { config: NamePromptConfig
     return () => cancelAnimationFrame(raf);
   }, [config]);
 
-  if (!config) return null;
-
   const submit = async () => {
     const trimmed = value.trim();
     if (!trimmed) {
@@ -456,6 +458,7 @@ export function NamePromptDialog({ config, onClose }: { config: NamePromptConfig
         setError(err);
         setBusy(false);
       } else {
+        setBusy(false);
         onClose();
       }
     } catch (e) {

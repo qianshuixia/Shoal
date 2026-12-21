@@ -76,7 +76,7 @@ export const AssistantMessage = memo(function AssistantMessage({
           <span>{copied ? '已复制' : '复制'}</span>
         </button>
         {time && <span className="sv-foot-meta">{time}</span>}
-        {block.model && <span className="sv-foot-meta sv-foot-model" data-private="">{block.model}</span>}
+        {block.model && <span className="sv-foot-meta sv-foot-model">{block.model}</span>}
       </div>
     </div>
   );

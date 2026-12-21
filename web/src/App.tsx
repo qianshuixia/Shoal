@@ -16,7 +16,10 @@ import {
 } from './ContextMenu.tsx';
 import { matchProjectFileLink } from './linkParse.ts';
 import { redactLocalPaths } from './stream/format.ts';
-import { setPrivacy, usePrivacy } from './privacy.ts';
+import {
+  isProjectPrivate, projectPrivacyAttr, setPrivacy, shouldMaskProject, usePrivacyState,
+} from './privacy.ts';
+import { PrivacyPopover } from './PrivacyPopover.tsx';
 import { toggleUiTheme, useUiTheme } from './theme.ts';
 import { presetMetaOf, useBackdropEffect } from './backdrop.ts';
 import { AmbientBackdrop, BackdropIcon, BackdropPopover } from './AmbientBackdrop.tsx';
@@ -216,10 +219,11 @@ export function App() {
   }, []);
   const [scale, setScale] = useState(loadScale);
   const zoomBy = (dir: 1 | -1) => setScale((v) => Math.min(SCALE_MAX, Math.max(SCALE_MIN, v + dir * SCALE_STEP)));
-  const privacy = usePrivacy();
+  const privacy = usePrivacyState();
   const uiTheme = useUiTheme();
   const backdropEffect = useBackdropEffect();
   const [backdropPopoverOpen, setBackdropPopoverOpen] = useState(false);
+  const [privacyPopoverOpen, setPrivacyPopoverOpen] = useState(false);
   const [settingsFocusSec, setSettingsFocusSec] = useState<{ id: SettingsSectionId; seq: number } | null>(null);
   const settingsFocusSeqRef = useRef(0);
   const showCockpitTab = data.settings.showCockpit ?? Boolean(data.cockpit?.configured);
@@ -959,13 +963,13 @@ export function App() {
   // Focus after Pane attaches its terminal, before the browser paints the new session.
   // Skip terminal focus while the focused pane is in StreamView so hidden xterm never steals keystrokes from the composer.
   useLayoutEffect(() => {
-    if (dialog) return;
+    if (dialog || renamePrompt) return;
     const activeSid = view === 'work' ? panes[layout === 2 ? focusedPane : 0] : null;
     const activeSession = activeSid ? live.current.data.sessions.find((s) => s.id === activeSid) : undefined;
     const inStream = paneViewMode === 'stream' && !!activeSession && isDeepAgent(activeSession.agent);
     focusOnly(inStream ? null : activeSid);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [panes, focusedPane, dialog, focusTick, view, paneViewMode]);
+  }, [panes, focusedPane, dialog, renamePrompt, focusTick, view, paneViewMode]);
 
   // Hidden terminals skip fitting; refit once the workbench is shown again (the zoom may have changed meanwhile).
   useEffect(() => {
@@ -1004,6 +1008,54 @@ export function App() {
       setNotice('移除失败 (网络错误)');
     }
   };
+
+  const updateProject = useCallback(async (
+    projectId: string,
+    patch: { name?: string; privacyPublic?: boolean },
+  ): Promise<{ project?: Project; error?: string }> => {
+    try {
+      const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      const json = (await res.json().catch(() => ({}))) as Project & { error?: string };
+      if (!res.ok) return { error: json.error ?? `更新项目失败 (${res.status})` };
+      setData((d) => ({ ...d, projects: upsert(d.projects, json) }));
+      return { project: json };
+    } catch {
+      return { error: '更新项目失败 (网络错误)' };
+    }
+  }, []);
+
+  const openRenameProjectPrompt = useCallback((project: Project) => {
+    setRenamePrompt({
+      title: '重命名项目',
+      label: '项目名称',
+      placeholder: '输入新的项目名称',
+      initialValue: project.name,
+      submitLabel: '保存',
+      onSubmit: async (nextName) => {
+        if (nextName === project.name) return null;
+        const r = await updateProject(project.id, { name: nextName });
+        return r.error ?? null;
+      },
+    });
+  }, [updateProject]);
+
+  const toggleProjectPrivacyPublic = useCallback(async (project: Project) => {
+    const nextPublic = !project.privacyPublic;
+    const r = await updateProject(project.id, { privacyPublic: nextPublic });
+    if (r.error) setNotice(r.error);
+  }, [updateProject]);
+
+  const setAllProjectsPrivacyPublic = useCallback(async (privacyPublic: boolean) => {
+    const targets = live.current.data.projects.filter((p) => Boolean(p.privacyPublic) !== privacyPublic);
+    if (!targets.length) return;
+    const results = await Promise.all(targets.map((p) => updateProject(p.id, { privacyPublic })));
+    const firstErr = results.find((r) => r.error)?.error;
+    if (firstErr) setNotice(firstErr);
+  }, [updateProject]);
 
   const renameTask = async (task: Task, title: string) => {
     const res = await fetch(`/api/tasks/${encodeURIComponent(task.id)}`, {
@@ -1459,7 +1511,33 @@ export function App() {
           onSelect: () => void pasteIntoProjectRoot(project, 'system'),
         },
       ];
+    const projectHidden = isProjectPrivate(project);
+    const privacyMenuIcon = projectHidden ? (
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M1.8 8s2.3-3.9 6.2-3.9S14.2 8 14.2 8s-2.3 3.9-6.2 3.9S1.8 8 1.8 8z" />
+        <circle cx="8" cy="8" r="1.9" />
+      </svg>
+    ) : (
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M2.2 8s2.2-3.7 5.8-3.7c1.1 0 2.1.35 2.95.88M13.8 8s-2.2 3.7-5.8 3.7c-1.1 0-2.1-.35-2.95-.88" />
+        <path d="M6.6 6.6a2 2 0 0 0 2.8 2.8M2.4 2.4l11.2 11.2" />
+      </svg>
+    );
     const items: ContextMenuEntry[] = [
+      {
+        id: 'project-rename',
+        label: '重命名项目',
+        icon: <PencilIcon />,
+        onSelect: () => openRenameProjectPrompt(project),
+      },
+      {
+        id: 'project-privacy-toggle',
+        label: projectHidden ? '隐私模式中保持可见' : '隐私模式中隐藏名称',
+        icon: privacyMenuIcon,
+        hint: projectHidden ? '当前隐藏' : '当前公开',
+        onSelect: () => void toggleProjectPrivacyPublic(project),
+      },
+      { kind: 'sep' },
       { id: 'project-files', label: '查看文件', onSelect: () => openInspectorAt(project.id, 'files') },
       ...(projectGit ? [
         { id: 'project-changes', label: '查看 Git 变更', hint: projectGit.dirty > 0 ? `${projectGit.dirty}` : undefined, onSelect: () => openInspectorAt(project.id, 'changes') },
@@ -1611,7 +1689,7 @@ export function App() {
         id: 'task-copy-session',
         label: '复制会话 ID',
         icon: iconSvg('M5.5 5.5h7v8h-7zM3.5 10.5h-1v-8h7v1'),
-        hint: privacy ? undefined : (() => {
+        hint: privacy.full ? undefined : (() => {
           const c = resolveCopyableSessionId(session, task.sessionId);
           return c ? (c.kind === 'native' ? shortSessionId(c.id) : 'Shoal') : undefined;
         })(),
@@ -1619,17 +1697,17 @@ export function App() {
         onSelect: () => {
           const c = resolveCopyableSessionId(session, task.sessionId);
           if (!c) return;
-          void copyText(c.id).then((ok) => setNotice(formatSessionIdCopyNotice(c, ok, privacy)));
+          void copyText(c.id).then((ok) => setNotice(formatSessionIdCopyNotice(c, ok, privacy.full)));
         },
       },
       ...(session?.id && session.nativeSessionId && session.nativeSessionId !== session.id ? [{
         id: 'task-copy-shoal-session',
         label: '复制 Shoal 内部 ID',
         icon: iconSvg('M5.5 5.5h7v8h-7zM3.5 10.5h-1v-8h7v1'),
-        hint: privacy ? undefined : shortSessionId(session.id),
+        hint: privacy.full ? undefined : shortSessionId(session.id),
         onSelect: () => {
           void copyText(session.id).then((ok) =>
-            setNotice(ok ? (privacy ? '已复制 Shoal 内部 ID' : `已复制 Shoal 内部 ID（${shortSessionId(session.id)}）`) : '复制 Shoal 内部 ID 失败'),
+            setNotice(ok ? (privacy.full ? '已复制 Shoal 内部 ID' : `已复制 Shoal 内部 ID（${shortSessionId(session.id)}）`) : '复制 Shoal 内部 ID 失败'),
           );
         },
       } as ContextMenuEntry] : []),
@@ -1827,13 +1905,13 @@ export function App() {
 
   return (
     <div
-      className={`app ${privacy ? 'privacy' : ''} ${view === 'work' && sideCollapsed ? 'side-collapsed' : ''}`}
+      className={`app ${privacy.on ? (privacy.full ? 'privacy privacy-full' : 'privacy privacy-projects') : ''} ${view === 'work' && sideCollapsed ? 'side-collapsed' : ''}`}
       style={{ '--side-w': `${sideW}rem` } as CSSProperties}
     >
       {!connected && <div className="banner" data-testid="conn-banner">连接断开，正在重连…</div>}
       {connected && notice && (
         <div className="banner" data-testid="notice" onClick={() => setNotice('')}>
-          {privacy ? redactLocalPaths(redactSessionIdNotice(notice)) : notice}
+          {privacy.full ? redactLocalPaths(redactSessionIdNotice(notice)) : privacy.on ? redactLocalPaths(notice) : notice}
         </div>
       )}
       {connected && !notice && interruptedCount > 0 && (
@@ -1933,6 +2011,7 @@ export function App() {
               open={quotaPopoverOpen}
               onToggle={() => {
                 setBackdropPopoverOpen(false);
+                setPrivacyPopoverOpen(false);
                 setQuotaPopoverOpen((v) => !v);
               }}
             />
@@ -1985,18 +2064,48 @@ export function App() {
             title={`背景氛围：${presetMetaOf(backdropEffect).label}（点击快捷预览与切换）`}
             onClick={() => {
               setQuotaPopoverOpen(false);
+              setPrivacyPopoverOpen(false);
               setBackdropPopoverOpen((v) => !v);
             }}
           >
             <BackdropIcon effect={backdropEffect} />
           </button>
-          <button
-            className={`ghost privacy-btn ${privacy ? 'on' : ''}`}
-            data-testid="privacy-toggle"
-            aria-pressed={privacy}
-            title="隐私模式：给项目名、任务标题、路径和摘要打码，方便截图分享"
-            onClick={() => setPrivacy(!privacy)}
-          >隐私</button>
+          <span className={`privacy-split ${privacy.on ? 'on' : ''} ${privacy.full ? 'is-full' : ''}`}>
+            <button
+              type="button"
+              className={`ghost privacy-btn ${privacy.on ? 'on' : ''}`}
+              data-testid="privacy-toggle"
+              aria-pressed={privacy.on}
+              title={privacy.mode === 'full'
+                ? '隐私模式（全面打码）：模糊所有项目、标题、路径与对话；点击开关，右键或点右侧箭头调整'
+                : '隐私模式（仅项目名与路径）：遮挡受保护项目名称和路径；点击开关，右键或点右侧箭头调整'}
+              onClick={() => setPrivacy(!privacy.on)}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                setQuotaPopoverOpen(false);
+                setBackdropPopoverOpen(false);
+                setPrivacyPopoverOpen((v) => !v);
+              }}
+            >
+              {privacy.full ? '隐私·全' : '隐私'}
+            </button>
+            <button
+              type="button"
+              className={`ghost privacy-menu-btn ${privacyPopoverOpen ? 'on' : ''}`}
+              data-testid="privacy-menu-btn"
+              aria-label="隐私模式设置"
+              aria-haspopup="dialog"
+              aria-expanded={privacyPopoverOpen}
+              title="选择隐私档位与受保护项目"
+              onClick={() => {
+                setQuotaPopoverOpen(false);
+                setBackdropPopoverOpen(false);
+                setPrivacyPopoverOpen((v) => !v);
+              }}
+            >
+              <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5l3 3 3-3" /></svg>
+            </button>
+          </span>
           <span className="seg" role="radiogroup" aria-label="布局">
             {([
               [1, '单屏', '单屏'],
@@ -2044,6 +2153,14 @@ export function App() {
           onClose={() => setBackdropPopoverOpen(false)}
         />
       )}
+      {privacyPopoverOpen && (
+        <PrivacyPopover
+          projects={sortedProjects}
+          onToggleProjectPublic={(project) => void toggleProjectPrivacyPublic(project)}
+          onSetAllProjectsPublic={(nextPublic) => void setAllProjectsPrivacyPublic(nextPublic)}
+          onClose={() => setPrivacyPopoverOpen(false)}
+        />
+      )}
       <aside className="sidebar" hidden={view !== 'work' || sideCollapsed}>
         <div
           className="side-resizer"
@@ -2071,7 +2188,7 @@ export function App() {
           }}
         />
         <div className="side-head">
-          <div className="side-head-row">
+          <div className="side-head-row side-head-primary">
             <button
               type="button"
               className="side-search-trigger"
@@ -2081,11 +2198,35 @@ export function App() {
               onClick={() => setDialog('search')}
             >
               <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.25" /><path d="M10.25 10.25L13.5 13.5" /></svg>
-              <span>搜索任务…</span>
+              <span>搜索…</span>
               <kbd>Alt+K</kbd>
             </button>
+            <button
+              type="button"
+              className="icon-btn side-new-proj-btn"
+              data-testid="new-project-btn"
+              aria-label="添加项目"
+              title="添加项目目录"
+              onClick={() => setDialog('project')}
+            >
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M2 4.5a1 1 0 0 1 1-1h3l1.3 1.3H13a1 1 0 0 1 1 1V12a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1z" />
+                <path d="M8 7v3.6M6.2 8.8h3.6" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              className="side-new-task-btn"
+              data-testid="new-task-btn"
+              title={data.agents.length ? '新建任务（Alt+N：在当前项目用上次的 agent 直接新建）' : '请先在「设置 → CLI 工具与权限」启用至少一个 CLI'}
+              disabled={!data.projects.length || !data.agents.length}
+              onClick={() => setDialog('task')}
+            >
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.5v9M3.5 8h9" /></svg>
+              <span>任务</span>
+            </button>
           </div>
-          <div className="side-head-row">
+          <div className="side-head-row side-head-meta">
             <span className="seg side-filter" role="radiogroup" aria-label="任务筛选">
               {([['active', '活跃'], ['all', '全部']] as const).map(([k, label]) => (
                 <button
@@ -2099,44 +2240,48 @@ export function App() {
                 >{label}</button>
               ))}
             </span>
-            <button className="ghost side-act-btn" data-testid="new-project-btn" onClick={() => setDialog('project')}>+ 项目</button>
-            <button
-              className="ghost side-act-btn"
-              data-testid="new-task-btn"
-              title={data.agents.length ? '新建任务（Alt+N：在当前项目用上次的 agent 直接新建）' : '请先在「设置 → CLI 工具与权限」启用至少一个 CLI'}
-              disabled={!data.projects.length || !data.agents.length}
-              onClick={() => setDialog('task')}
-            >+ 任务</button>
-          </div>
-          {sortedProjects.length > 0 && (
-            <div className="side-summary" data-testid="side-summary">
-              <span className="side-summary-left">
-                当前项目 <span className="side-summary-badge">{sortedProjects.length}</span>
-              </span>
-              <span className="side-summary-right">
-                {data.cockpit?.hasProjectGroups && (
+            {sortedProjects.length > 0 && (
+              <div className="side-summary" data-testid="side-summary">
+                <span className="side-summary-counts" title={`${sortedProjects.length} 个项目，${liveSessionsCount} 个活跃会话`}>
+                  {sortedProjects.length} 项目 · {liveSessionsCount} 活跃
+                </span>
+                <span className="side-summary-tools">
+                  {data.cockpit?.hasProjectGroups && (
+                    <button
+                      type="button"
+                      className={`icon-btn side-meta-icon ${groupByTrack ? 'on' : ''}`}
+                      data-testid="sidebar-group-toggle"
+                      aria-label={groupByTrack ? '切换为平铺视图' : '切换为按分类分组'}
+                      title={groupByTrack ? '切换为平铺列表' : '按分类分组显示'}
+                      onClick={() => setGroupByTrack((v) => !v)}
+                    >
+                      {groupByTrack ? (
+                        <svg viewBox="0 0 16 16" aria-hidden="true">
+                          <path d="M2.5 4h11M2.5 8h11M2.5 12h11" />
+                        </svg>
+                      ) : (
+                        <svg viewBox="0 0 16 16" aria-hidden="true">
+                          <path d="M2.5 4.2h4l1.2 1.2h5.8v6.4H2.5z" />
+                        </svg>
+                      )}
+                    </button>
+                  )}
                   <button
                     type="button"
-                    className="link side-group-toggle"
-                    data-testid="sidebar-group-toggle"
-                    onClick={() => setGroupByTrack((v) => !v)}
+                    className="icon-btn side-meta-icon"
+                    data-testid="sidebar-add-group"
+                    aria-label="新建项目分类"
+                    title="新建项目分类"
+                    onClick={() => openCreateGroupPrompt()}
                   >
-                    {groupByTrack ? '平铺' : '按分类'}
+                    <svg viewBox="0 0 16 16" aria-hidden="true">
+                      <path d="M2.5 3.5h5v4h-5zM9.5 3.5h4v4h-4zM2.5 9.5h5v3.5h-5zM11.5 9.5v4M9.5 11.5h4" />
+                    </svg>
                   </button>
-                )}
-                <button
-                  type="button"
-                  className="link side-group-toggle"
-                  data-testid="sidebar-add-group"
-                  title="新建项目分类"
-                  onClick={() => openCreateGroupPrompt()}
-                >
-                  + 分类
-                </button>
-                <span>{liveSessionsCount} 会话</span>
-              </span>
-            </div>
-          )}
+                </span>
+              </div>
+            )}
+          </div>
         </div>
         <div className="side-list">
           {!data.projects.length && (
@@ -2198,6 +2343,7 @@ export function App() {
                 onOpen={(id) => showSession(id)}
                 onOpenChild={openChild}
                 onRemove={removeTask}
+                onRenameProject={() => openRenameProjectPrompt(project)}
                 onRemoveProject={() => void removeProject(project)}
                 onRename={renameTask}
                 onResume={(task) => void resumeTask(task)}
@@ -2295,6 +2441,7 @@ export function App() {
                     >
                       <span className="side-track-arrow">{isFolded ? '▸' : '▾'}</span>
                       <span className="side-track-name">{sec.name}</span>
+                      <span className="side-track-count">{sec.entries.length}</span>
                     </button>
                     {isRealGroup && (
                       <span className="side-track-tools">
@@ -2337,7 +2484,6 @@ export function App() {
                         )}
                       </span>
                     )}
-                    <span className="side-track-count">{sec.entries.length}</span>
                   </div>
                   {!isFolded && sec.entries.map((entry) => renderProjectRow(entry, sec.id))}
                 </div>
@@ -2649,7 +2795,7 @@ export function App() {
         roomEventTick={roomEventTick}
         liveRoomMessages={liveRoomMessages}
         liveRoomCheckpoints={liveRoomCheckpoints}
-        privacy={privacy}
+        privacy={privacy.on}
         now={now}
         onRolesChanged={(roles: BotRole[]) => setData((d) => ({ ...d, roles }))}
         onOpenSession={showSession}
@@ -2801,7 +2947,6 @@ function BranchChip({ git, onInspect }: { git: GitInfo; onInspect?: () => void }
       className={`group-branch${short ? ' short-branch' : ''}`}
       data-testid="project-branch"
       data-dirty={git.dirty > 0 ? 'true' : undefined}
-      data-private=""
       title={title}
       onClick={onInspect}
     >
@@ -2822,7 +2967,7 @@ function BranchChip({ git, onInspect }: { git: GitInfo; onInspect?: () => void }
   );
 }
 
-function ProjectGroup({ project, tasks, sessionsById, activityById, contextById, visibleIds, focusedId, now, filter, historyExpanded, onToggleHistory, onArchiveStopped, collapsed, pinned, groupedMode, onTogglePin, agents, cliTools, defaultAgent, git, onInspectChanges, onInspectFiles, ctxActive, activeTaskCtxId, onContextMenu, onOpenContextMenuAt, onTaskContextMenu, onOpenTaskContextMenuAt, onToggle, onReorder, onQuick, onOpen, onOpenChild, onRemove, onRemoveProject, onRename, onResume, onNotice }: {
+function ProjectGroup({ project, tasks, sessionsById, activityById, contextById, visibleIds, focusedId, now, filter, historyExpanded, onToggleHistory, onArchiveStopped, collapsed, pinned, groupedMode, onTogglePin, agents, cliTools, defaultAgent, git, onInspectChanges, onInspectFiles, ctxActive, activeTaskCtxId, onContextMenu, onOpenContextMenuAt, onTaskContextMenu, onOpenTaskContextMenuAt, onToggle, onReorder, onQuick, onOpen, onOpenChild, onRemove, onRenameProject, onRemoveProject, onRename, onResume, onNotice }: {
   project: Project;
   tasks: Task[];
   sessionsById: Map<string, SessionInfo>;
@@ -2857,12 +3002,14 @@ function ProjectGroup({ project, tasks, sessionsById, activityById, contextById,
   onOpen(sessionId: string): void;
   onOpenChild(sessionId: string, parentTaskId: string): void; // a delegated task's row: open it beside its main task
   onRemove(task: Task): void;
+  onRenameProject(): void;
   onRemoveProject(): void;
   onRename(task: Task, title: string): void;
   onResume(task: Task): void;
   onNotice(message: string): void;
 }) {
-  const privacy = usePrivacy();
+  const privacy = usePrivacyState();
+  const maskProject = shouldMaskProject(privacy, project);
   const [dragging, setDragging] = useState(false);
   const [edge, setEdge] = useState<'before' | 'after' | null>(null); // insertion line while another project is dragged over
   const [menu, setMenu] = useState(false);
@@ -3047,18 +3194,30 @@ function ProjectGroup({ project, tasks, sessionsById, activityById, contextById,
           if (id && id !== project.id) onReorder(id, project.id, after);
         }}
       >
-        <button className="group-toggle" data-testid="project-toggle" title={privacy ? undefined : project.path} aria-expanded={!collapsed} onClick={onToggle}>
+        <button className="group-toggle" data-testid="project-toggle" title={maskProject ? undefined : project.path} aria-expanded={!collapsed} onClick={onToggle}>
           <svg className="chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4" /></svg>
           <svg className="group-folder-icon" viewBox="0 0 16 16" aria-hidden="true">
             <path d="M2 4.5a1 1 0 0 1 1-1h3l1.4 1.4H13a1 1 0 0 1 1 1V12a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1z" />
           </svg>
-          <span className="group-name" data-private="">{project.name}</span>
+          <span className="group-name" data-private={projectPrivacyAttr(project)}>{project.name}</span>
         </button>
         {git && <BranchChip git={git} onInspect={onInspectChanges} />}
         {collapsed && working > 0 && <span className="group-live" data-testid="group-live">{working} 工作中</span>}
         {collapsed && waiting > 0 && <span className="group-needs" data-testid="group-needs">{waiting} 个在等你</span>}
         {collapsed && reviewing > 0 && <span className="group-review" data-testid="group-review">{reviewing} 待验收</span>}
         {collapsed && !working && !waiting && !reviewing && <span className="group-count">{collapsedCount || ''}</span>}
+        <button
+          type="button"
+          className="icon-btn rename-project"
+          data-testid="project-rename"
+          title="重命名项目"
+          onClick={(e) => {
+            e.stopPropagation();
+            onRenameProject();
+          }}
+        >
+          <PencilIcon />
+        </button>
         <button className="icon-btn remove-project" data-testid="project-remove" title="从工作台移除项目" onClick={onRemoveProject}>
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.5 8h6l.5-8M7 7v3.5M9 7v3.5" /></svg>
         </button>
@@ -3066,7 +3225,7 @@ function ProjectGroup({ project, tasks, sessionsById, activityById, contextById,
           <button
             className="icon-btn group-action-btn"
             data-testid="project-add-task"
-            title={privacy ? undefined : `在「${project.name}」新建任务（Alt+N 在当前项目新建）`}
+            title={maskProject ? undefined : `在「${project.name}」新建任务（Alt+N 在当前项目新建）`}
             aria-haspopup="menu"
             aria-expanded={menu}
             onClick={() => setMenu((m) => !m)}
@@ -3158,7 +3317,9 @@ function ProjectGroup({ project, tasks, sessionsById, activityById, contextById,
           )}
         </div>
       )}
-      {!collapsed && !top.length && <div className="group-empty">没有任务，点右边的 + 新建</div>}
+      {!collapsed && !top.length && (
+        <div className="group-empty">暂无任务 · 点击右上角 + 新建</div>
+      )}
     </section>
   );
 }
@@ -3206,7 +3367,7 @@ const ArchiveSection = memo(function ArchiveSection({ projects, tasks, sessionsB
         if (!mine?.length) return null;
         return (
           <div key={project.id} className="archive-group" data-project-id={project.id}>
-            <div className="archive-project" data-private="">{project.name}</div>
+            <div className="archive-project" data-private={projectPrivacyAttr(project)}>{project.name}</div>
             {mine.map((task) => (
               <TaskRow
                 key={task.id}
@@ -3377,7 +3538,7 @@ function TaskRow({ task, nested, session, awaitingDeleg, activity, context, cliT
   onOpenContextMenuAt?(x: number, y: number): void;
   onNotice?(message: string): void;
 }) {
-  const privacy = usePrivacy();
+  const privacy = usePrivacyState();
   const [copiedId, setCopiedId] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => () => {
@@ -3388,7 +3549,7 @@ function TaskRow({ task, nested, session, awaitingDeleg, activity, context, cliT
     e.stopPropagation();
     if (!copyableId) return;
     void copyText(copyableId.id).then((ok) => {
-      onNotice?.(formatSessionIdCopyNotice(copyableId, ok, privacy));
+      onNotice?.(formatSessionIdCopyNotice(copyableId, ok, privacy.full));
       if (ok) {
         setCopiedId(true);
         if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
@@ -3427,7 +3588,7 @@ function TaskRow({ task, nested, session, awaitingDeleg, activity, context, cliT
   const previewAllowed = !compact && !showLiveAct && task.phase !== 'archived' && task.phase !== 'approved' && status !== 'exited' && status !== 'idle';
   const preview = previewAllowed && cleanedPrompt && (!normTitle || !normPrompt.startsWith(normTitle)) ? cleanedPrompt : '';
   const hasSecondLine = showLiveAct || !!preview;
-  const rowTooltip = !privacy && compact && cleanedPrompt ? cleanedPrompt : undefined;
+  const rowTooltip = !privacy.full && compact && cleanedPrompt ? cleanedPrompt : undefined;
   const rowAgent = session?.agent ?? task.agent;
   const rowVendor = quotaVendorOf(rowAgent, cliTools);
   const modelSlug = activity?.model || context?.model || task.model || '';
@@ -3576,7 +3737,7 @@ function TaskRow({ task, nested, session, awaitingDeleg, activity, context, cliT
                   data-session-id-value={copyableId.id}
                   data-session-id-kind={copyableId.kind}
                   aria-label={copiedId ? '已复制会话 ID' : '复制会话 ID'}
-                  title={sessionIdTooltip(copyableId, privacy)}
+                  title={sessionIdTooltip(copyableId, privacy.full)}
                   onClick={handleCopyId}
                 >
                   {copiedId ? <CheckIcon /> : <CopyIdIcon />}
@@ -3651,7 +3812,7 @@ function TaskRow({ task, nested, session, awaitingDeleg, activity, context, cliT
                       data-session-id-value={copyableId.id}
                       data-session-id-kind={copyableId.kind}
                       aria-label={copiedId ? '已复制会话 ID' : '复制会话 ID'}
-                      title={sessionIdTooltip(copyableId, privacy)}
+                      title={sessionIdTooltip(copyableId, privacy.full)}
                       onClick={handleCopyId}
                     >
                       {copiedId ? <CheckIcon /> : <CopyIdIcon />}

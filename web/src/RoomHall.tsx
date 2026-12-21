@@ -19,6 +19,7 @@ import type {
 } from '../../shared/protocol.ts';
 import { agentLabel, quotaVendorOf } from '../../shared/protocol.ts';
 import { AgentIcon } from './agentIcons.tsx';
+import { projectPrivacyAttr } from './privacy.ts';
 import { RoleAvatarGlyph, RoleRegistry } from './RoleRegistry.tsx';
 import { RoomTerminalPane, type RoomTerminalMemberOption } from './RoomTerminalPane.tsx';
 import { StreamMarkdown } from './StreamMarkdown.tsx';
@@ -1091,7 +1092,7 @@ export function RoomHall({
           ) : (
             roomsByProject.map(({ project, projectId, rooms: list }) => (
               <div key={projectId} className="room-proj-group">
-                <div className="room-proj-label" data-private="">{project?.name ?? '未知项目'}</div>
+                <div className="room-proj-label" data-private={projectPrivacyAttr(project)}>{project?.name ?? '未知项目'}</div>
                 {list.map((r) => {
                   const workingCount = Object.values(r.members).filter((m) => m.status === 'working').length;
                   const needsCount = Object.values(r.members).filter((m) => m.status === 'needs_you').length;
@@ -1201,7 +1202,7 @@ export function RoomHall({
                     ☰ 列表
                   </button>
                   <h2 className="room-title" data-testid="room-active-title" data-private="">{activeRoom.title}</h2>
-                  <span className="room-proj-chip" data-private="">{activeProject?.name ?? ''}</span>
+                  <span className="room-proj-chip" data-private={projectPrivacyAttr(activeProject)}>{activeProject?.name ?? ''}</span>
                   <span className="room-guard-chip" title="默认禁止 Agent 自动互踢，仓库级单写锁保护并发改文件">
                     {activeRoom.guard.allowAgentHandoff
                       ? `受控交棒 ≤${activeRoom.guard.maxChainHops}跳`

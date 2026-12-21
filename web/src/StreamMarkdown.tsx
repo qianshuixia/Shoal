@@ -4,6 +4,7 @@ import { Marked, type Token, type Tokens } from 'marked';
 import remend from 'remend';
 import { contextMenuPointForElement, isContextMenuKey } from './ContextMenu.tsx';
 import { ImageLightbox } from './ImageViewer.tsx';
+import { usePrivacyState } from './privacy.ts';
 import {
   findNextExplicitFilePathStart,
   isSingleExplicitFilePath,
@@ -326,6 +327,7 @@ interface InlineCtx {
   pathMutations?: readonly PathMutationEvent[];
   onClearDeleted?: (key: string) => void;
   privacy?: boolean;
+  privacyFull?: boolean;
   insideLink?: boolean;
 }
 
@@ -571,7 +573,7 @@ function renderInlineTokens(list: Token[] | undefined, keyPrefix: string, ctx: I
         const href = (img.href ?? '').trim();
         const alt = img.text || '';
         if (isAllowedImageSrc(href)) {
-          return <MarkdownImage key={k} src={href} alt={alt} insideLink={ctx.insideLink} privacy={ctx.privacy} />;
+          return <MarkdownImage key={k} src={href} alt={alt} insideLink={ctx.insideLink} privacy={ctx.privacyFull} />;
         }
         const localAbs = resolveStreamFilePath(href, ctx.projectPath);
         const localMedia = localAbs ? classifyLocalMedia(localAbs) : null;
@@ -583,9 +585,9 @@ function renderInlineTokens(list: Token[] | undefined, keyPrefix: string, ctx: I
                 <MarkdownImage
                   key={k}
                   src={localMediaUrl(eff, `${ctx.mediaRev ?? ''}-${ctx.imageEpoch ?? 0}`)}
-                  alt={ctx.privacy ? '' : alt}
+                  alt={ctx.privacyFull ? '' : alt}
                   insideLink
-                  privacy={ctx.privacy}
+                  privacy={ctx.privacyFull}
                 />
               );
             }
@@ -615,7 +617,7 @@ function renderInlineTokens(list: Token[] | undefined, keyPrefix: string, ctx: I
             />
           );
         }
-        return <span key={k} className="sv-md-img-fallback">{alt && !ctx.privacy ? `[图片：${alt}]` : '[图片]'}</span>;
+        return <span key={k} className="sv-md-img-fallback">{alt && !ctx.privacyFull ? `[图片：${alt}]` : '[图片]'}</span>;
       }
       case 'html':
         return <code key={k} className="sv-inline-code">{(tok as Tokens.HTML).raw}</code>;
@@ -690,6 +692,7 @@ export const StreamMarkdown = memo(function StreamMarkdown({
     [content, streaming],
   );
 
+  const privacyFull = usePrivacyState().full;
   const inlineCtx = useMemo<InlineCtx>(
     () => ({
       projectPath,
@@ -703,8 +706,9 @@ export const StreamMarkdown = memo(function StreamMarkdown({
       pathMutations,
       onClearDeleted,
       privacy,
+      privacyFull,
     }),
-    [projectPath, onInspectFile, onOpenExternal, inProject, onFileContextMenu, blockAt, mediaRev, imageEpoch, pathMutations, onClearDeleted, privacy],
+    [projectPath, onInspectFile, onOpenExternal, inProject, onFileContextMenu, blockAt, mediaRev, imageEpoch, pathMutations, onClearDeleted, privacy, privacyFull],
   );
   // Stable identity (only changes with the ctx) so memoized children such as RichTableCard are not rebuilt per frame.
   const renderInline = useCallback(

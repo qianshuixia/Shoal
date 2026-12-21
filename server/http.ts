@@ -9,9 +9,9 @@ import { WebSocketServer } from 'ws';
 import type { WebSocket } from 'ws';
 import type {
   AgentKind, ArchiveStoppedResult, Card, CheckpointBody, CheckpointResult, ClientMsg, CompactRoomBody, CreateProjectBody, CreateRoleBody, CreateRoomBody, CreateTaskBody, DirListing, FeedbackBody, FeedbackResult, ForwardBody, ForwardResult, HookBody, InteractiveKey, PeerDelegateBody, PeerDelegationActionBody, PeerQuotaAgent, PeerQuotaResult, PeerQuotaWindow, PeerSendBody, PermissionMode, Project,
-  GitInfo, QuotaInfo, RelayResult, RelayTaskBody, RenameTaskBody, ResumeInterruptedResult, ResumeResult, ResumeTaskBody, SendRoomMessageBody, ServerMsg, SessionContext, SessionInfo, SetAuditActionBody, Settings, SlashExecuteBody, SlashExecuteResult, Snapshot, SwitchAgentBody, SwitchResult, Task, TaskDelegation, TaskPhase, TriggerRoomRoleBody, UpdateRoleBody, UpdateRoomBody,
+  GitInfo, QuotaInfo, RelayResult, RelayTaskBody, RenameTaskBody, ResumeInterruptedResult, ResumeResult, ResumeTaskBody, SendRoomMessageBody, ServerMsg, SessionContext, SessionInfo, SetAuditActionBody, Settings, SlashExecuteBody, SlashExecuteResult, Snapshot, SwitchAgentBody, SwitchResult, Task, TaskDelegation, TaskPhase, TriggerRoomRoleBody, UpdateProjectBody, UpdateRoleBody, UpdateRoomBody,
 } from '../shared/protocol.ts';
-import { DEFAULT_DELEGATION_RULES, DELEGATION_RULES_MAX, canResume, composeSessionInstructions, delegationState, feedbackPrompt, forwardText, isDeepAgent, isSingleLineSlashCommand, isSystemPromptText, isValidAgyModel, isValidModelForAgent, isValidReasoningEffort, rawPreviewOf, usageTotal } from '../shared/protocol.ts';
+import { DEFAULT_DELEGATION_RULES, DELEGATION_RULES_MAX, canResume, composeSessionInstructions, delegationState, feedbackPrompt, forwardText, isDeepAgent, isSingleLineSlashCommand, isSystemPromptText, isValidAgyModel, isValidModelForAgent, isValidReasoningEffort, rawPreviewOf, stripUnsafeControlChars, usageTotal } from '../shared/protocol.ts';
 import { extractHookTurnError } from '../shared/turnError.ts';
 import { createActivityTracker } from './activity.ts';
 import { readPrompt } from './prompt.ts';
@@ -709,10 +709,18 @@ export function createApp(cfg: AppConfig) {
     else res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' }).end(JSON.stringify(body));
   };
 
+  function normalizeProjectName(raw: unknown): string {
+    const cleaned = typeof raw === 'string'
+      ? stripUnsafeControlChars(raw).replace(/[\r\n]+/g, ' ').trim()
+      : '';
+    if (!cleaned) throw new HttpError(400, '项目名称不能为空');
+    if ([...cleaned].length > 80) throw new HttpError(400, '项目名称太长');
+    return cleaned;
+  }
+
   function createProject(b: Record<string, unknown>): Project {
     const body = b as Partial<CreateProjectBody>;
-    const name = typeof body.name === 'string' ? body.name.trim() : '';
-    if (!name) throw new HttpError(400, '项目名称不能为空');
+    const name = normalizeProjectName(body.name);
     if (typeof body.path !== 'string' || !body.path.trim()) throw new HttpError(400, '项目路径不能为空');
     const abs = path.resolve(body.path.trim());
     let ok = false;
@@ -724,6 +732,38 @@ export function createApp(cfg: AppConfig) {
     broadcast({ t: 'project', project });
     void refreshGit(project.id);
     return project;
+  }
+
+  function updateProject(id: string, b: Record<string, unknown>): Project {
+    const body = b as Partial<UpdateProjectBody>;
+    const old = store.getProject(id);
+    if (!old) throw new HttpError(404, '项目不存在');
+    const hasName = body.name !== undefined;
+    const hasPrivacy = body.privacyPublic !== undefined;
+    if (!hasName && !hasPrivacy) throw new HttpError(400, '缺少要更新的项目字段');
+    const nextName = hasName ? normalizeProjectName(body.name) : old.name;
+    if (hasPrivacy && typeof body.privacyPublic !== 'boolean') {
+      throw new HttpError(400, 'privacyPublic 必须为布尔值');
+    }
+    const nextPrivacyPublic = hasPrivacy ? body.privacyPublic : old.privacyPublic;
+    const next: Project = {
+      id: old.id,
+      name: nextName,
+      path: old.path,
+      createdAt: old.createdAt,
+      ...(nextPrivacyPublic ? { privacyPublic: true } : {}),
+    };
+    const nameChanged = next.name !== old.name;
+    const privacyChanged = Boolean(next.privacyPublic) !== Boolean(old.privacyPublic);
+    if (nameChanged || privacyChanged) {
+      store.updateProject(next);
+      if (nameChanged) {
+        collab.syncProjectPeers(next.id);
+        taskSearcher.notifyTaskChanged();
+      }
+      broadcast({ t: 'project', project: next });
+    }
+    return next;
   }
 
   function saveAttachment(ext: string, data: Buffer): { path: string; name: string } {
@@ -2468,6 +2508,7 @@ export function createApp(cfg: AppConfig) {
       return send(res, 200, pasted);
     }
     const pm = pathname.match(/^\/api\/projects\/([^/]+)$/);
+    if (method === 'PATCH' && pm) return send(res, 200, updateProject(safeDecode(pm[1]), body));
     if (method === 'DELETE' && pm) {
       const project = store.getProject(safeDecode(pm[1]));
       if (!project) throw new HttpError(404, '项目不存在');

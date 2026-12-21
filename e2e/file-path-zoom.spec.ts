@@ -335,8 +335,10 @@ test('clickable explicit file paths in chat open Inspector, locate in scrolled t
   await expect(insp.getByTestId('insp-tab-files')).toHaveAttribute('aria-selected', 'true');
   await expect(insp.getByTestId('insp-filepath')).toHaveText('zz_generated/final_shot.png');
 
-  // 10. Privacy mode blurs ImageLightbox title inside the document.body portal and omits leaking native tooltip.
-  await page.getByTestId('privacy-toggle').click();
+  // 10. Full privacy mode blurs ImageLightbox title inside the document.body portal and omits leaking native tooltip.
+  await page.getByTestId('privacy-menu-btn').click();
+  await page.getByTestId('privacy-mode-full').click();
+  await page.keyboard.press('Escape');
   await insp.getByTestId('image-preview').getByTestId('img-zoom-fullscreen').click();
   const privLightbox = page.getByTestId('image-lightbox');
   await expect(privLightbox).toBeVisible();

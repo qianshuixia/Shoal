@@ -9,6 +9,7 @@ import {
   windowMetrics, type QuotaDisplayMode, type QuotaPace,
 } from './quota.ts';
 import { fmtPct, fmtTokens, hitRate } from './util.ts';
+import { projectPrivacyAttr, shouldMaskProject, usePrivacyState } from './privacy.ts';
 
 export function PaceGlyph({ pace, delta }: { pace: QuotaPace; delta: number | null }) {
   const tip = pace === 'depleted'
@@ -669,6 +670,7 @@ export function InspectorOverview({
   onSwitchAgent?(): void;
   onOpenStats(): void;
 }) {
+  const privacy = usePrivacyState();
   const activeAgent = task?.agent ?? session?.agent;
   const activeResolved = activeAgent ? resolveQuotaForAgent(activeAgent, allQuota, now, cliTools, context?.model) : null;
   const activeQuota = activeResolved?.quota;
@@ -701,7 +703,7 @@ export function InspectorOverview({
           <div className="insp-git-summary">
             <div className="insp-git-row">
               <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="4.5" cy="3.5" r="1.5" /><circle cx="11.5" cy="5.5" r="1.5" /><circle cx="4.5" cy="12.5" r="1.5" /><path d="M4.5 5v6M11.5 7c0 2.5-3 2.5-7 3.5" /></svg>
-              <span className="insp-git-branch" data-private="">{git.branch}</span>
+              <span className="insp-git-branch">{git.branch}</span>
             </div>
             <button type="button" className="insp-git-changes-btn" onClick={onOpenChanges}>
               <span>未提交变更</span>
@@ -829,7 +831,11 @@ export function InspectorOverview({
         </div>
       </div>
 
-      <div className="insp-overview-meta" data-private="" title={project.path}>
+      <div
+        className="insp-overview-meta"
+        data-private={projectPrivacyAttr(project)}
+        title={shouldMaskProject(privacy, project) ? undefined : project.path}
+      >
         {project.path}
       </div>
     </div>

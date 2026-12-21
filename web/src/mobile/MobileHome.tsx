@@ -36,7 +36,7 @@ import { CheckIcon, CopyIdIcon } from '../bits.tsx';
 import { ShoalMark } from '../ShoalMark.tsx';
 import { copyText } from '../ContextMenu.tsx';
 import { liveWindows, quotaDisplayAgents, QUOTA_WARN, quotaTitle } from '../quota.ts';
-import { setPrivacy, usePrivacy } from '../privacy.ts';
+import { projectPrivacyAttr, setPrivacy, setPrivacyMode, usePrivacyState } from '../privacy.ts';
 import { fmtCompactDateTime, formatSessionIdCopyNotice, isTitleShimmering, needsList, reviewList, sessionIdTooltip, STATUS_LABEL, waitText } from '../util.ts';
 import { mobileGet, mobilePost } from './api.ts';
 import { ConfirmSheet } from './ConfirmSheet.tsx';
@@ -213,7 +213,7 @@ export function MobileHome({
   const [serverPollTick, setServerPollTick] = useState(0);
   const [copiedTaskId, setCopiedTaskId] = useState<string | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const privacy = usePrivacy();
+  const privacy = usePrivacyState();
   useEffect(() => () => {
     if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
   }, []);
@@ -221,13 +221,13 @@ export function MobileHome({
     const resolved = resolveCopyableSessionId(session, task.sessionId);
     if (!resolved) return;
     const ok = await copyText(resolved.id);
-    onNotify(formatSessionIdCopyNotice(resolved, ok, privacy));
+    onNotify(formatSessionIdCopyNotice(resolved, ok, privacy.full));
     if (ok) {
       setCopiedTaskId(task.id);
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       copyTimerRef.current = setTimeout(() => setCopiedTaskId(null), 1500);
     }
-  }, [onNotify, privacy]);
+  }, [onNotify, privacy.full]);
   const menuLayer = useBackLayer(menuOpen, () => setMenuOpen(false));
   const scrollRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -488,7 +488,7 @@ export function MobileHome({
                 data-testid="mobile-copy-session-id"
                 data-session-id-value={c.id}
                 aria-label={copied ? '已复制会话 ID' : '复制会话 ID'}
-                title={sessionIdTooltip(c, privacy)}
+                title={sessionIdTooltip(c, privacy.full)}
                 onClick={(e) => {
                   e.stopPropagation();
                   void handleCopySessionId(parent, parentSession);
@@ -600,7 +600,7 @@ export function MobileHome({
                 data-testid="mobile-copy-session-id"
                 data-session-id-value={kidCopyable.id}
                 aria-label={kidCopied ? '已复制会话 ID' : '复制会话 ID'}
-                title={sessionIdTooltip(kidCopyable, privacy)}
+                title={sessionIdTooltip(kidCopyable, privacy.full)}
                 onClick={(e) => {
                   e.stopPropagation();
                   void handleCopySessionId(kid, ks);
@@ -853,7 +853,7 @@ export function MobileHome({
                           data-testid="mobile-copy-session-id"
                           data-session-id-value={copyable.id}
                           aria-label={copied ? '已复制会话 ID' : '复制会话 ID'}
-                          title={sessionIdTooltip(copyable, privacy)}
+                          title={sessionIdTooltip(copyable, privacy.full)}
                           onClick={(e) => {
                             e.stopPropagation();
                             void handleCopySessionId(task, session);
@@ -873,7 +873,7 @@ export function MobileHome({
                     )}
                     <div className="mob-task-meta">
                       {project?.name && (
-                        <span data-private="">
+                        <span data-private={projectPrivacyAttr(project)}>
                           <HighlightedText text={project.name} ranges={r.projectRanges} />
                         </span>
                       )}
@@ -959,7 +959,7 @@ export function MobileHome({
                           <div className="mob-task-summary" data-private="">{act?.summary ?? task.lastPrompt}</div>
                         )}
                         <div className="mob-task-meta">
-                          <span data-private="">{proj?.name ?? '未知项目'}</span>
+                          <span data-private={projectPrivacyAttr(proj)}>{proj?.name ?? '未知项目'}</span>
                           <span>·</span>
                           <span>{waitText(waitMs)}</span>
                           {parentTask && (
@@ -1030,7 +1030,7 @@ export function MobileHome({
                                 data-testid="mobile-copy-session-id"
                                 data-session-id-value={c.id}
                                 aria-label={copied ? '已复制会话 ID' : '复制会话 ID'}
-                                title={sessionIdTooltip(c, privacy)}
+                                title={sessionIdTooltip(c, privacy.full)}
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   void handleCopySessionId(task, archSession);
@@ -1054,7 +1054,7 @@ export function MobileHome({
                           </button>
                         </div>
                         <div className="mob-task-meta">
-                          <span data-private="">{projectsById.get(task.projectId)?.name ?? ''}</span>
+                          <span data-private={projectPrivacyAttr(projectsById.get(task.projectId))}>{projectsById.get(task.projectId)?.name ?? ''}</span>
                           <span>·</span>
                           <span>已归档</span>
                         </div>
@@ -1123,14 +1123,14 @@ export function MobileHome({
                           onClick={() => onToggleProject(proj.id)}
                         >
                           <span className="mob-chev">{collapsed ? '▸' : '▾'}</span>
-                          <span className="mob-project-name" data-private="">{proj.name}</span>
+                          <span className="mob-project-name" data-private={projectPrivacyAttr(proj)}>{proj.name}</span>
                           {runningCount > 0 ? (
                             <span className="mob-proj-badge is-working">{runningCount} 活跃</span>
                           ) : (
                             <span className="mob-proj-badge">{allFamilies.length}</span>
                           )}
                           {git && (
-                            <span className="mob-project-git" data-private="">
+                            <span className="mob-project-git">
                               {git.branch}{git.dirty > 0 ? ` · ${git.dirty}` : ''}
                             </span>
                           )}
@@ -1181,7 +1181,7 @@ export function MobileHome({
                     <div className="mob-empty-proj-list">
                       {emptyAllSections.map(({ project: proj }) => (
                         <div key={proj.id} className="mob-empty-proj-row" data-testid={`mobile-project-${proj.id}`}>
-                          <span className="mob-project-name" data-private="">{proj.name}</span>
+                          <span className="mob-project-name" data-private={projectPrivacyAttr(proj)}>{proj.name}</span>
                           <button
                             type="button"
                             className="mob-btn compact ghost"
@@ -1208,13 +1208,43 @@ export function MobileHome({
             <h3>设置</h3>
             <button
               type="button"
-              className={`mob-btn ${privacy ? 'primary' : ''}`}
+              className={`mob-btn ${privacy.on ? 'primary' : ''}`}
               data-testid="mobile-privacy-toggle"
-              aria-pressed={privacy}
-              onClick={() => setPrivacy(!privacy)}
+              aria-pressed={privacy.on}
+              onClick={() => setPrivacy(!privacy.on)}
             >
-              {privacy ? '隐私模式：开（项目名、标题和对话已模糊）' : '隐私模式：关'}
+              {privacy.on
+                ? (privacy.full ? '隐私模式：开（全面打码）' : '隐私模式：开（仅遮挡项目名）')
+                : '隐私模式：关'}
             </button>
+            <div className="mob-privacy-modes" role="radiogroup" aria-label="隐私模式强度">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={privacy.mode === 'projects'}
+                className={`mob-btn compact ${privacy.mode === 'projects' ? 'primary' : 'ghost'}`}
+                data-testid="mobile-privacy-mode-projects"
+                onClick={() => {
+                  setPrivacyMode('projects');
+                  if (!privacy.on) setPrivacy(true);
+                }}
+              >
+                仅项目名
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={privacy.mode === 'full'}
+                className={`mob-btn compact ${privacy.mode === 'full' ? 'primary' : 'ghost'}`}
+                data-testid="mobile-privacy-mode-full"
+                onClick={() => {
+                  setPrivacyMode('full');
+                  if (!privacy.on) setPrivacy(true);
+                }}
+              >
+                全面打码
+              </button>
+            </div>
             {logoutError && <div className="form-error" data-testid="mobile-logout-error">{logoutError}</div>}
             <button type="button" className="mob-btn danger" data-testid="mobile-logout-btn" onClick={() => setConfirmLogout(true)}>
               退出并解除本机配对

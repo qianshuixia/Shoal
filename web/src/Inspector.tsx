@@ -6,6 +6,7 @@ import { CodeEditor, type JumpTarget } from './Editor.tsx';
 import { MarkdownPreview } from './MarkdownPreview.tsx';
 import { RawPreview, formatBytes } from './RawPreview.tsx';
 import { InspectorOverview } from './QuotaPanel.tsx';
+import { projectPrivacyAttr } from './privacy.ts';
 import type { QuotaDisplayMode } from './quota.ts';
 import { FINDER_QUERY_MAX, rawPreviewOf, scoreFinderPath } from '../../shared/protocol.ts';
 import {
@@ -1655,7 +1656,7 @@ export function Inspector({
           <select
             className="insp-project-select"
             data-testid="insp-project-select"
-            data-private=""
+            data-private={projectPrivacyAttr(project)}
             aria-label="当前检视项目"
             value={projectId}
             onChange={(e) => {
@@ -1669,7 +1670,7 @@ export function Inspector({
           </select>
         )}
         {branchLabel && (
-          <span className="insp-branch" data-private="" title={`分支 ${branchLabel}`}>
+          <span className="insp-branch" title={`分支 ${branchLabel}`}>
             {branchLabel}
           </span>
         )}

@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { CliToolInfo, DelegationState, SessionActivity, SessionInfo, Task } from '../../shared/protocol.ts';
 import { DELEGATION_LABEL, DELEGATION_MODE_LABEL, delegationDisplayTitle, quotaVendorOf } from '../../shared/protocol.ts';
 import { AgentIcon } from './agentIcons.tsx';
-import { usePrivacy } from './privacy.ts';
+import { usePrivacyState } from './privacy.ts';
 import { fmtClock } from './util.ts';
 
 export interface DelegateView {
@@ -56,7 +56,7 @@ export function DelegationHud({ delegates, cliTools, now, suspended = false, onO
   const vacateRafRef = useRef(0);
   const onVacateRef = useRef(onVacate);
   onVacateRef.current = onVacate;
-  const privacy = usePrivacy();
+  const privacy = usePrivacyState();
 
   useEffect(() => {
     if (suspended) setOpen(false);
@@ -186,7 +186,7 @@ export function DelegationHud({ delegates, cliTools, now, suspended = false, onO
                       <span className="delegation-item-elapsed">{fmtClock((now - live.turnStartedAt) / 1000)}</span>
                     </>
                   ) : (
-                    <span className="delegation-item-line" data-private="" title={privacy ? undefined : task.delegation?.brief}>
+                    <span className="delegation-item-line" data-private="" title={privacy.full ? undefined : task.delegation?.brief}>
                       {task.delegation?.brief}
                     </span>
                   )}

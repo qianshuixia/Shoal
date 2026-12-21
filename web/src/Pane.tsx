@@ -8,7 +8,7 @@ import { send, watchStream } from './ws.ts';
 import { CheckIcon, CopyIdIcon, EditableTitle, PencilIcon, StatusTag, TelemetryPill } from './bits.tsx';
 import { ContextMiniBar } from './QuotaPanel.tsx';
 import { AgentIcon } from './agentIcons.tsx';
-import { usePrivacy } from './privacy.ts';
+import { projectPrivacyAttr, shouldMaskProject, usePrivacyState } from './privacy.ts';
 import { fmtClock, formatSessionIdCopyNotice, isTitleShimmering, sessionIdTooltip, splitModelEffort } from './util.ts';
 import { copyText } from './ContextMenu.tsx';
 import { DelegationHud, hudVisibleBox, type DelegateView } from './DelegationHud.tsx';
@@ -69,13 +69,13 @@ export const SESSION_DRAG_TYPE = 'application/x-wb-session';
 // Shown over an exited session's empty terminal (no output was saved, e.g. it ran before Shoal kept scrollback):
 // the task's last reply and a way to the CLI's own conversation file.
 function ExitedSummary({ card, transcriptPath, onOpenPath }: { card?: Card; transcriptPath?: string; onOpenPath?(path: string): void }) {
-  const privacy = usePrivacy();
+  const privacy = usePrivacyState();
   return (
     <div className="pane-exited-summary" data-testid="pane-exited-summary">
       <div className="pane-exited-summary-head">
         <span>终端内容没有保存下来{card ? `，下面是最后一轮回复（${new Date(card.createdAt).toLocaleString('zh-CN', { hour12: false })}）` : ''}</span>
         {transcriptPath && onOpenPath && (
-          <button className="btn" data-testid="pane-open-transcript" title={privacy ? undefined : transcriptPath} onClick={() => onOpenPath(transcriptPath)}>打开对话记录</button>
+          <button className="btn" data-testid="pane-open-transcript" title={privacy.on ? undefined : transcriptPath} onClick={() => onOpenPath(transcriptPath)}>打开对话记录</button>
         )}
       </div>
       {card
@@ -120,7 +120,8 @@ function ActivityHud({ activity, now, suspended = false, onInterrupt, onInspectF
   const vacateRafRef = useRef(0);
   const onVacateRef = useRef(onVacate);
   onVacateRef.current = onVacate;
-  const privacy = usePrivacy();
+  const privacy = usePrivacyState();
+  const privacyFull = privacy.full;
 
   useEffect(() => {
     if (suspended) setOpen(false);
@@ -195,7 +196,7 @@ function ActivityHud({ activity, now, suspended = false, onInterrupt, onInspectF
           className="activity-pill"
           data-testid="activity-toggle"
           aria-expanded={open}
-          title={privacy ? undefined : `${activity.summary}（点击查看步骤与文件详情）`}
+          title={privacyFull ? undefined : `${activity.summary}（点击查看步骤与文件详情）`}
           // Clicking must not take focus from the terminal: a focused pill keeps a ring that reads as a second outline.
           onMouseDown={(e) => e.preventDefault()}
           onClick={() => setOpen((v) => !v)}
@@ -266,7 +267,7 @@ function ActivityHud({ activity, now, suspended = false, onInterrupt, onInspectF
               {steps.map((st, idx) => (
                 <div key={`${st.at}-${idx}`} className={`activity-step is-${st.status ?? 'done'}`} data-testid="activity-step">
                   <span className="activity-step-dot" aria-hidden="true" />
-                  <span className="activity-step-label" data-private="" title={privacy ? undefined : st.detail ?? st.summary}>
+                  <span className="activity-step-label" data-private="" title={privacyFull ? undefined : st.detail ?? st.summary}>
                     {st.summary}
                   </span>
                   {st.detail && <span className="activity-step-tool">{st.detail}</span>}
@@ -286,7 +287,7 @@ function ActivityHud({ activity, now, suspended = false, onInterrupt, onInspectF
                     data-testid="activity-file"
                     data-file-path={fp}
                     data-private=""
-                    title={privacy ? undefined : `${isWrite ? '已修改' : '已读取'}：${fp}`}
+                    title={privacyFull ? undefined : `${isWrite ? '已修改' : '已读取'}：${fp}`}
                     onClick={() => {
                       onInspectFile?.(fp);
                       setOpen(false);
@@ -321,7 +322,7 @@ function ReviewPopover({ card, toggleRef, onClose, onEscape, onFeedback, onForwa
   const prevOpenRef = useRef(false);
   const handlersRef = useRef({ onClose, onEscape, onVacate });
   handlersRef.current = { onClose, onEscape, onVacate };
-  const privacy = usePrivacy();
+  const privacy = usePrivacyState();
   const bodyText = typeof card.body === 'string' ? card.body : '';
   const summary = bodyText.split('\n').map((l) => l.trim()).find(Boolean) ?? '';
 
@@ -413,7 +414,7 @@ function ReviewPopover({ card, toggleRef, onClose, onEscape, onFeedback, onForwa
       </div>
       <div className="review-card-foot">
         <div className="review-card-head">
-          <span className="review-summary" data-testid="review-summary" data-private="" title={privacy ? undefined : summary}>
+          <span className="review-summary" data-testid="review-summary" data-private="" title={privacy.full ? undefined : summary}>
             {summary || '（空回复）'}
           </span>
           <button
@@ -720,7 +721,8 @@ export function Pane({ index, visible = true, sessionId, session, task, project,
     }
   }, [sessionId, queued, reviewOpen, hasActivity, hasDelegation, effectiveMode, dual, focused, repaintPane]);
 
-  const privacy = usePrivacy();
+  const privacy = usePrivacyState();
+  const maskProject = shouldMaskProject(privacy, project);
   const titleShimmer = isTitleShimmering(task, session);
   const [dropOver, setDropOver] = useState(false);
   const [copiedSid, setCopiedSid] = useState(false);
@@ -739,7 +741,7 @@ export function Pane({ index, visible = true, sessionId, session, task, project,
   const handleCopyPaneSessionId = () => {
     if (!copyableSid) return;
     void copyText(copyableSid.id).then((ok) => {
-      onNotice?.(formatSessionIdCopyNotice(copyableSid, ok, privacy));
+      onNotice?.(formatSessionIdCopyNotice(copyableSid, ok, privacy.full));
       if (ok) {
         setCopiedSid(true);
         if (copySidTimerRef.current) clearTimeout(copySidTimerRef.current);
@@ -784,7 +786,7 @@ export function Pane({ index, visible = true, sessionId, session, task, project,
         <div className={titleShimmer ? 'pane-header is-shimmer' : 'pane-header'} data-testid="pane-header" key={sessionId}>
           <span className="task-swatch" />
           <AgentIcon agent={paneAgent ?? 'fake'} fallbackAgent={paneAgent ? quotaVendorOf(paneAgent, cliTools) : undefined} />
-          <span className="pane-project" data-testid="pane-project" data-private="" title={privacy ? undefined : project?.path}>
+          <span className="pane-project" data-testid="pane-project" data-private={projectPrivacyAttr(project)} title={maskProject ? undefined : project?.path}>
             <FolderIcon />
             <span className="pane-project-name">{project?.name ?? '?'}</span>
           </span>
@@ -814,7 +816,7 @@ export function Pane({ index, visible = true, sessionId, session, task, project,
               type="button"
               className="btn pane-parent"
               data-testid="pane-delegation-parent"
-              title={privacy ? undefined : `打开主任务「${parentTask.title}」`}
+              title={privacy.full ? undefined : `打开主任务「${parentTask.title}」`}
               onClick={onOpenParent}
             >
               ↩ 主任务
@@ -829,7 +831,7 @@ export function Pane({ index, visible = true, sessionId, session, task, project,
               data-session-id-value={copyableSid.id}
               data-session-id-kind={copyableSid.kind}
               aria-label={copiedSid ? '已复制会话 ID' : '复制会话 ID'}
-              title={sessionIdTooltip(copyableSid, privacy)}
+              title={sessionIdTooltip(copyableSid, privacy.full)}
               onClick={handleCopyPaneSessionId}
             >
               {copiedSid ? <CheckIcon /> : <CopyIdIcon />}
@@ -1063,7 +1065,7 @@ export function Pane({ index, visible = true, sessionId, session, task, project,
             context={context}
             delegates={delegates}
             onOpenDelegate={onOpenDelegate}
-            privacy={privacy}
+            privacy={privacy.on}
             onSwitchToTerminal={switchToTerminal}
             onInterrupt={onInterrupt}
             onInspectFile={onInspectFile}

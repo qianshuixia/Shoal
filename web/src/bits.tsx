@@ -2,7 +2,7 @@ import { useRef, useState } from 'react';
 import type { SessionStatus, UsageCounts } from '../../shared/protocol.ts';
 import { usageTotal } from '../../shared/protocol.ts';
 import { fmtPct, fmtTokens, hitRate, STATUS_LABEL, waitText } from './util.ts';
-import { usePrivacy } from './privacy.ts';
+import { usePrivacyState } from './privacy.ts';
 
 // Double-click (or the parent's rename button, via editing/onEditingChange) to rename; Enter or blur saves, Esc cancels.
 export function EditableTitle({ title, className, testId = 'task-title-text', onSave, editing: outer, onEditingChange }: {
@@ -17,7 +17,7 @@ export function EditableTitle({ title, className, testId = 'task-title-text', on
   const editing = outer ?? own;
   const setEditing = onEditingChange ?? setOwn;
   const done = useRef(false);
-  const privacy = usePrivacy();
+  const privacy = usePrivacyState();
 
   if (!editing) {
     done.current = false;
@@ -25,7 +25,7 @@ export function EditableTitle({ title, className, testId = 'task-title-text', on
       <span
         className={className}
         data-testid={testId}
-        title={privacy ? undefined : `${title}（双击改名）`}
+        title={privacy.full ? undefined : `${title}（双击改名）`}
         data-private=""
         onDoubleClick={(e) => {
           e.stopPropagation();

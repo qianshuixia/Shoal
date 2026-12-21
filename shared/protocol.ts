@@ -57,6 +57,8 @@ export interface Project {
   name: string;
   path: string;
   createdAt: number;
+  /** When true, lightweight privacy mode keeps this project's name and path readable; full privacy still masks it. */
+  privacyPublic?: boolean;
 }
 
 // active: being worked on (or waiting in 需要你). review: a turn finished with a result card, waiting in 待验收.
@@ -1086,6 +1088,7 @@ export const TASK_COLORS = [
 // ---- REST (JSON bodies; same-origin only) ----
 // GET    /api/state                      -> Snapshot
 // POST   /api/projects  CreateProjectBody -> Project            (400 { error } if path is not an existing directory)
+// PATCH  /api/projects/:id UpdateProjectBody -> Project         (400 { error } if invalid/empty, 404 if unknown)
 // POST   /api/tasks     CreateTaskBody    -> { task, session }  (spawns the PTY in the project path)
 // PATCH  /api/tasks/:id  RenameTaskBody  -> Task              (400 { error } if empty / over 80 chars, 404 if unknown; sets titleAuto=false)
 // POST   /api/tasks/:id/resume ResumeTaskBody -> ResumeResult (new session for the task; reopens the last conversation, or starts a
@@ -1172,6 +1175,7 @@ export interface UsageRow extends UsageCounts {
   vendor?: string; // byModel
   agents?: AgentKind[]; // byTask, byProject
   project?: string; // byTask: project name
+  projectId?: string; // byTask: project id (for per-project privacy lookup)
   deleted?: boolean; // byTask, byProject: no longer in the workbench
 }
 
@@ -1559,6 +1563,11 @@ export interface DirListing {
 export interface CreateProjectBody {
   name: string;
   path: string;
+}
+
+export interface UpdateProjectBody {
+  name?: string;
+  privacyPublic?: boolean;
 }
 
 export interface CreateTaskBody {

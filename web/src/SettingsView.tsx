@@ -19,6 +19,7 @@ import { AppearanceSettingsSection } from './AmbientBackdrop.tsx';
 import { post } from './Dialogs.tsx';
 import { QrCodeSvg } from './QrCode.tsx';
 import { ShoalMark } from './ShoalMark.tsx';
+import { usePrivacyState } from './privacy.ts';
 
 async function getJson<T>(url: string): Promise<T> {
   const res = await fetch(url);
@@ -935,6 +936,7 @@ function CliToolsSection({
   cliTools?: CliToolInfo[];
   onClisUpdated(agents: AgentKind[], cliTools: CliToolInfo[]): void;
 }) {
+  const privacy = usePrivacyState();
   const [scanning, setScanning] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [notice, setNotice] = useState('');
@@ -1255,7 +1257,7 @@ function CliToolsSection({
                   </div>
                   <div className="cli-row-meta">
                     {tool.path ? (
-                      <code className="cli-path-code" data-private="" title={tool.path}>{tool.path}</code>
+                      <code className="cli-path-code" data-private="path" title={privacy.on ? undefined : tool.path}>{tool.path}</code>
                     ) : (
                       <span className="cli-warn-text">{tool.unusableReason ?? `未检测到命令 ${tool.command}`}</span>
                     )}

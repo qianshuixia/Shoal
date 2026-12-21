@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import type { KeyboardEvent } from 'react';
 import type { InteractiveKey } from '../../../shared/protocol.ts';
 import type { PtyInteractivePrompt, PtyQuestionOption } from '../../../shared/ptyLive.ts';
+import { usePrivacyState } from '../privacy.ts';
 
 function optionDisplayLabel(opt: PtyQuestionOption): string {
   if (opt.isWriteIn && /^write-in(?:\.{3}|…)?$/i.test(opt.label.trim())) {
@@ -41,6 +42,7 @@ export function QuestionCard({
   onUnlock?: () => void;
   onOpenTerminal: () => void;
 }) {
+  const privacyFull = usePrivacyState().full;
   const writeInRef = useRef<HTMLTextAreaElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
 
@@ -153,7 +155,7 @@ export function QuestionCard({
 
         {prompt.mode === 'write-in' ? (
           <div className="sv-qcard-writein" data-testid="sv-question-writein">
-            {prompt.writeInText && !privacy && writeInDraft && (
+            {prompt.writeInText && !(privacy && privacyFull) && writeInDraft && (
               <div className="sv-qcard-writein-live" data-private="">
                 终端当前已输入：{prompt.writeInText}
               </div>
@@ -168,7 +170,7 @@ export function QuestionCard({
               value={writeInDraft}
               onChange={(e) => onWriteInChange(e.target.value)}
               onKeyDown={onWriteInKeyDown}
-              placeholder={prompt.writeInText && !privacy ? `当前终端已输入：${prompt.writeInText}` : '输入你的自定义回答…（Enter 提交，Esc 返回选项）'}
+              placeholder={prompt.writeInText && !(privacy && privacyFull) ? `当前终端已输入：${prompt.writeInText}` : '输入你的自定义回答…（Enter 提交，Esc 返回选项）'}
             />
             <div className="sv-qcard-writein-bar">
               <button

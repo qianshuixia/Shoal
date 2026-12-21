@@ -33,7 +33,7 @@ import {
 import { AgentIcon } from './agentIcons.tsx';
 import { CheckIcon, CopyIdIcon } from './bits.tsx';
 import { copyText, isMacClient } from './ContextMenu.tsx';
-import { usePrivacy } from './privacy.ts';
+import { projectPrivacyAttr, shouldMaskProject, usePrivacyState } from './privacy.ts';
 import {
   fmtCompactDateTime,
   fmtFullDateTime,
@@ -108,7 +108,7 @@ export function TaskSearch({
   onNotify?(message: string): void;
   onClose(): void;
 }) {
-  const privacy = usePrivacy();
+  const privacy = usePrivacyState();
   const isMac = useMemo(() => isMacClient(), []);
   const [query, setQuery] = useState('');
   const deferredQuery = useDeferredValue(query);
@@ -262,7 +262,7 @@ export function TaskSearch({
     const resolved = resolveCopyableSessionId(session, task.sessionId);
     if (!resolved) return;
     const ok = await copyText(resolved.id);
-    const msg = formatSessionIdCopyNotice(resolved, ok, privacy);
+    const msg = formatSessionIdCopyNotice(resolved, ok, privacy.full);
     onNotify?.(msg);
     if (ok) {
       setCopiedTaskId(task.id);
@@ -275,7 +275,7 @@ export function TaskSearch({
     } else {
       setCopyToast(msg);
     }
-  }, [onNotify, privacy]);
+  }, [onNotify, privacy.full]);
 
   const move = (dir: number) => setSel((i) => (results.length ? (i + dir + results.length) % results.length : 0));
   const hasFilters = Boolean(projectId || agentFilter || kindFilter !== 'all');
@@ -389,6 +389,7 @@ export function TaskSearch({
             <select
               className={`search-filter-select ${projectId ? 'on' : ''}`}
               data-testid="task-search-project-filter"
+              data-private={projectId ? projectPrivacyAttr(projects.find((p) => p.id === projectId)) : undefined}
               aria-label="按项目筛选"
               value={projectId}
               onChange={(e) => {
@@ -503,11 +504,15 @@ export function TaskSearch({
                       {delegMode ? DELEGATION_MODE_SHORT[delegMode] : '子'}
                     </span>
                   )}
-                  <span className="search-title" data-private="" title={privacy ? undefined : displayTitle}>
+                  <span className="search-title" data-private="" title={privacy.full ? undefined : displayTitle}>
                     <HighlightedText text={displayTitle} ranges={r.titleRanges} />
                   </span>
                   {project?.name && (
-                    <span className="search-project" data-private="" title={privacy ? undefined : project.name}>
+                    <span
+                      className="search-project"
+                      data-private={projectPrivacyAttr(project)}
+                      title={shouldMaskProject(privacy, project) ? undefined : project.name}
+                    >
                       <HighlightedText text={project.name} ranges={r.projectRanges} />
                     </span>
                   )}
@@ -523,7 +528,7 @@ export function TaskSearch({
                       data-session-id-value={copyable.id}
                       data-session-id-kind={copyable.kind}
                       aria-label={isCopied ? '已复制会话 ID' : '复制会话 ID'}
-                      title={sessionIdTooltip(copyable, privacy)}
+                      title={sessionIdTooltip(copyable, privacy.full)}
                       onMouseDown={(e) => e.preventDefault()}
                       onClick={(e) => {
                         e.stopPropagation();
@@ -593,7 +598,7 @@ export function TaskSearch({
             {copyToast ? (
               copyToast
             ) : selectedCopyable ? (
-              privacy ? (
+              privacy.full ? (
                 <span>{selectedCopyable.kind === 'native' ? '已选中会话 ID' : '已选中 Shoal ID'}</span>
               ) : (
                 <span data-private="" title={selectedCopyable.id}>

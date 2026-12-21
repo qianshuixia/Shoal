@@ -13,7 +13,7 @@ import type {
 } from '../../shared/protocol.ts';
 import { agentLabel, DELEGATION_MODE_LABEL, usageCacheHitRate, usageTotal } from '../../shared/protocol.ts';
 import { AgentIcon } from './agentIcons.tsx';
-import { usePrivacy } from './privacy.ts';
+import { usePrivacyState } from './privacy.ts';
 import { fmtPct, fmtTokens } from './util.ts';
 
 type StepFilter = 'all' | 'anomaly' | 'user' | 'tool' | 'thinking' | 'error';
@@ -145,7 +145,7 @@ export function TaskUsageDetail({
   onOpenInWorkbench?(sessionId: string): void;
   onRelayTask?(taskId: string): Promise<void>;
 }) {
-  const privacy = usePrivacy();
+  const privacy = usePrivacyState().full;
   const hasRange = rangeFrom !== null || rangeTo !== null;
   const [scope, setScope] = useState<'all' | 'range'>('all');
   const [detail, setDetail] = useState<TaskUsageDetailData | null>(null);
