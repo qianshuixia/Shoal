@@ -159,6 +159,9 @@ export function codexLaunch(c: CliEnv = {}): { file: string; prefix: string[] } 
 }
 
 const CLAUDE_EVENTS = ['SessionStart', 'UserPromptSubmit', 'Stop', 'StopFailure', 'Notification', 'PermissionRequest'];
+// Scoped to interactive-question/plan tools so PostToolUse/PostToolUseFailure never fire on routine Read/Bash/Edit calls.
+const CLAUDE_POST_TOOL_EVENTS = ['PostToolUse', 'PostToolUseFailure'];
+const CLAUDE_POST_TOOL_MATCHER = 'AskUserQuestion|ExitPlanMode';
 const CODEX_EVENTS = ['SessionStart', 'UserPromptSubmit', 'Stop', 'PermissionRequest'];
 const AGY_EVENTS = ['SessionStart', 'PreInvocation', 'PostInvocation', 'Stop'];
 
@@ -489,6 +492,9 @@ export function writeHookFiles(stateDir: string): void {
 
   const hooks: Record<string, unknown> = {};
   for (const ev of CLAUDE_EVENTS) hooks[ev] = [{ hooks: [{ type: 'command', command: hookCmd('claude', ev), timeout: 5 }] }];
+  for (const ev of CLAUDE_POST_TOOL_EVENTS) {
+    hooks[ev] = [{ matcher: CLAUDE_POST_TOOL_MATCHER, hooks: [{ type: 'command', command: hookCmd('claude', ev), timeout: 5 }] }];
+  }
   // Claude reports its subscription rate limits only to the status line command. This one replaces the user's own
   // (--settings wins), so it runs that for us: see userStatusLine and hooks/statusline.mjs.
   const statusLine = { type: 'command', command: formatStatusLineCommand('claude') };

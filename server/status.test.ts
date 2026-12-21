@@ -47,6 +47,15 @@ describe('reduceStatus', () => {
     expect(reduceStatus('exited', ev)).toBe('exited');
   });
 
+  it('resumed only moves needs_you back to working', () => {
+    const ev = { type: 'resumed' as const };
+    expect(reduceStatus('needs_you', ev)).toBe('working');
+    expect(reduceStatus('working', ev)).toBe('working');
+    expect(reduceStatus('idle', ev)).toBe('idle');
+    expect(reduceStatus('starting', ev)).toBe('starting');
+    expect(reduceStatus('exited', ev)).toBe('exited');
+  });
+
   it('quiet only moves starting', () => {
     expect(reduceStatus('starting', { type: 'quiet' })).toBe('needs_you');
     expect(reduceStatus('working', { type: 'quiet' })).toBe('working');

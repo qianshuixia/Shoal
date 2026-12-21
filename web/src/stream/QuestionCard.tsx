@@ -113,15 +113,21 @@ export function QuestionCard({
 
   return (
     <div
-      className={`sv-qcard is-${prompt.mode}`}
+      className={`sv-qcard is-${prompt.mode}${busy ? ' is-busy' : ''}${stale ? ' is-stale' : ''}`}
       data-testid="sv-question-card"
       data-mode={prompt.mode}
+      data-busy={busy ? 'true' : undefined}
       role="region"
       aria-label={headLabel}
     >
       <div className="sv-qcard-head">
         <span className="sv-qcard-dot" aria-hidden="true" />
         <span className="sv-qcard-head-title">{headLabel}</span>
+        {busy && !stale && (
+          <span className="sv-qcard-sending" data-testid="sv-question-sending">
+            发送中…
+          </span>
+        )}
         {prompt.progress && (
           <span className="sv-qcard-progress" data-testid="sv-question-progress">
             <span>{prompt.progress.current} / {prompt.progress.total}</span>
@@ -234,22 +240,23 @@ export function QuestionCard({
             })}
           </div>
         ) : null}
-        {error && (
-          <div className="sv-qcard-err" data-testid="sv-question-err" role="alert">
-            <span>{error}</span>
-            {stale && onUnlock && (
-              <button
-                type="button"
-                className="sv-qcard-err-btn"
-                data-testid="sv-question-unlock"
-                onClick={onUnlock}
-              >
-                仍要继续操作
-              </button>
-            )}
-          </div>
-        )}
       </div>
+
+      {error && (
+        <div className="sv-qcard-err" data-testid="sv-question-err" role="alert">
+          <span>{error}</span>
+          {stale && onUnlock && (
+            <button
+              type="button"
+              className="sv-qcard-err-btn"
+              data-testid="sv-question-unlock"
+              onClick={onUnlock}
+            >
+              仍要继续操作
+            </button>
+          )}
+        </div>
+      )}
 
       {visibleActions.length > 0 && prompt.mode !== 'write-in' && (
         <div className="sv-qcard-foot">

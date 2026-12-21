@@ -1192,3 +1192,53 @@ it('extractPtyInteractivePrompt: parses Pi arrow-navigated confirm/select picker
     '   No',
   ]), false)).toBeNull();
 });
+
+it('extractPtyInteractivePrompt: parses Windows Claude ASCII [ ] single-question badge, multi-line gutter title, and ASCII multi-question tabs', () => {
+  const winSingle = extractPtyInteractivePrompt('claude', mkLines([
+    '────────────────────────────────────────────────────────────────────────────────────────────────────',
+    ' [ ] 重生成限制',
+    '',
+    { text: '│ 第 2 条：新用户（没做过动画、没付过费）反复重生成角色时，余额跌破第一个动画的价格就不再给「继续」', muted: true },
+    { text: '│ 按钮，只能「用这个角色做动画」或「买积分继续重生成」。要这样改成硬限制吗？', muted: true },
+    '',
+    '> 1. 改成硬限制 (Recommended)',
+    { text: '     39 人里 25 人是看到提醒后点了继续，最后做不起动画。已付费用户不受影响', muted: true },
+    { text: '  2. 保留继续，只改文案', muted: true },
+    { text: '     还是可以继续，但把「用这个角色做动画」放成主按钮，提醒措辞更强', muted: true },
+    { text: '  3. 这条先不做', muted: true },
+    { text: '     只做第 1 条埋点和第 3 条一键出待机动画', muted: true },
+    { text: '  4. Type something.', muted: true },
+    '────────────────────────────────────────────────────────────────────────────────────────────────────',
+    '  5. Chat about this',
+    { text: 'Enter to select · ↑/↓ to navigate · Esc to cancel', muted: true },
+  ]), true);
+
+  expect(winSingle).not.toBeNull();
+  expect(winSingle?.mode).toBe('select');
+  expect(winSingle?.title).toBe(
+    '第 2 条：新用户（没做过动画、没付过费）反复重生成角色时，余额跌破第一个动画的价格就不再给「继续」按钮，只能「用这个角色做动画」或「买积分继续重生成」。要这样改成硬限制吗？',
+  );
+  expect(winSingle?.subtitle).toBe('[ ] 重生成限制');
+  expect(winSingle?.selectedIndex).toBe(0);
+  expect(winSingle?.options).toMatchObject([
+    { index: 0, number: '1', label: '改成硬限制', recommended: true, selected: true, description: '39 人里 25 人是看到提醒后点了继续，最后做不起动画。已付费用户不受影响' },
+    { index: 1, number: '2', label: '保留继续，只改文案', selected: false, description: '还是可以继续，但把「用这个角色做动画」放成主按钮，提醒措辞更强' },
+    { index: 2, number: '3', label: '这条先不做', selected: false, description: '只做第 1 条埋点和第 3 条一键出待机动画' },
+    { index: 3, number: '4', label: 'Type something.', isWriteIn: true, inlineWriteIn: true, selected: false },
+    { index: 4, number: '5', label: 'Chat about this', selected: false },
+  ]);
+
+  const winMultiTabs = extractPtyInteractivePrompt('claude', mkLines([
+    '────────────────────────────────────────────────────────────────────────────────',
+    '←  [x] 品质表现  [ ] 光武光晕  √ Submit  →',
+    '',
+    '│ 枪头那圈柔边的光武光晕，要不要改成像素硬边？',
+    '',
+    '> 1. 开包改硬边 (Recommended)',
+    '  2. 先不动',
+    'Enter to select · Tab/Arrow keys to navigate · Esc to cancel',
+  ]), true);
+  expect(winMultiTabs?.mode).toBe('select');
+  expect(winMultiTabs?.title).toBe('枪头那圈柔边的光武光晕，要不要改成像素硬边？');
+  expect(winMultiTabs?.subtitle).toBe('←  [x] 品质表现  [ ] 光武光晕  √ Submit  →');
+});

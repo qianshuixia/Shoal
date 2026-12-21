@@ -36,7 +36,7 @@ function makeTmpDir(): string {
 
 afterEach(() => {
   while (tmpDirs.length) {
-    fs.rmSync(tmpDirs.pop()!, { recursive: true, force: true });
+    fs.rmSync(tmpDirs.pop()!, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -433,7 +433,7 @@ describe('HTTP integration: CLI scan, toggle, permission mode & parent-to-child 
     const store = createMemoryStore();
     const sessions = new SessionManager({ port, token: 'test-hook-token', stateDir });
     const usage = createUsage({ stateDir, source: store });
-    const { server, mobile } = createApp({ port, token: 'test-hook-token', store, sessions, stateDir, usage });
+    const { server, mobile, taskSearcher, cockpit } = createApp({ port, token: 'test-hook-token', store, sessions, stateDir, usage });
     await new Promise<void>((r) => server.listen(port, '127.0.0.1', r));
     const base = `http://127.0.0.1:${port}`;
 
@@ -530,8 +530,10 @@ describe('HTTP integration: CLI scan, toggle, permission mode & parent-to-child 
       expect(trayRes.status).toBe(200);
       expect(((await trayRes.json()) as Settings).closeAction).toBe('tray');
     } finally {
-      await Promise.allSettled([mobile.close(), sessions.killAll()]);
-      server.close();
+      taskSearcher.close();
+      await Promise.allSettled([cockpit.shutdown(), mobile.close(), sessions.killAll()]);
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => (server.listening ? server.close(() => r()) : r()));
       if (prevFake === undefined) delete process.env.WORKBENCH_FAKE_AGENT;
       else process.env.WORKBENCH_FAKE_AGENT = prevFake;
     }
@@ -723,7 +725,7 @@ describe('HTTP integration: CLI scan, toggle, permission mode & parent-to-child 
     const sessions = new SessionManager({ port, token: 'test-token', stateDir });
     sessions.restore(store.sessions());
     const usage = createUsage({ stateDir, source: store });
-    const { server, mobile } = createApp({
+    const { server, mobile, taskSearcher, cockpit } = createApp({
       port, token: 'test-token', store, sessions, stateDir, usage, codexDiskQuota: true,
     });
     await new Promise<void>((r) => server.listen(port, '127.0.0.1', r));
@@ -792,8 +794,10 @@ describe('HTTP integration: CLI scan, toggle, permission mode & parent-to-child 
       expect(afterDis.quota['codex-work']).toBeUndefined();
       expect(afterDis.quota.codex?.windows[0].usedPercent).toBe(42);
     } finally {
-      await Promise.allSettled([mobile.close(), sessions.killAll()]);
-      server.close();
+      taskSearcher.close();
+      await Promise.allSettled([cockpit.shutdown(), mobile.close(), sessions.killAll()]);
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => (server.listening ? server.close(() => r()) : r()));
       if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
       else process.env.CODEX_HOME = prevCodexHome;
     }

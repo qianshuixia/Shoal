@@ -837,7 +837,7 @@ export function createActivityTracker(opts: {
         t.state.lastProgressAt = tNow;
         t.state.phase = 'thinking';
         t.state.summary = t.state.stepCount > 0 ? '正在推理下一步…' : '正在分析需求与规划…';
-      } else if (event === 'PostInvocation') {
+      } else if (event === 'PostInvocation' || event === 'PostToolUse' || event === 'PostToolUseFailure') {
         t.state.lastProgressAt = tNow;
       }
 

@@ -626,6 +626,18 @@ describe('claude status line', () => {
     const cfg = JSON.parse(fs.readFileSync(path.join(dir, 'claude-hooks.json'), 'utf8'));
     expect(cfg.statusLine).toEqual({ type: 'command', command: expect.stringMatching(/statusline\.mjs" claude$/) });
     expect(Object.keys(cfg.hooks)).toContain('Stop');
+    expect(cfg.hooks.PostToolUse).toEqual([
+      {
+        matcher: 'AskUserQuestion|ExitPlanMode',
+        hooks: [{ type: 'command', command: expect.stringMatching(/PostToolUse$/), timeout: 5 }],
+      },
+    ]);
+    expect(cfg.hooks.PostToolUseFailure).toEqual([
+      {
+        matcher: 'AskUserQuestion|ExitPlanMode',
+        hooks: [{ type: 'command', command: expect.stringMatching(/PostToolUseFailure$/), timeout: 5 }],
+      },
+    ]);
   });
 
   it('userStatusLine picks local, then project, then user settings, and ignores non-command lines', () => {

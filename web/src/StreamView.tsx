@@ -456,14 +456,17 @@ function StreamViewImpl({
   const activeQuestionSettleKeyRef = useRef(activeQuestionSettleKey);
   const activeQuestionIdentityKeyRef = useRef(activeQuestionIdentityKey);
   const activeQuestionModeRef = useRef<PtyInteractivePrompt['mode'] | null>(activeQuestion?.mode ?? null);
+  const activeQuestionSelectedIndexRef = useRef<number>(activeQuestion?.selectedIndex ?? -1);
   const hiddenByBlockRef = useRef(hiddenByBlock);
   const lastQuestionIdentityRef = useRef('');
+  const lastQuestionSettleKeyRef = useRef(activeQuestionSettleKey);
   useLayoutEffect(() => {
     activeQuestionSettleKeyRef.current = activeQuestionSettleKey;
     activeQuestionIdentityKeyRef.current = activeQuestionIdentityKey;
     activeQuestionModeRef.current = activeQuestion?.mode ?? null;
+    activeQuestionSelectedIndexRef.current = activeQuestion?.selectedIndex ?? -1;
     hiddenByBlockRef.current = hiddenByBlock;
-  }, [activeQuestionSettleKey, activeQuestionIdentityKey, activeQuestion?.mode, hiddenByBlock]);
+  }, [activeQuestionSettleKey, activeQuestionIdentityKey, activeQuestion?.mode, activeQuestion?.selectedIndex, hiddenByBlock]);
 
   const mergedSubagents = useMemo(
     () => mergeSubagents(streamState?.subagents, ptyExtract?.subagents, working),
@@ -651,6 +654,7 @@ function StreamViewImpl({
   useEffect(() => {
     releaseQuestionLock();
     lastQuestionIdentityRef.current = '';
+    lastQuestionSettleKeyRef.current = activeQuestionSettleKeyRef.current;
     setQuestionWriteInDraftState(getQuestionWriteInDraft(sessionId, activeQuestionIdentityKeyRef.current));
     setQuestionErr(getQuestionError(sessionId, activeQuestionIdentityKeyRef.current));
   }, [sessionId, releaseQuestionLock]);
@@ -686,10 +690,20 @@ function StreamViewImpl({
   }, [sessionId]);
 
   // Release the post-ack settle lock ONLY once xterm visibly advances past the previous question/checkbox/write-in
-  // state AND is NOT obscured by `prompt` or `session.blocked`. Never auto-unlocks a stale card!
+  // state AND is NOT obscured by `prompt` or `session.blocked`. Also clears any late-recovered stale notice once
+  // the screen actually moves on.
   useEffect(() => {
+    const prevSettleKey = lastQuestionSettleKeyRef.current;
+    lastQuestionSettleKeyRef.current = activeQuestionSettleKey;
     const pendingSettle = questionSettleRef.current;
-    if (!pendingSettle || hiddenByBlock || activeQuestionSettleKey === pendingSettle.beforeKey) return;
+    if (!pendingSettle) {
+      if (!hiddenByBlock && prevSettleKey !== 'none' && activeQuestionSettleKey !== prevSettleKey) {
+        if (lastQuestionIdentityRef.current) clearQuestionError(sessionId, lastQuestionIdentityRef.current);
+        setQuestionErr('');
+      }
+      return;
+    }
+    if (hiddenByBlock || activeQuestionSettleKey === pendingSettle.beforeKey) return;
     const leftWriteIn =
       !pendingSettle.clearWriteInKey ||
       activeQuestion?.mode !== 'write-in' ||
@@ -1213,6 +1227,7 @@ function StreamViewImpl({
     if (!sessionId || questionBusyRef.current) return false;
     const beforeKey = activeQuestionSettleKeyRef.current;
     const beforeIdentityKey = activeQuestionIdentityKeyRef.current;
+    const beforeSelectedIndex = activeQuestionSelectedIndexRef.current;
     if (payload.text !== undefined && payload.text.length > MAX_INTERACTIVE_TEXT) {
       const msg = describeInteractiveRejection('too-large');
       setQuestionError(sessionId, beforeIdentityKey, msg);
@@ -1222,7 +1237,7 @@ function StreamViewImpl({
     const reqId = newClientMsgId();
     // Write-in paste waits for server enterReady() (up to 12s cap on large Windows Codex pastes).
     const expectedMs =
-      (payload.keys?.length ?? 0) * 40 +
+      (payload.keys?.length ?? 0) * 70 +
       (payload.text ? 13_000 : 0) +
       (payload.submit ? 100 : 0) +
       3500;
@@ -1291,12 +1306,28 @@ function StreamViewImpl({
     } else {
       const timer = window.setTimeout(() => {
         if (!mountedRef.current || questionSettleRef.current?.timer !== timer) return;
-        // Keep buttons disabled instead of silently auto-unlocking; persist alert across unmount too.
-        const msg = payload.text
-          ? '已发送提交，但终端界面尚未刷新；原内容已保留，请确认终端状态后再试或切到终端处理'
-          : '已发送操作，但终端界面尚未刷新；请确认终端状态后再试或切到终端处理';
+        if (payload.text) {
+          // Keep Write-in submit locked so a slow paste is never double-submitted; surface pinned unlock action.
+          const msg = '已发送提交，但终端界面尚未刷新；原内容已保留，请确认终端状态后再试或切到终端处理';
+          setQuestionError(sessionId, beforeIdentityKey, msg);
+          setQuestionStale(true);
+          setQuestionErr(msg);
+          return;
+        }
+        // Key-only actions (e.g. Claude's scroll/reveal guard swallowing Enter after moving cursor): unlock so
+        // the user can click once more immediately instead of hitting silently disabled options.
+        questionSettleRef.current = null;
+        questionBusyRef.current = false;
+        const cursorMoved =
+          beforeSelectedIndex >= 0 &&
+          activeQuestionSelectedIndexRef.current >= 0 &&
+          activeQuestionSelectedIndexRef.current !== beforeSelectedIndex;
+        const msg = cursorMoved
+          ? '终端光标已定位到目标选项但尚未确认提交，请再点一次确认，或切到终端处理'
+          : '已发送操作，但终端界面尚未刷新，请再点一次重试，或切到终端处理';
         setQuestionError(sessionId, beforeIdentityKey, msg);
-        setQuestionStale(true);
+        setQuestionBusy(false);
+        setQuestionStale(false);
         setQuestionErr(msg);
       }, 1500);
       questionSettleRef.current = { beforeKey, beforeIdentityKey, clearWriteInKey, timer };

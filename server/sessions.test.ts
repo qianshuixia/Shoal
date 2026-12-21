@@ -10,7 +10,7 @@ import {
   agyHookDisposition, agyPrimaryWorkspaces, claudePromptMatchesDelivery, claudeTextTriggersImageProbe,
   CODEX_NEWLINE, CONPTY_PASTE_END_GAP_MS, CONPTY_SINGLE_WRITE_MAX_BYTES,
   CONPTY_WRITE_CHUNK_BYTES, CONPTY_WRITE_GAP_MS, deliverable, deliveryEchoedAbovePrompt, deliveryPromptMatches,
-  detectPtyTurnInterrupted, enterReady, hasActiveTurnOutput, inspectClaudePasteScreen, inspectDeliveryScreen,
+  detectPtyTurnInterrupted, enterReady, hasActiveTurnOutput, hasMidTurnResumeOutput, inspectClaudePasteScreen, inspectDeliveryScreen,
   isAgyIntermediateStop, isBareEscInput, isTerminalReportSequence, MAX_COALESCE_CHARS, modePrefix,
   nativeIdUpdate, pasteFrame, prependEnvPath, sanitizePaste, SessionManager, splitConptyChunks,
   STARTUP_BLOCK_RE, stripAnsiForLineMatch, stripAnsiForMatch, trackModes,
@@ -3424,6 +3424,122 @@ describe('deep-agent post-Enter verification, menu/marker guards & delivery life
       spawnSpy.mockRestore();
       if (prevHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = prevHome;
       if (prevOuterAuthFile === undefined) delete process.env.WorkBench_Peer_Auth_File; else process.env.WorkBench_Peer_Auth_File = prevOuterAuthFile;
+      fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+    }
+  });
+
+  it('recovers needs_you -> working after mid-turn PermissionRequest/AskUserQuestion via PostToolUse, PTY output (keyboard & mouse), and compact while rejecting Esc-to-cancel and post-Stop late hooks', async () => {
+    expect(hasMidTurnResumeOutput('claude', '\x1b]0;◐ Claude Code\x07')).toBe(true);
+    expect(hasMidTurnResumeOutput('claude', '  ⏵⏵ bypass permissions on · esc to interrupt')).toBe(true);
+    expect(hasMidTurnResumeOutput('claude', '✶ Shenaniganing… (6s · ↓ 633 tokens · thinking)')).toBe(true);
+    expect(hasMidTurnResumeOutput('claude', '* Precipitating…')).toBe(true);
+    expect(hasMidTurnResumeOutput('codex', '⠋ Thinking…')).toBe(true);
+    // Open AskUserQuestion footer (`Esc to cancel`) and idle Claude title MUST NOT trigger resume!
+    expect(hasMidTurnResumeOutput('claude', 'Enter to select · ↑/↓ to navigate · Esc to cancel')).toBe(false);
+    expect(hasMidTurnResumeOutput('claude', '\x1b]0;✳ Claude Code\x07')).toBe(false);
+    expect(hasMidTurnResumeOutput('claude', '* normal markdown bullet with reading...')).toBe(false);
+    expect(hasMidTurnResumeOutput('claude', '  ⎿  · 第 2 条…')).toBe(false);
+
+    vi.useFakeTimers();
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-prompt-resume-'));
+    const writes: { at: number; data: string }[] = [];
+    let dataCb: (d: string) => void = () => {};
+    let exitCb: (e: { exitCode: number }) => void = () => {};
+    vi.spyOn(pty, 'spawn').mockImplementation((() => ({
+      pid: 9301, cols: 120, rows: 40, process: 'claude', handleFlowControl: false,
+      onData: (cb: (d: string) => void) => { dataCb = cb; return { dispose() {} }; },
+      onExit: (cb: (e: { exitCode: number }) => void) => { exitCb = cb; return { dispose() {} }; },
+      write: (d: string) => { writes.push({ at: Date.now(), data: d }); },
+      resize() {}, kill() { exitCb({ exitCode: 0 }); },
+      pause() {}, resume() {}, clear() {},
+    })) as typeof pty.spawn);
+
+    const mgr = new SessionManager({ stateDir: tmp, port: 47912, token: 't' });
+    const readEvents = () =>
+      fs.existsSync(path.join(tmp, 'events.jsonl'))
+        ? fs.readFileSync(path.join(tmp, 'events.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l) as Record<string, unknown>)
+        : [];
+    try {
+      const s = mgr.spawn({ taskId: 't-resume', projectId: 'p1', agent: 'claude', cwd: tmp, prompt: '' });
+      const statusOf = () => mgr.list().find(x => x.id === s.id)?.status;
+      mgr.hook({ sessionId: s.id, agent: 'claude', event: 'UserPromptSubmit', at: Date.now(), payload: { session_id: 'cl-r1' } });
+      expect(statusOf()).toBe('working');
+
+      // 1. AskUserQuestion PermissionRequest + Notification -> stays needs_you; late pre-input PTY spinner ignored;
+      //    PostToolUse immediately restores working and clears questionWaiting.
+      mgr.hook({ sessionId: s.id, agent: 'claude', event: 'PermissionRequest', at: Date.now(), payload: { session_id: 'cl-r1', tool_name: 'AskUserQuestion' } });
+      mgr.hook({ sessionId: s.id, agent: 'claude', event: 'Notification', at: Date.now(), payload: { session_id: 'cl-r1', notification_type: 'permission_prompt' } });
+      expect(statusOf()).toBe('needs_you');
+      dataCb('\x1b]0;◐ Claude Code\x07'); // pre-input late flush must NOT falsely resume
+      expect(statusOf()).toBe('needs_you');
+      mgr.hook({ sessionId: s.id, agent: 'claude', event: 'PostToolUse', at: Date.now(), payload: { session_id: 'cl-r1', tool_name: 'AskUserQuestion' } });
+      expect(statusOf()).toBe('working');
+      expect(readEvents().some(e => e.kind === 'prompt-resumed' && e.source === 'hook')).toBe(true);
+
+      // 2. Late PostToolUse after Stop MUST NOT flip finished session back to working.
+      mgr.hook({ sessionId: s.id, agent: 'claude', event: 'Stop', at: Date.now(), payload: { session_id: 'cl-r1' } });
+      expect(statusOf()).toBe('needs_you');
+      mgr.hook({ sessionId: s.id, agent: 'claude', event: 'PostToolUse', at: Date.now(), payload: { session_id: 'cl-r1', tool_name: 'AskUserQuestion' } });
+      expect(statusOf()).toBe('needs_you');
+      // Manual compact after Stop also stays needs_you.
+      mgr.hook({ sessionId: s.id, agent: 'claude', event: 'SessionStart', at: Date.now(), payload: { session_id: 'cl-r1', source: 'compact' } });
+      expect(statusOf()).toBe('needs_you');
+
+      // 3. Terminal keyboard answer on PermissionRequest without PostToolUse hook:
+      //    open-picker redraw (`Esc to cancel`) stays needs_you; active-turn PTY output resumes working!
+      mgr.hook({ sessionId: s.id, agent: 'claude', event: 'UserPromptSubmit', at: Date.now(), payload: { session_id: 'cl-r1' } });
+      mgr.hook({ sessionId: s.id, agent: 'claude', event: 'PermissionRequest', at: Date.now(), payload: { session_id: 'cl-r1', tool_name: 'AskUserQuestion' } });
+      expect(statusOf()).toBe('needs_you');
+      mgr.input(s.id, '\x1b[B');
+      dataCb('Enter to select · ↑/↓ to navigate · Esc to cancel\r\n');
+      expect(statusOf()).toBe('needs_you');
+      mgr.input(s.id, '\r');
+      dataCb('\x1b]0;');
+      expect(statusOf()).toBe('needs_you');
+      dataCb('◑ Claude Code\x07');
+      expect(statusOf()).toBe('working');
+      expect(readEvents().some(e => e.kind === 'prompt-resumed' && e.source === 'pty')).toBe(true);
+
+      // 4. Native Terminal SGR mouse click on fullscreen AskUserQuestion also arms PTY resume.
+      mgr.hook({ sessionId: s.id, agent: 'claude', event: 'PermissionRequest', at: Date.now(), payload: { session_id: 'cl-r1', tool_name: 'AskUserQuestion' } });
+      expect(statusOf()).toBe('needs_you');
+      mgr.input(s.id, '\x1b[<0;12;20M');
+      dataCb('✶ Shenaniganing… (1s · thinking)\r\n');
+      expect(statusOf()).toBe('working');
+
+      // 5. Mid-turn compact fallback while waiting on PermissionRequest recovers needs_you -> working.
+      mgr.hook({ sessionId: s.id, agent: 'claude', event: 'PermissionRequest', at: Date.now(), payload: { session_id: 'cl-r1', tool_name: 'AskUserQuestion' } });
+      expect(statusOf()).toBe('needs_you');
+      mgr.hook({ sessionId: s.id, agent: 'claude', event: 'SessionStart', at: Date.now(), payload: { session_id: 'cl-r1', source: 'compact' } });
+      expect(statusOf()).toBe('working');
+      expect(readEvents().some(e => e.kind === 'prompt-resumed' && e.source === 'compact')).toBe(true);
+
+      // 6. interactiveInput uses 28ms between arrows and 60ms settle gap before Enter, and logs without leaking write-in text.
+      mgr.hook({ sessionId: s.id, agent: 'claude', event: 'PermissionRequest', at: Date.now(), payload: { session_id: 'cl-r1', tool_name: 'AskUserQuestion' } });
+      writes.length = 0;
+      let doneRes: unknown = null;
+      expect(mgr.interactiveInput(s.id, { keys: ['down', 'down', 'enter'] }, r => { doneRes = r; })).toBe(true);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(doneRes).toEqual({ ok: true });
+      expect(writes.map(w => w.data)).toEqual(['\x1b[B', '\x1b[B', '\r']);
+      expect(writes[1].at - writes[0].at).toBe(28);
+      expect(writes[2].at - writes[1].at).toBe(60);
+      const navLog = readEvents().filter(e => e.kind === 'interactive-input').at(-1);
+      expect(navLog).toMatchObject({ ok: true, keys: ['down', 'down', 'enter'], hasText: false, submit: false });
+
+      // Write-in interactiveInput must NOT include raw secret text in logs.
+      const secretText = 'SECRET_WRITEIN_PAYLOAD_991';
+      expect(mgr.interactiveInput(s.id, { text: secretText, submit: true })).toBe(true);
+      await vi.advanceTimersByTimeAsync(2000);
+      const textLog = readEvents().filter(e => e.kind === 'interactive-input').at(-1);
+      expect(textLog).toMatchObject({ ok: true, hasText: true, submit: true });
+      expect(JSON.stringify(textLog)).not.toContain(secretText);
+    } finally {
+      const closing = mgr.killAll();
+      await vi.advanceTimersByTimeAsync(15_000);
+      await closing;
+      vi.useRealTimers();
+      vi.restoreAllMocks();
       fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
     }
   });

@@ -513,6 +513,76 @@ function submit() {
     mode = 'question';
     out('\x1b[?1049h\x1b[?1000;1006h');
     renderQuestion();
+  } else if (cmd === 'question-claude-single-guard' || cmd === 'question-claude-single-pty') {
+    // Replicates real Windows Claude Code v2.1.326 single-question fullscreen AskUserQuestion:
+    // - ASCII `[ ] 重生成限制` badge + multi-line `│ ` Chinese question + 5 options with descriptions
+    // - Fires PermissionRequest(AskUserQuestion) + Notification(permission_prompt)
+    // - `guard` drops the first Enter (simulating Claude C0e scroll/reveal guard) and emits PostToolUse on answer
+    // - `pty` omits PostToolUse so PTY active-turn output must recover `needs_you` -> `working` before Stop
+    const isGuard = cmd === 'question-claude-single-guard';
+    const t0 = Date.now();
+    fs.appendFileSync(transcript, JSON.stringify({
+      step_index: 1,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: new Date(t0).toISOString(),
+      model: 'claude-opus-5-5',
+      content: '先确认第 2 条改动方向。',
+      tool_calls: [{
+        name: 'AskUserQuestion',
+        args: {
+          questions: [{
+            header: '重生成限制',
+            question: '第 2 条：新用户反复重生成角色时，余额跌破第一个动画的价格就不再给「继续」按钮，要这样改成硬限制吗？',
+            options: [
+              { label: '改成硬限制 (Recommended)' },
+              { label: '保留继续，只改文案' },
+              { label: '这条先不做' },
+            ],
+          }],
+        },
+      }],
+    }) + '\n');
+    hook('PermissionRequest', { tool_name: 'AskUserQuestion' });
+    hook('Notification', { notification_type: 'permission_prompt' });
+    qState = {
+      claudeFullscreen: true,
+      claudeSingleAscii: true,
+      dropFirstEnter: isGuard,
+      postAnswerWorkMs: 2200,
+      emitPostToolUse: isGuard,
+      idx: 0,
+      cursor: 0,
+      review: false,
+      reviewCursor: 0,
+      writeIn: false,
+      writeInBuf: '',
+      answers: [null],
+      questions: [{
+        header: '重生成限制',
+        titleLines: [
+          '第 2 条：新用户（没做过动画、没付过费）反复重生成角色时，余额跌破第一个动画的价格就不再给「继续」',
+          '按钮，只能「用这个角色做动画」或「买积分继续重生成」。要这样改成硬限制吗？',
+        ],
+        title: '第 2 条：新用户（没做过动画、没付过费）反复重生成角色时，余额跌破第一个动画的价格就不再给「继续」按钮，只能「用这个角色做动画」或「买积分继续重生成」。要这样改成硬限制吗？',
+        multi: false,
+        options: [
+          '改成硬限制 (Recommended)',
+          '保留继续，只改文案',
+          '这条先不做',
+          'Type something.',
+          'Chat about this',
+        ],
+        descriptions: [
+          '39 人里 25 人是看到提醒后点了继续，最后做不起动画。已付费用户不受影响',
+          '还是可以继续，但把「用这个角色做动画」放成主按钮，提醒措辞更强',
+          '只做第 1 条埋点和第 3 条一键出待机动画',
+        ],
+      }],
+    };
+    mode = 'question';
+    out('\x1b[?1049h\x1b[?1000;1006h');
+    renderQuestion();
   } else if (cmd === 'stream' || (cmd !== 'shoal' && marker?.[1] === 'stream')) {
     // Simulates an agy-style multi-stage streaming turn: live thinking + todolist -> tool step -> live PTY answer -> lossless Markdown.
     const fileArg = cmd === 'stream' ? [arg, ...rest].filter(Boolean).join(' ').trim() : '';
@@ -1029,7 +1099,9 @@ function renderClaudeFullscreenQuestion() {
   const tabs = qState.questions
     .map((q, i) => `${qState.answers[i] ? '☒' : '☐'} ${q.header}`)
     .join('  ');
-  const tabLine = `←  ${tabs}  ✔ Submit  →`;
+  const tabLine = qState.claudeSingleAscii
+    ? ` [ ] ${qState.questions[0].header}`
+    : `←  ${tabs}  ✔ Submit  →`;
   const body = [];
   body.push(fullRow('● 我看了视频，问题主要来自品质整件换色。 · summary'));
   body.push(rule);
@@ -1050,12 +1122,13 @@ function renderClaudeFullscreenQuestion() {
     body.push(fullRow(`${qState.reviewCursor === 1 ? '❯ ' : '  '}2. Cancel`));
   } else {
     const q = qState.questions[qState.idx];
-    body.push(fullRow(`│ ${q.title}`));
+    const qLines = q.titleLines ?? [q.title];
+    for (const ql of qLines) body.push(fullRow(`│ ${ql}`));
     body.push(' '.repeat(cols));
     q.options.forEach((opt, i) => {
       const isChat = /^chat about this$/i.test(opt);
       if (isChat) body.push(rule);
-      const prefix = i === qState.cursor ? '❯ ' : '  ';
+      const prefix = i === qState.cursor ? (qState.claudeSingleAscii ? '> ' : '❯ ') : '  ';
       const isType = /^type something\.?$/i.test(opt);
       const label = isType && qState.cursor === i && qState.writeInBuf ? qState.writeInBuf : opt;
       body.push(fullRow(`${prefix}${i + 1}. ${label}`));
@@ -1063,7 +1136,10 @@ function renderClaudeFullscreenQuestion() {
       if (desc) body.push(`\x1b[38;2;153;153;153m${fullRow(`     ${desc}`)}\x1b[m`);
     });
     body.push(' '.repeat(cols));
-    body.push(`\x1b[38;2;153;153;153m${fullRow('Enter to select · Tab/Arrow keys to navigate · Esc to cancel')}\x1b[m`);
+    const hintText = qState.claudeSingleAscii
+      ? 'Enter to select · ↑/↓ to navigate · Esc to cancel'
+      : 'Enter to select · Tab/Arrow keys to navigate · Esc to cancel';
+    body.push(`\x1b[38;2;153;153;153m${fullRow(hintText)}\x1b[m`);
   }
   // Anchor strictly near the bottom of the full `rows` screen (> 24 rows) without `\r\n` so ConPTY-style wrapping applies.
   const startRow = Math.max(1, rows - body.length + 1);
@@ -1154,18 +1230,29 @@ function finishQuestion(cancelled = false) {
   if (qs.claudeFullscreen) {
     const cols = process.stdout.columns || 120;
     const rule = '─'.repeat(cols);
-    fs.appendFileSync(transcript, JSON.stringify({
-      step_index: 3,
-      type: 'PLANNER_RESPONSE',
-      status: 'DONE',
-      created_at: new Date(tDone + 50).toISOString(),
-      model: 'claude-opus-5-5',
-      content: finalReply,
-    }) + '\n');
-    out(
-      `\x1b[2J\x1b[1;1H● Answered Claude's questions:\r\n  ⎿  ${summary.replaceAll('\n', '\r\n     ')}\r\n\r\n${rule}\r\n❯ \r\n${rule}\r\n  ⏵⏵ bypass permissions on (shift+tab to cycle)`,
-    );
-    hook('Stop', { last_assistant_message: finalReply });
+    const completeClaudeTurn = () => {
+      fs.appendFileSync(transcript, JSON.stringify({
+        step_index: 3,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: new Date(Date.now()).toISOString(),
+        model: 'claude-opus-5-5',
+        content: finalReply,
+      }) + '\n');
+      out(
+        `\x1b]0;✳ Claude Code\x07\x1b[2J\x1b[1;1H● Answered Claude's questions:\r\n  ⎿  ${summary.replaceAll('\n', '\r\n     ')}\r\n\r\n${rule}\r\n❯ \r\n${rule}\r\n  ⏵⏵ bypass permissions on (shift+tab to cycle)`,
+      );
+      hook('Stop', { last_assistant_message: finalReply });
+    };
+    if (qs.postAnswerWorkMs && !cancelled) {
+      if (qs.emitPostToolUse) hook('PostToolUse', { tool_name: 'AskUserQuestion' });
+      out(
+        `\x1b]0;◐ Claude Code\x07\x1b[2J\x1b[1;1H● Answered Claude's questions:\r\n  ⎿  ${summary.replaceAll('\n', '\r\n     ')}\r\n\r\n✶ Shenaniganing… (1s · thinking)\r\n${rule}\r\n❯ \r\n${rule}\r\n  ⏵⏵ bypass permissions on · esc to interrupt`,
+      );
+      workTimer = setTimeout(completeClaudeTurn, qs.postAnswerWorkMs);
+      return;
+    }
+    completeClaudeTurn();
     return;
   }
   fs.appendFileSync(transcript, JSON.stringify({
@@ -1255,7 +1342,15 @@ function handleQuestionKey(ch) {
       return;
     }
     if (ch === '\r' || ch === '\n') {
+      if (qState.dropFirstEnter) {
+        qState.dropFirstEnter = false;
+        return;
+      }
       qState.answers[qState.idx] = picked;
+      if (qState.claudeSingleAscii && qState.questions.length === 1) {
+        finishQuestion(false);
+        return;
+      }
       if (qState.idx + 1 < qState.questions.length) {
         qState.idx++;
         qState.cursor = 0;

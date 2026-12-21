@@ -3822,6 +3822,14 @@ kbd {
   font-weight: 600;
   color: var(--signal);
 }
+.sv-qcard-sending {
+  font-size: 0.71875rem;
+  color: var(--text-2);
+  padding: 0.0625rem 0.4375rem;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, .06);
+  border: 1px solid var(--line);
+}
 .sv-qcard-progress {
   display: inline-flex;
   align-items: center;
@@ -3904,6 +3912,13 @@ kbd {
 .sv-qcard-opt:hover:not(:disabled) {
   background: color-mix(in srgb, var(--work) 10%, var(--raised));
   border-color: color-mix(in srgb, var(--work) 46%, var(--line-2));
+}
+.sv-qcard-opt:disabled {
+  opacity: .56;
+  cursor: wait;
+}
+.sv-qcard.is-stale .sv-qcard-opt:disabled {
+  cursor: not-allowed;
 }
 .sv-qcard-opt.is-cursor {
   background: color-mix(in srgb, var(--work) 11%, var(--raised));
@@ -4052,7 +4067,9 @@ kbd {
   flex-wrap: wrap;
   align-items: center;
   gap: 0.5rem;
-  margin-top: 0.5rem;
+  padding: 0.5rem 0.875rem;
+  border-top: 1px solid color-mix(in srgb, var(--danger) 30%, var(--line));
+  background: color-mix(in srgb, var(--danger) 8%, rgba(0, 0, 0, .24));
   font-size: 0.75rem;
   line-height: 1.45;
   color: var(--danger);
@@ -4098,6 +4115,13 @@ kbd {
 .sv-qcard-act:hover:not(:disabled) {
   background: var(--active);
   color: var(--text);
+}
+.sv-qcard-act:disabled {
+  opacity: .55;
+  cursor: wait;
+}
+.sv-qcard.is-stale .sv-qcard-act:disabled {
+  cursor: not-allowed;
 }
 .sv-qcard-act.is-primary {
   background: var(--text);

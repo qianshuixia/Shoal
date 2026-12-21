@@ -249,6 +249,41 @@ describe('cross-CLI collaboration (Layers 1-3)', () => {
     }
   });
 
+  it('PATCH /api/projects/:id renames projects, toggles privacyPublic, validates inputs, and refreshes peers markdown', { timeout: 25_000 }, async () => {
+    process.env.WORKBENCH_FAKE_AGENT = '1';
+    const h = await setupHarness();
+    try {
+      const p1 = (await h.api('POST', '/api/projects', { name: 'Alpha', path: h.projDir })).json;
+      const peers1 = path.join(h.stateDir, 'collab', p1.id, 'peers.md');
+      expect(fs.readFileSync(peers1, 'utf8')).toContain('# Shoal Project Peers — Alpha');
+
+      // Rename strips unsafe NUL / newlines and refreshes peers.md
+      const r1 = await h.api('PATCH', `/api/projects/${p1.id}`, { name: '  Beta\u0000\nStudio  ' });
+      expect(r1.status).toBe(200);
+      expect(r1.json.name).toBe('Beta Studio');
+      expect(r1.json.privacyPublic).toBeUndefined();
+      expect(fs.readFileSync(peers1, 'utf8')).toContain('# Shoal Project Peers — Beta Studio');
+
+      // Toggle privacyPublic on and back off
+      const r2 = await h.api('PATCH', `/api/projects/${p1.id}`, { privacyPublic: true });
+      expect(r2.status).toBe(200);
+      expect(r2.json.name).toBe('Beta Studio');
+      expect(r2.json.privacyPublic).toBe(true);
+      const r3 = await h.api('PATCH', `/api/projects/${p1.id}`, { privacyPublic: false });
+      expect(r3.status).toBe(200);
+      expect(r3.json.privacyPublic).toBeUndefined();
+
+      // Validation & 404 boundaries
+      expect((await h.api('PATCH', `/api/projects/${p1.id}`, {})).status).toBe(400);
+      expect((await h.api('PATCH', `/api/projects/${p1.id}`, { name: '   ' })).status).toBe(400);
+      expect((await h.api('PATCH', `/api/projects/${p1.id}`, { name: 'x'.repeat(81) })).status).toBe(400);
+      expect((await h.api('PATCH', `/api/projects/${p1.id}`, { privacyPublic: 'yes' })).status).toBe(400);
+      expect((await h.api('PATCH', '/api/projects/no-such-id', { name: 'Ghost' })).status).toBe(404);
+    } finally {
+      await h.close();
+    }
+  });
+
   it('Layer 2: forward with replyBack isolates manual turns, preserves titleAuto/lastActiveAt, stays 1-shot, and disarms on cancel/failure', { timeout: 25_000 }, async () => {
     process.env.WORKBENCH_FAKE_AGENT = '1';
     const h = await setupHarness();
@@ -552,9 +587,10 @@ describe('cross-CLI collaboration (Layers 1-3)', () => {
       expect(peersMd).toContain('Fresh Active Task');
       expect(peersMd).not.toContain('Stale Approved Task');
     } finally {
-      await sessions.killAll();
+      app.taskSearcher.close();
+      await Promise.allSettled([app.cockpit.shutdown(), app.mobile.close(), sessions.killAll()]);
       await new Promise<void>(resolve => (app.server.listening ? app.server.close(() => resolve()) : resolve()));
-      fs.rmSync(rootDir, { recursive: true, force: true });
+      fs.rmSync(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 });

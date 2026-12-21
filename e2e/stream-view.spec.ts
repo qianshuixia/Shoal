@@ -1355,3 +1355,67 @@ test('StreamView background scripts visibility: stays visible across idle turn, 
   await expect(ptyBgItem).toContainText('1 shell');
   await expect(ptyBgItem.getByTestId('sv-bgtask-terminal')).toBeVisible();
 });
+
+test('Claude single-question AskUserQuestion: ASCII [ ] badge parsing, pinned recovery notice on dropped Enter, and immediate needs_you -> working refresh after Dialog or Terminal answer', async ({ page, request }) => {
+  await page.setViewportSize({ width: 1280, height: 820 });
+  const projName = token('qresume');
+  const project = await createProject(request, projName);
+  await page.goto('/');
+
+  // 1. Dialog mode: Windows ASCII `[ ] 重生成限制` + multi-line Chinese title + simulated Claude C0e dropped first Enter + PostToolUse resume.
+  const { session: guardSess } = await createFakeTask(request, project.id, '重生成限制提问恢复', 'question-claude-single-guard');
+  const p0 = pane(page, 0);
+  await row(page, guardSess.id).click();
+  await expect(p0).toHaveAttribute('data-session-id', guardSess.id);
+  await expectStatus(page, guardSess.id, 'needs_you', 8_000);
+  await expect.poll(() => termText(page, guardSess.id), { timeout: 8_000 }).toContain('Enter to select');
+
+  await p0.getByTestId('pane-mode-stream').click();
+  const sv = p0.getByTestId('stream-view');
+  const qCard = sv.getByTestId('sv-question-card');
+  await expect(qCard).toBeVisible({ timeout: 5_000 });
+  await expect(qCard).toHaveAttribute('data-mode', 'select');
+  await expect(qCard.getByTestId('sv-question-title')).toContainText('第 2 条：新用户（没做过动画、没付过费）反复重生成角色时，余额跌破第一个动画的价格就不再给「继续」按钮');
+  await expect(qCard.getByTestId('sv-question-sub')).toHaveText('[ ] 重生成限制');
+  await expect(qCard.getByTestId('sv-question-opt')).toHaveCount(5);
+
+  // First click on option 2: cursor moves to option 2, simulated guard drops Enter -> pinned error appears OUTSIDE scrollable body and options auto-unlock!
+  await qCard.getByTestId('sv-question-opt').nth(1).click();
+  await expect(qCard.getByTestId('sv-question-opt').nth(1)).toHaveAttribute('data-selected', 'true', { timeout: 4_000 });
+  const errBar = qCard.getByTestId('sv-question-err');
+  await expect(errBar).toBeVisible({ timeout: 5_000 });
+  await expect(errBar).toContainText('终端光标已定位到目标选项');
+  await expect(qCard.getByTestId('sv-question-opt').nth(1)).toBeEnabled();
+  const bodyBox = await qCard.locator('.sv-qcard-body').boundingBox();
+  const errBox = await errBar.boundingBox();
+  expect(bodyBox).not.toBeNull();
+  expect(errBox).not.toBeNull();
+  expect(errBox!.y).toBeGreaterThanOrEqual(bodyBox!.y + bodyBox!.height - 1);
+  await page.screenshot({ path: path.join(OUT, '20-claude-single-pinned-err.png') });
+
+  // Second click submits immediately -> QuestionCard closes AND status returns to `working` BEFORE Stop!
+  await qCard.getByTestId('sv-question-opt').nth(1).click();
+  await expect(qCard).toHaveCount(0, { timeout: 5_000 });
+  await expectStatus(page, guardSess.id, 'working', 5_000);
+  await expectStatus(page, guardSess.id, 'needs_you', 8_000);
+  await expect(sv).toContainText('保留继续，只改文案');
+
+  // 2. Terminal mode answer WITHOUT PostToolUse hook: PTY active-turn output must immediately clear waiting badge back to `working`!
+  const { session: ptySess } = await createFakeTask(request, project.id, '终端选择立即刷新状态', 'question-claude-single-pty');
+  await row(page, ptySess.id).click();
+  await expect(p0).toHaveAttribute('data-session-id', ptySess.id);
+  await p0.getByTestId('pane-mode-term').click();
+  await expectStatus(page, ptySess.id, 'needs_you', 8_000);
+  await expect.poll(() => termText(page, ptySess.id), { timeout: 8_000 }).toContain('Enter to select');
+
+  await p0.locator('.xterm-helper-textarea').focus();
+  await page.keyboard.press('ArrowDown');
+  await expect.poll(() => termText(page, ptySess.id), { timeout: 4_000 }).toContain('> 2. 保留继续，只改文案');
+  // Navigating options in Terminal mode must keep `needs_you` until submitted.
+  await expectStatus(page, ptySess.id, 'needs_you', 2_000);
+  await page.keyboard.press('Enter');
+  // Submitting immediately switches sidebar status from `needs_you` -> `working` via PTY active-turn output!
+  await expectStatus(page, ptySess.id, 'working', 5_000);
+  await page.screenshot({ path: path.join(OUT, '21-terminal-answer-working.png') });
+  await expectStatus(page, ptySess.id, 'needs_you', 8_000);
+});

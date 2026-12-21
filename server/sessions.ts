@@ -31,8 +31,10 @@ const SETTLE_MS = 1500;
 const ENTER_DELAY_MS = 300; // pasted text first, Enter separately
 const ENTER_POLL_MS = 50;
 const INTERACTIVE_KEY_STEP_MS = 28; // safe per-key cadence for ConPTY + BubbleTea / Ink / crossterm pickers
+const INTERACTIVE_NAV_BEFORE_SUBMIT_MS = 60; // extra settle frame after arrow/tab nav before Enter/Space commits focus
 const MAX_INTERACTIVE_KEYS = 32;
 const INTERACTIVE_KEYS = new Set<InteractiveKey>(['up', 'down', 'left', 'right', 'enter', 'space', 'esc', 'ctrl+r', 'tab', 'shift+tab']);
+const INTERACTIVE_NAV_KEYS = new Set<InteractiveKey>(['up', 'down', 'left', 'right', 'tab', 'shift+tab']);
 
 function encodeInteractiveKey(key: InteractiveKey, appCursor: boolean): string {
   switch (key) {
@@ -108,6 +110,8 @@ const ESC_ALT_SETTLE_MS = 750;
 const PTY_INTERRUPT_PREINVOCATION_GRACE_MS = 8_000;
 
 const TERM_REPORT_RE = /^(?:\x1b\[(?:[IO]|<\d+(?:;\d+)*[Mm]|\d+(?:;\d+)*R|[?>=]?[\d;]*c|\?[\d;]+\$y)|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\))+$/;
+// SGR mouse button press/release (left/middle/right = 0/1/2, excluding motion 35 and wheel 64/65).
+const SGR_MOUSE_CLICK_RE = /\x1b\[<[012];\d+;\d+[Mm]/;
 
 // Auto-generated terminal reports (focus events, SGR mouse, CPR, DA, OSC replies) are NOT user typing.
 export function isTerminalReportSequence(d: string): boolean {
@@ -147,8 +151,12 @@ const CODEX_INTERRUPTED_KNOWN_FULL_RE =
 const CODEX_INTERRUPTED_FULL_RE = /^■\s+Conversation interrupted(?:\s*[-–—·].+)?$/i;
 const FAKE_INTERRUPTED_FULL_RE = /^(?:Escaped|Interrupted)$/;
 const ACTIVE_TURN_AFTER_LINE_RE = /(?:\besc to (?:interrupt|cancel)\b|^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷](?:\s|$))/i;
+// Strict post-prompt resume matcher: explicitly excludes `Esc to cancel` (shown on AskUserQuestion footers).
+const MID_TURN_RESUME_LINE_RE = /(?:\besc to interrupt\b|^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷](?:\s|$))/i;
 const CLAUDE_SPINNER_AFTER_LINE_RE =
   /^(?:[✢✳✶✻✽·](?:\s|$)|\*(?:$|\s+(?:[^\r\n]*(?:…|\.\.\.|tokens?\)|esc to |running )|Thinking|Working|Generating|Loading|Reading|Searching|Compacting|Planning|Processing|Analyzing|Executing|Finishing)\b))/i;
+const CLAUDE_RESUME_SPINNER_LINE_RE =
+  /^(?:[✢✳✶✻✽]\s+[^\r\n]*(?:…|\.\.\.|tokens?\)|running |(?:thinking|working|generating|loading|reading|searching|compacting|planning|processing|analyzing|executing|finishing)\b)|[·*]\s+[A-Za-z][A-Za-z0-9_-]*…(?:\s|$))/i;
 const OSC_SPINNER_TITLE_RE = /\x1b\]0;[^\x07\x1b]*[◐◑◒◓⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]/;
 
 function matchWrappedBanner(lines: string[], idx: number, prefixRe: RegExp, fullRe: RegExp): number {
@@ -226,6 +234,20 @@ export function hasActiveTurnOutput(agent: AgentKind, rawChunk: string): boolean
     .map(l => l.replace(/\u00a0/g, ' ').trim())
     .filter(Boolean);
   return lines.some(l => ACTIVE_TURN_AFTER_LINE_RE.test(l) || (agent === 'claude' && CLAUDE_SPINNER_AFTER_LINE_RE.test(l)));
+}
+
+// Detects confirmed active-turn PTY output after a user answers a mid-turn PermissionRequest / AskUserQuestion.
+// Stricter than hasActiveTurnOutput: never matches `Esc to cancel` (which appears in open AskUserQuestion footers).
+export function hasMidTurnResumeOutput(agent: AgentKind, rawChunk: string): boolean {
+  if (!rawChunk) return false;
+  if (OSC_SPINNER_TITLE_RE.test(rawChunk)) return true;
+  const lines = stripAnsiForLineMatch(rawChunk)
+    .split(/[\r\n]+/)
+    .map(l => l.replace(/\u00a0/g, ' ').trim())
+    .filter(Boolean);
+  return lines.some(
+    l => MID_TURN_RESUME_LINE_RE.test(l) || ((agent === 'claude' || agent === 'fake') && CLAUDE_RESUME_SPINNER_LINE_RE.test(l)),
+  );
 }
 
 // Detects an explicit CLI turn-interrupted PTY status line while:
@@ -368,6 +390,9 @@ type InteractiveStep =
 interface InteractiveActive {
   inputSeq: number;
   waitSeq: number;
+  keys: InteractiveKey[];
+  hasText: boolean;
+  submit: boolean;
   onDone?: (result: InteractiveInputResult) => void;
 }
 
@@ -427,6 +452,9 @@ interface Live {
   pendingSeq: number;
   permBlocked: boolean; // a permission prompt is open, so typed text would answer it
   questionWaiting: boolean; // an interactive question picker (AskUserQuestion/request_user_input) is open
+  midTurnWait: boolean; // true while paused on a mid-turn PermissionRequest (not Stop/StopFailure)
+  promptResumeArmed: boolean; // user interacted (keyboard/mouse/QuestionCard) while midTurnWait is active
+  promptResumeTail: string; // bounded raw PTY tail inspected for active-turn resume while promptResumeArmed
   menuBlocked: boolean; // an interactive menu or survey overlay was observed on screen, pausing queued pastes
   menuBlockedOutSeq: number; // outSeq at last menu observation so drain() re-checks once the screen updates
   startupBlocked: boolean; // a trust / hooks-review startup prompt was detected before first turn
@@ -1747,7 +1775,7 @@ export class SessionManager {
         status: 'starting', statusSince: now, startedAt: now, exitCode: null, cols, rows,
       },
       cwd: o.cwd, readOnly: o.readOnly, repoLockKey: cachedRepoLockKey, collabDir, extraDirs: extraDirs.length ? extraDirs : undefined, peerToken, peerAuthFile, proc, buf: '', quiet: null, removed: false, exitWaiters: [],
-      queue: [], recentDeliveries: [], pendingSeq: 0, permBlocked: false, questionWaiting: false, menuBlocked: false, menuBlockedOutSeq: 0, startupBlocked: false, firstTurnSeen: false, startupTail: '', codexTail: '', inputDisabledUntil: 0,
+      queue: [], recentDeliveries: [], pendingSeq: 0, permBlocked: false, questionWaiting: false, midTurnWait: false, promptResumeArmed: false, promptResumeTail: '', menuBlocked: false, menuBlockedOutSeq: 0, startupBlocked: false, firstTurnSeen: false, startupTail: '', codexTail: '', inputDisabledUntil: 0,
       hasDraft: false, draftLen: 0, draftComplex: false, draftTimer: null,
       interruptedByUser: false, escInterruptUntil: 0, interruptTail: '', interruptSettleTimer: null, lastPtyInterruptAt: 0, lastPtyInterruptConvId: null, lastInputAt: 0, lastDeliveryAt: 0, deliveringUntil: 0,
       inputSeq: 0, pendingClearSeq: null, waitSeq: 0, outSeq: 0, totalOutBytes: 0, hookSeen: false, enterTimer: null, enterPending: false, enterSystem: false, enterDeliveryId: 0, enterGen: 0, enterSystemArmed: false, enterOnRollback: null, enteringInput: null, postEnterTimer: null, postEnterSystemArmed: false, postEnterPromptEmpty: false, postEnterOnRollback: null, deliveryGen: 0, lastClaudePastingAt: 0,
@@ -1817,6 +1845,12 @@ export class SessionManager {
           s.inputDisabledUntil = outNow + CODEX_SANDBOX_SETTLE_MS;
         }
       }
+      if (s.info.status === 'needs_you' && s.midTurnWait && s.promptResumeArmed && d) {
+        s.promptResumeTail = (s.promptResumeTail + d).slice(-2048);
+        if (hasMidTurnResumeOutput(s.info.agent, s.promptResumeTail)) {
+          this.confirmPromptResumed(s, 'pty', outNow);
+        }
+      }
       if (s.info.status === 'working' && s.escInterruptUntil > outNow) {
         if (s.interruptSettleTimer) {
           if (hasActiveTurnOutput(s.info.agent, prevTail + d)) {
@@ -1867,6 +1901,7 @@ export class SessionManager {
       if (s.quiet) clearTimeout(s.quiet);
       this.clearEscInterrupt(s);
       this.clearLastPtyInterrupt(s);
+      this.clearPromptWait(s);
       this.abortInteractiveSteps(s, 'exited');
       if (s.pasteWriter?.source === 'deliver' || s.enterPending || s.enterTimer !== null) {
         this.log({
@@ -1939,6 +1974,28 @@ export class SessionManager {
     s.escInterruptUntil = now + ESC_INTERRUPT_WINDOW_MS;
   }
 
+  private clearPromptWait(s: Live) {
+    s.midTurnWait = false;
+    s.promptResumeArmed = false;
+    s.promptResumeTail = '';
+  }
+
+  private confirmPromptResumed(s: Live, source: 'hook' | 'pty' | 'compact', at = Date.now()) {
+    this.clearPromptWait(s);
+    s.questionWaiting = false;
+    s.permBlocked = false;
+    s.menuBlocked = false;
+    s.menuBlockedOutSeq = 0;
+    const blockedChanged = this.syncBlocked(s);
+    if (s.removed || s.info.status === 'exited') return;
+    if (s.info.status === 'needs_you') {
+      this.log({ kind: 'prompt-resumed', sessionId: s.info.id, agent: s.info.agent, source, at });
+      this.apply(s, { type: 'resumed' });
+      return;
+    }
+    if (blockedChanged) this.emit({ t: 'session', session: s.info });
+  }
+
   private confirmPtyInterrupt(s: Live, at: number) {
     this.clearEscInterrupt(s);
     if (s.removed || s.info.status !== 'working') return;
@@ -1947,6 +2004,7 @@ export class SessionManager {
     s.startupBlocked = false;
     s.permBlocked = false;
     s.questionWaiting = false;
+    this.clearPromptWait(s);
     s.subagentWait = false;
     s.deliveringUntil = 0;
     s.initialPromptPending = false;
@@ -2126,6 +2184,7 @@ export class SessionManager {
       delete s.info.turnError;
       changed = true;
     }
+    let promptResumedSource: 'hook' | 'compact' | null = null;
     if (body.event === 'PermissionRequest') {
       this.clearPostEnter(s, 'rollback');
       this.clearEscInterrupt(s);
@@ -2140,6 +2199,9 @@ export class SessionManager {
         s.permBlocked = true;
         s.questionWaiting = false;
       }
+      s.midTurnWait = true;
+      s.promptResumeArmed = false;
+      s.promptResumeTail = '';
       s.waitSeq++;
       if (!isInteractiveQuestion) this.abortInteractiveSteps(s, 'blocked');
       if (s.pasteWriter?.source === 'deliver' || s.enterPending || s.enterTimer !== null) {
@@ -2155,6 +2217,20 @@ export class SessionManager {
         if (this.syncDraft(s)) changed = true;
       }
     }
+    else if (body.event === 'PostToolUse' || body.event === 'PostToolUseFailure' || body.event === 'PermissionDenied') {
+      // Only recover `needs_you` -> `working` while an active mid-turn wait is open, so a late-arriving
+      // PostToolUse after `Stop` can never falsely pull a finished turn back to `working`.
+      if (s.midTurnWait) {
+        this.clearPromptWait(s);
+        s.permBlocked = false;
+        s.questionWaiting = false;
+        s.menuBlocked = false;
+        s.menuBlockedOutSeq = 0;
+        if (s.info.status === 'needs_you') promptResumedSource = 'hook';
+      } else if (s.questionWaiting) {
+        s.questionWaiting = false;
+      }
+    }
     else if (isStatusHook(body.event)) {
       if (isWorkingHook(body.event)) {
         this.clearPostEnter(s, 'disarm');
@@ -2162,13 +2238,31 @@ export class SessionManager {
         s.menuBlockedOutSeq = 0;
       }
       s.permBlocked = false;
-      if (body.event !== 'Notification') s.questionWaiting = false;
+      if (body.event !== 'Notification') {
+        s.questionWaiting = false;
+        this.clearPromptWait(s);
+      }
     } else if (body.event === 'SessionStart') {
-      s.questionWaiting = false;
+      if (p.source === 'compact' && s.midTurnWait && s.info.status === 'needs_you') {
+        this.clearPromptWait(s);
+        s.permBlocked = false;
+        s.questionWaiting = false;
+        s.menuBlocked = false;
+        s.menuBlockedOutSeq = 0;
+        promptResumedSource = 'compact';
+      } else {
+        s.questionWaiting = false;
+        this.clearPromptWait(s);
+      }
     }
     if (this.syncBlocked(s)) changed = true;
     const before = s.info.status;
-    this.apply(s, { type: 'hook', event: body.event });
+    if (promptResumedSource) {
+      this.log({ kind: 'prompt-resumed', sessionId: s.info.id, agent: s.info.agent, source: promptResumedSource, at: Date.now() });
+      this.apply(s, { type: 'resumed' });
+    } else {
+      this.apply(s, { type: 'hook', event: body.event });
+    }
     if (changed && s.info.status === before) this.emit({ t: 'session', session: s.info });
     return { userTurn, ...(systemInjected && { systemInjected: true }) };
   }
@@ -2302,6 +2396,11 @@ export class SessionManager {
     const s = this.live.get(id);
     if (!s || s.info.status === 'exited') return;
     if (isTerminalReportSequence(d)) {
+      // Native mouse clicks in fullscreen Terminal mode (SGR mouse button 0/1/2) can answer an open AskUserQuestion.
+      if (s.midTurnWait && s.info.status === 'needs_you' && SGR_MOUSE_CLICK_RE.test(d)) {
+        s.promptResumeArmed = true;
+        s.promptResumeTail = '';
+      }
       if (!s.pasteWriter) s.proc.write(d);
       return;
     }
@@ -2371,6 +2470,8 @@ export class SessionManager {
     let turnErrChanged = false;
     if (d.includes('\x03')) {
       this.clearEscInterrupt(s);
+      this.clearPromptWait(s);
+      s.questionWaiting = false;
       this.cancelPasteWriter(s, true);
       this.resetDraft(s);
       s.deliveringUntil = 0;
@@ -2437,6 +2538,10 @@ export class SessionManager {
       if (opts?.promptAnswer && promptKeyChunks !== null) s.startupBlocked = false;
       this.applyDraftInput(s, d, paste, wasPermBlocked);
     }
+    if (!d.includes('\x03') && s.midTurnWait && s.info.status === 'needs_you') {
+      s.promptResumeArmed = true;
+      s.promptResumeTail = '';
+    }
     const blockedChanged = this.syncBlocked(s);
     const draftChanged = this.syncDraft(s, true);
     const metaChanged = blockedChanged || draftChanged || interrupted || turnErrChanged;
@@ -2467,6 +2572,19 @@ export class SessionManager {
     }
     const active = s.interactiveActive;
     s.interactiveActive = null;
+    if (active) {
+      this.log({
+        kind: 'interactive-input',
+        sessionId: s.info.id,
+        agent: s.info.agent,
+        keys: active.keys,
+        hasText: active.hasText,
+        submit: active.submit,
+        ok: result.ok,
+        ...(result.reason ? { reason: result.reason } : {}),
+        at: Date.now(),
+      });
+    }
     active?.onDone?.(result);
   }
 
@@ -2639,25 +2757,47 @@ export class SessionManager {
     opts: { keys?: InteractiveKey[]; text?: string; submit?: boolean },
     onDone?: (result: InteractiveInputResult) => void,
   ): boolean {
+    const s = this.live.get(id);
     const reject = (reason: InteractiveInputReason) => {
+      if (s) {
+        this.log({
+          kind: 'interactive-input',
+          sessionId: s.info.id,
+          agent: s.info.agent,
+          keys: Array.isArray(opts.keys) ? opts.keys.slice(0, MAX_INTERACTIVE_KEYS) : [],
+          hasText: typeof opts.text === 'string' && opts.text.length > 0,
+          submit: opts.submit === true,
+          ok: false,
+          reason,
+          at: Date.now(),
+        });
+      }
       onDone?.({ ok: false, reason });
       return false;
     };
-    const s = this.live.get(id);
     if (!s || s.removed || s.info.status === 'exited') return reject('exited');
     if (s.permBlocked || s.startupBlocked) return reject('blocked');
     if (s.enterTimer !== null || s.enterPending || s.pasteWriter !== null || s.pendingClearSeq !== null || s.interactiveActive !== null || s.interactiveSteps.length > 0) {
       return reject('busy');
     }
     const steps: InteractiveStep[] = [];
+    const loggedKeys: InteractiveKey[] = [];
     if (Array.isArray(opts.keys)) {
       if (opts.keys.length > MAX_INTERACTIVE_KEYS) return reject('invalid');
-      for (const k of opts.keys) {
+      for (let i = 0; i < opts.keys.length; i++) {
+        const k = opts.keys[i];
         if (!INTERACTIVE_KEYS.has(k)) return reject('invalid');
-        steps.push({ kind: 'key', key: k, delayMs: INTERACTIVE_KEY_STEP_MS });
+        loggedKeys.push(k);
+        const nextKey = opts.keys[i + 1];
+        const delayMs =
+          INTERACTIVE_NAV_KEYS.has(k) && (nextKey === 'enter' || nextKey === 'space')
+            ? INTERACTIVE_NAV_BEFORE_SUBMIT_MS
+            : INTERACTIVE_KEY_STEP_MS;
+        steps.push({ kind: 'key', key: k, delayMs });
       }
     }
-    if (typeof opts.text === 'string' && opts.text.length > 0) {
+    const hasText = typeof opts.text === 'string' && opts.text.length > 0;
+    if (hasText && typeof opts.text === 'string') {
       if (opts.text.length > MAX_INTERACTIVE_TEXT) return reject('too-large');
       const clean = sanitizePaste(opts.text);
       if (!clean) return reject('invalid');
@@ -2670,11 +2810,15 @@ export class SessionManager {
     this.clearPostEnter(s, 'rollback');
     s.menuBlocked = false;
     s.menuBlockedOutSeq = 0;
+    if (s.midTurnWait && s.info.status === 'needs_you') {
+      s.promptResumeArmed = true;
+      s.promptResumeTail = '';
+    }
     this.lastDesktopActive = Date.now();
     s.lastInputAt = this.lastDesktopActive;
     s.inputSeq++;
     s.waitSeq++;
-    s.interactiveActive = { inputSeq: s.inputSeq, waitSeq: s.waitSeq, onDone };
+    s.interactiveActive = { inputSeq: s.inputSeq, waitSeq: s.waitSeq, keys: loggedKeys, hasText, submit: opts.submit === true, onDone };
     s.interactiveSteps = steps;
     this.pumpInteractiveSteps(s);
     return true;
@@ -3654,6 +3798,7 @@ export class SessionManager {
     s.deliveringUntil = now + estChunkMs + initialEst.nextDelayMs + DELIVERY_INFLIGHT_MS;
     s.permBlocked = false;
     s.questionWaiting = false;
+    this.clearPromptWait(s);
     s.waitSeq++;
     this.syncBlocked(s);
     if (!system && !silent) {
