@@ -207,13 +207,29 @@ kbd {
 .top-side-toggle.on { color: var(--text); background: var(--active); }
 .top-theme-btn { width: 1.5rem; height: 1.5rem; color: var(--text-2); border: 1px solid var(--line); background: rgba(255, 255, 255, .025); }
 .top-theme-btn:hover:not(:disabled) { border-color: var(--line-2); background: var(--active); color: var(--text); }
-.app-brand { display: inline-flex; align-items: center; gap: 0.4375rem; flex: none; margin-right: 0.0625rem; }
-.app-logo {
-  width: 0.6875rem; height: 0.6875rem; border-radius: 0.2188rem;
-  background: linear-gradient(135deg, #93c5fd, #6366f1);
-  box-shadow: 0 0 12px rgba(99, 102, 241, .52);
+.app-brand {
+  position: relative; display: inline-flex; align-items: center; gap: 0.4375rem; flex: none; margin-right: 0.125rem;
+  color: #eef1fa;
 }
-.app-name { font-weight: 600; letter-spacing: -0.01em; color: var(--text); }
+.shoal-mark {
+  display: inline-block; flex: none; color: inherit;
+  transition: opacity .18s ease, transform .18s ease;
+}
+.shoal-mark.is-disconnected { opacity: .48; }
+.shoal-mark.is-swimming { animation: shoal-brand-swim .55s cubic-bezier(.34, 1.56, .64, 1) 1; }
+.shoal-mark-eye.is-signal { fill: var(--signal); }
+.shoal-mark-eye.is-accent { fill: var(--work); }
+@keyframes shoal-brand-swim {
+  0% { transform: translateX(0); }
+  40% { transform: translateX(2.5px); }
+  100% { transform: translateX(0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .shoal-mark.is-swimming { animation: none; }
+}
+.app-name { font-weight: 600; font-size: 0.875rem; letter-spacing: -0.015em; color: var(--text); }
+.mob-brand-row { display: inline-flex; align-items: center; gap: 0.4rem; color: #eef1fa; }
+.mob-pair-brand { display: flex; flex-direction: column; align-items: flex-start; gap: 0.625rem; color: #eef1fa; }
 .needs {
   display: inline-flex; align-items: center; gap: 0.3125rem; flex: none;
   background: transparent; border-color: transparent; color: var(--text-3); border-radius: 999px; padding: 0.125rem 0.4375rem;
@@ -9543,3 +9559,24 @@ button.sv-msg-chip:hover { background: rgba(255, 255, 255, .09); border-color: v
 }
 .cockpit-batch-result-main { display: flex; align-items: center; gap: 0.4rem; min-width: 0; flex-wrap: wrap; }
 .cockpit-batch-result-main strong { font-size: 0.84rem; color: var(--text); }
+
+/* Settings About Brand Lockup */
+.settings-nav-mark { flex: none; opacity: .88; }
+.settings-about-card {
+  display: flex; flex-direction: column; gap: 0.75rem; padding: 1.125rem 1.25rem;
+}
+.settings-about-brand { display: flex; align-items: center; gap: 0.875rem; }
+.settings-about-mark-wrap {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 3rem; height: 3rem; border-radius: 0.75rem;
+  background: var(--bg); border: 1px solid var(--line-2); color: #eef1fa;
+  flex: none;
+}
+.settings-about-copy { display: flex; flex-direction: column; gap: 0.25rem; min-width: 0; }
+.settings-about-title-row { display: flex; align-items: center; gap: 0.5rem; }
+.settings-about-name { font-size: 1.0625rem; font-weight: 650; letter-spacing: -0.02em; color: var(--text); }
+.settings-about-tagline { font-size: 0.8125rem; color: var(--text-2); }
+.settings-about-meta {
+  font-size: 0.75rem; color: var(--text-3); line-height: 1.5;
+  padding-top: 0.625rem; border-top: 1px solid var(--line);
+}

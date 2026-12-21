@@ -33,6 +33,7 @@ import {
 } from '../../../shared/taskSearch.ts';
 import { AgentIcon } from '../agentIcons.tsx';
 import { CheckIcon, CopyIdIcon } from '../bits.tsx';
+import { ShoalMark } from '../ShoalMark.tsx';
 import { copyText } from '../ContextMenu.tsx';
 import { liveWindows, quotaDisplayAgents, QUOTA_WARN, quotaTitle } from '../quota.ts';
 import { setPrivacy, usePrivacy } from '../privacy.ts';
@@ -652,7 +653,10 @@ export function MobileHome({
     <div className="mob-root" data-testid="mobile-home">
       <header className="mob-header">
         <div className="mob-title-wrap">
-          <span className="mob-title">Shoal</span>
+          <span className="mob-brand-row">
+            <ShoalMark size={18} eye={needIds.length > 0 ? 'signal' : 'void'} disconnected={!wsConnected} />
+            <span className="mob-title">Shoal</span>
+          </span>
           <span className="mob-sub" data-testid="mobile-home-sub">
             {needIds.length > 0 || reviewIds.length > 0
               ? [needIds.length > 0 && `${needIds.length} 需要你`, reviewIds.length > 0 && `${reviewIds.length} 待验收`].filter(Boolean).join(' · ')

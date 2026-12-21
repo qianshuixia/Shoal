@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { MobilePairClaimResult, MobilePairRedeemResult } from '../../../shared/protocol.ts';
 import { mobilePost } from './api.ts';
+import { ShoalMark } from '../ShoalMark.tsx';
 
 function parsePairTokenInput(raw: string): string {
   const s = raw.trim();
@@ -103,10 +104,13 @@ export function PairScreen({
   return (
     <div className="mob-root" data-testid="mobile-pair-screen">
       <div className="mob-pair-shell">
-        <div>
-          <h2 style={{ margin: '0 0 0.25rem', fontSize: '1.25rem' }}>Shoal 手机控制台</h2>
-          <div className="mob-sub" style={{ whiteSpace: 'normal', fontSize: '0.8125rem' }}>
-            使用前需通过电脑端设置中的「手机远程连接」扫码或输入一次性配对链接完成授权。
+        <div className="mob-pair-brand">
+          <ShoalMark size={38} eye="accent" />
+          <div>
+            <h2 style={{ margin: '0 0 0.25rem', fontSize: '1.25rem' }}>Shoal 手机控制台</h2>
+            <div className="mob-sub" style={{ whiteSpace: 'normal', fontSize: '0.8125rem' }}>
+              多个 Agent，同向而行 · 使用前需通过电脑端设置中的「手机远程连接」扫码或输入一次性配对链接完成授权。
+            </div>
           </div>
         </div>
 

@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="tile-mac" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#191f2e"/>
+      <stop offset="1" stop-color="#0b0e15"/>
+    </linearGradient>
+    <linearGradient id="rim-mac" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity=".22"/>
+      <stop offset=".35" stop-color="#ffffff" stop-opacity=".06"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity=".02"/>
+    </linearGradient>
+    <linearGradient id="cell-mac" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f7f9fd"/>
+      <stop offset="1" stop-color="#d4dce9"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#tile-mac)"/>
+  <rect x="103" y="103" width="818" height="818" rx="182" fill="none" stroke="url(#rim-mac)" stroke-width="6"/>
+  <g transform="translate(100 100) scale(6.4375)">
+    <g fill="#ffffff" opacity=".045">
+      <rect x="20" y="37" width="8.5" height="8.5" rx="2"/>
+      <rect x="31.5" y="37" width="8.5" height="8.5" rx="2"/>
+      <rect x="43" y="37" width="8.5" height="8.5" rx="2"/>
+      <rect x="89" y="37" width="8.5" height="8.5" rx="2"/>
+      <rect x="100.5" y="37" width="8.5" height="8.5" rx="2"/>
+      <rect x="31.5" y="48.5" width="8.5" height="8.5" rx="2"/>
+      <rect x="100.5" y="48.5" width="8.5" height="8.5" rx="2"/>
+      <rect x="20" y="60" width="8.5" height="8.5" rx="2"/>
+      <rect x="31.5" y="71.5" width="8.5" height="8.5" rx="2"/>
+      <rect x="100.5" y="71.5" width="8.5" height="8.5" rx="2"/>
+      <rect x="20" y="83" width="8.5" height="8.5" rx="2"/>
+      <rect x="31.5" y="83" width="8.5" height="8.5" rx="2"/>
+      <rect x="43" y="83" width="8.5" height="8.5" rx="2"/>
+      <rect x="89" y="83" width="8.5" height="8.5" rx="2"/>
+      <rect x="100.5" y="83" width="8.5" height="8.5" rx="2"/>
+    </g>
+    <g fill="url(#cell-mac)">
+      <rect x="54.5" y="37" width="8.5" height="8.5" rx="2.2"/>
+      <rect x="66" y="37" width="8.5" height="8.5" rx="2.2"/>
+      <rect x="77.5" y="37" width="8.5" height="8.5" rx="2.2"/>
+      <rect x="20" y="48.5" width="8.5" height="8.5" rx="2.2"/>
+      <rect x="43" y="48.5" width="8.5" height="8.5" rx="2.2"/>
+      <rect x="54.5" y="48.5" width="8.5" height="8.5" rx="2.2"/>
+      <rect x="66" y="48.5" width="8.5" height="8.5" rx="2.2"/>
+      <rect x="89" y="48.5" width="8.5" height="8.5" rx="2.2"/>
+      <rect x="31.5" y="60" width="8.5" height="8.5" rx="2.2"/>
+      <rect x="43" y="60" width="8.5" height="8.5" rx="2.2"/>
+      <rect x="54.5" y="60" width="8.5" height="8.5" rx="2.2"/>
+      <rect x="66" y="60" width="8.5" height="8.5" rx="2.2"/>
+      <rect x="77.5" y="60" width="8.5" height="8.5" rx="2.2"/>
+      <rect x="89" y="60" width="8.5" height="8.5" rx="2.2"/>
+      <rect x="100.5" y="60" width="8.5" height="8.5" rx="2.2"/>
+      <rect x="20" y="71.5" width="8.5" height="8.5" rx="2.2"/>
+      <rect x="43" y="71.5" width="8.5" height="8.5" rx="2.2"/>
+      <rect x="54.5" y="71.5" width="8.5" height="8.5" rx="2.2"/>
+      <rect x="66" y="71.5" width="8.5" height="8.5" rx="2.2"/>
+      <rect x="77.5" y="71.5" width="8.5" height="8.5" rx="2.2"/>
+      <rect x="89" y="71.5" width="8.5" height="8.5" rx="2.2"/>
+      <rect x="54.5" y="83" width="8.5" height="8.5" rx="2.2"/>
+      <rect x="66" y="83" width="8.5" height="8.5" rx="2.2"/>
+      <rect x="77.5" y="83" width="8.5" height="8.5" rx="2.2"/>
+    </g>
+    <rect x="77.5" y="48.5" width="8.5" height="8.5" rx="2.2" fill="#78b3ff"/>
+  </g>
+</svg>

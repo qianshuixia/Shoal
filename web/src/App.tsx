@@ -27,6 +27,7 @@ import { QuotaPopover, TopQuotaBar } from './QuotaPanel.tsx';
 import { compactQuotaHint, fmtRelativeAge, loadQuotaMode, saveQuotaMode, type QuotaDisplayMode } from './quota.ts';
 import { SettingsView, type SettingsSectionId } from './SettingsView.tsx';
 import { StatsView } from './Stats.tsx';
+import { ShoalMark } from './ShoalMark.tsx';
 import { RoomHall } from './RoomHall.tsx';
 import { CockpitView } from './CockpitView.tsx';
 import { TaskSearch } from './TaskSearch.tsx';
@@ -1849,7 +1850,7 @@ export function App() {
       <header className="topbar">
         <div className="top-left">
           <span className="app-brand">
-            <span className="app-logo" aria-hidden="true" />
+            <ShoalMark size={19} eye={needsYou.length > 0 ? 'signal' : 'void'} disconnected={!connected} interactive pulseKey={needsYou.length} />
             <span className="app-name">Shoal</span>
           </span>
           {view === 'work' && (

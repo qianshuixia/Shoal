@@ -56,6 +56,7 @@
     "build": "vite build",
     "typecheck": "tsc -p tsconfig.json",
     "test": "vitest run",
+    "icons:build": "node scripts/build-brand-icons.mjs",
     "e2e": "vite build && playwright test",
     "desktop:dev": "cd desktop/src-tauri && tauri dev",
     "desktop:build": "cd desktop/src-tauri && tauri build"

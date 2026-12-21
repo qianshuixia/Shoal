@@ -18,6 +18,7 @@ import { AgentIcon } from './agentIcons.tsx';
 import { AppearanceSettingsSection } from './AmbientBackdrop.tsx';
 import { post } from './Dialogs.tsx';
 import { QrCodeSvg } from './QrCode.tsx';
+import { ShoalMark } from './ShoalMark.tsx';
 
 async function getJson<T>(url: string): Promise<T> {
   const res = await fetch(url);
@@ -48,7 +49,7 @@ const AI_TITLES_TIP = [
 
 const VIA_LABEL: Record<string, string> = { lan: '同 Wi-Fi', tunnel: 'Cloudflare', local: '本机' };
 
-export type SettingsSectionId = 'general' | 'appearance' | 'clis' | 'agy' | 'pi' | 'mobile' | 'tunnel' | 'notify';
+export type SettingsSectionId = 'general' | 'appearance' | 'clis' | 'agy' | 'pi' | 'mobile' | 'tunnel' | 'notify' | 'about';
 type SectionId = SettingsSectionId;
 type DotTone = 'ok' | 'work' | 'warn' | 'off';
 
@@ -1468,9 +1469,11 @@ const NAV_ITEMS: { id: SectionId; label: string }[] = [
   { id: 'mobile', label: '手机远程连接' },
   { id: 'tunnel', label: '出门公网隧道' },
   { id: 'notify', label: '锁屏提醒' },
+  { id: 'about', label: '关于 Shoal' },
 ];
 
 function NavIcon({ id }: { id: SectionId }) {
+  if (id === 'about') return <ShoalMark size={15} className="settings-nav-mark" />;
   if (id === 'agy') return <AgentIcon agent="agy" />;
   if (id === 'pi') return <AgentIcon agent="pi" />;
   if (id === 'appearance') {
@@ -1934,6 +1937,33 @@ export function SettingsView({
 
           {/* Sections 3, 4, 5: 手机远程连接 / 出门公网隧道 / 锁屏提醒 */}
           <MobileSettingsSection visible={visible} onSummary={setMobileSummary} />
+
+          {/* Section: 关于 Shoal */}
+          <div className="settings-group" id="sec-about" data-testid="settings-about">
+            <div className="settings-group-head">
+              <div>
+                <h3>关于 Shoal</h3>
+                <p className="settings-group-desc">多 CLI Agent 本地协同工作台</p>
+              </div>
+            </div>
+            <div className="settings-card settings-about-card">
+              <div className="settings-about-brand">
+                <span className="settings-about-mark-wrap">
+                  <ShoalMark size={34} eye="accent" interactive />
+                </span>
+                <div className="settings-about-copy">
+                  <div className="settings-about-title-row">
+                    <span className="settings-about-name">Shoal</span>
+                    <span className="settings-inline-badge" data-testid="shoal-version">v{typeof __SHOAL_VERSION__ !== 'undefined' ? __SHOAL_VERSION__ : '0.0.3'}</span>
+                  </div>
+                  <div className="settings-about-tagline">多个 Agent，同向而行 · Agents in formation.</div>
+                </div>
+              </div>
+              <div className="settings-about-meta">
+                <span>本机回环优先 · 零第三方云端上传 · 原生支持 Claude Code / Codex / Antigravity / Pi 等多源协同与全机 Token 审计</span>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
     </section>

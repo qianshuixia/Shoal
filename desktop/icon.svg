@@ -1,7 +1,63 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <rect x="16" y="16" width="480" height="480" rx="104" fill="#1c1d22"/>
-  <rect x="88" y="112" width="40" height="288" rx="20" fill="#e8925b"/>
-  <rect x="160" y="112" width="40" height="288" rx="20" fill="#5b9be8"/>
-  <path d="M256 176 L344 256 L256 336" fill="none" stroke="#f2f2f2" stroke-width="40" stroke-linecap="round" stroke-linejoin="round"/>
-  <rect x="352" y="320" width="80" height="36" rx="18" fill="#f2f2f2"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#191f2e"/>
+      <stop offset="1" stop-color="#0b0e15"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity=".22"/>
+      <stop offset=".35" stop-color="#ffffff" stop-opacity=".06"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity=".02"/>
+    </linearGradient>
+    <linearGradient id="cell" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f7f9fd"/>
+      <stop offset="1" stop-color="#d4dce9"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="url(#tile)"/>
+  <rect x=".75" y=".75" width="126.5" height="126.5" rx="27.25" fill="none" stroke="url(#rim)" stroke-width="1.5"/>
+  <g fill="#ffffff" opacity=".045">
+    <rect x="20" y="37" width="8.5" height="8.5" rx="2"/>
+    <rect x="31.5" y="37" width="8.5" height="8.5" rx="2"/>
+    <rect x="43" y="37" width="8.5" height="8.5" rx="2"/>
+    <rect x="89" y="37" width="8.5" height="8.5" rx="2"/>
+    <rect x="100.5" y="37" width="8.5" height="8.5" rx="2"/>
+    <rect x="31.5" y="48.5" width="8.5" height="8.5" rx="2"/>
+    <rect x="100.5" y="48.5" width="8.5" height="8.5" rx="2"/>
+    <rect x="20" y="60" width="8.5" height="8.5" rx="2"/>
+    <rect x="31.5" y="71.5" width="8.5" height="8.5" rx="2"/>
+    <rect x="100.5" y="71.5" width="8.5" height="8.5" rx="2"/>
+    <rect x="20" y="83" width="8.5" height="8.5" rx="2"/>
+    <rect x="31.5" y="83" width="8.5" height="8.5" rx="2"/>
+    <rect x="43" y="83" width="8.5" height="8.5" rx="2"/>
+    <rect x="89" y="83" width="8.5" height="8.5" rx="2"/>
+    <rect x="100.5" y="83" width="8.5" height="8.5" rx="2"/>
+  </g>
+  <g fill="url(#cell)">
+    <rect x="54.5" y="37" width="8.5" height="8.5" rx="2.2"/>
+    <rect x="66" y="37" width="8.5" height="8.5" rx="2.2"/>
+    <rect x="77.5" y="37" width="8.5" height="8.5" rx="2.2"/>
+    <rect x="20" y="48.5" width="8.5" height="8.5" rx="2.2"/>
+    <rect x="43" y="48.5" width="8.5" height="8.5" rx="2.2"/>
+    <rect x="54.5" y="48.5" width="8.5" height="8.5" rx="2.2"/>
+    <rect x="66" y="48.5" width="8.5" height="8.5" rx="2.2"/>
+    <rect x="89" y="48.5" width="8.5" height="8.5" rx="2.2"/>
+    <rect x="31.5" y="60" width="8.5" height="8.5" rx="2.2"/>
+    <rect x="43" y="60" width="8.5" height="8.5" rx="2.2"/>
+    <rect x="54.5" y="60" width="8.5" height="8.5" rx="2.2"/>
+    <rect x="66" y="60" width="8.5" height="8.5" rx="2.2"/>
+    <rect x="77.5" y="60" width="8.5" height="8.5" rx="2.2"/>
+    <rect x="89" y="60" width="8.5" height="8.5" rx="2.2"/>
+    <rect x="100.5" y="60" width="8.5" height="8.5" rx="2.2"/>
+    <rect x="20" y="71.5" width="8.5" height="8.5" rx="2.2"/>
+    <rect x="43" y="71.5" width="8.5" height="8.5" rx="2.2"/>
+    <rect x="54.5" y="71.5" width="8.5" height="8.5" rx="2.2"/>
+    <rect x="66" y="71.5" width="8.5" height="8.5" rx="2.2"/>
+    <rect x="77.5" y="71.5" width="8.5" height="8.5" rx="2.2"/>
+    <rect x="89" y="71.5" width="8.5" height="8.5" rx="2.2"/>
+    <rect x="54.5" y="83" width="8.5" height="8.5" rx="2.2"/>
+    <rect x="66" y="83" width="8.5" height="8.5" rx="2.2"/>
+    <rect x="77.5" y="83" width="8.5" height="8.5" rx="2.2"/>
+  </g>
+  <rect x="77.5" y="48.5" width="8.5" height="8.5" rx="2.2" fill="#78b3ff"/>
 </svg>
