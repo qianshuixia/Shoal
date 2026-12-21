@@ -98,6 +98,19 @@ test.describe('Token 统计与缩放', () => {
     await expect(page.getByTestId('trend-tooltip')).toContainText('1,000');
     await page.screenshot({ path: path.join(OUT, 'stats-7d.png') });
 
+    // Full-machine scope switch, Annual Heatmap visibility & Day Drill-down Drawer
+    await expect(page.getByTestId('scope-all')).toHaveAttribute('aria-checked', 'true');
+    await page.getByTestId('scope-shoal').click();
+    await expect(page.getByTestId('usage-total')).toHaveText('1.19K');
+    await page.getByTestId('scope-all').click();
+    await expect(page.getByTestId('usage-heatmap')).toBeVisible();
+    const lastHmCell = page.getByTestId('usage-heatmap').locator('.hm-cell-g').last();
+    await lastHmCell.click();
+    await expect(page.getByTestId('day-drilldown-drawer')).toBeVisible();
+    await expect(page.getByTestId('day-drilldown-drawer')).toContainText('统计任务甲');
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('day-drilldown-drawer')).toBeHidden();
+
     // Back to the workbench: same terminal, history intact, still takes input.
     await page.getByTestId('tab-work').click();
     await expect(page.locator('.sidebar')).toBeVisible();
@@ -126,11 +139,21 @@ test.describe('Token 统计与缩放', () => {
     await expect(deletedRow).toContainText('已删除');
     await page.screenshot({ path: path.join(OUT, 'stats-deleted-task.png') });
 
-    // Removing the whole project from the workbench keeps its spend too.
+    // Removing the whole project from the workbench keeps its spend too, and masks deleted project under privacy mode.
     expect((await request.delete(`/api/projects/${project.id}`)).ok()).toBeTruthy();
     const after = await usage(request);
     expect(after.total.requests).toBe(2);
     expect(after.byProject.find((p) => p.key === project.id)).toMatchObject({ label: project.name, deleted: true, requests: 2 });
+
+    // Privacy check on Stats for deleted historical project
+    await page.getByTestId('group-byProject').click();
+    await page.getByTestId('stats-refresh-btn').click();
+    const delProjLabel = page.locator(`[data-testid="usage-row"][data-key="${project.id}"] .row-label`);
+    await expect(delProjLabel).toBeVisible();
+    await expect(delProjLabel).toHaveAttribute('data-private', 'project');
+    await page.getByTestId('privacy-toggle').click();
+    await expect(delProjLabel).not.toHaveAttribute('title', /.+/);
+    await page.getByTestId('privacy-toggle').click();
   });
 
   test('任务明细钻取：查看系统提示词、工具消耗、异常诊断跳转、全文懒加载与删除后仍可查看', async ({ page, request }) => {

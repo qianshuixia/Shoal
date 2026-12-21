@@ -1143,6 +1143,7 @@ export const TASK_COLORS = [
 //                                                It updates the quota only: no effect on session status, log-based features or titles)
 
 // Token counts in one shape for all CLIs. input excludes cache reads/writes; output includes reasoning (reasoning is a subset).
+// unallocated holds coarse historical tokens whose input/output/cache breakdown is unavailable (e.g. Claude stats-cache partial backfill).
 export interface UsageCounts {
   input: number;
   output: number;
@@ -1150,13 +1151,18 @@ export interface UsageCounts {
   cacheWrite: number;
   reasoning: number;
   requests: number; // model responses that reported usage
+  unallocated?: number;
 }
 
-export const usageTotal = (c: UsageCounts) => c.input + c.output + c.cacheRead + c.cacheWrite;
+export const usageTotal = (c: UsageCounts) =>
+  c.input + c.output + c.cacheRead + c.cacheWrite + (c.unallocated ?? 0);
 export const usageCacheHitRate = (c: UsageCounts): number | null => {
   const inputSide = c.input + c.cacheRead + c.cacheWrite;
   return inputSide > 0 ? c.cacheRead / inputSide : null;
 };
+
+export type UsageScope = 'shoal' | 'all';
+export type UsageCompleteness = 'exact' | 'partial';
 
 // Live per-task / today telemetry derived from CLI transcripts.
 export interface TaskMetrics extends UsageCounts {
@@ -1170,19 +1176,83 @@ export interface TelemetrySummary {
 }
 
 export interface UsageRow extends UsageCounts {
-  key: string; // vendor / model / agent / task id / project id; '' = unknown
+  key: string; // vendor / model / agent / task id / project id / account; '' = unknown
   label: string;
   vendor?: string; // byModel
-  agents?: AgentKind[]; // byTask, byProject
+  agents?: AgentKind[]; // byTask, byProject, byAccount
   project?: string; // byTask: project name
   projectId?: string; // byTask: project id (for per-project privacy lookup)
   deleted?: boolean; // byTask, byProject: no longer in the workbench
+  private?: boolean; // external or private project marker for privacy redaction
+  costUsd?: number | null; // API-equivalent estimate (null if model unpriced)
+  pricedTokens?: number;
+  unpricedTokens?: number;
+  sessions?: number;
+  activeDays?: number;
+  completeness?: UsageCompleteness;
+  sourceKind?: 'shoal' | 'external' | 'mixed';
+}
+
+export interface UsageDailyPoint extends UsageCounts {
+  day: string; // YYYY-MM-DD in requested IANA timezone
+  t: number; // start-of-day ms epoch in requested timezone
+  sessions: number;
+  costUsd: number | null;
+  pricedTokens: number;
+  completeness: UsageCompleteness;
+}
+
+export interface UsageFilterOption {
+  key: string;
+  label: string;
+  private?: boolean;
+}
+
+export interface UsageUnverifiedForkEntry {
+  threadId: string;
+  account: string;
+  createdAt: number;
+  tokensUsed: number;
+  source: string;
+  title: string;
+}
+
+export interface UsageIndexingStatus {
+  ready: boolean;
+  scanning: boolean;
+  scannedFiles: number;
+  totalFiles: number;
+  lastFullScanAt: number | null;
+  indexVersion: number;
+  shoalGen: number;
+  syncedShoalGen: number;
+  unverifiedForkCount: number;
+  unverifiedForkTokens: number;
+  unverifiedForks?: UsageUnverifiedForkEntry[];
+  partialDaysCount: number;
+  sourcesDetected: string[];
+  error?: string;
+}
+
+export interface UsageSummaryMeta {
+  sessions: number;
+  activeDays: number;
+  costUsd: number | null;
+  pricedTokens: number;
+  unpricedTokens: number;
+  costCoverageRatio: number | null;
+  pricingVersion: string;
+  approximateBoundary?: boolean;
+  unverifiedForkCount?: number;
+  unverifiedForkTokens?: number;
+  partialTokens?: number;
+  shoalBackfillTokens?: number;
 }
 
 export interface UsageReport {
   from: number | null;
   to: number | null;
-  since: number | null; // earliest recorded hour
+  since: number | null; // earliest recorded hour/event
   scannedAt: number;
   total: UsageCounts;
   byVendor: UsageRow[]; // sorted by total, descending
@@ -1190,7 +1260,78 @@ export interface UsageReport {
   byAgent: UsageRow[];
   byTask: UsageRow[];
   byProject: UsageRow[];
-  hours: ({ t: number } & UsageCounts)[]; // hour start (ms epoch) ascending, only hours with usage
+  hours: ({ t: number; costUsd?: number | null } & UsageCounts)[]; // hour start (ms epoch) ascending, only hours with usage
+  scope?: UsageScope;
+  tz?: string;
+  summary?: UsageSummaryMeta;
+  byAccount?: UsageRow[];
+  daily?: UsageDailyPoint[];
+  filters?: {
+    agents: UsageFilterOption[];
+    projects: UsageFilterOption[];
+    accounts: UsageFilterOption[];
+  };
+  indexing?: UsageIndexingStatus;
+}
+
+export interface UsageHeatmapDay {
+  day: string; // YYYY-MM-DD
+  total: number;
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  unallocated: number;
+  requests: number;
+  sessions: number;
+  costUsd: number | null;
+  completeness: UsageCompleteness;
+  level: 0 | 1 | 2 | 3 | 4;
+}
+
+export interface UsageHeatmapResponse {
+  tz: string;
+  scope: UsageScope;
+  fromDay: string;
+  toDay: string;
+  totalDays: number;
+  activeDays: number;
+  totalTokens: number;
+  maxDayTokens: number;
+  indexVersion: number;
+  days: UsageHeatmapDay[];
+}
+
+export interface UsageDaySessionRow extends UsageCounts {
+  sessionId: string;
+  taskId?: string;
+  agent: AgentKind;
+  account: string;
+  projectKey: string;
+  projectLabel: string;
+  projectPrivate: boolean;
+  title: string;
+  models: string[];
+  firstAt: number;
+  lastAt: number;
+  source: 'shoal' | 'shoal_backfill' | 'external' | 'partial';
+  completeness: UsageCompleteness;
+  costUsd: number | null;
+}
+
+export interface UsageDayResponse {
+  day: string;
+  tz: string;
+  scope: UsageScope;
+  total: UsageCounts;
+  costUsd: number | null;
+  pricedTokens: number;
+  sessionCount: number;
+  page: number;
+  pageSize: number;
+  hasMore: boolean;
+  hours: Array<{ t: number; hour: number; costUsd: number | null } & UsageCounts>;
+  sessions: UsageDaySessionRow[];
 }
 
 // ---- Per-task token audit, flow timeline & anomaly diagnosis ----
@@ -1545,7 +1686,17 @@ const VENDORS: [RegExp, string][] = [
   [/minimax|abab/, 'MiniMax'],
   [/grok/, 'xAI'],
 ];
-const AGENT_VENDOR: Partial<Record<string, string>> = { claude: 'Anthropic', codex: 'OpenAI', agy: 'Google', pi: 'Pi', fake: '测试' };
+const AGENT_VENDOR: Partial<Record<string, string>> = {
+  claude: 'Anthropic',
+  codex: 'OpenAI',
+  agy: 'Google',
+  pi: 'Pi',
+  gemini: 'Google',
+  kimi: 'Moonshot',
+  droid: 'Factory',
+  dsh: 'DeepSeek',
+  fake: '测试',
+};
 
 // Vendor from the model name (a CLI can be pointed at another vendor's model), else from the CLI.
 export function vendorOf(model: string, agent: AgentKind): string {
@@ -1636,6 +1787,7 @@ export const AGENT_LABEL: Partial<Record<string, string>> = {
   gemini: 'Gemini CLI',
   kimi: 'Kimi Code',
   droid: 'Factory Droid',
+  dsh: 'DeepSeek Harness',
   qwen: 'Qwen Code',
   opencode: 'OpenCode',
   copilot: 'GitHub Copilot CLI',

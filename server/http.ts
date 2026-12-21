@@ -40,6 +40,8 @@ import type { DeliveryCallbackContext, EnqueueOptions, SessionManager } from './
 import { pickColor } from './store.ts';
 import type { Store } from './store.ts';
 import type { Usage } from './usage.ts';
+import type { MachineUsage } from './machineUsage.ts';
+import { normalizeTimeZone } from './machineUsageEngine.ts';
 import { createUsageDetailAnalyzer } from './usageDetail.ts';
 import { createUsageAudit } from './usageAudit.ts';
 import { titleFromPrompt, titleFromReply, titlePrompt, promptPreview } from './titles.ts';
@@ -103,6 +105,7 @@ export interface AppConfig {
   stateDir: string; // handoff generators write their output files here
   siblingCoalesceMs?: number; // optional override for delegation sibling-coalescing grace window (tests)
   usage: Usage;
+  machineUsage?: MachineUsage;
   onShutdown?: () => void; // POST /api/shutdown: the desktop shell quitting, same as Ctrl+C on the server
   codexDiskQuota?: boolean; // override disk rollout scan gate in tests (default: enabled outside VITEST / WORKBENCH_FAKE_AGENT)
   agyLogQuota?: boolean; // override Antigravity CLI log cooldown scan gate in tests (default: enabled outside VITEST / WORKBENCH_FAKE_AGENT)
@@ -2024,7 +2027,97 @@ export function createApp(cfg: AppConfig) {
         if (!Number.isFinite(n)) throw new HttpError(400, `${k} 不是有效的时间`);
         return n;
       };
-      return send(res, 200, cfg.usage.report(at('from'), at('to')));
+      const from = at('from');
+      const to = at('to');
+      const scopeRaw = q.get('scope')?.trim() || '';
+      const tzRaw = q.get('tz')?.trim() || '';
+      const agent = q.get('agent')?.trim() || null;
+      const project = q.get('project')?.trim() || null;
+      const account = q.get('account')?.trim() || null;
+      if (scopeRaw && scopeRaw !== 'shoal' && scopeRaw !== 'all') {
+        throw new HttpError(400, 'scope 参数无效，仅支持 shoal 或 all');
+      }
+      // Backward-compatible contract: omitting scope defaults to 'shoal' (direct usage.ts report when no extended query params).
+      const hasExtended = Boolean(scopeRaw || tzRaw || agent || project || account);
+      if (!hasExtended || !cfg.machineUsage) {
+        return send(res, 200, cfg.usage.report(from, to));
+      }
+      const scope = (scopeRaw || 'shoal') as 'shoal' | 'all';
+      const payload = await cfg.machineUsage.report({
+        from,
+        to,
+        scope,
+        tz: normalizeTimeZone(tzRaw),
+        agent,
+        project,
+        account,
+      });
+      return send(res, 200, payload);
+    }
+    if (method === 'GET' && pathname === '/api/usage/heatmap') {
+      const q = new URL(req.url ?? '/', 'http://x').searchParams;
+      const scopeRaw = q.get('scope')?.trim() || 'all';
+      if (scopeRaw !== 'shoal' && scopeRaw !== 'all') {
+        throw new HttpError(400, 'scope 参数无效，仅支持 shoal 或 all');
+      }
+      const daysRaw = q.get('days');
+      const days = daysRaw ? Number(daysRaw) : 365;
+      if (!Number.isFinite(days) || days < 30 || days > 730) {
+        throw new HttpError(400, 'days 参数无效（支持 30–730）');
+      }
+      const tz = normalizeTimeZone(q.get('tz'));
+      const agent = q.get('agent')?.trim() || null;
+      const project = q.get('project')?.trim() || null;
+      const account = q.get('account')?.trim() || null;
+      if (!cfg.machineUsage) {
+        return send(res, 200, {
+          tz, scope: scopeRaw, fromDay: '', toDay: '', totalDays: 0, activeDays: 0, totalTokens: 0, maxDayTokens: 0, indexVersion: 0, days: [],
+        });
+      }
+      const payload = await cfg.machineUsage.heatmap({ scope: scopeRaw, tz, days, agent, project, account });
+      return send(res, 200, payload);
+    }
+    if (method === 'GET' && pathname === '/api/usage/day') {
+      const q = new URL(req.url ?? '/', 'http://x').searchParams;
+      const day = q.get('day')?.trim() || '';
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) {
+        throw new HttpError(400, 'day 参数无效，须为 YYYY-MM-DD');
+      }
+      const scopeRaw = q.get('scope')?.trim() || 'all';
+      if (scopeRaw !== 'shoal' && scopeRaw !== 'all') {
+        throw new HttpError(400, 'scope 参数无效，仅支持 shoal 或 all');
+      }
+      const page = q.get('page') ? Number(q.get('page')) : 1;
+      const pageSize = q.get('pageSize') ? Number(q.get('pageSize')) : 25;
+      if (!Number.isFinite(page) || page < 1 || !Number.isFinite(pageSize) || pageSize < 1 || pageSize > 100) {
+        throw new HttpError(400, '分页参数无效');
+      }
+      const tz = normalizeTimeZone(q.get('tz'));
+      const agent = q.get('agent')?.trim() || null;
+      const project = q.get('project')?.trim() || null;
+      const account = q.get('account')?.trim() || null;
+      if (!cfg.machineUsage) {
+        return send(res, 200, {
+          day, tz, scope: scopeRaw,
+          total: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, requests: 0 },
+          costUsd: null, pricedTokens: 0, sessionCount: 0, page, pageSize, hasMore: false, hours: [], sessions: [],
+        });
+      }
+      const payload = await cfg.machineUsage.day({ day, scope: scopeRaw, tz, agent, project, account, page, pageSize });
+      return send(res, 200, payload);
+    }
+    if (method === 'POST' && pathname === '/api/usage/rescan') {
+      const b = (body ?? {}) as { mode?: string; confirm?: string };
+      const mode = b.mode === 'rebuild_from_disk' ? 'rebuild_from_disk' : 'verify';
+      if (mode === 'rebuild_from_disk' && b.confirm !== 'REBUILD_FROM_DISK') {
+        throw new HttpError(400, 'rebuild_from_disk 会丢弃已删除源文件的外部历史，须显式传入 confirm: "REBUILD_FROM_DISK"');
+      }
+      cfg.usage.scan();
+      if (!cfg.machineUsage) {
+        return send(res, 200, { ok: true, mode, indexing: null });
+      }
+      const indexing = await cfg.machineUsage.rescan(mode);
+      return send(res, 200, { ok: true, mode, indexing });
     }
     if (method === 'GET' && pathname === '/api/usage/audit') {
       const q = new URL(req.url ?? '/', 'http://x').searchParams;

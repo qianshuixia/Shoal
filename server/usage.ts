@@ -1,9 +1,21 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import type { AgentKind, DelegationMode, Project, SessionContext, SessionInfo, Task, TaskMetrics, TelemetrySummary, UsageCounts, UsageReport, UsageRow } from '../shared/protocol.ts';
 import { AGENT_LABEL, usageTotal, vendorOf } from '../shared/protocol.ts';
 import { inferContextWindowSize } from './quota.ts';
+import {
+  extractAgyConvId,
+  extractCodexThreadId,
+  findSessionOwner,
+  normalizeLegacySeenKey,
+  normPath,
+  parseCoreUsageLine,
+  streamPlainLinesSync,
+} from './usageParsers.ts';
+
+export { normPath };
 
 // Token usage of workbench sessions, read from the CLIs' own transcripts:
 //   claude  ~/.claude/projects/<slug>/<id>.jsonl (+ <id>/subagents/*.jsonl): assistant lines' message.usage, one per message.id
@@ -76,8 +88,39 @@ interface FileState {
   model?: string; // codex: model of the latest turn_context
   records?: boolean; // codex: has token_usage_record lines, so token_count events are duplicates
   lastTotal?: number; // codex token_count: cumulative total of the last counted event
+  legacySeq?: number; // codex token_count: stream-order event sequence for drop-resilient x2 keys
   lastPromptAt?: number; // ms epoch of preceding user prompt / tool result for step speed
   agyRanges?: [number, number][]; // sorted disjoint closed [lo, hi] intervals of counted AGY step_index compacted out of `st.seen`
+}
+
+interface ClaudeSnapshotEntry {
+  bucketKey: string;
+  sessionId: string;
+  c: UsageCounts;
+}
+
+export interface ShoalOwnershipSnapshot {
+  shoalEpoch: string;
+  shoalGen: number;
+  scannedAt: number;
+  sessions: Record<string, {
+    id: string;
+    agent: AgentKind;
+    taskId?: string;
+    start: number;
+    end: number;
+    files: string[];
+    models: [number, string][];
+  }>;
+  knownFilePaths: string[];
+  codexThreadIds: string[];
+  shoalKeys: string[];
+  agyConvRanges: Record<string, [number, number][]>;
+  buckets: Record<string, UsageCounts>;
+  tasks: Record<string, { title: string; projectId: string }>;
+  projects: Record<string, string>;
+  liveTaskMeta: Record<string, { title: string; projectId: string }>;
+  liveProjectNames: Record<string, string>;
 }
 
 function hasStepInRanges(ranges: readonly [number, number][] | undefined, step: number): boolean {
@@ -123,12 +166,20 @@ interface UsageFile {
   projects: Record<string, string>;
   buckets: Record<string, UsageCounts>; // `${hourStart}|${agent}|${model}|${taskId}`
   taskSpeed?: Record<string, TaskSpeedState>;
+  claudeSnapshots?: Record<string, ClaudeSnapshotEntry>;
+  shoalGen?: number;
   codexSubagentsBackfilled?: boolean;
+  codexLegacyKeysBackfilled?: boolean;
+  codexLegacyKeysBackfillVer?: number;
+  piBackfilled?: boolean;
+  claudeSnapshotBackfilled?: boolean;
 }
 
 export interface UsageHit {
   t: number;
-  key?: string; // dedupe key (claude message id, codex response id, agy step)
+  key?: string; // dedupe key (claude message id, codex response id, agy step, pi id)
+  legacyKey?: string; // backwards-compatible path-based key for checking existing usage.json seen entries
+  replaceMode?: 'once' | 'replace'; // claude streaming message.id uses last-snapshot replacement
   agyStep?: number; // non-negative integer AGY step_index for high-water deduplication
   model?: string;
   c: UsageCounts;
@@ -184,10 +235,8 @@ const zero = (): UsageCounts => ({ input: 0, output: 0, cacheRead: 0, cacheWrite
 const add = (a: UsageCounts, b: UsageCounts) => {
   a.input += b.input; a.output += b.output; a.cacheRead += b.cacheRead; a.cacheWrite += b.cacheWrite;
   a.reasoning += b.reasoning; a.requests += b.requests;
+  if (b.unallocated) a.unallocated = (a.unallocated ?? 0) + b.unallocated;
 };
-
-// Codex 0.167 reports resumed transcripts as \\?\C:\...; one spelling per file.
-export const normPath = (p: string) => path.resolve(p.replace(/^\\\\\?\\/, ''));
 
 const CODEX_ROLLOUT_UUID_RE = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i;
 const CODEX_DATE_DIR_RE = /^(\d{4})[/\\](\d{2})[/\\](\d{2})$/;
@@ -375,94 +424,40 @@ export function findCodexSubagentFiles(parentFile: string): string[] {
   return found;
 }
 
-// Usage carried by one transcript line, in any of the three formats. `file` keeps per-file codex state up to date.
+// Usage carried by one transcript line, delegating directly to the shared single-source parser `parseCoreUsageLine`.
 export function parseUsageLine(v: Obj, file: FileState, fileKey: string): UsageHit | null {
-  if (v.type === 'assistant' && isObj(v.message) && isObj(v.message.usage)) {
-    const m = v.message;
-    const u = m.usage as Obj;
-    const model = str(m.model);
-    if (model === '<synthetic>') return null;
-    const details = isObj(u.output_tokens_details) ? u.output_tokens_details : {};
-    const c: UsageCounts = {
-      input: num(u.input_tokens), cacheWrite: num(u.cache_creation_input_tokens), cacheRead: num(u.cache_read_input_tokens),
-      output: num(u.output_tokens), reasoning: num(details.thinking_tokens), requests: 1,
+  const ev = parseCoreUsageLine(v, file, fileKey);
+  if (!ev) return null;
+  if (ev.agent === 'agy' && ev.agyStep !== undefined) {
+    const stepStr = String(v.step_index);
+    return {
+      t: ev.t,
+      key: `a:${fileKey}:${stepStr}`,
+      legacyKey: ev.dedupeKey,
+      agyStep: ev.agyStep,
+      ...(ev.model ? { model: ev.model } : {}),
+      c: ev.c,
+      coarseTime: ev.coarseTime,
     };
-    return { t: Date.parse(str(v.timestamp)), key: str(m.id) ? `c:${str(m.id)}` : undefined, model: model || undefined, c };
   }
-  const p = isObj(v.payload) ? v.payload : null;
-  if (v.type === 'turn_context' && p) {
-    if (str(p.model)) file.model = str(p.model);
-    return null;
-  }
-  if (v.type === 'token_usage_record' && p && isObj(p.usage)) {
-    file.records = true;
-    return { t: Date.parse(str(v.timestamp)), key: str(p.response_id) ? `x:${str(p.response_id)}` : undefined, model: file.model, c: codexCounts(p.usage) };
-  }
-  if (v.type === 'event_msg' && p?.type === 'token_count' && isObj(p.info) && isObj(p.info.last_token_usage)) {
-    const cw = num(p.info.model_context_window);
-    if (file.records) return null;
-    const total = isObj(p.info.total_token_usage) ? num(p.info.total_token_usage.total_tokens) : 0;
-    if (total && total === file.lastTotal) return null; // repeated without a new response
-    file.lastTotal = total;
-    return { t: Date.parse(str(v.timestamp)), model: file.model, c: codexCounts(p.info.last_token_usage), ...(cw > 0 ? { contextWindowSize: cw } : {}) };
-  }
-  if (v.type === 'PLANNER_RESPONSE' && (num(v.input_tokens) || num(v.output_tokens))) {
-    // input_tokens excludes cache reads (cache_read_tokens is often larger than it).
-    const c: UsageCounts = { ...zero(), input: num(v.input_tokens), cacheRead: num(v.cache_read_tokens), output: num(v.output_tokens), requests: 1 };
-    const rawStep = v.step_index;
-    const stepStr = String(rawStep);
-    const agyStep = typeof rawStep === 'number' && Number.isInteger(rawStep) && rawStep >= 0
-      ? rawStep
-      : (/^\d+$/.test(stepStr) ? Number(stepStr) : undefined);
-    return { t: Date.parse(str(v.created_at)), key: `a:${fileKey}:${stepStr}`, ...(agyStep !== undefined ? { agyStep } : {}), c, coarseTime: true };
-  }
-  if (v.type === 'model_change' && str(v.modelId)) {
-    const prov = str(v.provider);
-    file.model = prov ? `${prov}/${str(v.modelId)}` : str(v.modelId);
-    return null;
-  }
-  if (v.type === 'message' && isObj(v.message) && v.message.role === 'assistant' && isObj(v.message.usage)) {
-    const m = v.message;
-    const u = m.usage as Obj;
-    const prov = str(m.provider);
-    const mod = str(m.model);
-    const model = mod ? (prov && !mod.includes('/') ? `${prov}/${mod}` : mod) : file.model;
-    const c: UsageCounts = {
-      input: num(u.input),
-      cacheWrite: num(u.cacheWrite),
-      cacheRead: num(u.cacheRead),
-      output: num(u.output),
-      reasoning: num(u.reasoning),
-      requests: 1,
+  if (ev.agent === 'pi') {
+    const entryId = str(v.id);
+    const legacyPrefix = v.type === 'usage' ? 'pi-u:' : 'pi:';
+    return {
+      t: ev.t,
+      key: ev.dedupeKey,
+      legacyKey: entryId ? `${legacyPrefix}${fileKey}:${entryId}` : undefined,
+      ...(ev.model ? { model: ev.model } : {}),
+      c: ev.c,
     };
-    const ts = Date.parse(str(v.timestamp)) || num(m.timestamp);
-    return { t: ts, key: str(v.id) ? `pi:${fileKey}:${str(v.id)}` : undefined, model: model || undefined, c };
   }
-  if (v.type === 'usage' && isObj(v.usage)) {
-    const u = v.usage as Obj;
-    const prov = str(v.provider);
-    const mod = str(v.model);
-    const model = mod ? (prov && !mod.includes('/') ? `${prov}/${mod}` : mod) : file.model;
-    const c: UsageCounts = {
-      input: num(u.input),
-      cacheWrite: num(u.cacheWrite),
-      cacheRead: num(u.cacheRead),
-      output: num(u.output),
-      reasoning: num(u.reasoning),
-      requests: 1,
-    };
-    return { t: Date.parse(str(v.timestamp)), key: str(v.id) ? `pi-u:${fileKey}:${str(v.id)}` : undefined, model: model || undefined, c };
-  }
-  return null;
-}
-
-// OpenAI-style usage: input_tokens includes the cached part, output_tokens includes reasoning.
-function codexCounts(u: Obj): UsageCounts {
-  const cached = num(u.cached_input_tokens);
-  const written = num(u.cache_write_input_tokens);
   return {
-    input: Math.max(0, num(u.input_tokens) - cached - written), cacheRead: cached, cacheWrite: written,
-    output: num(u.output_tokens), reasoning: num(u.reasoning_output_tokens), requests: 1,
+    t: ev.t,
+    key: ev.dedupeKey,
+    replaceMode: ev.replaceMode,
+    ...(ev.model ? { model: ev.model } : {}),
+    c: ev.c,
+    ...(ev.contextWindowSize ? { contextWindowSize: ev.contextWindowSize } : {}),
   };
 }
 
@@ -515,12 +510,15 @@ export function createUsage(o: { stateDir: string; source: UsageSource; now?: ()
   const liveContexts = new Map<string, SessionContext>();
   const fileContextSize = new Map<string, number>();
   let lastScan = 0;
+  const shoalEpoch = crypto.randomBytes(6).toString('hex');
+  let shoalGen = Math.max(1, st.shoalGen ?? 1);
   let savePending = false;
   let writingAsync = false;
   let asyncWriteSeq = 0;
   let syncGen = 0;
   let asyncFailures = 0;
   let retryTimer: NodeJS.Timeout | null = null;
+  const changeListeners = new Set<(gen: number) => void>();
 
   const sess = (id: string, agent: AgentKind, at: number) =>
     (st.sessions[id] ??= { agent, start: at - START_SLACK, lastAt: at, files: [], models: [] });
@@ -602,13 +600,12 @@ export function createUsage(o: { stateDir: string; source: UsageSource; now?: ()
     s.end !== undefined ? s.end + END_SLACK : live.has(id) ? Infinity : s.lastAt + OPEN_END;
 
   function owner(ids: string[], t: number, live: Set<string>): [string, SessState] | null {
-    let best: [string, SessState] | null = null;
-    for (const id of ids) {
+    const windows = ids.map((id) => {
       const s = st.sessions[id];
-      const end = runEnd(id, s, live);
-      if (t >= s.start && t <= end && (!best || s.start > best[1].start)) best = [id, s];
-    }
-    return best;
+      return { id, agent: s.agent, taskId: s.taskId, start: s.start, end: runEnd(id, s, live), models: s.models };
+    });
+    const best = findSessionOwner(windows, t);
+    return best ? [best.id, st.sessions[best.id]] : null;
   }
 
   const modelAt = (s: SessState, t: number) => {
@@ -619,11 +616,15 @@ export function createUsage(o: { stateDir: string; source: UsageSource; now?: ()
 
   function scanFile(f: string, ids: string[], live: Set<string>): { changed: boolean; complete: boolean } {
     const fs0 = (st.files[f] ??= { offset: 0 });
-    const r = readNew(f, fs0.offset);
-    if (!r) return { changed: false, complete: false };
-    if (r.next === fs0.offset) return { changed: false, complete: r.complete };
-    for (const line of r.text.split('\n')) {
+    const startOffset = fs0.offset;
+    let sawLine = false;
+    const r = streamPlainLinesSync(f, startOffset, (line) => {
+      sawLine = true;
       const relevant = line.includes('_tokens"')
+        || line.includes('"usage":{')
+        || line.includes('"usage": {')
+        || line.includes('"model_change"')
+        || line.includes('"PLANNER_RESPONSE"')
         || line.includes('"turn_context"')
         || line.includes('"user"')
         || line.includes('"USER_INPUT"')
@@ -632,27 +633,59 @@ export function createUsage(o: { stateDir: string; source: UsageSource; now?: ()
         || line.includes('"custom_tool_call_output"')
         || line.includes('"user_message"')
         || line.includes('"task_started"');
-      if (!relevant) continue;
+      if (!relevant) return;
       let v: unknown;
-      try { v = JSON.parse(line); } catch { continue; }
-      if (!isObj(v)) continue;
+      try { v = JSON.parse(line); } catch { return; }
+      if (!isObj(v)) return;
       if (v.type === 'event_msg' && isObj(v.payload) && v.payload.type === 'token_count' && isObj(v.payload.info)) {
         const mcw = num(v.payload.info.model_context_window);
         if (mcw > 0) fileContextSize.set(f, mcw);
       }
       const pt = parsePromptAt(v);
-      if (pt !== null) { fs0.lastPromptAt = pt; continue; }
+      if (pt !== null) { fs0.lastPromptAt = pt; return; }
       const hit = parseUsageLine(v, fs0, f);
-      if (!hit || !Number.isFinite(hit.t) || usageTotal(hit.c) === 0) continue;
-      if (hit.agyStep !== undefined && hasStepInRanges(fs0.agyRanges, hit.agyStep)) continue;
-      if (hit.key && seen.has(hit.key)) continue;
+      if (!hit || !Number.isFinite(hit.t) || usageTotal(hit.c) === 0) return;
+      if (hit.agyStep !== undefined && hasStepInRanges(fs0.agyRanges, hit.agyStep)) return;
+
+      // Claude streaming message.id replacement: update active snapshot with monotonic max delta (requests stays 1).
+      if (hit.replaceMode === 'replace' && hit.key) {
+        const snap = st.claudeSnapshots?.[hit.key];
+        if (snap) {
+          const nextC: UsageCounts = {
+            input: Math.max(snap.c.input, hit.c.input),
+            output: Math.max(snap.c.output, hit.c.output),
+            cacheRead: Math.max(snap.c.cacheRead, hit.c.cacheRead),
+            cacheWrite: Math.max(snap.c.cacheWrite, hit.c.cacheWrite),
+            reasoning: Math.max(snap.c.reasoning, hit.c.reasoning),
+            requests: 1,
+          };
+          const delta: UsageCounts = {
+            input: nextC.input - snap.c.input,
+            output: nextC.output - snap.c.output,
+            cacheRead: nextC.cacheRead - snap.c.cacheRead,
+            cacheWrite: nextC.cacheWrite - snap.c.cacheWrite,
+            reasoning: nextC.reasoning - snap.c.reasoning,
+            requests: 0,
+          };
+          if (usageTotal(delta) > 0 || delta.reasoning > 0) {
+            add((st.buckets[snap.bucketKey] ??= zero()), delta);
+            snap.c = nextC;
+          }
+          return;
+        }
+      }
+
+      if (hit.key && (seen.has(hit.key) || (hit.legacyKey && seen.has(hit.legacyKey)))) return;
       const own = owner(ids, hit.t, live);
-      if (!own) continue; // outside every workbench run of this conversation (e.g. resumed in a plain terminal)
+      if (!own) return; // outside every workbench run of this conversation (e.g. resumed in a plain terminal)
       if (hit.key) { seen.add(hit.key); seenDirty = true; }
       const [sid, s] = own;
       const model = hit.model ?? modelAt(s, hit.t) ?? '';
       const k = `${Math.floor(hit.t / HOUR) * HOUR}|${s.agent}|${model}|${s.taskId ?? ''}`;
       add((st.buckets[k] ??= zero()), hit.c);
+      if (hit.replaceMode === 'replace' && hit.key) {
+        (st.claudeSnapshots ??= {})[hit.key] = { bucketKey: k, sessionId: sid, c: { ...hit.c } };
+      }
       const cachedTokens = hit.c.cacheRead + hit.c.cacheWrite;
       const uncachedTokens = hit.c.input;
       const usedTokens = cachedTokens + uncachedTokens;
@@ -689,9 +722,111 @@ export function createUsage(o: { stateDir: string; source: UsageSource; now?: ()
         }
       }
       fs0.lastPromptAt = hit.t;
-    }
-    fs0.offset = r.next;
+    });
+    if (!r) return { changed: false, complete: false };
+    if (r.nextOffset === startOffset && !sawLine) return { changed: false, complete: r.complete };
+    fs0.offset = r.nextOffset;
     return { changed: true, complete: r.complete };
+  }
+
+  // One-time historical reconciliation for previously scanned Claude files where earlier usage.ts
+  // counted only the first streaming snapshot of a message.id instead of the final snapshot.
+  function backfillClaudeSnapshots(claudeFiles: Map<string, string[]>, live: Set<string>): boolean {
+    if (seen.size === 0 || claudeFiles.size === 0) return false;
+    let reconciled = false;
+    const alreadyFixed = new Set<string>();
+    for (const [f, ids] of claudeFiles) {
+      const firstByKey = new Map<string, { t: number; model: string; c: UsageCounts }>();
+      const maxByKey = new Map<string, { t: number; model: string; c: UsageCounts }>();
+      const dummyState: FileState = { offset: 0 };
+      const res = streamPlainLinesSync(f, 0, (line) => {
+        if (!line.includes('_tokens"')) return;
+        let v: unknown;
+        try { v = JSON.parse(line); } catch { return; }
+        if (!isObj(v)) return;
+        const hit = parseUsageLine(v, dummyState, f);
+        if (!hit || hit.replaceMode !== 'replace' || !hit.key || !Number.isFinite(hit.t) || usageTotal(hit.c) === 0) return;
+        const prev = maxByKey.get(hit.key);
+        if (!prev) {
+          firstByKey.set(hit.key, { t: hit.t, model: hit.model ?? '', c: { ...hit.c } });
+          maxByKey.set(hit.key, { t: hit.t, model: hit.model ?? '', c: { ...hit.c } });
+        } else {
+          prev.c = {
+            input: Math.max(prev.c.input, hit.c.input),
+            output: Math.max(prev.c.output, hit.c.output),
+            cacheRead: Math.max(prev.c.cacheRead, hit.c.cacheRead),
+            cacheWrite: Math.max(prev.c.cacheWrite, hit.c.cacheWrite),
+            reasoning: Math.max(prev.c.reasoning, hit.c.reasoning),
+            requests: 1,
+          };
+          if (hit.model) prev.model = hit.model;
+        }
+      });
+      if (!res) continue;
+      for (const [key, maxEntry] of maxByKey) {
+        if (alreadyFixed.has(key) || !seen.has(key) || st.claudeSnapshots?.[key]) continue;
+        const firstEntry = firstByKey.get(key)!;
+        const own = owner(ids, firstEntry.t, live);
+        if (!own) continue;
+        alreadyFixed.add(key);
+        const [sid, s] = own;
+        const model = maxEntry.model || modelAt(s, firstEntry.t) || '';
+        const k = `${Math.floor(firstEntry.t / HOUR) * HOUR}|${s.agent}|${model}|${s.taskId ?? ''}`;
+        const delta: UsageCounts = {
+          input: Math.max(0, maxEntry.c.input - firstEntry.c.input),
+          output: Math.max(0, maxEntry.c.output - firstEntry.c.output),
+          cacheRead: Math.max(0, maxEntry.c.cacheRead - firstEntry.c.cacheRead),
+          cacheWrite: Math.max(0, maxEntry.c.cacheWrite - firstEntry.c.cacheWrite),
+          reasoning: Math.max(0, maxEntry.c.reasoning - firstEntry.c.reasoning),
+          requests: 0,
+        };
+        if (usageTotal(delta) > 0 || delta.reasoning > 0) {
+          add((st.buckets[k] ??= zero()), delta);
+          reconciled = true;
+        }
+        // Preserve active snapshot state for unsettled Claude sessions so subsequent streaming updates replace cleanly!
+        if (!s.done) {
+          (st.claudeSnapshots ??= {})[key] = { bucketKey: k, sessionId: sid, c: { ...maxEntry.c } };
+          reconciled = true;
+        }
+      }
+    }
+    return reconciled;
+  }
+
+  // One-time migration for pre-upgrade usage.json: old Codex `event_msg/token_count` events were counted into
+  // st.buckets without recording x2: keys in st.seen. Re-derive x2: keys strictly up to already-scanned byte offset
+  // so MachineUsageEngine knows they are already owned by Shoal and never re-ingests them as shoal_backfill.
+  function backfillCodexLegacyKeys(codexFiles: Map<string, string[]>, live: Set<string>): boolean {
+    if (codexFiles.size === 0) return false;
+    let addedKeys = false;
+    for (const [f, ids] of codexFiles) {
+      const fs0 = st.files[f];
+      // Do NOT skip when fs0.records is true: mixed rollouts may have legacy token_count lines BEFORE token_usage_record!
+      if (!fs0 || fs0.offset <= 0) continue;
+      const limitOffset = fs0.offset;
+      const dummyState: FileState = { offset: 0 };
+      const res = streamPlainLinesSync(f, 0, (line, lineEndOffset) => {
+        if (lineEndOffset > limitOffset) return;
+        if (!line.includes('_tokens"') && !line.includes('"turn_context"') && !line.includes('"session_meta"') && !line.includes('"token_usage_record"')) return;
+        let v: unknown;
+        try { v = JSON.parse(line); } catch { return; }
+        if (!isObj(v)) return;
+        const hit = parseUsageLine(v, dummyState, f);
+        if (!hit || !hit.key || !hit.key.startsWith('x2:') || !Number.isFinite(hit.t) || usageTotal(hit.c) === 0) return;
+        if (!owner(ids, hit.t, live)) return;
+        if (!seen.has(hit.key)) {
+          seen.add(hit.key);
+          seenDirty = true;
+          addedKeys = true;
+        }
+      });
+      if (res && dummyState.legacySeq && (!fs0.legacySeq || dummyState.legacySeq > fs0.legacySeq)) {
+        fs0.legacySeq = dummyState.legacySeq;
+        addedKeys = true;
+      }
+    }
+    return addedKeys;
   }
 
   function scan() {
@@ -700,16 +835,55 @@ export function createUsage(o: { stateDir: string; source: UsageSource; now?: ()
     if (syncStore()) changed = true;
     const live = new Set(o.source.sessions().filter(s => s.status !== 'exited').map(s => s.id));
     const byFile = new Map<string, string[]>();
-    const link = (f: string, id: string) => {
-      const ids = byFile.get(f) ?? [];
+    const claudeBackfillFiles = new Map<string, string[]>();
+    const codexLegacyFiles = new Map<string, string[]>();
+    const link = (f: string, id: string, map: Map<string, string[]> = byFile) => {
+      const ids = map.get(f) ?? [];
       if (!ids.includes(id)) ids.push(id);
-      byFile.set(f, ids);
+      map.set(f, ids);
     };
     const settled: [string, SessState][] = [];
     const incomplete = new Set<string>();
     const needCodexBackfill = !st.codexSubagentsBackfilled;
+    const needCodexLegacyKeys = (st.codexLegacyKeysBackfillVer ?? 0) < 2;
+    const needPiBackfill = !st.piBackfilled;
+    const needClaudeSnapshotBackfill = !st.claudeSnapshotBackfilled;
+
+    if (needPiBackfill) {
+      for (const s of Object.values(st.sessions)) {
+        if (s.agent !== 'pi') continue;
+        delete s.done;
+        for (const f of s.files) {
+          if (st.files[f]) st.files[f].offset = 0;
+        }
+      }
+      st.piBackfilled = true;
+      changed = true;
+    }
+
     for (const [id, s] of Object.entries(st.sessions)) {
       if (live.has(id)) delete s.done;
+      if (needClaudeSnapshotBackfill && s.agent === 'claude') {
+        for (const f of s.files) {
+          link(f, id, claudeBackfillFiles);
+          if (f.endsWith('.jsonl')) {
+            const sub = path.join(f.slice(0, -'.jsonl'.length), 'subagents');
+            try {
+              for (const n of fs.readdirSync(sub).filter(x => x.endsWith('.jsonl'))) {
+                link(path.join(sub, n), id, claudeBackfillFiles);
+              }
+            } catch { /* ignore */ }
+          }
+        }
+      }
+      if (needCodexLegacyKeys && s.agent === 'codex') {
+        for (const f of s.files) {
+          link(f, id, codexLegacyFiles);
+          if (f.endsWith('.jsonl')) {
+            for (const sf of findCodexSubagentFiles(f)) link(sf, id, codexLegacyFiles);
+          }
+        }
+      }
       if (s.done && !(needCodexBackfill && s.agent === 'codex')) continue;
       // Only a complete scan may retire this session; unreadable files and partial lines need another attempt.
       if (now() > runEnd(id, s, live) + SETTLE) settled.push([id, s]);
@@ -731,6 +905,17 @@ export function createUsage(o: { stateDir: string; source: UsageSource; now?: ()
       st.codexSubagentsBackfilled = true;
       changed = true;
     }
+    if (needCodexLegacyKeys) {
+      if (backfillCodexLegacyKeys(codexLegacyFiles, live)) changed = true;
+      st.codexLegacyKeysBackfilled = true;
+      st.codexLegacyKeysBackfillVer = 2;
+      changed = true;
+    }
+    if (needClaudeSnapshotBackfill) {
+      if (backfillClaudeSnapshots(claudeBackfillFiles, live)) changed = true;
+      st.claudeSnapshotBackfilled = true;
+      changed = true;
+    }
     for (const [f, ids] of byFile) {
       const r = scanFile(f, ids, live);
       if (r.changed) changed = true;
@@ -738,9 +923,25 @@ export function createUsage(o: { stateDir: string; source: UsageSource; now?: ()
     }
     let newlySettled = false;
     for (const [id, s] of settled) if (!incomplete.has(id)) { s.done = true; changed = true; newlySettled = true; }
+    if (newlySettled && st.claudeSnapshots) {
+      for (const [key, snap] of Object.entries(st.claudeSnapshots)) {
+        if (st.sessions[snap.sessionId]?.done) {
+          delete st.claudeSnapshots[key];
+          changed = true;
+        }
+      }
+      if (Object.keys(st.claudeSnapshots).length === 0) delete st.claudeSnapshots;
+    }
     if (newlySettled || !prunedInitial) {
       prunedInitial = true;
       if (pruneSettledSeen()) changed = true;
+    }
+    if (changed) {
+      shoalGen++;
+      st.shoalGen = shoalGen;
+      for (const fn of changeListeners) {
+        try { fn(shoalGen); } catch { /* ignore listener errors */ }
+      }
     }
     if ((changed || savePending) && !save()) return;
     rotateEvents();
@@ -791,7 +992,15 @@ export function createUsage(o: { stateDir: string; source: UsageSource; now?: ()
     if (seenDirty || seen.size > SEEN_MAX) {
       let keep = [...seen];
       if (keep.length > SEEN_MAX) {
-        keep = keep.slice(-SEEN_MAX);
+        // Protect active streaming Claude snapshot keys from LRU eviction
+        const protectedKeys = new Set(Object.keys(st.claudeSnapshots ?? {}));
+        const tail = keep.slice(-SEEN_MAX);
+        const tailSet = new Set(tail);
+        const rescued: string[] = [];
+        for (const pk of protectedKeys) {
+          if (seen.has(pk) && !tailSet.has(pk)) rescued.push(pk);
+        }
+        keep = rescued.length > 0 ? [...tail.slice(rescued.length), ...rescued] : tail;
         seen.clear();
         for (const k of keep) seen.add(k);
       }
@@ -919,7 +1128,11 @@ export function createUsage(o: { stateDir: string; source: UsageSource; now?: ()
       const projectName = projects.get(projectId)?.name ?? st.projects[projectId] ?? '';
       const tr = row(groups.task, taskId, () => ({
         // Sessions seen only in events.jsonl: their task was deleted before usage.json first recorded it.
-        label: live?.title ?? snap?.title ?? '已删除的任务（标题未记录）', project: projectName, deleted: !live, agents: [],
+        label: live?.title ?? snap?.title ?? '已删除的任务（标题未记录）',
+        project: projectName,
+        ...(projectId ? { projectId } : {}),
+        deleted: !live,
+        agents: [],
       }));
       if (!tr.agents!.includes(agent)) tr.agents!.push(agent);
       add(tr, c);
@@ -1158,7 +1371,81 @@ export function createUsage(o: { stateDir: string; source: UsageSource; now?: ()
     };
   }
 
-  return { scan, report, telemetry, contexts, taskSnapshot, flushSync };
+  function ownershipSnapshot(forceScan = false): ShoalOwnershipSnapshot {
+    if (forceScan || now() - lastScan >= SCAN_MIN_MS) scan();
+    const liveIds = new Set(o.source.sessions().filter(s => s.status !== 'exited').map(s => s.id));
+    const sessions: ShoalOwnershipSnapshot['sessions'] = {};
+    const codexThreadSet = new Set<string>();
+    for (const [id, s] of Object.entries(st.sessions)) {
+      sessions[id] = {
+        id,
+        agent: s.agent,
+        taskId: s.taskId,
+        start: s.start,
+        end: runEnd(id, s, liveIds),
+        files: [...s.files],
+        models: s.models.map(([at, m]) => [at, m]),
+      };
+      if (s.agent === 'codex') {
+        for (const f of s.files) {
+          const tid = extractCodexThreadId(f);
+          if (tid) codexThreadSet.add(tid);
+        }
+      }
+    }
+    const knownFilePaths = Object.keys(st.files);
+    const agyConvRanges: Record<string, [number, number][]> = {};
+    for (const [f, fs0] of Object.entries(st.files)) {
+      const tid = extractCodexThreadId(f);
+      if (tid) codexThreadSet.add(tid);
+      if (fs0.agyRanges?.length) {
+        const cid = extractAgyConvId(f);
+        const combined = [...(agyConvRanges[cid] ?? []), ...fs0.agyRanges.map(([a, b]): [number, number] => [a, b])];
+        combined.sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+        const merged: [number, number][] = [];
+        for (const [a, b] of combined) {
+          const last = merged.at(-1);
+          if (!last || a > last[1] + 1) merged.push([a, b]);
+          else if (b > last[1]) last[1] = b;
+        }
+        agyConvRanges[cid] = merged;
+      }
+    }
+    const canonicalKeys = new Set<string>();
+    for (const k of seen) canonicalKeys.add(normalizeLegacySeenKey(k));
+    const buckets: Record<string, UsageCounts> = {};
+    for (const [k, c] of Object.entries(st.buckets)) buckets[k] = { ...c };
+    const tasks: Record<string, { title: string; projectId: string }> = {};
+    for (const [k, v] of Object.entries(st.tasks)) tasks[k] = { ...v };
+    const projects: Record<string, string> = { ...st.projects };
+    const liveTaskMeta: Record<string, { title: string; projectId: string }> = {};
+    for (const t of o.source.tasks()) liveTaskMeta[t.id] = { title: t.title, projectId: t.projectId };
+    const liveProjectNames: Record<string, string> = {};
+    for (const p of o.source.projects()) liveProjectNames[p.id] = p.name;
+
+    return {
+      shoalEpoch,
+      shoalGen,
+      scannedAt: lastScan,
+      sessions,
+      knownFilePaths,
+      codexThreadIds: [...codexThreadSet],
+      shoalKeys: [...canonicalKeys],
+      agyConvRanges,
+      buckets,
+      tasks,
+      projects,
+      liveTaskMeta,
+      liveProjectNames,
+    };
+  }
+
+  function onScanChanged(fn: (gen: number) => void): () => void {
+    changeListeners.add(fn);
+    return () => changeListeners.delete(fn);
+  }
+
+  return { scan, report, telemetry, contexts, taskSnapshot, flushSync, ownershipSnapshot, onScanChanged, generation: () => shoalGen };
 }
 
 export type Usage = ReturnType<typeof createUsage>;

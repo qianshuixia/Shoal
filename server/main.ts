@@ -8,6 +8,7 @@ import { createApp } from './http.ts';
 import { SessionManager } from './sessions.ts';
 import { createFileStore } from './store.ts';
 import { createUsage } from './usage.ts';
+import { createMachineUsage } from './machineUsage.ts';
 
 // Before anything resolves a CLI or spawns a child: a Finder-launched app has a minimal PATH.
 await adoptLoginShellEnv();
@@ -29,7 +30,29 @@ const sessions = new SessionManager({ port, token, stateDir });
 const store = createFileStore(path.join(stateDir, 'state.json'), { debounceMs: 250 });
 sessions.restore(store.sessions());
 const usage = createUsage({ stateDir, source: store, asyncSave: true });
-const { server, mobile, taskSearcher, cockpit } = createApp({ port, token, store, sessions, stateDir, usage, onShutdown: () => shutdown() });
+const isIsolatedFakeHome = process.env.WORKBENCH_FAKE_AGENT === '1' && !process.env.WORKBENCH_MACHINE_USAGE_HOME;
+const fakeHomeDir = isIsolatedFakeHome
+  ? path.join(stateDir, '_fake-home')
+  : process.env.WORKBENCH_MACHINE_USAGE_HOME;
+const isolatedMachineEnv: NodeJS.ProcessEnv | undefined = isIsolatedFakeHome
+  ? (() => {
+      const clean = { ...process.env };
+      delete clean.CLAUDE_CONFIG_DIR;
+      delete clean.CODEX_HOME;
+      delete clean.AGY_CONFIG_DIR;
+      delete clean.PI_CODING_AGENT_DIR;
+      delete clean.KIMI_CONFIG_DIR;
+      return clean;
+    })()
+  : undefined;
+const machineUsage = createMachineUsage({
+  stateDir,
+  usage,
+  getSettings: () => store.settings(),
+  ...(fakeHomeDir ? { homeDir: fakeHomeDir } : {}),
+  ...(isolatedMachineEnv ? { env: isolatedMachineEnv } : {}),
+});
+const { server, mobile, taskSearcher, cockpit } = createApp({ port, token, store, sessions, stateDir, usage, machineUsage, onShutdown: () => shutdown() });
 
 server.listen(port, '127.0.0.1', () => {
   sessions.pruneStalePeerAuthFiles();
@@ -40,6 +63,8 @@ server.listen(port, '127.0.0.1', () => {
   setInterval(() => usage.scan(), 60_000).unref();
   // Build/sync persistent SQLite FTS5 transcript search index asynchronously without blocking startup.
   taskSearcher.startBackgroundIndexing();
+  // Build/sync full-machine historical token usage SQLite index inside a dedicated background worker.
+  machineUsage.startBackgroundIndexing();
 });
 
 // Node still prints the error and exits; this adds when it happened, so server.err.log (kept one restart back as
@@ -64,7 +89,7 @@ const shutdown = () => {
     flushPersistence();
     process.exit(0);
   }, 12_000).unref();
-  void Promise.allSettled([cockpit.shutdown(), mobile.close(), sessions.killAll()]).then(() => {
+  void Promise.allSettled([cockpit.shutdown(), mobile.close(), machineUsage.close(), sessions.killAll()]).then(() => {
     flushPersistence();
     process.exit(0);
   });
