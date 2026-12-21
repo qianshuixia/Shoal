@@ -9,6 +9,7 @@ import type {
   CockpitCardView,
   CockpitConnectorStatusView,
   CockpitTone,
+  JarvisAlertCategory,
 } from '../shared/protocol.ts';
 import type { CockpitConnectorConfig } from './cockpitConfig.ts';
 import { atomicWriteJsonFile, killProcessTree } from './cockpitLock.ts';
@@ -43,6 +44,32 @@ interface ConnectorRuntimeState {
 
 function asSeverity(v: unknown): CockpitCardSeverity {
   return v === 'ok' || v === 'warn' || v === 'urgent' ? v : 'info';
+}
+
+const VALID_JARVIS_CATEGORIES = new Set<JarvisAlertCategory>([
+  'approval',
+  'exception',
+  'review_due',
+  'experiment_ready',
+  'backlink_anomaly',
+  'site_probe',
+  'creator_due',
+  'radar',
+]);
+
+function asJarvisCategory(v: unknown): JarvisAlertCategory | undefined {
+  return typeof v === 'string' && VALID_JARVIS_CATEGORIES.has(v as JarvisAlertCategory)
+    ? (v as JarvisAlertCategory)
+    : undefined;
+}
+
+function asPluginRoute(v: unknown): string | undefined {
+  if (typeof v !== 'string') return undefined;
+  const s = v.trim();
+  if (!s || s.length > 160) return undefined;
+  // Strictly allow hash or relative path routes (no protocol/scheme injection)
+  if (!/^(?:#|\/)[A-Za-z0-9_./?=&%-]*$/.test(s)) return undefined;
+  return s;
 }
 
 function asTone(v: unknown): CockpitTone {
@@ -90,14 +117,33 @@ export function sanitizeCardInputList(rawCards: unknown): { cards: CockpitCardIn
         if (!iTitle) continue;
         const subtitle = cut(io.subtitle, 200);
         const badge = cut(io.badge, 32);
+        const dedupeKey = typeof io.dedupeKey === 'string' && CARD_ID_RE.test(io.dedupeKey.trim()) ? io.dedupeKey.trim() : undefined;
         const projectId = typeof io.projectId === 'string' && io.projectId.trim() ? io.projectId.trim().slice(0, 80) : undefined;
         const projectPath = typeof io.projectPath === 'string' && io.projectPath.trim() ? io.projectPath.trim().slice(0, 400) : undefined;
+        const category = asJarvisCategory(io.category);
+        const pluginId = typeof io.pluginId === 'string' && CARD_ID_RE.test(io.pluginId.trim()) ? io.pluginId.trim() : undefined;
+        const pluginRoute = asPluginRoute(io.pluginRoute);
+        const playbookId = typeof io.playbookId === 'string' && CARD_ID_RE.test(io.playbookId.trim()) ? io.playbookId.trim() : undefined;
+        const playbookParams =
+          io.playbookParams && typeof io.playbookParams === 'object' && !Array.isArray(io.playbookParams)
+            ? (io.playbookParams as Record<string, unknown>)
+            : undefined;
+        const launchLabel = cut(io.launchLabel, 32) || undefined;
+        const nonIdempotent = io.nonIdempotent === true ? true : undefined;
         items.push({
           title: iTitle,
           ...(subtitle ? { subtitle } : {}),
           ...(badge ? { badge } : {}),
+          ...(dedupeKey ? { dedupeKey } : {}),
           ...(projectId ? { projectId } : {}),
           ...(projectPath ? { projectPath } : {}),
+          ...(category ? { category } : {}),
+          ...(pluginId ? { pluginId } : {}),
+          ...(pluginRoute ? { pluginRoute } : {}),
+          ...(playbookId ? { playbookId } : {}),
+          ...(playbookParams ? { playbookParams } : {}),
+          ...(launchLabel ? { launchLabel } : {}),
+          ...(nonIdempotent ? { nonIdempotent } : {}),
           tone: asTone(io.tone),
         });
       }

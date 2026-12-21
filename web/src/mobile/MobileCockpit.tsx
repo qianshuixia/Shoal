@@ -1,17 +1,17 @@
 import { useMemo, useState } from 'react';
 import type {
   AgentKind,
-  ButlerActionView,
-  ButlerLaneView,
   ButlerTodoItem,
   CockpitApprovalView,
   CockpitBatchTriggerResponse,
   CockpitPlaybookView,
   CockpitRunOrigin,
   CockpitSnapshot,
+  JarvisSiteLaunchResponse,
   Project,
 } from '../../../shared/protocol.ts';
 import { mobileDelete, mobilePatch, mobilePost, newClientMsgId } from './api.ts';
+import { projectPrivacyAttr } from '../privacy.ts';
 
 export interface MobileCockpitProps {
   cockpit?: CockpitSnapshot;
@@ -32,7 +32,8 @@ export function MobileCockpit({ cockpit, projects, agents = [], now, restricted,
   const [busyId, setBusyId] = useState<string | null>(null);
   const [captureMode, setCaptureMode] = useState<'todo' | 'idea'>('todo');
   const [captureText, setCaptureText] = useState('');
-  const [laneOpenMap, setLaneOpenMap] = useState<Record<string, boolean>>({});
+  const [showGreenSites, setShowGreenSites] = useState(false);
+  const [remainingBatchIds, setRemainingBatchIds] = useState<string[]>([]);
   const [showAllPlaybooks, setShowAllPlaybooks] = useState(false);
   const [confirmApproval, setConfirmApproval] = useState<{ apr: CockpitApprovalView; decision: 'approve' | 'reject' } | null>(null);
   const [triggerSheet, setTriggerSheet] = useState<{
@@ -63,20 +64,16 @@ export function MobileCockpit({ cockpit, projects, agents = [], now, restricted,
     () => new Map((cockpit?.playbooks ?? []).map((p) => [p.id, p])),
     [cockpit?.playbooks],
   );
-  const todosById = useMemo(
-    () => new Map((cockpit?.todos ?? []).map((t) => [t.id, t])),
+  const openTodos = useMemo(
+    () => (cockpit?.todos ?? []).filter((t) => t.status === 'open'),
     [cockpit?.todos],
   );
-  const lanes: ButlerLaneView[] = useMemo(() => cockpit?.lanes ?? [], [cockpit?.lanes]);
-  const personalActions: ButlerActionView[] = useMemo(
-    () => cockpit?.personalActions ?? [],
-    [cockpit?.personalActions],
-  );
+  const jarvis = cockpit?.jarvis;
 
   if (!cockpit) {
     return (
       <div className="mob-empty-card">
-        <div className="mob-sub">正在同步管家状态…</div>
+        <div className="mob-sub">正在同步贾维斯状态…</div>
       </div>
     );
   }
@@ -119,35 +116,10 @@ export function MobileCockpit({ cockpit, projects, agents = [], now, restricted,
         selectedProjectIds = [...new Set(batchOpts.projectIds.filter((id) => validIds.has(id)))];
       } else if (typeof preset?.projectId === 'string' && validIds.has(preset.projectId)) {
         selectedProjectIds = [preset.projectId];
+      } else if (fallbackProjectId) {
+        selectedProjectIds = [fallbackProjectId];
       } else {
-        const autoDue: string[] = [];
-        const autoOrigins: Record<string, CockpitRunOrigin> = {};
-        for (const lane of lanes) {
-          for (const act of lane.actions) {
-            if (act.liveState === 'idle' && act.playbookId === pb.id && act.projectId && validIds.has(act.projectId)) {
-              if (!autoDue.includes(act.projectId)) {
-                autoDue.push(act.projectId);
-                autoOrigins[act.projectId] = {
-                  kind: act.kind === 'todo' ? 'todo' : act.kind === 'routine' ? 'routine' : 'suggestion',
-                  ...(act.todoId ? { todoId: act.todoId } : {}),
-                  ...(act.cardId ? { cardId: act.cardId } : {}),
-                  ...(act.cardItemKey ? { cardItemKey: act.cardItemKey } : {}),
-                  ...(act.suggestionId ? { suggestionId: act.suggestionId } : {}),
-                  ...(act.actionKey ? { actionKey: act.actionKey } : {}),
-                };
-              }
-            }
-          }
-        }
-        if (autoDue.length > 0) {
-          dueProjectIds = autoDue;
-          projectOrigins = autoOrigins;
-          selectedProjectIds = autoDue;
-        } else if (fallbackProjectId) {
-          selectedProjectIds = [fallbackProjectId];
-        } else {
-          selectedProjectIds = [];
-        }
+        selectedProjectIds = [];
       }
       if (projectParamField && selectedProjectIds.length > 0) {
         values[projectParamField.name] = selectedProjectIds[0];
@@ -252,11 +224,49 @@ export function MobileCockpit({ cockpit, projects, agents = [], now, restricted,
     }
   };
 
-  const handleSuggestionById = async (suggestionId: string, action: 'accept_todo' | 'dismiss') => {
-    setBusyId(`sug:${suggestionId}`);
+  const handleSnoozeDecision = async (id: string, mode: '4h' | 'tomorrow') => {
+    setBusyId(`snooze:${id}`);
     try {
-      await mobilePost(`/api/cockpit/suggestions/${encodeURIComponent(suggestionId)}/action`, { action });
-      if (action === 'accept_todo') onNotify('已加入今日待办');
+      await mobilePost('/api/cockpit/jarvis/snooze', { id, mode });
+      onNotify(mode === '4h' ? '已延后 4 小时' : '已延后至明天');
+    } catch (err) {
+      onNotify((err as Error).message);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleUnsnoozeAll = async () => {
+    setBusyId('unsnooze');
+    try {
+      await mobileDelete('/api/cockpit/jarvis/snooze');
+      onNotify('已恢复全部延后事项');
+    } catch (err) {
+      onNotify((err as Error).message);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleLaunchSite = async (projectIds: string[]) => {
+    setBusyId(projectIds.length === 1 ? `launch:${projectIds[0]}` : 'launch:batch');
+    try {
+      const res = await mobilePost<JarvisSiteLaunchResponse>('/api/cockpit/jarvis/launch-site', {
+        projectIds,
+        maxConcurrency: 3,
+      });
+      const handledIds = new Set(
+        res.results.filter((r) => r.status === 'started' || r.status === 'already_running').map((r) => r.projectId),
+      );
+      const queuedIds = res.results.filter((r) => r.status === 'queued_limit').map((r) => r.projectId);
+      setRemainingBatchIds((prev) => (queuedIds.length > 0 ? queuedIds : prev.filter((id) => !handledIds.has(id))));
+
+      const parts: string[] = [];
+      if (res.startedCount > 0) parts.push(`已发车 ${res.startedCount} 站`);
+      if (res.alreadyRunningCount > 0) parts.push(`在途 ${res.alreadyRunningCount} 站`);
+      if (res.queuedLimitCount > 0) parts.push(`剩余 ${res.queuedLimitCount} 站待续发`);
+      if (res.failedCount > 0) parts.push(`失败 ${res.failedCount} 站`);
+      onNotify(parts.join(' · ') || res.results[0]?.message || '发车完成');
     } catch (err) {
       onNotify((err as Error).message);
     } finally {
@@ -448,10 +458,7 @@ export function MobileCockpit({ cockpit, projects, agents = [], now, restricted,
             </button>
           </div>
         </div>
-        <div className="mob-butler-headline">{cockpit.briefing.headline}</div>
-        {cockpit.briefing.paragraphs.map((p, idx) => (
-          <p key={idx} className="mob-butler-para">{p}</p>
-        ))}
+        <div className="mob-butler-headline">{jarvis?.headline || cockpit.briefing.headline}</div>
         {restricted && (
           <div className="mob-butler-safe-note">安全模式 · 仅开放记待办/闪念、审批与白名单发车</div>
         )}
@@ -553,246 +560,208 @@ export function MobileCockpit({ cockpit, projects, agents = [], now, restricted,
         </section>
       )}
 
-      {/* 5. Theme Accordion (Server-derived single source of truth) */}
-      {lanes.length > 0 && (
-        <section className="mob-cockpit-block" data-testid="mobile-lanes">
-          <div className="mob-cockpit-sec-title">按主题推进</div>
-          {lanes.map((lane) => {
-            const isOpen = laneOpenMap[lane.groupId] !== undefined ? laneOpenMap[lane.groupId]! : !lane.collapsedByDefault;
-            const laneBatchGroups = new Map<
-              string,
-              { playbook: CockpitPlaybookView; projectIds: string[]; projectOrigins: Record<string, CockpitRunOrigin> }
-            >();
-            for (const act of lane.actions) {
-              if (act.liveState !== 'idle' || !act.playbookId || !act.projectId) continue;
-              const pb = playbooksById.get(act.playbookId);
-              if (!pb || pb.kind !== 'cli_session' || !pb.paramsSchema.some((s) => s.type === 'projectId')) continue;
-              let bucket = laneBatchGroups.get(pb.id);
-              if (!bucket) {
-                bucket = { playbook: pb, projectIds: [], projectOrigins: {} };
-                laneBatchGroups.set(pb.id, bucket);
-              }
-              if (!bucket.projectIds.includes(act.projectId)) {
-                bucket.projectIds.push(act.projectId);
-                bucket.projectOrigins[act.projectId] = {
-                  kind: act.kind === 'todo' ? 'todo' : act.kind === 'routine' ? 'routine' : 'suggestion',
-                  ...(act.todoId ? { todoId: act.todoId } : {}),
-                  ...(act.cardId ? { cardId: act.cardId } : {}),
-                  ...(act.cardItemKey ? { cardItemKey: act.cardItemKey } : {}),
-                  ...(act.suggestionId ? { suggestionId: act.suggestionId } : {}),
-                  ...(act.actionKey ? { actionKey: act.actionKey } : {}),
-                };
-              }
-            }
-            let laneBatch:
-              | { playbook: CockpitPlaybookView; projectIds: string[]; projectOrigins: Record<string, CockpitRunOrigin> }
-              | undefined;
-            for (const g of laneBatchGroups.values()) {
-              if (g.projectIds.length >= 2 && (!laneBatch || g.projectIds.length > laneBatch.projectIds.length)) {
-                laneBatch = g;
-              }
-            }
+      {/* 5. Converged Jarvis L1 Decisions (Anomalies / Due Reviews) */}
+      {((jarvis?.decisions.length ?? 0) > 0 || (jarvis?.snoozedCount ?? 0) > 0) && (
+        <section className="mob-cockpit-block" data-testid="mobile-jarvis-decisions">
+          <div className="mob-cockpit-sec-title">
+            <span>异常与复盘 ({jarvis?.decisions.length ?? 0})</span>
+            {(jarvis?.snoozedCount ?? 0) > 0 && (
+              <button
+                type="button"
+                className="mob-todo-act"
+                disabled={busyId === 'unsnooze'}
+                onClick={() => void handleUnsnoozeAll()}
+              >
+                恢复延后 ({jarvis!.snoozedCount})
+              </button>
+            )}
+          </div>
+          {(jarvis?.decisions ?? []).map((d) => {
+            const pb = d.playbookId ? playbooksById.get(d.playbookId) : undefined;
             return (
-              <div key={lane.groupId} className="mob-lane-card" data-testid={`mobile-lane-${lane.groupId}`}>
-                <button
-                  type="button"
-                  className="mob-lane-head"
-                  onClick={() => setLaneOpenMap((prev) => ({ ...prev, [lane.groupId]: !isOpen }))}
-                >
-                  <div className="mob-lane-head-main">
-                    <span className="mob-lane-chev">{isOpen ? '▾' : '▸'}</span>
-                    <strong>{lane.name}</strong>
-                    <span className="mob-sub">{lane.summary}</span>
-                  </div>
-                  {(lane.counts.running > 0 || lane.counts.needsYou > 0) && (
-                    <span className="mob-pill">{lane.counts.needsYou > 0 ? `需介入 ${lane.counts.needsYou}` : `进行中 ${lane.counts.running}`}</span>
-                  )}
-                </button>
-
-                {isOpen && (
-                  <div className="mob-lane-body">
-                    {laneBatch && (
-                      <button
-                        type="button"
-                        className="mob-btn is-primary mob-batch-btn"
-                        data-testid={`mobile-lane-batch-${lane.groupId}`}
-                        onClick={() =>
-                          openTrigger(laneBatch.playbook, undefined, undefined, {
-                            projectIds: laneBatch.projectIds,
-                            dueProjectIds: laneBatch.projectIds,
-                            projectOrigins: laneBatch.projectOrigins,
-                          })
-                        }
-                      >
-                        一键批量发车（{laneBatch.projectIds.length} 站待开局）
-                      </button>
-                    )}
-                    {lane.pulseCards.map((c) => (
-                      <div key={`${c.sourceKind}:${c.sourceId}:${c.id}`} className="mob-lane-pulse">
-                        <div className="mob-cockpit-card-head">
-                          <strong>{c.title}</strong>
-                          <span className="mob-sub">{c.sourceName}</span>
-                        </div>
-                        <p className="mob-cockpit-summary">{c.summary}</p>
-                        {c.metrics && c.metrics.length > 0 && (
-                          <div className="mob-cockpit-metrics">
-                            {c.metrics.slice(0, 3).map((m, i) => (
-                              <span key={i} className="mob-pill is-muted">{m.label} {m.value}</span>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    ))}
-
-                    {lane.actions.length > 0 && (
-                      <div className="mob-todo-card">
-                        {lane.actions.map((act) => {
-                          const todo = act.todoId ? todosById.get(act.todoId) : undefined;
-                          const pb = act.playbookId ? playbooksById.get(act.playbookId) : undefined;
-                          const canLaunch =
-                            pb &&
-                            act.liveState !== 'running' &&
-                            act.liveState !== 'needs_you' &&
-                            act.liveState !== 'review' &&
-                            act.liveState !== 'done';
-                          return (
-                            <div key={act.id} className="mob-todo-row">
-                              {act.kind === 'todo' && todo ? (
-                                <button
-                                  type="button"
-                                  className="mob-todo-check"
-                                  aria-label={`完成 ${act.title}`}
-                                  disabled={busyId === `todo:${todo.id}`}
-                                  onClick={() => void handleToggleTodo(todo)}
-                                >
-                                  <span className="mob-todo-circle" />
-                                </button>
-                              ) : (
-                                <span className={`mob-lane-dot is-${act.liveState}`} aria-hidden="true" />
-                              )}
-                              <div className="mob-todo-body">
-                                <div className="mob-todo-title">
-                                  {act.title}
-                                  {act.liveBadge && <span className="mob-pill is-muted mob-inline-pill">{act.liveBadge}</span>}
-                                </div>
-                                {(act.note || act.subtitle) && (
-                                  <div className="mob-todo-note">{act.note || act.subtitle}</div>
-                                )}
-                              </div>
-                              {canLaunch && (
-                                <button
-                                  type="button"
-                                  className="mob-todo-act is-accent"
-                                  onClick={() =>
-                                    openTrigger(
-                                      pb,
-                                      act.projectId ? { projectId: act.projectId } : undefined,
-                                      {
-                                        kind: act.kind === 'todo' ? 'todo' : act.kind === 'routine' ? 'routine' : 'suggestion',
-                                        ...(act.todoId ? { todoId: act.todoId } : {}),
-                                        ...(act.cardId ? { cardId: act.cardId } : {}),
-                                        ...(act.cardItemKey ? { cardItemKey: act.cardItemKey } : {}),
-                                        ...(act.suggestionId ? { suggestionId: act.suggestionId } : {}),
-                                        ...(act.actionKey ? { actionKey: act.actionKey } : {}),
-                                      },
-                                    )
-                                  }
-                                >
-                                  发车
-                                </button>
-                              )}
-                              {act.kind === 'suggestion' && act.suggestionId && (
-                                <button
-                                  type="button"
-                                  className="mob-todo-act"
-                                  disabled={busyId === `sug:${act.suggestionId}`}
-                                  onClick={() => void handleSuggestionById(act.suggestionId!, 'accept_todo')}
-                                >
-                                  采纳
-                                </button>
-                              )}
-                              {act.kind === 'todo' && todo && (
-                                <button
-                                  type="button"
-                                  className="mob-todo-act is-muted"
-                                  onClick={() => void handleDeleteTodo(todo)}
-                                >
-                                  删
-                                </button>
-                              )}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-
-                    {lane.actions.length === 0 && lane.pulseCards.length === 0 && (
-                      <div className="mob-sub">该主题今天安静，暂无待推进事项。</div>
-                    )}
-                  </div>
-                )}
+              <div key={d.id} className={`mob-cockpit-card ${d.severity === 'urgent' ? 'is-approval' : 'is-warn'}`}>
+                <div className="mob-cockpit-card-head">
+                  <strong>{d.title}</strong>
+                  {d.badge && <span className="mob-pill is-warn">{d.badge}</span>}
+                </div>
+                {d.detail && <p className="mob-cockpit-summary">{d.detail.slice(0, 180)}</p>}
+                <div className="mob-cockpit-actions">
+                  {d.source === 'site-probe' && d.projectId ? (
+                    <button
+                      type="button"
+                      className="mob-btn is-primary"
+                      disabled={busyId !== null}
+                      onClick={() => void handleLaunchSite([d.projectId!])}
+                    >
+                      {d.launchLabel || '一键修复'}
+                    </button>
+                  ) : pb ? (
+                    <button
+                      type="button"
+                      className="mob-btn is-primary"
+                      onClick={() => openTrigger(pb, d.projectId ? { projectId: d.projectId } : undefined, { kind: 'routine' })}
+                    >
+                      {d.launchLabel || '去发车'}
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="mob-btn"
+                    disabled={busyId === `snooze:${d.id}`}
+                    onClick={() => void handleSnoozeDecision(d.id, '4h')}
+                  >
+                    延后 4h
+                  </button>
+                </div>
               </div>
             );
           })}
         </section>
       )}
 
-      {/* 6. Personal Unassigned Todos */}
-      {personalActions.length > 0 && (
+      {/* 6. L2 One-Click Launchpad (Daily-Checklist Sites) */}
+      {(jarvis?.launchpad.length ?? 0) > 0 && (() => {
+        const allSites = jarvis!.launchpad;
+        const attnSites = allSites.filter((s) => s.needsAttention || s.liveState === 'running' || s.liveState === 'needs_you' || s.liveState === 'review');
+        const greenSites = allSites.filter((s) => !attnSites.includes(s));
+        const renderSite = (s: typeof allSites[number]) => (
+          <div key={s.projectId} className="mob-todo-row">
+            <span className={`mob-lane-dot is-${s.liveState === 'idle' && s.probeStatus === 'alert' ? 'failed' : s.liveState}`} aria-hidden="true" />
+            <div className="mob-todo-body">
+              <div className="mob-todo-title">
+                {s.projectName}
+                <span className="mob-pill is-muted mob-inline-pill">
+                  {s.liveState === 'running' ? '进行中' : s.liveState === 'done' ? '今日已跑' : s.attentionReason || '探针全绿'}
+                </span>
+              </div>
+              {s.probeSummary && <div className="mob-todo-note">{s.probeSummary}</div>}
+            </div>
+            {s.liveState !== 'running' && s.liveState !== 'needs_you' && s.liveState !== 'review' && (
+              <button
+                type="button"
+                className="mob-todo-act is-accent"
+                disabled={busyId !== null}
+                onClick={() => void handleLaunchSite([s.projectId])}
+              >
+                发车
+              </button>
+            )}
+          </div>
+        );
+        const attnIdleIds = attnSites
+          .filter((s) => s.liveState === 'idle' || s.liveState === 'failed')
+          .map((s) => s.projectId);
+        return (
+          <section className="mob-cockpit-block" data-testid="mobile-jarvis-launchpad">
+            <div className="mob-cockpit-sec-title">
+              <span>一键发车台 ({attnSites.length} 待关注)</span>
+              {attnIdleIds.length >= 2 && (
+                <button
+                  type="button"
+                  className="mob-todo-act is-accent"
+                  data-testid="mobile-jarvis-batch-launch"
+                  disabled={busyId !== null}
+                  onClick={() => void handleLaunchSite(attnIdleIds)}
+                >
+                  {attnIdleIds.length > 3 ? `先发 3/${attnIdleIds.length} 站` : `全发 (${attnIdleIds.length})`}
+                </button>
+              )}
+            </div>
+            {remainingBatchIds.length > 0 && (
+              <div className="mob-cockpit-banner is-warn">
+                <span>剩余 {remainingBatchIds.length} 站待续发</span>
+                <button
+                  type="button"
+                  className="mob-todo-act is-accent"
+                  disabled={busyId !== null}
+                  onClick={() => void handleLaunchSite(remainingBatchIds)}
+                >
+                  继续发车 ({remainingBatchIds.length})
+                </button>
+              </div>
+            )}
+            {attnSites.length > 0 && <div className="mob-todo-card">{attnSites.map(renderSite)}</div>}
+            {greenSites.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  className="mob-lane-toggle-bar"
+                  onClick={() => setShowGreenSites((v) => !v)}
+                >
+                  <span>其余 {greenSites.length} 站探针全绿</span>
+                  <span>{showGreenSites ? '收起' : '展开'}</span>
+                </button>
+                {showGreenSites && <div className="mob-todo-card">{greenSites.map(renderSite)}</div>}
+              </>
+            )}
+          </section>
+        );
+      })()}
+
+      {/* 7. Personal Todos */}
+      {openTodos.length > 0 && (
         <section className="mob-cockpit-block">
-          <div className="mob-cockpit-sec-title">个人待办 ({personalActions.length})</div>
+          <div className="mob-cockpit-sec-title">今日待办 ({openTodos.length})</div>
           <div className="mob-todo-card">
-            {personalActions.map((act) => {
-              const todo = act.todoId ? todosById.get(act.todoId) : undefined;
-              const pb = act.playbookId ? playbooksById.get(act.playbookId) : undefined;
+            {openTodos.map((todo) => {
+              const pb = todo.playbookId ? playbooksById.get(todo.playbookId) : undefined;
               return (
-                <div key={act.id} className="mob-todo-row">
-                  {todo && (
-                    <button
-                      type="button"
-                      className="mob-todo-check"
-                      aria-label={`完成 ${act.title}`}
-                      disabled={busyId === `todo:${todo.id}`}
-                      onClick={() => void handleToggleTodo(todo)}
-                    >
-                      <span className="mob-todo-circle" />
-                    </button>
-                  )}
+                <div key={todo.id} className="mob-todo-row">
+                  <button
+                    type="button"
+                    className="mob-todo-check"
+                    aria-label={`完成 ${todo.title}`}
+                    disabled={busyId === `todo:${todo.id}`}
+                    onClick={() => void handleToggleTodo(todo)}
+                  >
+                    <span className="mob-todo-circle" />
+                  </button>
                   <div className="mob-todo-body">
-                    <div className="mob-todo-title">
-                      {act.title}
-                      {act.liveBadge && <span className="mob-pill is-muted mob-inline-pill">{act.liveBadge}</span>}
-                    </div>
-                    {(act.note || act.subtitle) && <div className="mob-todo-note">{act.note || act.subtitle}</div>}
+                    <div className="mob-todo-title">{todo.title}</div>
+                    {todo.note && <div className="mob-todo-note">{todo.note}</div>}
                   </div>
-                  {pb && act.liveState === 'idle' && (
+                  {pb && (
                     <button
                       type="button"
                       className="mob-todo-act is-accent"
                       onClick={() =>
-                        openTrigger(pb, act.projectId ? { projectId: act.projectId } : undefined, {
+                        openTrigger(pb, todo.projectId ? { projectId: todo.projectId } : undefined, {
                           kind: 'todo',
-                          ...(act.todoId ? { todoId: act.todoId } : {}),
-                          ...(act.actionKey ? { actionKey: act.actionKey } : {}),
+                          todoId: todo.id,
                         })
                       }
                     >
                       发车
                     </button>
                   )}
-                  {todo && (
-                    <>
-                      <button type="button" className="mob-todo-act" onClick={() => void handleSnoozeTodo(todo)}>
-                        明天
-                      </button>
-                      <button type="button" className="mob-todo-act is-muted" onClick={() => void handleDeleteTodo(todo)}>
-                        删
-                      </button>
-                    </>
-                  )}
+                  <button type="button" className="mob-todo-act" onClick={() => void handleSnoozeTodo(todo)}>
+                    明天
+                  </button>
+                  <button type="button" className="mob-todo-act is-muted" onClick={() => void handleDeleteTodo(todo)}>
+                    删
+                  </button>
                 </div>
               );
             })}
+          </div>
+        </section>
+      )}
+
+      {/* 8. Serene Sanctuary Study Slot (Zero badges, zero streaks) */}
+      {(jarvis?.study.length ?? 0) > 0 && (
+        <section className="mob-cockpit-block" data-testid="mobile-jarvis-sanctuary">
+          <div className="mob-cockpit-sec-title">静谧学习 · 随时接续</div>
+          <div className="mob-todo-card">
+            {jarvis!.study.map((st) => (
+              <div key={st.id} className="mob-todo-row">
+                <div className="mob-todo-body">
+                  <div className="mob-todo-title">
+                    {st.label} · {st.title}
+                  </div>
+                  <div className="mob-todo-note">{st.subtitle}</div>
+                </div>
+              </div>
+            ))}
           </div>
         </section>
       )}
@@ -919,7 +888,7 @@ export function MobileCockpit({ cockpit, projects, agents = [], now, restricted,
                   {triggerSheet.batchResult.results.map((item) => (
                     <div key={item.projectId} className="mob-batch-result-row">
                       <div>
-                        <strong>{item.projectName}</strong>
+                        <strong data-private={projectPrivacyAttr(projects.find((x) => x.id === item.projectId))}>{item.projectName}</strong>
                         <span className="mob-pill is-muted mob-inline-pill">{item.agent}</span>
                       </div>
                       <span className="mob-sub">
@@ -1015,7 +984,7 @@ export function MobileCockpit({ cockpit, projects, agents = [], now, restricted,
                                 checked={checked}
                                 onChange={() => toggleProject(p.id)}
                               />
-                              <span>{p.name}</span>
+                              <span data-private={projectPrivacyAttr(p)}>{p.name}</span>
                               {dueSet.has(p.id) && <span className="mob-pill is-muted mob-inline-pill">待开局</span>}
                             </label>
                             {checked && triggerSheet.showPerProjectAgent && availableAgents.length > 1 && (

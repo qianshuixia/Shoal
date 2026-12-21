@@ -2788,15 +2788,35 @@ export interface CockpitCardMetric {
   tone?: CockpitTone;
 }
 
+export type JarvisAlertSeverity = 'urgent' | 'warn' | 'info';
+export type JarvisAlertCategory =
+  | 'approval'
+  | 'exception'
+  | 'review_due'
+  | 'experiment_ready'
+  | 'backlink_anomaly'
+  | 'site_probe'
+  | 'creator_due'
+  | 'radar';
+
 export interface CockpitCardItem {
   title: string;
   subtitle?: string;
   badge?: string;
   tone?: CockpitTone;
+  dedupeKey?: string;
   projectId?: string;
   projectPath?: string; // desktop-only hint resolved via canonicalPath; omitted on mobile
   sessionId?: string; // dynamically overlaid live session id when linked project has activity today
   liveStatus?: 'running' | 'needs_you' | 'review' | 'done';
+  // Optional Jarvis convergence hints from connectors (strictly validated server-side; desktop routing stripped on mobile)
+  category?: JarvisAlertCategory;
+  pluginId?: string;
+  pluginRoute?: string;
+  playbookId?: string;
+  playbookParams?: Record<string, unknown>;
+  launchLabel?: string;
+  nonIdempotent?: boolean;
 }
 
 export interface CockpitSuggestedPlaybook {
@@ -3195,9 +3215,132 @@ export interface ButlerBriefing {
   error?: string;
 }
 
+export type CockpitPluginIcon = 'chart' | 'link' | 'video' | 'book' | 'grid';
+export type CockpitPluginServiceState = 'stopped' | 'starting' | 'running' | 'external' | 'crashed';
+
+export interface CockpitPluginView {
+  id: string;
+  name: string;
+  description?: string;
+  icon?: CockpitPluginIcon;
+  order: number;
+  url: string;
+  startMode: 'eager' | 'on-demand';
+  hasService: boolean;
+  serviceState?: CockpitPluginServiceState;
+  serviceManaged?: boolean;
+  serviceRestarts?: number;
+  serviceError?: string;
+}
+
+export interface JarvisDecisionItem {
+  id: string; // canonical dedupe key: `${source}:${entityId}:${issueType}`
+  source: 'site-data-hub' | 'linkbase' | 'creator-ops' | 'site-probe' | 'fuxi' | 'cockpit';
+  category: JarvisAlertCategory;
+  severity: JarvisAlertSeverity;
+  title: string;
+  detail?: string;
+  badge?: string;
+  nonIdempotent?: boolean;
+  undoHint?: string;
+  projectId?: string;
+  projectName?: string;
+  playbookId?: string;
+  playbookParams?: Record<string, unknown>;
+  launchLabel?: string;
+  pluginId?: string; // desktop-only; omitted on mobile
+  pluginRoute?: string; // desktop-only; omitted on mobile
+  pluginLabel?: string;
+  liveState?: ButlerLiveState;
+  linkedTaskId?: string;
+  linkedSessionId?: string; // desktop-only; omitted on mobile
+  updatedAt: number;
+}
+
+export type JarvisProbeStatus = 'green' | 'warn' | 'alert' | 'pending' | 'error';
+
+export interface JarvisLaunchpadSite {
+  projectId: string;
+  projectName: string;
+  domain?: string;
+  tier?: string;
+  probeStatus: JarvisProbeStatus;
+  probeSummary?: string;
+  todayRule?: string;
+  probeUpdatedAt?: number;
+  needsAttention: boolean;
+  attentionReason?: string;
+  hasProbeScript: boolean;
+  liveState: ButlerLiveState;
+  linkedTaskId?: string;
+  linkedSessionId?: string; // desktop-only; omitted on mobile
+  playbookId?: string;
+}
+
+export interface JarvisStudyItem {
+  id: 'guoxue' | 'overseas';
+  label: string;
+  title: string;
+  subtitle: string;
+  pluginId?: string; // desktop-only; omitted on mobile
+  pluginRoute?: string; // desktop-only; omitted on mobile
+  projectId?: string;
+  updatedAt?: number;
+}
+
+export interface JarvisPluginBadge {
+  pluginId: string;
+  count: number;
+  tone: 'danger' | 'warn' | 'info' | 'none';
+}
+
+export interface JarvisReviewLaunch {
+  dueCount: number;
+  readyExperimentsCount: number;
+  summary: string;
+  projectId?: string;
+  playbookId?: string;
+  pluginId?: string; // desktop-only; omitted on mobile
+  pluginRoute?: string; // desktop-only; omitted on mobile
+}
+
+export interface JarvisSnapshot {
+  headline: string;
+  allClear: boolean;
+  decisions: JarvisDecisionItem[];
+  snoozedCount: number;
+  launchpad: JarvisLaunchpadSite[];
+  probesRunning: boolean;
+  probesLastRunAt?: number;
+  reviewLaunch?: JarvisReviewLaunch;
+  study: JarvisStudyItem[];
+  pluginBadges?: Record<string, JarvisPluginBadge>; // desktop-only; omitted on mobile
+}
+
+export interface JarvisSiteLaunchResultItem {
+  projectId: string;
+  projectName: string;
+  agent: AgentKind;
+  status: 'started' | 'already_running' | 'queued_limit' | 'failed';
+  taskId?: string;
+  sessionId?: string; // desktop-only; omitted on mobile
+  runId?: string;
+  code?: string;
+  message?: string;
+}
+
+export interface JarvisSiteLaunchResponse {
+  startedCount: number;
+  alreadyRunningCount: number;
+  queuedLimitCount: number;
+  failedCount: number;
+  maxConcurrency: number;
+  results: JarvisSiteLaunchResultItem[];
+}
+
 export interface CockpitSnapshot {
   configured: boolean; // true whenever <stateDir>/cockpit.json file exists (fail-closed)
-  assistantName: string; // display name for personal assistant home tab (default '管家')
+  assistantName: string; // display name for personal assistant home tab (default '贾维斯')
   configError?: string;
   configWarnings: string[];
   timezone: string;
@@ -3211,6 +3354,7 @@ export interface CockpitSnapshot {
   runs: CockpitRunView[];
   pendingApprovals: CockpitApprovalView[];
   locks: CockpitLockView[]; // desktop-only; empty on mobile
+  plugins?: CockpitPluginView[]; // desktop-only local loopback web plugins; omitted on mobile
   quotaPools: CockpitQuotaPoolView[];
   briefing: ButlerBriefing;
   briefingGenerating: boolean;
@@ -3221,6 +3365,7 @@ export interface CockpitSnapshot {
   personalActions: ButlerActionView[];
   personalDoneToday: ButlerActionView[];
   projectSignals: Record<string, ButlerProjectSignal>;
+  jarvis?: JarvisSnapshot;
   ideaCaptureEnabled: boolean;
   updatedAt: number;
 }

@@ -1811,12 +1811,12 @@ export function SettingsView({
               <div className="settings-item">
                 <div className="settings-item-info">
                   <div className="settings-item-title setting-row">
-                    <label htmlFor="setting-show-cockpit-input" className="settings-item-label">显示个人管家页签</label>
+                    <label htmlFor="setting-show-cockpit-input" className="settings-item-label">显示贾维斯总控页签</label>
                   </div>
                   <span className="settings-item-desc">
                     {cockpitConfigured
-                      ? '已检测到 cockpit.json，默认开启；关闭后可隐藏顶栏「管家」页签，退回纯净工作台'
-                      : '未配置 cockpit.json 时默认隐藏，保持原版工作台；开启后可在顶栏使用轻量今日待办与待处理聚合'}
+                      ? '已检测到 cockpit.json，默认开启；关闭后可隐藏顶栏「贾维斯」页签（融合决策与数据中台），退回纯净工作台'
+                      : '未配置 cockpit.json 时默认隐藏，保持原版工作台；开启后可在顶栏使用轻量今日决策与待办聚合'}
                   </span>
                 </div>
                 <input

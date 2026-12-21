@@ -67,18 +67,22 @@ const MIME: Record<string, string> = {
   '.woff': 'font/woff', '.woff2': 'font/woff2', '.map': 'application/json', '.txt': 'text/plain; charset=utf-8',
 };
 
-const staticHeaders = {
-  'Content-Security-Policy': [
-    "default-src 'self'",
-    process.env.WORKBENCH_DEV === '1' ? "script-src 'self' 'unsafe-inline' 'unsafe-eval'" : "script-src 'self'",
-    "style-src 'self' 'unsafe-inline'", "img-src 'self' data: blob:", "font-src 'self' data:",
-    "connect-src 'self' ws://127.0.0.1:* ws://localhost:*" + (process.env.WORKBENCH_DEV === '1' ? ' http://127.0.0.1:* http://localhost:*' : ''),
-    "worker-src 'self' blob:", "media-src 'self' blob:", "object-src 'none'", "base-uri 'none'", "frame-ancestors 'none'",
-  ].join('; '),
-  'X-Content-Type-Options': 'nosniff',
-  'X-Frame-Options': 'DENY',
-  'Referrer-Policy': 'no-referrer',
-};
+function buildStaticHeaders(frameOrigins: readonly string[] = []): Record<string, string> {
+  const frameSrc = frameOrigins.length > 0 ? `frame-src 'self' ${frameOrigins.join(' ')}` : "frame-src 'self'";
+  return {
+    'Content-Security-Policy': [
+      "default-src 'self'",
+      process.env.WORKBENCH_DEV === '1' ? "script-src 'self' 'unsafe-inline' 'unsafe-eval'" : "script-src 'self'",
+      "style-src 'self' 'unsafe-inline'", "img-src 'self' data: blob:", "font-src 'self' data:",
+      "connect-src 'self' ws://127.0.0.1:* ws://localhost:*" + (process.env.WORKBENCH_DEV === '1' ? ' http://127.0.0.1:* http://localhost:*' : ''),
+      frameSrc,
+      "worker-src 'self' blob:", "media-src 'self' blob:", "object-src 'none'", "base-uri 'none'", "frame-ancestors 'none'",
+    ].join('; '),
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer',
+  };
+}
 
 class HttpError extends Error {
   status: number;
@@ -1825,6 +1829,10 @@ export function createApp(cfg: AppConfig) {
       const runGet = pathname.match(/^\/api\/cockpit\/runs\/([^/]+)$/);
       if (method === 'GET' && runGet) return send(res, 200, cockpit.getRunView(safeDecode(runGet[1])));
       if (method === 'POST' && pathname === '/api/cockpit/reload') return send(res, 200, cockpit.reloadConfig());
+      const pluginStart = pathname.match(/^\/api\/cockpit\/plugins\/([^/]+)\/start$/);
+      if (method === 'POST' && pluginStart) return send(res, 200, await cockpit.startPlugin(safeDecode(pluginStart[1])));
+      const pluginRestart = pathname.match(/^\/api\/cockpit\/plugins\/([^/]+)\/restart$/);
+      if (method === 'POST' && pluginRestart) return send(res, 200, await cockpit.restartPlugin(safeDecode(pluginRestart[1])));
       const connRefresh = pathname.match(/^\/api\/cockpit\/connectors\/([^/]+)\/refresh$/);
       if (method === 'POST' && connRefresh) return send(res, 200, await cockpit.refreshConnector(safeDecode(connRefresh[1])));
       const pbTrigger = pathname.match(/^\/api\/cockpit\/playbooks\/([^/]+)\/trigger$/);
@@ -1948,6 +1956,37 @@ export function createApp(cfg: AppConfig) {
       }
       if (method === 'DELETE' && grpMatch) {
         return send(res, 200, cockpit.deleteGroup(safeDecode(grpMatch[1])));
+      }
+      if (method === 'POST' && pathname === '/api/cockpit/jarvis/probes/run') {
+        return send(res, 200, await cockpit.runJarvisProbes());
+      }
+      if (method === 'POST' && pathname === '/api/cockpit/jarvis/snooze') {
+        const id = typeof body.id === 'string' ? body.id : '';
+        const mode = body.mode === '4h' ? '4h' : 'tomorrow';
+        return send(res, 200, cockpit.snoozeJarvisDecision({ id, mode, source: 'desktop', actorId: 'desktop' }));
+      }
+      if (method === 'DELETE' && pathname === '/api/cockpit/jarvis/snooze') {
+        const id = new URL(req.url ?? '/', 'http://x').searchParams.get('id') || (typeof body.id === 'string' ? body.id : undefined);
+        return send(res, 200, cockpit.unsnoozeJarvisDecision({ id, source: 'desktop', actorId: 'desktop' }));
+      }
+      if (method === 'POST' && pathname === '/api/cockpit/jarvis/launch-site') {
+        const projectIds = Array.isArray(body.projectIds)
+          ? body.projectIds.filter((x): x is string => typeof x === 'string')
+          : typeof body.projectId === 'string'
+            ? [body.projectId]
+            : [];
+        const agent = typeof body.agent === 'string' ? body.agent : undefined;
+        const forceOnLowQuota = body.forceOnLowQuota === true;
+        const maxConcurrency = typeof body.maxConcurrency === 'number' ? body.maxConcurrency : undefined;
+        const out = cockpit.launchJarvisSite({
+          projectIds,
+          agent,
+          forceOnLowQuota,
+          maxConcurrency,
+          source: 'desktop',
+          actorId: 'desktop',
+        });
+        return send(res, 200, out);
       }
       throw new HttpError(404, '未找到总控台接口');
     }
@@ -2870,14 +2909,15 @@ export function createApp(cfg: AppConfig) {
   function serveStatic(req: http.IncomingMessage, res: http.ServerResponse, pathname: string) {
     const decodedPath = safeDecode(pathname);
     if (decodedPath.includes('\0')) throw new HttpError(400, '路径参数无效');
+    const secHeaders = buildStaticHeaders(cockpit?.getAllowedPluginFrameOrigins() ?? []);
     if (!fs.existsSync(path.join(DIST, 'index.html'))) {
-      res.writeHead(404, { ...staticHeaders, 'content-type': 'text/plain; charset=utf-8' }).end('web/dist 不存在，请先运行 npm run build');
+      res.writeHead(404, { ...secHeaders, 'content-type': 'text/plain; charset=utf-8' }).end('web/dist 不存在，请先运行 npm run build');
       return;
     }
     let file = path.join(DIST, decodedPath);
     const inside = file === DIST || file.startsWith(DIST + path.sep);
     if (!inside || !fs.existsSync(file) || !fs.statSync(file).isFile()) file = path.join(DIST, 'index.html'); // SPA fallback
-    res.writeHead(200, { ...staticHeaders, 'content-type': MIME[path.extname(file).toLowerCase()] ?? 'application/octet-stream' });
+    res.writeHead(200, { ...secHeaders, 'content-type': MIME[path.extname(file).toLowerCase()] ?? 'application/octet-stream' });
     if (req.method === 'HEAD') res.end();
     // pipeline: a read error (file replaced by a rebuild mid-request) ends this response instead of crashing the server.
     else pipeline(fs.createReadStream(file), res, e => { if (e && e.code !== 'ERR_STREAM_PREMATURE_CLOSE') console.warn('[static]', file, e.message); });

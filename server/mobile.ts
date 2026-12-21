@@ -51,6 +51,7 @@ import { createCfAccessVerifier, createTunnelManager, extractTunnelToken, normal
 import {
   projectBatchTriggerResponseForMobile,
   projectCockpitSnapshotForMobile,
+  projectJarvisSiteLaunchForMobile,
   projectRunForMobile,
   projectTodoForMobile,
   type CockpitController,
@@ -1420,6 +1421,7 @@ export function createMobileController(handlers: MobileHandlers) {
       pathname === '/api/clipboard/image' ||
       pathname === '/api/attachments/file' ||
       pathname === '/api/usage' ||
+      pathname.startsWith('/api/usage/') ||
       pathname === '/api/settings' ||
       pathname === '/api/clis' ||
       pathname.startsWith('/api/clis/') ||
@@ -1634,6 +1636,45 @@ export function createMobileController(handlers: MobileHandlers) {
           message: out.storedExternally ? '已同步写入外部知识库' : '已保存至本机闪念记录',
           id: out.id,
         });
+      }
+      if (method === 'POST' && pathname === '/api/cockpit/jarvis/probes/run') {
+        assertDeviceAuthorized(device.id, 'any');
+        const snap = await cockpit.runJarvisProbes('mobile');
+        assertDeviceAuthorized(device.id, 'any');
+        return sendJson(res, 200, projectCockpitSnapshotForMobile(snap, mobileScrubber()));
+      }
+      if (method === 'POST' && pathname === '/api/cockpit/jarvis/snooze') {
+        assertDeviceAuthorized(device.id, 'any');
+        const id = typeof body.id === 'string' ? body.id : '';
+        const mode = body.mode === '4h' ? '4h' : 'tomorrow';
+        const snap = cockpit.snoozeJarvisDecision({ id, mode, source: 'mobile', actorId: device.id });
+        return sendJson(res, 200, projectCockpitSnapshotForMobile(snap, mobileScrubber()));
+      }
+      if (method === 'DELETE' && pathname === '/api/cockpit/jarvis/snooze') {
+        assertDeviceAuthorized(device.id, 'any');
+        const id = new URL(req.url ?? '/', 'http://x').searchParams.get('id') || (typeof body.id === 'string' ? body.id : undefined);
+        const snap = cockpit.unsnoozeJarvisDecision({ id, source: 'mobile', actorId: device.id });
+        return sendJson(res, 200, projectCockpitSnapshotForMobile(snap, mobileScrubber()));
+      }
+      if (method === 'POST' && pathname === '/api/cockpit/jarvis/launch-site') {
+        assertDeviceAuthorized(device.id, 'any');
+        const projectIds = Array.isArray(body.projectIds)
+          ? body.projectIds.filter((x): x is string => typeof x === 'string')
+          : typeof body.projectId === 'string'
+            ? [body.projectId]
+            : [];
+        const agent = typeof body.agent === 'string' ? body.agent : undefined;
+        const forceOnLowQuota = body.forceOnLowQuota === true;
+        const maxConcurrency = typeof body.maxConcurrency === 'number' ? body.maxConcurrency : undefined;
+        const out = cockpit.launchJarvisSite({
+          projectIds,
+          agent,
+          forceOnLowQuota,
+          maxConcurrency,
+          source: 'mobile',
+          actorId: device.id,
+        });
+        return sendJson(res, 200, projectJarvisSiteLaunchForMobile(out, mobileScrubber()));
       }
       throw new MobileGatewayError(403, '手机端网关已禁用此接口');
     }

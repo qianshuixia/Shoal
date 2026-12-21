@@ -245,8 +245,22 @@ process.stdout.write(JSON.stringify({
     const page = await desktopCtx.newPage();
     await page.goto(mainOrigin);
 
-    // Configured Shoal auto-lands on the '管家' home view
+    // Top bar puts '工作台' FIRST as default landing view, followed by fused '贾维斯' tab (no separate tab-plugins)
+    await expect(page.getByTestId('tab-work')).toHaveAttribute('aria-selected', 'true', { timeout: 10_000 });
+    await expect(page.getByTestId('tab-cockpit')).toBeVisible();
+    await expect(page.getByTestId('tab-plugins')).toHaveCount(0);
+    await expect(page.getByTestId('sidebar-group-toggle')).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByTestId('side-track-web')).toBeVisible();
+
+    // Verify tab order: '工作台' precedes '贾维斯'
+    const workBox = await page.getByTestId('tab-work').boundingBox();
+    const jarvisBox = await page.getByTestId('tab-cockpit').boundingBox();
+    expect(workBox && jarvisBox && workBox.x < jarvisBox.x).toBe(true);
+
+    // Switch to '贾维斯' fused command hub
+    await page.getByTestId('tab-cockpit').click();
     await expect(page.getByTestId('cockpit-view')).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByTestId('jarvis-subtab-overview')).toHaveAttribute('aria-selected', 'true');
     await expect(page.getByTestId('butler-brief')).toBeVisible();
     await expect(page.getByTestId('butler-cmdbar')).toBeVisible();
 
@@ -262,27 +276,20 @@ process.stdout.write(JSON.stringify({
     await expect(page.getByTestId('cockpit-track-tools')).toBeVisible();
     await page.getByTestId('butler-drawer-projects').getByRole('button', { name: '关闭' }).click();
 
-    // Switch to '工作台' to verify sidebar track grouping still works cleanly
-    await page.getByTestId('tab-work').click();
-    await expect(page.getByTestId('sidebar-group-toggle')).toBeVisible({ timeout: 10_000 });
-    await expect(page.getByTestId('side-track-web')).toBeVisible();
-
-    // Switch back to '管家'
-    await page.getByTestId('tab-cockpit').click();
-    await expect(page.getByTestId('cockpit-view')).toBeVisible();
-
-    // Refresh connectors -> healthy pulse card + isolated degraded card appear inside their respective theme lanes
+    // Refresh connectors -> degraded connector surfaces cleanly into converged L1 inbox without noisy pulse wall
     await page.getByTestId('cockpit-refresh-connectors').click();
-    await expect(page.getByTestId('butler-lane-web').getByText('外链进度总览（只读）').first()).toBeVisible({ timeout: 10_000 });
-    await expect(page.getByTestId('butler-lane-tools').getByText('离线测试连接器 · 连接器异常降级')).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByTestId('butler-decisions').getByText('离线测试连接器 · 连接器异常')).toBeVisible({ timeout: 10_000 });
 
-    // Open pulse detail drawer to verify 2-line stacked items never get squished
-    await page.getByTestId('cockpit-card-backlinks-summary').click();
-    await expect(page.getByTestId('butler-drawer-card')).toBeVisible();
-    await expect(page.getByTestId('butler-drawer-card').getByText('Alpha Site · 目录补链')).toBeVisible();
-    await page.getByTestId('butler-drawer-card').getByRole('button', { name: '关闭' }).click();
+    // Trigger daily-growth-brief playbook -> generates pending approval card in L1 inbox
+    await page.getByTestId('playbook-btn-daily-growth-brief').first().click();
+    await page.getByRole('button', { name: '确认发车' }).click();
+    await expect(page.getByText('确认归档今日增长草稿')).toBeVisible({ timeout: 10_000 });
 
-    // Trigger daily-growth-brief playbook directly from the theme ActionRow -> generates pending approval card
+    // Verify desktop 2-step approval works cleanly (runId/version/contentSha256/nonce contract), then trigger a fresh one for mobile verification
+    await page.getByRole('button', { name: '通过并执行' }).first().click();
+    await page.getByRole('button', { name: '确认产物无误并执行' }).first().click();
+    await expect(page.getByText('确认归档今日增长草稿')).toHaveCount(0, { timeout: 10_000 });
+
     await page.getByTestId('playbook-btn-daily-growth-brief').first().click();
     await page.getByRole('button', { name: '确认发车' }).click();
     await expect(page.getByText('确认归档今日增长草稿')).toBeVisible({ timeout: 10_000 });
@@ -326,7 +333,7 @@ process.stdout.write(JSON.stringify({
     await expect(mobPage.getByTestId('mobile-new-task-btn')).toHaveCount(0);
     await expect(mobPage.getByText('确认归档今日增长草稿')).toBeVisible();
     await expect(mobPage.getByText('核对今日增长指标')).toBeVisible();
-    await expect(mobPage.getByText('外链进度总览（只读）').first()).toBeVisible();
+    await expect(mobPage.getByText('离线测试连接器 · 连接器异常')).toBeVisible();
 
     // Check zero horizontal overflow on 390px viewport
     const overflow = await mobPage.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1);
@@ -352,7 +359,11 @@ process.stdout.write(JSON.stringify({
   } finally {
     child.kill();
     await new Promise(r => setTimeout(r, 300));
-    fs.rmSync(stateDir, { recursive: true, force: true });
+    try {
+      fs.rmSync(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+    } catch {
+      // ignore transient Windows file handle during child exit
+    }
   }
 });
 
@@ -397,6 +408,10 @@ test('Clean install without cockpit.json hides Butler tab by default and toggles
   } finally {
     child.kill();
     await new Promise(r => setTimeout(r, 300));
-    fs.rmSync(stateDir, { recursive: true, force: true });
+    try {
+      fs.rmSync(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+    } catch {
+      // ignore transient Windows file handle during child exit
+    }
   }
 });

@@ -8,6 +8,7 @@ import type {
   CockpitPlaybookParamSchema,
   CockpitPlaybookQuotaGuard,
   CockpitPlaybookView,
+  CockpitPluginIcon,
   CockpitProjectGroup,
   CockpitProjectGroupLink,
   CockpitRegistryProjectView,
@@ -78,6 +79,33 @@ export interface CockpitScheduleConfig {
   enabled: boolean;
 }
 
+export interface CockpitServiceConfig {
+  id: string;
+  name: string;
+  command: string[];
+  cwd?: string;
+  env?: Record<string, string>;
+  healthUrl?: string;
+  startupTimeoutMs: number;
+  restartOnExit: boolean;
+  startMode: 'eager' | 'on-demand';
+  enabled: boolean;
+  configHash: string;
+}
+
+export interface CockpitPluginConfig {
+  id: string;
+  name: string;
+  description?: string;
+  icon: CockpitPluginIcon;
+  order: number;
+  url: string;
+  origin: string;
+  serviceId?: string;
+  startMode: 'eager' | 'on-demand';
+  enabled: boolean;
+}
+
 export interface RegistryProjectEntry {
   id: string;
   name: string;
@@ -130,6 +158,8 @@ export interface LoadedCockpitConfig {
   playbooksById: Map<string, CockpitPlaybookConfig>;
   schedules: CockpitScheduleConfig[];
   schedulesById: Map<string, CockpitScheduleConfig>;
+  services: CockpitServiceConfig[];
+  plugins: CockpitPluginConfig[];
 }
 
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/;
@@ -141,7 +171,7 @@ const MIN_COMPILED_MEMORY_MAX_BYTES = 512;
 const MAX_COMPILED_MEMORY_MAX_BYTES = 16384;
 const MAX_COMPILED_MEMORY_SINGLE_FILE_BYTES = 256 * 1024;
 const DEFAULT_ASSISTANT_CONFIG: CockpitAssistantConfig = {
-  name: '管家',
+  name: '贾维斯',
   briefingAgent: 'claude',
   briefingAiEnabled: true,
 };
@@ -607,14 +637,204 @@ function isValidTimeZone(tz: string): boolean {
   }
 }
 
+const VALID_PLUGIN_ICONS = new Set<CockpitPluginIcon>(['chart', 'link', 'video', 'book', 'grid']);
+
+function parseLoopbackHttpUrl(raw: unknown): { url: string; origin: string } | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  try {
+    const parsed = new URL(raw.trim());
+    const host = parsed.hostname.toLowerCase();
+    if (parsed.protocol !== 'http:' || (host !== '127.0.0.1' && host !== 'localhost')) return null;
+    return { url: parsed.toString(), origin: parsed.origin };
+  } catch {
+    return null;
+  }
+}
+
+function parseServiceObject(
+  so: Record<string, unknown>,
+  fallbackId: string,
+  fallbackName: string,
+  defaultStartMode: 'eager' | 'on-demand',
+  warnings: string[],
+): CockpitServiceConfig | null {
+  const id = typeof so.id === 'string' && so.id.trim() ? so.id.trim() : fallbackId;
+  const name = typeof so.name === 'string' && so.name.trim() ? so.name.trim() : fallbackName || id;
+  if (!id || !ID_RE.test(id)) {
+    warnings.push(`跳过无效伴随服务 ID：${id || '(empty)'}`);
+    return null;
+  }
+  if (
+    !Array.isArray(so.command) ||
+    so.command.length === 0 ||
+    !so.command.every(x => typeof x === 'string' && x.length > 0 && !x.includes('\0'))
+  ) {
+    warnings.push(`跳过命令格式非法的伴随服务：${id}`);
+    return null;
+  }
+  const command = (so.command as string[]).slice();
+  const cwd =
+    typeof so.cwd === 'string' && so.cwd.trim() && !so.cwd.includes('\0') ? so.cwd.trim() : undefined;
+  let env: Record<string, string> | undefined;
+  if (so.env && typeof so.env === 'object' && !Array.isArray(so.env)) {
+    const cleanEnv: Record<string, string> = {};
+    for (const [k, v] of Object.entries(so.env as Record<string, unknown>)) {
+      if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(k) && typeof v === 'string' && !v.includes('\0')) {
+        cleanEnv[k] = v;
+      }
+    }
+    if (Object.keys(cleanEnv).length > 0) env = cleanEnv;
+  }
+  let healthUrl: string | undefined;
+  if (typeof so.healthUrl === 'string' && so.healthUrl.trim()) {
+    const parsedHealth = parseLoopbackHttpUrl(so.healthUrl);
+    if (!parsedHealth) {
+      warnings.push(`伴随服务 ${id} 的 healthUrl 仅允许 http://127.0.0.1 或 http://localhost，已跳过`);
+      return null;
+    }
+    healthUrl = parsedHealth.url;
+  }
+  const startupTimeoutMs = clampInt(so.startupTimeoutMs, 15_000, 1000, 60_000);
+  const restartOnExit = so.restartOnExit !== false;
+  const startMode: 'eager' | 'on-demand' =
+    so.startMode === 'on-demand' ? 'on-demand' : so.startMode === 'eager' ? 'eager' : defaultStartMode;
+  const enabled = so.enabled !== false;
+  const configHash = crypto
+    .createHash('sha256')
+    .update(JSON.stringify({ command, cwd: cwd ?? null, env: env ?? null, healthUrl: healthUrl ?? null, restartOnExit, startMode }))
+    .digest('hex')
+    .slice(0, 16);
+  return {
+    id,
+    name: name || id,
+    command,
+    ...(cwd ? { cwd } : {}),
+    ...(env ? { env } : {}),
+    ...(healthUrl ? { healthUrl } : {}),
+    startupTimeoutMs,
+    restartOnExit,
+    startMode,
+    enabled,
+    configHash,
+  };
+}
+
+function parsePluginObject(
+  po: Record<string, unknown>,
+  fallbackId: string,
+  pluginDir: string | null,
+  warnings: string[],
+): { plugin: CockpitPluginConfig; embeddedService?: CockpitServiceConfig } | null {
+  const id = typeof po.id === 'string' && po.id.trim() ? po.id.trim() : fallbackId;
+  if (!id || !ID_RE.test(id)) {
+    warnings.push(`跳过无效插件 ID：${id || '(empty)'}`);
+    return null;
+  }
+  const name = typeof po.name === 'string' && po.name.trim() ? po.name.trim().slice(0, 40) : id;
+  const parsedUrl = parseLoopbackHttpUrl(po.url);
+  if (!parsedUrl) {
+    warnings.push(`插件 ${id} 的 url 仅允许 http://127.0.0.1 或 http://localhost，已拒载`);
+    return null;
+  }
+  const description = typeof po.description === 'string' && po.description.trim() ? po.description.trim().slice(0, 140) : undefined;
+  const rawIcon = typeof po.icon === 'string' ? po.icon.trim() : '';
+  const icon: CockpitPluginIcon = VALID_PLUGIN_ICONS.has(rawIcon as CockpitPluginIcon) ? (rawIcon as CockpitPluginIcon) : 'grid';
+  const order = clampInt(po.order, 50, 0, 999);
+  const startMode: 'eager' | 'on-demand' = po.startMode === 'on-demand' ? 'on-demand' : 'eager';
+  const enabled = po.enabled !== false;
+
+  let embeddedService: CockpitServiceConfig | undefined;
+  let serviceId = typeof po.serviceId === 'string' && ID_RE.test(po.serviceId.trim()) ? po.serviceId.trim() : undefined;
+  if (po.service && typeof po.service === 'object' && !Array.isArray(po.service)) {
+    const svcRaw = { ...(po.service as Record<string, unknown>) };
+    if (!svcRaw.cwd && pluginDir) svcRaw.cwd = pluginDir;
+    if (svcRaw.enabled === undefined) svcRaw.enabled = enabled;
+    const parsedSvc = parseServiceObject(svcRaw, id, name, startMode, warnings);
+    if (parsedSvc) {
+      embeddedService = parsedSvc;
+      serviceId = parsedSvc.id;
+    }
+  }
+  return {
+    plugin: {
+      id,
+      name,
+      ...(description ? { description } : {}),
+      icon,
+      order,
+      url: parsedUrl.url,
+      origin: parsedUrl.origin,
+      ...(serviceId ? { serviceId } : {}),
+      startMode,
+      enabled,
+    },
+    ...(embeddedService ? { embeddedService } : {}),
+  };
+}
+
+function loadLocalPluginManifests(
+  stateDir: string,
+  warnings: string[],
+): { plugins: CockpitPluginConfig[]; services: CockpitServiceConfig[] } {
+  const pluginsDir = path.join(stateDir, 'plugins');
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(pluginsDir, { withFileTypes: true });
+  } catch {
+    return { plugins: [], services: [] };
+  }
+  const plugins: CockpitPluginConfig[] = [];
+  const services: CockpitServiceConfig[] = [];
+  const seenPlugin = new Set<string>();
+  const dirs = entries.filter(e => e.isDirectory()).sort((a, b) => a.name.localeCompare(b.name));
+  for (const dirEnt of dirs) {
+    const pluginDir = path.join(pluginsDir, dirEnt.name);
+    const manifestPath = path.join(pluginDir, 'manifest.json');
+    let text: string;
+    try {
+      text = fs.readFileSync(manifestPath, 'utf8');
+    } catch {
+      continue;
+    }
+    let raw: unknown;
+    try {
+      raw = JSON.parse(text);
+    } catch (e) {
+      warnings.push(`插件清单 ${dirEnt.name}/manifest.json 解析失败：${(e as Error).message}`);
+      continue;
+    }
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      warnings.push(`插件清单 ${dirEnt.name}/manifest.json 必须为 JSON 对象`);
+      continue;
+    }
+    const obj = raw as Record<string, unknown>;
+    if (obj.version !== undefined && obj.version !== 1) {
+      warnings.push(`插件清单 ${dirEnt.name}/manifest.json 版本不支持：${String(obj.version)}`);
+      continue;
+    }
+    const res = parsePluginObject(obj, dirEnt.name, pluginDir, warnings);
+    if (!res) continue;
+    if (seenPlugin.has(res.plugin.id)) {
+      warnings.push(`跳过重复本地插件 ID：${res.plugin.id}`);
+      continue;
+    }
+    seenPlugin.add(res.plugin.id);
+    plugins.push(res.plugin);
+    if (res.embeddedService) services.push(res.embeddedService);
+  }
+  return { plugins, services };
+}
+
 export function loadCockpitConfig(stateDir: string): LoadedCockpitConfig {
   const configPath = path.join(stateDir, 'cockpit.json');
   const defaultTz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  const manifestWarnings: string[] = [];
+  const discovered = loadLocalPluginManifests(stateDir, manifestWarnings);
   const empty = (hasCockpitConfig: boolean, configError?: string, warnings: string[] = []): LoadedCockpitConfig => ({
     configPath,
     hasCockpitConfig,
     ...(configError ? { configError } : {}),
-    warnings,
+    warnings: [...warnings, ...manifestWarnings],
     timezone: defaultTz,
     assistant: { ...DEFAULT_ASSISTANT_CONFIG, briefingAiEnabled: false },
     registryProjects: [],
@@ -625,6 +845,8 @@ export function loadCockpitConfig(stateDir: string): LoadedCockpitConfig {
     playbooksById: new Map(),
     schedules: [],
     schedulesById: new Map(),
+    services: discovered.services,
+    plugins: [...discovered.plugins].sort((a, b) => a.order - b.order || a.id.localeCompare(b.id)),
   });
 
   // Fail-closed: check file existence independent of whether it parses cleanly.
@@ -1003,6 +1225,60 @@ export function loadCockpitConfig(stateDir: string): LoadedCockpitConfig {
     }
   }
 
+  // 5) Companion services & local web plugins (cockpit.json + <stateDir>/plugins/*/manifest.json)
+  warnings.push(...manifestWarnings);
+  const services: CockpitServiceConfig[] = [];
+  const seenSvc = new Set<string>();
+  if (Array.isArray(rawObj.services)) {
+    for (const s of rawObj.services) {
+      if (!s || typeof s !== 'object' || Array.isArray(s)) continue;
+      const parsedSvc = parseServiceObject(s as Record<string, unknown>, '', '', 'eager', warnings);
+      if (!parsedSvc) continue;
+      if (seenSvc.has(parsedSvc.id)) {
+        warnings.push(`跳过重复伴随服务 ID：${parsedSvc.id}`);
+        continue;
+      }
+      seenSvc.add(parsedSvc.id);
+      services.push(parsedSvc);
+    }
+  }
+
+  const plugins: CockpitPluginConfig[] = [];
+  const seenPlugin = new Set<string>();
+  if (Array.isArray(rawObj.plugins)) {
+    for (const p of rawObj.plugins) {
+      if (!p || typeof p !== 'object' || Array.isArray(p)) continue;
+      const res = parsePluginObject(p as Record<string, unknown>, '', null, warnings);
+      if (!res) continue;
+      if (seenPlugin.has(res.plugin.id)) {
+        warnings.push(`跳过重复插件 ID：${res.plugin.id}`);
+        continue;
+      }
+      seenPlugin.add(res.plugin.id);
+      plugins.push(res.plugin);
+      if (res.embeddedService && !seenSvc.has(res.embeddedService.id)) {
+        seenSvc.add(res.embeddedService.id);
+        services.push(res.embeddedService);
+      }
+    }
+  }
+
+  for (const p of discovered.plugins) {
+    if (seenPlugin.has(p.id)) {
+      warnings.push(`本地插件 ${p.id} 与 cockpit.json 中定义重名，优先保留 cockpit.json 配置`);
+      continue;
+    }
+    seenPlugin.add(p.id);
+    plugins.push(p);
+  }
+  for (const svc of discovered.services) {
+    if (!seenSvc.has(svc.id)) {
+      seenSvc.add(svc.id);
+      services.push(svc);
+    }
+  }
+  plugins.sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+
   return {
     configPath,
     hasCockpitConfig: true,
@@ -1019,6 +1295,8 @@ export function loadCockpitConfig(stateDir: string): LoadedCockpitConfig {
     playbooksById,
     schedules,
     schedulesById,
+    services,
+    plugins,
   };
 }
 

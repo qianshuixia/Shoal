@@ -19,12 +19,15 @@ import type {
   CockpitCardView,
   CockpitConnectorStatusView,
   CockpitPlaybookView,
+  CockpitPluginView,
   CockpitQuotaPoolView,
   CockpitRunOrigin,
   CockpitRunView,
   CockpitScheduleView,
   CockpitSnapshot,
   GitInfo,
+  JarvisSiteLaunchResponse,
+  JarvisSiteLaunchResultItem,
   Project,
   QuotaInfo,
   QuotaWindow,
@@ -34,6 +37,13 @@ import type {
 } from '../shared/protocol.ts';
 import { isActionableReview } from '../shared/protocol.ts';
 import { readCodexUserDeveloperInstructions } from './agents.ts';
+import { CockpitServiceManager } from './cockpitServices.ts';
+import {
+  JarvisSiteProbeManager,
+  JarvisSnoozeStore,
+  buildJarvisSnapshot,
+  projectJarvisForMobile,
+} from './cockpitJarvis.ts';
 import {
   ButlerBriefingManager,
   ButlerSignalCollector,
@@ -305,6 +315,38 @@ export function projectBatchTriggerResponseForMobile(
         agent: item.agent,
         status: item.status,
         ...(item.run ? { run: projectRunForMobile(item.run, scrubber, mobilePlaybookIds) } : {}),
+        ...(item.code ? { code: item.code } : {}),
+        ...(safeMsg ? { message: safeMsg } : {}),
+        // sessionId intentionally omitted on mobile
+      };
+    }),
+  };
+}
+
+export function projectJarvisSiteLaunchForMobile(
+  res: JarvisSiteLaunchResponse,
+  scrubber?: (s: string) => string,
+): JarvisSiteLaunchResponse {
+  return {
+    startedCount: res.startedCount,
+    alreadyRunningCount: res.alreadyRunningCount,
+    queuedLimitCount: res.queuedLimitCount,
+    failedCount: res.failedCount,
+    maxConcurrency: res.maxConcurrency,
+    results: res.results.map(item => {
+      const safeMsg =
+        item.code && PUBLIC_ERROR_MESSAGES[item.code]
+          ? PUBLIC_ERROR_MESSAGES[item.code]
+          : item.status === 'failed'
+            ? '发车失败，请在桌面端查看详情'
+            : scrubMobileText(item.message, scrubber);
+      return {
+        projectId: item.projectId,
+        projectName: scrubMobileText(item.projectName, scrubber) ?? '',
+        agent: item.agent,
+        status: item.status,
+        ...(item.taskId ? { taskId: item.taskId } : {}),
+        ...(item.runId ? { runId: item.runId } : {}),
         ...(item.code ? { code: item.code } : {}),
         ...(safeMsg ? { message: safeMsg } : {}),
         // sessionId intentionally omitted on mobile
@@ -638,9 +680,11 @@ export function projectCockpitSnapshotForMobile(
     projectActionForMobile(a, mobilePlaybookIds, scrubber),
   );
 
+  const jarvis = projectJarvisForMobile(snap.jarvis, mobilePlaybookIds, s => scrubMobileText(s, scrubber));
+
   return {
     configured: snap.configured,
-    assistantName: scrubMobileText(snap.assistantName, scrubber) ?? '管家',
+    assistantName: scrubMobileText(snap.assistantName, scrubber) ?? '贾维斯',
     ...(snap.configError ? { configError: '总控台配置文件异常，请在桌面端检查 cockpit.json' } : {}),
     configWarnings: [], // never leak raw config/path diagnostics to mobile
     timezone: snap.timezone,
@@ -693,6 +737,7 @@ export function projectCockpitSnapshotForMobile(
     lanes,
     personalActions,
     personalDoneToday,
+    ...(jarvis ? { jarvis } : {}),
     ideaCaptureEnabled: snap.ideaCaptureEnabled,
     updatedAt: snap.updatedAt,
   };
@@ -704,6 +749,7 @@ function renderCliPromptTemplate(
   template: string,
   params: Record<string, unknown>,
   project?: Project,
+  originCardItem?: { title: string; subtitle?: string },
 ): string {
   const vars: Record<string, string> = {};
   for (const [k, v] of Object.entries(params)) {
@@ -713,9 +759,20 @@ function renderCliPromptTemplate(
     vars.projectName = project.name;
     vars.projectId = project.id;
   }
-  return template.replace(/\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g, (_, key: string) =>
+  vars.cardItemKey = originCardItem?.title ?? '';
+  vars.originTitle = originCardItem?.title ?? '';
+  vars.originSubtitle = originCardItem?.subtitle ?? '';
+  const hasExplicitOriginVar = /\{\{\s*(?:cardItemKey|originTitle|originSubtitle)\s*\}\}/.test(template);
+  const rendered = template.replace(/\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g, (_, key: string) =>
     Object.hasOwn(vars, key) ? vars[key] : '',
   );
+  if (originCardItem?.title && !hasExplicitOriginVar && !rendered.includes(originCardItem.title)) {
+    const suffix = originCardItem.subtitle
+      ? `\n\n【触发卡片事项】${originCardItem.title}（${originCardItem.subtitle}）`
+      : `\n\n【触发卡片事项】${originCardItem.title}`;
+    return `${rendered}${suffix}`;
+  }
+  return rendered;
 }
 
 // ---- Cockpit Controller ----
@@ -854,21 +911,34 @@ export function createCockpitController(opts: CockpitControllerOptions) {
   const groupOverrides = new CockpitGroupOverrideStore(opts.stateDir);
   const signals = new ButlerSignalCollector();
   const briefings = new ButlerBriefingManager(opts.stateDir);
+  const jarvisSnoozes = new JarvisSnoozeStore(opts.stateDir);
+  const jarvisProbes = new JarvisSiteProbeManager({ onChange: scheduleBroadcast, now });
+  const services = new CockpitServiceManager({
+    stateDir: opts.stateDir,
+    onChange: scheduleBroadcast,
+    now,
+  });
 
   // Startup crash recovery (Step A/B/C)
   const recovered = runs.recoverOnStartup();
   scheduler.applyOrphanedClaims(recovered.orphanedSlots);
 
-  if (opts.startTimers !== false && config.hasCockpitConfig) {
-    scheduler.start(15_000);
-    setTimeout(() => {
-      if (config.connectors.some(c => c.enabled)) {
-        void connectors.refreshAll({ force: false });
-      }
-      void signals.refreshGitCommits(opts.getProjects()).then(changed => {
-        if (changed) scheduleBroadcast();
-      });
-    }, 1500).unref?.();
+  if (opts.startTimers !== false) {
+    // Launch declarative companion services (from cockpit.json or <stateDir>/plugins/*/manifest.json)
+    if (config.services.length > 0) {
+      services.syncConfigs(config.services);
+    }
+    if (config.hasCockpitConfig) {
+      scheduler.start(15_000);
+      setTimeout(() => {
+        if (config.connectors.some(c => c.enabled)) {
+          void connectors.refreshAll({ force: false });
+        }
+        void signals.refreshGitCommits(opts.getProjects()).then(changed => {
+          if (changed) scheduleBroadcast();
+        });
+      }, 1500).unref?.();
+    }
   }
 
   function buildBriefingContext(curNow: number): {
@@ -1017,8 +1087,21 @@ export function createCockpitController(opts: CockpitControllerOptions) {
     const runList = runs.listRuns(30);
     const rawRunCards: CockpitCardView[] = [];
     const seenPlaybooks = new Set<string>();
+    const disabledSchedIds = new Set(config.schedules.filter(s => !s.enabled).map(s => s.id));
+    const enabledSchedPlaybooks = new Set(config.schedules.filter(s => s.enabled).map(s => s.playbookId));
+    const disabledSchedPlaybooks = new Set(config.schedules.filter(s => !s.enabled).map(s => s.playbookId));
+    const RUN_CARD_MAX_AGE_MS = 36 * 3600_000;
+    const DISABLED_MANUAL_RUN_MAX_AGE_MS = 6 * 3600_000;
     for (const r of runList) {
       if ((r.status === 'succeeded' || r.status === 'awaiting_approval') && r.cards?.length && !seenPlaybooks.has(r.playbookId)) {
+        if (r.status !== 'awaiting_approval') {
+          const ageMs = curNow - (r.finishedAt ?? r.createdAt);
+          if (r.trigger.scheduleId && disabledSchedIds.has(r.trigger.scheduleId)) continue;
+          if (disabledSchedPlaybooks.has(r.playbookId) && !enabledSchedPlaybooks.has(r.playbookId)) {
+            if (r.trigger.source === 'scheduler' || ageMs > DISABLED_MANUAL_RUN_MAX_AGE_MS) continue;
+          }
+          if (ageMs > RUN_CARD_MAX_AGE_MS) continue;
+        }
         seenPlaybooks.add(r.playbookId);
         for (const c of r.cards) {
           rawRunCards.push({
@@ -1166,6 +1249,33 @@ export function createCockpitController(opts: CockpitControllerOptions) {
       allRuns: runs.getAllRuns(),
     });
 
+    const missedCount = built.schedulesView.filter(s => s.missed && !s.missed.dismissed).length;
+    const stalledCount = built.runList.filter(r => r.status === 'unknown_outcome' || r.status === 'stalled').length;
+    const sessById = new Map(built.ctx.sessions.map(s => [s.id, s]));
+    const needsYouTaskCount = built.ctx.tasks.filter(t => {
+      if (t.roomId || t.phase === 'archived') return false;
+      const s = t.sessionId ? sessById.get(t.sessionId) : undefined;
+      return Boolean(s && s.status === 'needs_you');
+    }).length;
+    const jarvis = buildJarvisSnapshot({
+      now: curNow,
+      timezone: config.timezone,
+      config,
+      projects: built.ctx.projects,
+      tasks: built.ctx.tasks,
+      sessions: built.ctx.sessions,
+      projectLinks: built.grouping.projectLinks,
+      cards: built.allCards,
+      playbooks: built.playbooksView,
+      allRuns: runs.getAllRuns(),
+      pendingApprovalCount: built.pendingApprovals.length,
+      missedScheduleCount: missedCount,
+      stalledRunCount: stalledCount,
+      needsYouTaskCount,
+      probeManager: jarvisProbes,
+      snoozeStore: jarvisSnoozes,
+    });
+
     return {
       configured: config.hasCockpitConfig,
       assistantName: config.assistant.name,
@@ -1182,6 +1292,7 @@ export function createCockpitController(opts: CockpitControllerOptions) {
       runs: built.runList.map(toRunView),
       pendingApprovals: built.pendingApprovals,
       locks: locks.listLockViews(),
+      plugins: buildPluginViews(),
       quotaPools: built.quotaPools,
       briefing,
       briefingGenerating: briefings.isGenerating(),
@@ -1192,6 +1303,7 @@ export function createCockpitController(opts: CockpitControllerOptions) {
       lanes,
       personalActions,
       personalDoneToday,
+      jarvis,
       ideaCaptureEnabled: true,
       updatedAt: curNow,
     };
@@ -1817,6 +1929,35 @@ export function createCockpitController(opts: CockpitControllerOptions) {
     return rawAgentOverride as AgentKind;
   }
 
+  function resolveVerifiedOriginCardItem(
+    origin?: CockpitRunOrigin,
+  ): { title: string; subtitle?: string } | undefined {
+    const cardId = origin?.cardId?.trim();
+    const itemKey = origin?.cardItemKey?.trim();
+    if (!cardId || !itemKey) return undefined;
+    // Strictly allowlist against server-side card pool (connectors + recent succeeded/awaiting_approval runs)
+    // so untrusted HTTP/mobile callers cannot inject arbitrary text into CLI prompts via origin.cardItemKey.
+    const candidates: Array<{ id: string; items?: ReadonlyArray<{ title: string; subtitle?: string }> }> = [
+      ...connectors.getCards(),
+    ];
+    for (const r of runs.listRuns(30)) {
+      if ((r.status === 'succeeded' || r.status === 'awaiting_approval') && r.cards?.length) {
+        candidates.push(...r.cards);
+      }
+    }
+    for (const card of candidates) {
+      if (card.id !== cardId || !card.items?.length) continue;
+      const match = card.items.find(it => it.title === itemKey);
+      if (match) {
+        return {
+          title: match.title,
+          ...(match.subtitle ? { subtitle: match.subtitle } : {}),
+        };
+      }
+    }
+    return undefined;
+  }
+
   function launchCliSessionPlaybookItem(args: {
     pb: CockpitPlaybookConfig;
     launchAgent: AgentKind;
@@ -1848,15 +1989,19 @@ export function createCockpitController(opts: CockpitControllerOptions) {
           : {}),
       });
     }
-    const prompt = renderCliPromptTemplate(pb.promptTemplate || '', validatedParams, project);
+    const verifiedCardItem = resolveVerifiedOriginCardItem(effectiveOrigin);
+    const prompt = renderCliPromptTemplate(pb.promptTemplate || '', validatedParams, project, verifiedCardItem);
     // Only reuse playbook's default model when running on its default agent (avoid cross-family model mismatch)
     const launchModel = launchAgent === pb.agent ? pb.model : undefined;
+    const taskTitle = verifiedCardItem?.title
+      ? `${pb.name} · ${verifiedCardItem.title}`.slice(0, 80)
+      : `${pb.name} · ${project.name}`.slice(0, 80);
     // Goes through createTask -> SessionManager.spawn (enforces bidirectional repo lock guard!)
     const created = opts.createTask({
       projectId: project.id,
       agent: launchAgent,
       ...(launchModel ? { model: launchModel } : {}),
-      title: `${pb.name} · ${project.name}`.slice(0, 80),
+      title: taskTitle,
       prompt,
     });
     const runId = `run_${crypto.randomUUID().replaceAll('-', '').slice(0, 16)}`;
@@ -2391,12 +2536,70 @@ export function createCockpitController(opts: CockpitControllerOptions) {
     });
   }
 
+  function buildPluginViews(): CockpitPluginView[] {
+    const svcById = new Map(services.listStatuses().map(s => [s.id, s]));
+    return config.plugins
+      .filter(p => p.enabled)
+      .map(p => {
+        const st = p.serviceId ? svcById.get(p.serviceId) : undefined;
+        return {
+          id: p.id,
+          name: p.name,
+          ...(p.description ? { description: p.description } : {}),
+          icon: p.icon,
+          order: p.order,
+          url: p.url,
+          startMode: p.startMode,
+          hasService: Boolean(p.serviceId),
+          ...(st
+            ? {
+                serviceState: st.state,
+                serviceManaged: st.managed,
+                serviceRestarts: st.restarts,
+                ...(st.lastError ? { serviceError: st.lastError } : {}),
+              }
+            : {}),
+        };
+      });
+  }
+
+  function getAllowedPluginFrameOrigins(): string[] {
+    const set = new Set<string>();
+    for (const p of config.plugins) {
+      if (p.enabled && p.origin) set.add(p.origin);
+    }
+    return [...set];
+  }
+
+  async function startPlugin(id: string): Promise<CockpitSnapshot> {
+    const plugin = config.plugins.find(p => p.id === id && p.enabled);
+    if (!plugin) throw new CockpitRunError(404, `本地插件不存在或未启用：${id}`, 'plugin-not-found');
+    if (plugin.serviceId) {
+      await services.startService(plugin.serviceId);
+    }
+    const next = snapshot();
+    opts.broadcastCockpit(next);
+    return next;
+  }
+
+  async function restartPlugin(id: string): Promise<CockpitSnapshot> {
+    const plugin = config.plugins.find(p => p.id === id && p.enabled);
+    if (!plugin) throw new CockpitRunError(404, `本地插件不存在或未启用：${id}`, 'plugin-not-found');
+    if (plugin.serviceId) {
+      await services.restartService(plugin.serviceId);
+    }
+    const next = snapshot();
+    opts.broadcastCockpit(next);
+    return next;
+  }
+
   function reloadConfig(): CockpitSnapshot {
     config = loadCockpitConfig(opts.stateDir);
     runtimeWarnings.length = 0;
     locks.updateAliases(config.aliasToPrimaryPath);
     connectors.setConfigs(config.connectors);
     if (opts.startTimers !== false) {
+      services.syncConfigs(config.services);
       if (config.hasCockpitConfig) scheduler.start(15_000);
       else scheduler.stop();
     }
@@ -2692,6 +2895,318 @@ export function createCockpitController(opts: CockpitControllerOptions) {
     return snap;
   }
 
+  async function runJarvisProbes(source: 'desktop' | 'mobile' = 'desktop'): Promise<CockpitSnapshot> {
+    if (source === 'mobile' && (!config.hasCockpitConfig || Boolean(config.configError))) {
+      throw new CockpitRunError(403, '手机端预探未授权或总控配置异常', 'playbook-forbidden');
+    }
+    const { date: todayDate } = formatDatePartsInTz(now(), config.timezone);
+    const grouping = buildProjectGrouping(opts.getProjects(), config, groupOverrides.get());
+    const trustedIds = new Set(
+      Object.values(grouping.projectLinks)
+        .filter(l => Boolean(l.registryId))
+        .map(l => l.projectId),
+    );
+    await jarvisProbes.runAllProbes(opts.getProjects(), todayDate, trustedIds);
+    const snap = snapshot();
+    opts.broadcastCockpit(snap);
+    return snap;
+  }
+
+  function snoozeJarvisDecision(input: { id: string; mode: '4h' | 'tomorrow'; source: 'desktop' | 'mobile'; actorId: string }): CockpitSnapshot {
+    const id = input.id.trim();
+    if (!id) throw new CockpitRunError(400, '缺少待延后事项 ID', 'invalid-param');
+    const mode = input.mode === '4h' ? '4h' : 'tomorrow';
+    try {
+      jarvisSnoozes.snooze(id, mode, now(), config.timezone);
+    } catch (e) {
+      throw new CockpitRunError(500, (e as Error).message || '延后状态写入失败', 'snooze-write-failed');
+    }
+    runs.appendAudit({
+      actor: input.actorId,
+      source: input.source,
+      action: 'jarvis_decision_snoozed',
+      ok: true,
+      detail: `${id}:${mode}`,
+    });
+    const snap = snapshot();
+    opts.broadcastCockpit(snap);
+    return snap;
+  }
+
+  function unsnoozeJarvisDecision(input: { id?: string; source: 'desktop' | 'mobile'; actorId: string }): CockpitSnapshot {
+    try {
+      jarvisSnoozes.unsnooze(input.id?.trim() || undefined);
+    } catch (e) {
+      throw new CockpitRunError(500, (e as Error).message || '恢复延后状态失败', 'snooze-write-failed');
+    }
+    runs.appendAudit({
+      actor: input.actorId,
+      source: input.source,
+      action: 'jarvis_decision_unsnoozed',
+      ok: true,
+      detail: input.id?.trim() || 'all',
+    });
+    const snap = snapshot();
+    opts.broadcastCockpit(snap);
+    return snap;
+  }
+
+  function launchJarvisSite(input: {
+    projectIds: string[];
+    agent?: string;
+    forceOnLowQuota?: boolean;
+    maxConcurrency?: number;
+    source: 'desktop' | 'mobile';
+    actorId: string;
+  }): JarvisSiteLaunchResponse {
+    const rawIds = [...new Set(input.projectIds.map(x => x.trim()).filter(Boolean))];
+    if (rawIds.length === 0) {
+      throw new CockpitRunError(400, '请至少指定一个目标项目', 'invalid-project');
+    }
+    const maxConcurrency = Math.min(5, Math.max(1, Number.isFinite(input.maxConcurrency) ? Math.floor(input.maxConcurrency!) : 3));
+    const projects = opts.getProjects();
+    const projectById = new Map(projects.map(p => [p.id, p]));
+    const dailyPb = config.playbooksById.get('launch-daily-growth-cli');
+    if (dailyPb && (dailyPb.approvalOnly || dailyPb.riskLevel === 'external')) {
+      throw new CockpitRunError(403, '每日增长剧本已配置为需审批执行，禁止跳过审批直发', 'playbook-forbidden');
+    }
+    // Fail-closed on mobile: require valid cockpit config + cli_session kind + explicit allowMobile on launch-daily-growth-cli!
+    if (input.source === 'mobile') {
+      if (
+        !config.hasCockpitConfig ||
+        Boolean(config.configError) ||
+        !dailyPb ||
+        dailyPb.kind !== 'cli_session' ||
+        !dailyPb.allowMobile
+      ) {
+        throw new CockpitRunError(403, '手机端每日增长发车未授权或总控配置异常', 'playbook-forbidden');
+      }
+    }
+    const available = opts.getAvailableAgents?.() ?? [];
+    const fallbackAgent: AgentKind = (dailyPb?.agent ?? (available.includes('agy') ? 'agy' : available[0]) ?? 'agy') as AgentKind;
+    const rawAgent = typeof input.agent === 'string' && input.agent.trim() ? input.agent.trim() : undefined;
+    if (rawAgent) {
+      const allowed = new Set<string>(available.length > 0 ? available : ['claude', 'codex', 'agy', 'pi', 'fake']);
+      if (dailyPb?.agent) allowed.add(dailyPb.agent);
+      if (!allowed.has(rawAgent)) {
+        throw new CockpitRunError(400, `当前工作台未启用或不支持该 Agent：${rawAgent}`, 'invalid-agent');
+      }
+    }
+    const launchAgent: AgentKind = (rawAgent ?? fallbackAgent) as AgentKind;
+    if (dailyPb) {
+      checkQuotaGuardForPlaybook(dailyPb, launchAgent, input.forceOnLowQuota === true);
+    }
+
+    const curNow = now();
+    const tasks = opts.getTasks?.() ?? [];
+    const sessions = opts.getSessions?.() ?? [];
+    runs.reconcileCliSessionRuns(tasks, sessions, curNow);
+
+    const { date: todayDate } = formatDatePartsInTz(curNow, config.timezone);
+    const taskById = new Map(tasks.map(t => [t.id, t]));
+    const sessById = new Map(sessions.map(s => [s.id, s]));
+
+    // Separate concurrency slot accounting (active + non-exited) from same-site mutex (any live non-exited unapproved session, including review+idle)
+    let liveDailyCount = 0;
+    const activeByProject = new Map<string, { taskId?: string; sessionId?: string; runId: string }>();
+    const countedSlotProjects = new Set<string>();
+    for (const r of runs.getAllRuns()) {
+      if (r.playbookId !== 'launch-daily-growth-cli' && r.playbookId !== 'jarvis-daily-checklist') continue;
+      if (!r.projectId) continue;
+      let occupiesSlot = false;
+      let blocksSameSite = false;
+      const liveTaskId = r.linkedTaskId;
+      let liveSessId = r.linkedSessionId;
+      if (r.linkedTaskId) {
+        const t = taskById.get(r.linkedTaskId);
+        const s = t?.sessionId ? sessById.get(t.sessionId) : r.linkedSessionId ? sessById.get(r.linkedSessionId) : undefined;
+        const sessionAlive = Boolean(s && s.status !== 'exited');
+        const taskOpen = Boolean(t && t.phase !== 'approved' && t.phase !== 'archived');
+        occupiesSlot = Boolean(t && t.phase === 'active' && sessionAlive);
+        blocksSameSite = Boolean(taskOpen && sessionAlive);
+        if (s) liveSessId = s.id;
+      } else {
+        occupiesSlot = r.status === 'running';
+        blocksSameSite = r.status === 'running';
+      }
+      if (occupiesSlot && !countedSlotProjects.has(r.projectId)) {
+        countedSlotProjects.add(r.projectId);
+        liveDailyCount += 1;
+      }
+      if (blocksSameSite && !activeByProject.has(r.projectId)) {
+        activeByProject.set(r.projectId, {
+          taskId: liveTaskId,
+          sessionId: liveSessId,
+          runId: r.runId,
+        });
+      }
+    }
+
+    const grouping = buildProjectGrouping(projects, config, groupOverrides.get());
+    const trustedIds = new Set(
+      Object.values(grouping.projectLinks)
+        .filter(l => Boolean(l.registryId))
+        .map(l => l.projectId),
+    );
+    const discovered = jarvisProbes.discoverSites(projects, false, trustedIds);
+    const discoveredById = new Map(discovered.map(d => [d.projectId, d]));
+    const results: JarvisSiteLaunchResultItem[] = [];
+    let startedCount = 0;
+    let alreadyRunningCount = 0;
+    let queuedLimitCount = 0;
+    let failedCount = 0;
+
+    for (const pid of rawIds) {
+      const project = projectById.get(pid);
+      if (!project) {
+        failedCount += 1;
+        results.push({
+          projectId: pid,
+          projectName: pid,
+          agent: launchAgent,
+          status: 'failed',
+          code: 'invalid-project',
+          message: '项目不存在或已被移除',
+        });
+        continue;
+      }
+      if (input.source === 'mobile' && !discoveredById.has(pid)) {
+        failedCount += 1;
+        results.push({
+          projectId: pid,
+          projectName: project.name,
+          agent: launchAgent,
+          status: 'failed',
+          code: 'playbook-forbidden',
+          message: '该项目未纳入每日增长白名单站点',
+        });
+        continue;
+      }
+      const active = activeByProject.get(pid);
+      if (active) {
+        alreadyRunningCount += 1;
+        results.push({
+          projectId: pid,
+          projectName: project.name,
+          agent: launchAgent,
+          status: 'already_running',
+          ...(active.taskId ? { taskId: active.taskId } : {}),
+          ...(input.source === 'desktop' && active.sessionId ? { sessionId: active.sessionId } : {}),
+          runId: active.runId,
+          message: '该项目今日增长会话已在运行中',
+        });
+        continue;
+      }
+      if (liveDailyCount + startedCount >= maxConcurrency) {
+        queuedLimitCount += 1;
+        results.push({
+          projectId: pid,
+          projectName: project.name,
+          agent: launchAgent,
+          status: 'queued_limit',
+          code: 'concurrency-limit',
+          message: `已达并发上限（${maxConcurrency} 站同时运行），待在途会话收敛后再点发`,
+        });
+        continue;
+      }
+
+      const siteMeta = discoveredById.get(pid);
+      const probe = siteMeta ? jarvisProbes.getSiteProbeState(siteMeta, todayDate) : null;
+      const probeHintParts: string[] = [];
+      if (probe) {
+        probeHintParts.push(`L0 探针状态：${probe.status.toUpperCase()}（${probe.summary}）`);
+        if (probe.alerts.length > 0) probeHintParts.push(`告警明细：${probe.alerts.slice(0, 3).join('；')}`);
+        else if (probe.warnings.length > 0) probeHintParts.push(`提醒明细：${probe.warnings.slice(0, 3).join('；')}`);
+        if (probe.dueCheckpoint) probeHintParts.push(`今日到期检查点：${probe.dueCheckpoint}`);
+        if (probe.todayRule) probeHintParts.push(`今日节奏：${probe.todayRule}`);
+      }
+      const promptLines = [
+        `开始今天的增长任务：读取并严格执行本项目专属技能 .agent/skills/daily-checklist/SKILL.md（若不存在则按全局 daily-growth-run 技能推进）。`,
+        ...(probeHintParts.length > 0 ? [`【贾维斯前置 L0 探针摘要】`, ...probeHintParts] : []),
+        `硬红线：全绿免琐事不写废话日志；涉及浏览器统一走 ego lite 并核对 browser-account-routing.md；公开发布前必过 agy-prepublish-review；默认不 commit/push/deploy。`,
+      ];
+      const prompt = promptLines.join('\n');
+      const playbookId = dailyPb ? dailyPb.id : 'jarvis-daily-checklist';
+      const actionKey = computeActionKey(playbookId, pid);
+      const taskTitle = `每日增长 · ${project.name}`.slice(0, 80);
+
+      try {
+        const launchModel = dailyPb && launchAgent === dailyPb.agent ? dailyPb.model : undefined;
+        const created = opts.createTask({
+          projectId: pid,
+          agent: launchAgent,
+          ...(launchModel ? { model: launchModel } : {}),
+          title: taskTitle,
+          prompt,
+        });
+        const runId = `run_${crypto.randomUUID().replaceAll('-', '').slice(0, 16)}`;
+        const tsNow = now();
+        const run: CockpitRunRecord = {
+          version: 1,
+          runId,
+          playbookId,
+          playbookName: dailyPb?.name ?? '贾维斯一键每日增长',
+          kind: 'cli_session',
+          riskLevel: 'write-local',
+          lockMode: 'none',
+          trigger: { source: input.source, actorId: input.actorId },
+          origin: { kind: 'routine', actionKey },
+          actionKey,
+          params: { projectId: pid },
+          groupId: dailyPb?.groupId ?? 'overseas-growth',
+          projectId: pid,
+          status: 'running',
+          linkedTaskId: created.task.id,
+          linkedSessionId: created.session.id,
+          createdAt: tsNow,
+          startedAt: tsNow,
+          summary: `已一键发车 ${launchAgent}（${project.name}）`,
+        };
+        runs.saveRun(run);
+        runs.appendAudit({
+          actor: input.actorId,
+          source: input.source,
+          action: 'jarvis_site_launched',
+          ok: true,
+          runId,
+          playbookId,
+          detail: `${project.name}:${launchAgent}`,
+        });
+        startedCount += 1;
+        results.push({
+          projectId: pid,
+          projectName: project.name,
+          agent: launchAgent,
+          status: 'started',
+          taskId: created.task.id,
+          ...(input.source === 'desktop' ? { sessionId: created.session.id } : {}),
+          runId,
+        });
+      } catch (e) {
+        failedCount += 1;
+        const err = e as Error & { code?: string };
+        results.push({
+          projectId: pid,
+          projectName: project.name,
+          agent: launchAgent,
+          status: 'failed',
+          ...(err.code ? { code: err.code } : {}),
+          message: err.message || '启动会话失败',
+        });
+      }
+    }
+
+    if (startedCount > 0) scheduleBroadcast();
+    return {
+      startedCount,
+      alreadyRunningCount,
+      queuedLimitCount,
+      failedCount,
+      maxConcurrency,
+      results,
+    };
+  }
+
   function forwardCockpitError(err: unknown): { status: number; message: string; code?: string; extra?: Record<string, unknown> } | null {
     if (err instanceof CockpitConfigError) return { status: err.status, message: err.message, code: err.code };
     if (err instanceof CockpitRunError) return { status: err.status, message: err.message, code: err.code, extra: err.extra };
@@ -2714,8 +3229,12 @@ export function createCockpitController(opts: CockpitControllerOptions) {
     runs,
     scheduler,
     connectors,
+    services,
     snapshot,
     getRunView,
+    getAllowedPluginFrameOrigins,
+    startPlugin,
+    restartPlugin,
     reloadConfig,
     refreshConnector,
     triggerPlaybook,
@@ -2736,6 +3255,10 @@ export function createCockpitController(opts: CockpitControllerOptions) {
     deleteGroup,
     reorderGroups,
     assignProjectGroup,
+    runJarvisProbes,
+    snoozeJarvisDecision,
+    unsnoozeJarvisDecision,
+    launchJarvisSite,
     notifyWorkbenchChanged,
     getAudit: (limit?: number): CockpitAuditEntry[] => runs.readAudit(limit),
     appendAudit: (entry: Omit<CockpitAuditEntry, 'ts'> & { ts?: number }) => runs.appendAudit(entry),
@@ -2752,7 +3275,7 @@ export function createCockpitController(opts: CockpitControllerOptions) {
         workbenchSyncTimer = null;
       }
       scheduler.stop();
-      await runs.shutdown();
+      await Promise.allSettled([runs.shutdown(), services.shutdown()]);
     },
   };
 }

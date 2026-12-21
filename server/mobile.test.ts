@@ -414,6 +414,11 @@ describe('mobile gateway & security integration', () => {
       ['POST', '/api/clipboard/files'],
       ['POST', '/api/clipboard/image'],
       ['POST', '/api/attachments/file'],
+      ['GET', '/api/usage'],
+      ['GET', '/api/usage?scope=all'],
+      ['GET', '/api/usage/heatmap?scope=all'],
+      ['GET', '/api/usage/day?day=2026-12-20&scope=all'],
+      ['POST', '/api/usage/rescan'],
       ['GET', `/api/projects/${project.id}/files`],
       ['GET', `/api/projects/${project.id}/ignored-files?q=env`],
       ['PUT', `/api/projects/${project.id}/file`],
@@ -423,6 +428,7 @@ describe('mobile gateway & security integration', () => {
       ['POST', `/api/projects/${project.id}/fs/delete`],
       ['POST', `/api/projects/${project.id}/fs/paste`],
       ['DELETE', `/api/tasks/${createdTask.task.id}`],
+      ['PATCH', `/api/projects/${project.id}`],
       ['DELETE', `/api/projects/${project.id}`],
     ] as const) {
       const blocked = await fetch(`${mobOrigin}${p}`, {

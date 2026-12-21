@@ -211,10 +211,7 @@ export function App() {
   const [collapsed, setCollapsed] = useState<Set<string>>(loadCollapsed);
   const [notice, setNotice] = useState('');
   const [view, setView] = useState<View>('work');
-  const didAutoSelectHomeRef = useRef(false);
-  const userSwitchedViewRef = useRef(false);
   const switchView = useCallback((next: View) => {
-    userSwitchedViewRef.current = true;
     setView(next);
   }, []);
   const [scale, setScale] = useState(loadScale);
@@ -226,18 +223,13 @@ export function App() {
   const [privacyPopoverOpen, setPrivacyPopoverOpen] = useState(false);
   const [settingsFocusSec, setSettingsFocusSec] = useState<{ id: SettingsSectionId; seq: number } | null>(null);
   const settingsFocusSeqRef = useRef(0);
-  const showCockpitTab = data.settings.showCockpit ?? Boolean(data.cockpit?.configured);
+  const localPlugins = data.cockpit?.plugins ?? [];
+  const showJarvisTab = data.settings.showCockpit ?? (Boolean(data.cockpit?.configured) || localPlugins.length > 0);
   useEffect(() => {
-    if (!didAutoSelectHomeRef.current && !userSwitchedViewRef.current && showCockpitTab && data.cockpit?.configured) {
-      didAutoSelectHomeRef.current = true;
-      setView('cockpit');
-    }
-  }, [showCockpitTab, data.cockpit?.configured]);
-  useEffect(() => {
-    if (!showCockpitTab && view === 'cockpit') {
+    if (!showJarvisTab && view === 'cockpit') {
       setView('work');
     }
-  }, [showCockpitTab, view]);
+  }, [showJarvisTab, view]);
 
   const openSettingsAt = useCallback((id: SettingsSectionId) => {
     switchView('settings');
@@ -1948,22 +1940,30 @@ export function App() {
             </button>
           )}
           <span className="view-tabs" role="tablist" aria-label="视图">
-            {showCockpitTab && (
-              <button role="tab" aria-selected={view === 'cockpit'} className={`view-tab ${view === 'cockpit' ? 'on' : ''}`} data-testid="tab-cockpit" onClick={() => switchView('cockpit')}>
-                {data.cockpit?.assistantName || '管家'}
+            <button role="tab" aria-selected={view === 'work'} className={`view-tab ${view === 'work' ? 'on' : ''}`} data-testid="tab-work" onClick={() => switchView('work')}>
+              工作台
+            </button>
+            {showJarvisTab && (
+              <button
+                role="tab"
+                aria-selected={view === 'cockpit'}
+                className={`view-tab ${view === 'cockpit' ? 'on' : ''}`}
+                data-testid="tab-cockpit"
+                title={localPlugins.length > 0 ? `今日决策 · ${localPlugins.map((p) => p.name).join(' · ')}` : undefined}
+                onClick={() => switchView('cockpit')}
+              >
+                {data.cockpit?.assistantName || '贾维斯'}
                 {(() => {
                   const c = data.cockpit;
                   const badge =
                     (c?.pendingApprovals.length ?? 0) +
                     (c?.schedules.filter((s) => s.missed && !s.missed.dismissed).length ?? 0) +
-                    (c?.runs.filter((r) => r.status === 'unknown_outcome' || r.status === 'stalled').length ?? 0);
+                    (c?.runs.filter((r) => r.status === 'unknown_outcome' || r.status === 'stalled').length ?? 0) +
+                    (c?.jarvis?.decisions.filter((d) => d.source !== 'fuxi').length ?? 0);
                   return badge > 0 ? <span className="tab-live-dot">{badge}</span> : null;
                 })()}
               </button>
             )}
-            <button role="tab" aria-selected={view === 'work'} className={`view-tab ${view === 'work' ? 'on' : ''}`} data-testid="tab-work" onClick={() => switchView('work')}>
-              工作台
-            </button>
             <button role="tab" aria-selected={view === 'rooms'} className={`view-tab ${view === 'rooms' ? 'on' : ''}`} data-testid="tab-rooms" onClick={() => switchView('rooms')}>
               群聊大厅
               {(() => {
@@ -2711,6 +2711,7 @@ export function App() {
       <MemoCockpitView
         visible={view === 'cockpit'}
         cockpit={data.cockpit}
+        plugins={localPlugins}
         projects={sortedProjects}
         tasks={data.tasks}
         sessions={data.sessions}
