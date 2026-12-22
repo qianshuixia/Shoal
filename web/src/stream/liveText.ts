@@ -178,7 +178,7 @@ export function createLiveStitcher(): LiveStitcher {
         return ext;
       } else if (++misses >= RESYNC_AFTER_MISSES) {
         // More than one screen arrived between two samples: mark the gap instead of freezing.
-        lines = realign(lines, next) ?? [...lines, '', LIVE_GAP_MARK, '', ...next];
+        lines = realign(lines, next) ?? (ext.fullscreen ? lines : [...lines, '', LIVE_GAP_MARK, '', ...next]);
         misses = 0;
       }
       return { ...ext, answerText: capStitched(lines) };

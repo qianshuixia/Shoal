@@ -215,6 +215,8 @@ export interface PtyLiveExtract {
    * complete answer: `createLiveStitcher` joins them onto the text captured while the first row was still visible.
    */
   continuation?: string;
+  /** Read from a fullscreen screen, which the user can scroll: rows that do not line up may be older text. */
+  fullscreen?: boolean;
   /** Pi only: a painted block (user message or tool call) was visible, so this theme does paint them. */
   painted?: boolean;
   /** True when a turn/tool boundary is visible with no answer after it, so earlier captured text is finished. */
@@ -445,6 +447,41 @@ function claudeComposerTop(lines: TermLineSample[]): number {
   return lines.length;
 }
 
+// `✻ Noodling… (4m 20s · ↓ 9.1k tokens)` at column 0. Replies are always indented, so this cannot be a list item.
+const CLAUDE_STATUS_ROW_RE = /^[✢✳✶✻✽·*]\s+\S.*…/;
+
+/** Row just below the status line, so that the tips and task list hanging under it do not count as reply text, or -1. */
+function claudeStatusTop(lines: TermLineSample[], end: number): number {
+  for (let i = end - 1; i >= 0 && i >= end - 30; i--) {
+    if (/^[⏺●]/.test(lines[i].text)) break;
+    if (CLAUDE_STATUS_ROW_RE.test(lines[i].text)) return i + 1;
+  }
+  return -1;
+}
+
+const CLAUDE_TOOL_SUMMARY_RE =
+  /^ {2}(?:Ran|Read|Searched|Edited|Wrote|Created|Updated|Deleted|Moved|Copied|Listed|Fetched|Called|Used|Launched|Loaded|Found|Explored|Checked|Waited|Thought|Recalled|Queried)\b/;
+
+// `  Running 1 shell command…`, `  Calling exa 3 times, running 2 shell commands…`
+const CLAUDE_TOOL_RUNNING_RE =
+  /^ {2}(?:(?:Running|Reading|Searching(?: for)?|Editing|Writing|Updating|Fetching|Listing|Launching|Using|Creating|Deleting) \d+ |Calling )\S.*…$/;
+// Progress notes that Claude Code writes itself. They never reach the transcript, so they are shown as thinking.
+const CLAUDE_PROGRESS_NOTE_RE = /(?:^|\s)·\s+summary\s*$/;
+const CLAUDE_NOTICE_RE = /^[⏺●]\s+Background (?:command|task|agent) ".*" (?:completed|failed|stopped|was)\b/;
+
+/**
+ * Newer Claude Code groups tool calls under an indented, unmarked title: `  Running 2 shell commands…`, later `  Ran …`.
+ * Tool bullets and `⎿` rows are painted dim, unlike a reply's bullet or a `⎿` quoted in a reply.
+ */
+function isClaudeToolRow(lines: TermLineSample[], i: number): boolean {
+  if (lines[i].muted && /^(?:[⏺●]\s| {2,}⎿\s)/.test(lines[i].text)) return !CLI_INTERRUPTED_PREFIX_RE.test(lines[i].text.trim());
+  if (!/^ {2}\S/.test(lines[i].text) || (i > 0 && lines[i - 1].text.trim())) return false;
+  if (lines[i].muted && CLAUDE_TOOL_SUMMARY_RE.test(lines[i].text)) return true;
+  if (CLAUDE_TOOL_RUNNING_RE.test(lines[i].text)) return true;
+  const next = lines[i + 1]?.text ?? '';
+  return lines[i + 1]?.muted !== false && /^ {2,}⎿\s{2}\S/.test(next) && !CLI_INTERRUPTED_PREFIX_RE.test(next.trim());
+}
+
 // Pure extractor operating on unwrapped lines from a clean live terminal buffer (browser xterm.js).
 // Never scrapes alternate-screen interactive menus/pickers, and strictly filters TUI chrome, todolists & spinners.
 export function extractPtyLiveFromLines(
@@ -453,10 +490,19 @@ export function extractPtyLiveFromLines(
   lastUserPrompt?: string,
   isAlternate = false,
 ): PtyLiveExtract {
-  if (isAlternate || lines.length === 0) return {};
+  // Claude's fullscreen screen has the same layout as its normal one. Other CLIs only use it for pickers and pagers.
+  if ((isAlternate && agent !== 'claude') || lines.length === 0) return {};
 
   // 1. Strip bottom TUI chrome (status footer, subagent bars, prompt box, promo banner, todolist panel, rules, tips, spinners).
-  let end = agent === 'claude' ? claudeComposerTop(lines) : lines.length;
+  let end = lines.length;
+  if (agent === 'claude') {
+    end = claudeComposerTop(lines);
+    const statusEnd = claudeStatusTop(lines, end);
+    // The status line ends the conversation. Without it the fullscreen view is scrolled up and shows older replies.
+    // An indented copy of it means the screen is garbled (truncated history, wrong width) until the next full repaint.
+    if (isAlternate && (statusEnd < 0 || lines.some((l) => /^\s+[✢✳✶✻✽·]\s\S+…\s+\(/.test(l.text)))) return {};
+    if (statusEnd >= 0) end = statusEnd;
+  }
   let spinnerText: string | undefined;
   let spinnerThinking: string | undefined;
   const subagents: PtyLiveSubagent[] = [];
@@ -521,7 +567,7 @@ export function extractPtyLiveFromLines(
       continue;
     }
     if (agent === 'claude') {
-      const cs = CLAUDE_SPINNER_RE.exec(t);
+      const cs = CLAUDE_PROGRESS_NOTE_RE.test(t) ? null : CLAUDE_SPINNER_RE.exec(t);
       if (cs) {
         const parsed = cleanSpinnerMessage(cs[2] ?? '');
         if (parsed.spinnerText) spinnerText = parsed.spinnerText;
@@ -625,6 +671,15 @@ export function extractPtyLiveFromLines(
     let anchor = -1;
     for (let i = body.length - 1; i >= 0; i--) {
       const t = body[i].text.trim();
+      if (isClaudeToolRow(body, i)) {
+        // Every reply starts with its own bullet, so nothing below a tool call belongs to one yet.
+        return {
+          boundary: true,
+          ...(spinnerThinking ? { thinkingText: spinnerThinking } : {}),
+          ...(spinnerText ? { spinnerText } : {}),
+          ...subPatch,
+        };
+      }
       if (/^[⏺●]\s/.test(t)) {
         anchor = i;
         break;
@@ -646,7 +701,7 @@ export function extractPtyLiveFromLines(
       };
     }
     const first = body[anchor].text.trim();
-    if (!unanchored && CLAUDE_TOOL_HEADER_RE.test(first)) {
+    if (!unanchored && (CLAUDE_TOOL_HEADER_RE.test(first) || CLAUDE_NOTICE_RE.test(first))) {
       return {
         boundary: true,
         ...(spinnerThinking ? { thinkingText: spinnerThinking } : {}),
@@ -654,13 +709,15 @@ export function extractPtyLiveFromLines(
         ...subPatch,
       };
     }
-    const claudeSlice = body.slice(anchor);
+    // Replies are indented, so a row at column 0 (`✻ Brewed for 7m`, `※ recap: …`) comes after the reply.
+    const after = isAlternate ? body.findIndex((l, i) => i > anchor && /^\S/.test(l.text)) : -1;
+    const claudeSlice = after < 0 ? body.slice(anchor) : body.slice(anchor, after);
     // Newer Claude Code titles a running tool with its description (`⏺ Running tests · 3s`), so the header alone looks
     // like prose. A tool call has an indented `⎿` result row below its title and command, with no blank row between.
     const firstBlank = claudeSlice.findIndex((l) => !l.text.trim());
     const belowTitle = claudeSlice.slice(1, firstBlank < 0 ? undefined : firstBlank);
     if (!unanchored && (
-      belowTitle.some(({ text }) => /^\s{2,}⎿\s{2}\S/.test(text) && !CLI_INTERRUPTED_PREFIX_RE.test(text.trim())) ||
+      belowTitle.some(({ text, muted }) => muted !== false && /^\s{2,}⎿\s{2}\S/.test(text) && !CLI_INTERRUPTED_PREFIX_RE.test(text.trim())) ||
       claudeSlice.some(({ text }) => text.trim() === '(ctrl+b to run in background)')
     )) {
       return {
@@ -682,7 +739,17 @@ export function extractPtyLiveFromLines(
       linesOut.push(i === 0 ? claudeSlice[i].text.trim().replace(/^[⏺●]\s+/, '') : claudeSlice[i].text.replace(/^ {2}/, ''));
     }
     const answerText = linesOut.join('\n').trim();
+    if (CLAUDE_PROGRESS_NOTE_RE.test(claudeSlice.findLast((l) => l.text.trim())?.text ?? '')) {
+      const note = answerText.replace(CLAUDE_PROGRESS_NOTE_RE, '').trim();
+      return {
+        boundary: true,
+        thinkingText: capLive(note, 6_000),
+        ...(spinnerText ? { spinnerText } : {}),
+        ...subPatch,
+      };
+    }
     return {
+      ...(isAlternate ? { fullscreen: true } : {}),
       ...(spinnerThinking ? { thinkingText: spinnerThinking } : {}),
       ...(answerText ? (unanchored ? { continuation: answerText } : { answerText: capLive(answerText) }) : {}),
       ...(spinnerText ? { spinnerText } : {}),
