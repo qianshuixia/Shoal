@@ -133,4 +133,42 @@ describe('hooks/statusline.mjs', () => {
       srv.close();
     }
   }, 20_000);
+
+  it('forwards agy conversation_id, agent_state, cycle_mode, confirmation and active subagents while preserving dedupe', async () => {
+    const bodies: any[] = [];
+    const srv = http.createServer((req, res) => {
+      let b = '';
+      req.on('data', c => { b += c; }).on('end', () => { bodies.push(JSON.parse(b)); res.writeHead(204).end(); });
+    });
+    await new Promise<void>(r => srv.listen(0, '127.0.0.1', r));
+    const port = (srv.address() as { port: number }).port;
+    const env = { WORKBENCH_SESSION_ID: `test-agy-meta-${Date.now()}`, WORKBENCH_PORT: String(port), WORKBENCH_HOOK_TOKEN: 'tok' };
+    const mk = (state: string, resetSec: number, subagents: unknown[] = []) => JSON.stringify({
+      conversation_id: '7abdf06c-bf8e-439c-b8bc-272ef11cc690',
+      agent_state: state,
+      cycle_mode: 'auto',
+      tool_confirmation_pending: false,
+      task_count: 0,
+      subagents,
+      quota: { 'gemini-5h': { remaining_fraction: 0.9, reset_time: '2026-12-22T16:17:45Z', reset_in_seconds: resetSec } },
+    });
+    try {
+      await run(env, mk('working', 3600, [{ id: 's1', status: 'running' }, { id: 's2', status: 'done' }]), 'agy');
+      await run(env, mk('working', 3599, [{ id: 's1', status: 'running' }, { id: 's2', status: 'done' }]), 'agy'); // countdown tick only
+      expect(bodies).toHaveLength(1);
+      expect(bodies[0].payload).toMatchObject({
+        conversation_id: '7abdf06c-bf8e-439c-b8bc-272ef11cc690',
+        agent_state: 'working',
+        cycle_mode: 'auto',
+        tool_confirmation_pending: false,
+        task_count: 0,
+        subagents_active: 1,
+      });
+      await run(env, mk('idle', 3598, []), 'agy'); // agent_state changed -> re-posted
+      expect(bodies).toHaveLength(2);
+      expect(bodies[1].payload).toMatchObject({ agent_state: 'idle', subagents_active: 0 });
+    } finally {
+      srv.close();
+    }
+  }, 20_000);
 });

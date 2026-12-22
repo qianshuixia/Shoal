@@ -19,7 +19,7 @@ import { createStreamWatcher } from './stream.ts';
 import { clipboardFiles, clipboardImagePng, writeClipboardFiles } from './clipboard.ts';
 import { autoArchiveInactiveMs, autoArchiveMs, staleTasks } from './autoarchive.ts';
 import { capBody, lastReply } from './cards.ts';
-import { agyConversationState, agyResumeId, agyTranscriptFile, claudeResumeId, piResumeId, ROOT } from './agents.ts';
+import { agyConversationState, agyLogsDir, agyResumeId, agyTranscriptFile, claudeResumeId, piResumeId, ROOT } from './agents.ts';
 import {
   buildCliTools, delegatableAgentsFrom, effectivePermissionMode, enabledAgentsFrom, getCachedCliScan, getCliTool,
   resolveCustomCodexHomes, scanCliTools, validateCliPrefsPatch, validateCustomClis,
@@ -418,7 +418,7 @@ export function createApp(cfg: AppConfig) {
 
   function refreshAgyImageQuota(now = Date.now()): QuotaInfo | null {
     if (!allowAgyLogQuota()) return quota.all().agy ?? null;
-    const cooldown = readLatestAgyImageQuotaCooldown(undefined, now);
+    const cooldown = readLatestAgyImageQuotaCooldown(undefined, now, [agyLogsDir(cfg.stateDir)]);
     const cur = quota.all().agy;
     if (!cur) {
       if (!cooldown) return null;
@@ -448,7 +448,7 @@ export function createApp(cfg: AppConfig) {
       if (session.agent === 'agy') {
         windows = parseAgyQuota(p?.quota, body.at);
         if (allowAgyLogQuota()) {
-          const cooldown = readLatestAgyImageQuotaCooldown(undefined, body.at);
+          const cooldown = readLatestAgyImageQuotaCooldown(undefined, body.at, [agyLogsDir(cfg.stateDir)]);
           windows = mergeAgyImageQuotaWindow(windows, cooldown, quota.all().agy?.windows, body.at);
         }
         meta = { plan: 'Google', source: 'statusline' };
@@ -1630,7 +1630,7 @@ export function createApp(cfg: AppConfig) {
     const old = session ? store.getTask(session.taskId) : undefined;
     if (!old || old.sessionId !== body.sessionId) return;
     // A delegated task's launch prompt opens with the same boilerplate for every task: keep showing its brief.
-    if (old.delegation && typeof text === 'string' && text.trim() === old.prompt.trim()) return;
+    if (old.delegation && typeof text === 'string' && stripUnsafeControlChars(text).trim() === stripUnsafeControlChars(old.prompt).trim()) return;
     const nextPreview = preview || old.lastPrompt;
     const nextActive = userTurn ? Date.now() : old.lastActiveAt;
     if (nextPreview === old.lastPrompt && nextActive === old.lastActiveAt) return;
@@ -2867,8 +2867,8 @@ export function createApp(cfg: AppConfig) {
         if (hookBody.event === 'UserPromptSubmit' || hookBody.event === 'PreInvocation') {
           collab.onPromptStart(hookBody.sessionId, hookRes.systemInjected === true);
         }
-        if (hookBody.event === 'Stop') onStop(hookBody);
-        else if (hookBody.event === 'StopFailure') {
+        if (hookBody.event === 'Stop' && !hookRes.alreadySettled) onStop(hookBody);
+        else if (hookBody.event === 'StopFailure' && !hookRes.alreadySettled) {
           const task = latest ? store.getTask(latest.taskId) : undefined;
           if (latest && task && task.sessionId === latest.id) {
             const p = (hookBody.payload ?? {}) as Record<string, unknown>;
@@ -2944,6 +2944,54 @@ export function createApp(cfg: AppConfig) {
     checkRepoAccess: (dir, opts) => cockpit!.locks.checkRepoAccessForSession(dir, opts),
   });
   sessions.setCompiledMemoryProvider(dir => cockpit!.getCompiledMemoryForPath(dir));
+  sessions.setOnSyntheticStop(ev => {
+    const latest = sessions.list().find(s => s.id === ev.sessionId);
+    if (!latest) return;
+    // Promote any delivered reply-back obligations (or preserve seededInitialHop) when PreInvocation was missed.
+    collab.onPromptStart(ev.sessionId, ev.systemInjected === true);
+    const synthBody: HookBody = {
+      sessionId: ev.sessionId,
+      agent: ev.agent,
+      event: 'Stop',
+      at: ev.at,
+      payload: {
+        transcriptPath: ev.transcriptPath,
+        last_assistant_message: ev.reply,
+        _synthetic: true,
+        _turnSeq: ev.turnSeq,
+      },
+    };
+    activity.onHook(latest, 'Stop', synthBody.payload as Record<string, unknown>);
+    streamWatcher.onHook(latest.id);
+    onStop(synthBody);
+    taskSearcher.notifyTaskChanged();
+    setImmediate(() => refreshTelemetry(true));
+  });
+  sessions.setOnSyntheticFailure(ev => {
+    const latest = sessions.list().find(s => s.id === ev.sessionId);
+    const task = latest ? store.getTask(latest.taskId) : undefined;
+    if (!latest || !task || task.sessionId !== latest.id) return;
+    if (task.delegation && task.phase === 'archived') return;
+    streamWatcher.onHook(latest.id);
+    if (task.roomId) {
+      void rooms.onMemberStop({
+        task,
+        session: latest,
+        replyText: null,
+        canceledOrLimit: true,
+        ...(ev.undelivered ? { undelivered: true } : {}),
+        failure: { kind: ev.kind, message: ev.message },
+      });
+    } else {
+      collab.onPrimaryStop({
+        task,
+        session: latest,
+        replyText: '',
+        canceledOrLimit: true,
+        failure: { kind: ev.kind, message: ev.message },
+      });
+    }
+  });
 
   mobile = createMobileController({
     distDir: DIST,

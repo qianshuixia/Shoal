@@ -6,7 +6,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { agyConversationState, agyResumeId, agyTranscriptFile, agyUsable, agyUserStatusLine, buildGenerator, buildLaunch, claudeResumeId, codexHasUserDeveloperInstructions, codexLaunch, codexPeerAuthPolicy, estimateWindowsCmdLineChars, evaluateCodexShellEnvPolicy, formatHookCommand, formatStatusLineCommand, FULL_ACCESS, NODE, NOTIFY, readCodexUserDeveloperInstructions, shortPath, userStatusLine, writeHookFiles } from './agents.ts';
+import { agyConversationState, agyLogsDir, agyResumeId, agySessionLogFile, agyTranscriptFile, agyUsable, agyUserStatusLine, buildGenerator, buildLaunch, claudeResumeId, codexHasUserDeveloperInstructions, codexLaunch, codexPeerAuthPolicy, estimateWindowsCmdLineChars, evaluateCodexShellEnvPolicy, formatHookCommand, formatStatusLineCommand, FULL_ACCESS, NODE, NOTIFY, pruneAgyLogs, readCodexUserDeveloperInstructions, shortPath, userStatusLine, writeHookFiles } from './agents.ts';
 import { agyPrimaryWorkspaces, prependEnvPath } from './sessions.ts';
 import { pickColor } from './store.ts';
 import { TASK_COLORS } from '../shared/protocol.ts';
@@ -844,5 +844,32 @@ describe('codex shell_environment_policy compatibility', () => {
       if (l.verbatimArgs) expect(l.verbatimArgs).not.toContain('\u0000');
       expect(l.args.join('\n')).toContain('完整正文');
     }
+  });
+
+  it('generates collision-free per-session agy --log-file paths and prunes old/excess logs while keeping active files', () => {
+    const t = Date.UTC(2026, 11, 22, 11, 6, 49);
+    const f1 = agySessionLogFile(stateDir, 'sess-aaa', t);
+    const f2 = agySessionLogFile(stateDir, 'sess-bbb', t);
+    expect(f1).not.toBe(f2);
+    expect(path.dirname(f1)).toBe(agyLogsDir(stateDir));
+    expect(path.basename(f1)).toMatch(/^cli-\d{8}_\d{6}-sess-aaa\.log$/);
+
+    const launch = buildLaunch({ agent: 'agy', sessionId: 'sess-aaa', prompt: '', stateDir, logFile: f1 });
+    const idx = launch.args.indexOf('--log-file');
+    expect(idx).toBeGreaterThanOrEqual(0);
+    expect(launch.args[idx + 1]).toBe(f1);
+
+    const oldFile = agySessionLogFile(stateDir, 'old-one', t - 48 * 3600_000);
+    fs.writeFileSync(f1, 'active');
+    fs.writeFileSync(oldFile, 'expired');
+    fs.writeFileSync(f2, 'fresh');
+    const oldDate = new Date(t - 48 * 3600_000);
+    fs.utimesSync(f1, oldDate, oldDate);
+    fs.utimesSync(oldFile, oldDate, oldDate);
+
+    pruneAgyLogs(stateDir, { activeFiles: new Set([f1]), now: t, maxAgeMs: 24 * 3600_000, maxFiles: 10 });
+    expect(fs.existsSync(f1)).toBe(true);
+    expect(fs.existsSync(f2)).toBe(true);
+    expect(fs.existsSync(oldFile)).toBe(false);
   });
 });

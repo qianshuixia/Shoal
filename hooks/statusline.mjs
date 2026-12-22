@@ -102,6 +102,41 @@ function extractPayload(status) {
       }
     }
   }
+  if (agent === 'agy') {
+    if (typeof status.conversation_id === 'string' && status.conversation_id.trim()) {
+      out.conversation_id = status.conversation_id.trim();
+    }
+    if (typeof status.agent_state === 'string' && status.agent_state.trim()) {
+      out.agent_state = status.agent_state.trim();
+    }
+    if (typeof status.cycle_mode === 'string' && status.cycle_mode.trim()) {
+      out.cycle_mode = status.cycle_mode.trim();
+    }
+    if (typeof status.tool_confirmation_pending === 'boolean') {
+      out.tool_confirmation_pending = status.tool_confirmation_pending;
+    }
+    if (typeof status.task_count === 'number' && Number.isFinite(status.task_count) && status.task_count >= 0) {
+      out.task_count = Math.floor(status.task_count);
+    }
+    if (Array.isArray(status.subagents)) {
+      let active = 0;
+      for (const sa of status.subagents) {
+        if (!sa || typeof sa !== 'object') continue;
+        const st = typeof sa.status === 'string' ? sa.status.toLowerCase() : (typeof sa.state === 'string' ? sa.state.toLowerCase() : '');
+        if (!st || (st !== 'done' && st !== 'completed' && st !== 'failed' && st !== 'canceled' && st !== 'cancelled' && st !== 'idle')) {
+          active++;
+        }
+      }
+      out.subagents_active = active;
+    } else if (typeof status.subagents === 'number' && Number.isFinite(status.subagents) && status.subagents >= 0) {
+      out.subagents_active = Math.floor(status.subagents);
+    } else if (status.subagents && typeof status.subagents === 'object') {
+      const active = typeof status.subagents.active === 'number'
+        ? status.subagents.active
+        : (typeof status.subagents.running === 'number' ? status.subagents.running : (typeof status.subagents.count === 'number' ? status.subagents.count : 0));
+      if (Number.isFinite(active) && active >= 0) out.subagents_active = Math.floor(active);
+    }
+  }
   return Object.keys(out).length ? out : null;
 }
 

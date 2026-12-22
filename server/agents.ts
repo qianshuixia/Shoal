@@ -381,6 +381,58 @@ export function agyTranscriptFile(id: string): string | undefined {
   return undefined;
 }
 
+export function agyLogsDir(stateDir: string): string {
+  return path.join(stateDir, 'agy-logs');
+}
+
+// Deterministic per-session `--log-file` path whose `cli-YYYYMMDD_HHMMSS` prefix stays compatible with
+// quota.ts `parseAgyLogFileRefMs` while preventing same-second concurrent agy processes from interleaving one file.
+export function agySessionLogFile(stateDir: string, sessionId: string, now = Date.now()): string {
+  const d = new Date(now);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+  const safeId = sessionId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48) || 'session';
+  return path.join(agyLogsDir(stateDir), `cli-${stamp}-${safeId}.log`);
+}
+
+// Bounded cleanup of Shoal-managed agy session logs (they contain prompt text); tolerates Windows EBUSY/EPERM.
+export function pruneAgyLogs(
+  stateDir: string,
+  opts?: { maxAgeMs?: number; maxFiles?: number; activeFiles?: ReadonlySet<string>; now?: number },
+): void {
+  const dir = agyLogsDir(stateDir);
+  if (!fs.existsSync(dir)) return;
+  const now = opts?.now ?? Date.now();
+  const maxAgeMs = opts?.maxAgeMs ?? 24 * 60 * 60 * 1000;
+  const maxFiles = opts?.maxFiles ?? 64;
+  const norm = (p: string) => {
+    const r = path.resolve(p);
+    return process.platform === 'win32' ? r.toLowerCase() : r;
+  };
+  const active = new Set([...(opts?.activeFiles ?? [])].map(norm));
+  const files: { full: string; mtimeMs: number }[] = [];
+  try {
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!ent.isFile() || !/^cli-.*\.log$/i.test(ent.name)) continue;
+      const full = path.join(dir, ent.name);
+      if (active.has(norm(full))) continue;
+      try {
+        const st = fs.statSync(full);
+        files.push({ full, mtimeMs: st.mtimeMs });
+      } catch { /* vanished */ }
+    }
+  } catch {
+    return;
+  }
+  files.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i];
+    if (i >= maxFiles || now - f.mtimeMs > maxAgeMs) {
+      try { fs.rmSync(f.full, { force: true }); } catch { /* locked by live process */ }
+    }
+  }
+}
+
 // Conversation id to pass to `claude --resume`: the recorded id if its file exists; otherwise the transcript the last
 // hook reported (records saved before in-CLI /resume switches were tracked still hold the launch id).
 export function claudeResumeId(native: string | null, transcriptPath: string | undefined): string | undefined {
@@ -1441,9 +1493,10 @@ export function buildLaunch(opts: {
   readOnly?: boolean; // true = enforce CLI-native read-only mode where supported (claude plan+disallowedTools, codex -s read-only)
   permissionMode?: PermissionMode; // default 'full'; 'normal' omits skip-permission flags
   peerAuthFile?: string; // session-scoped ephemeral peer auth file path (non-secret pointer for Codex shell_environment_policy)
+  logFile?: string; // per-session `--log-file` path for agy (isolates concurrent startup/experiment logs)
   cliMeta?: LaunchCliMeta; // resolved executable & args for generic/custom CLIs (or fallback path for built-ins)
 }): Launch {
-  const { agent, sessionId, stateDir, resume, model, reasoningEffort, collabDir, extraDirs, instructionsDir, readOnly, peerAuthFile, cliMeta } = opts;
+  const { agent, sessionId, stateDir, resume, model, reasoningEffort, collabDir, extraDirs, instructionsDir, readOnly, peerAuthFile, logFile, cliMeta } = opts;
   const instructions = opts.instructions !== undefined ? stripUnsafeControlChars(opts.instructions) : undefined;
   const fullAccess = opts.permissionMode !== 'normal' && !readOnly;
   const prompt = resume ? '' : preparePrompt(opts.prompt, sessionId, stateDir);
@@ -1557,6 +1610,10 @@ export function buildLaunch(opts: {
         args.push('--add-dir', dir);
       }
       if (fullAccess) args.push(FULL_ACCESS.agy);
+      if (logFile) {
+        fs.mkdirSync(path.dirname(logFile), { recursive: true });
+        args.push('--log-file', logFile);
+      }
       if (model && isValidAgyModel(model)) args.push('--model', model);
       if (reasoningEffort && isValidReasoningEffort(reasoningEffort) && AGY_VALID_EFFORTS.has(reasoningEffort)) {
         args.push('--effort', reasoningEffort);

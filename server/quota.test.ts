@@ -13,6 +13,7 @@ import {
 } from './quota.ts';
 import type { CliToolInfo, PeerQuotaResult, QuotaInfo, Snapshot } from '../shared/protocol.ts';
 import { bestSwitchCandidate, quotaDisplayAgents, quotaTitle, resolveQuotaForAgent, vendorPlanBadge, windowName } from '../web/src/quota.ts';
+import { agySessionLogFile } from './agents.ts';
 import { createApp } from './http.ts';
 import { SessionManager } from './sessions.ts';
 import { createMemoryStore } from './store.ts';
@@ -677,6 +678,17 @@ describe('Antigravity image generation 429 cooldown', () => {
       expect(r2Res.status).toBe(200);
       const r2 = (await r2Res.json()) as { quota: Snapshot['quota'] };
       expect(r2.quota.agy?.windows.map(w => `${w.pool}:${w.label}`)).toEqual(['gemini:5h', '3p:5h']);
+
+      // 5. Extra Shoal per-session agy-logs directory (`--log-file`) is also scanned for image 429 cooldowns.
+      const extraFile = agySessionLogFile(stateDir, 'sess99', now - 5_000);
+      fs.mkdirSync(path.dirname(extraFile), { recursive: true });
+      fs.writeFileSync(
+        extraFile,
+        `E${fmtGlogTime(new Date(now - 5_000))}   19000 generate_image.go:173] error generating image: transport error (ResourceExhausted, HTTP 429): You have exhausted your capacity on this model. Your quota will reset after 1h15m0s.\n`,
+      );
+      const fromExtra = readLatestAgyImageQuotaCooldown(agyDir, now, [path.dirname(extraFile)]);
+      expect(fromExtra).not.toBeNull();
+      expect(fromExtra?.resetsAt).toBeGreaterThan(now + 60 * 60_000);
     } finally {
       sessions.killAll();
       spawnSpy.mockRestore();

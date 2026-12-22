@@ -461,7 +461,7 @@ export function parseGlogLineTimestamp(line: string, refDateMs: number): number 
 }
 
 function parseAgyLogFileRefMs(fileName: string, fallbackMs: number): number {
-  const m = /^cli-(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})\.log$/i.exec(fileName);
+  const m = /^cli-(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})(?:-[^/\\]+)?\.log$/i.exec(fileName);
   if (!m) return fallbackMs;
   const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]));
   const ts = d.getTime();
@@ -524,24 +524,30 @@ function readAgyImageLogCached(file: string, st: fs.Stats): AgyImageQuotaCooldow
   return cooldown;
 }
 
-// Scans recent Antigravity CLI logs (<AGY_CONFIG_DIR>/log/cli-*.log) for an active image-generation 429 cooldown.
+// Scans recent Antigravity CLI logs (<AGY_CONFIG_DIR>/log/cli-*.log plus any Shoal per-session log dirs)
+// for an active image-generation 429 cooldown.
 export function readLatestAgyImageQuotaCooldown(
   agyConfigDir = process.env.AGY_CONFIG_DIR ?? path.join(os.homedir(), '.gemini', 'antigravity-cli'),
   now = Date.now(),
+  extraLogDirs: readonly string[] = [],
 ): AgyImageQuotaCooldown | null {
   try {
-    const logDir = path.join(agyConfigDir, 'log');
-    if (!fs.existsSync(logDir)) return null;
+    const dirs = [path.join(agyConfigDir, 'log'), ...extraLogDirs].filter(Boolean);
     const candidates: { file: string; st: fs.Stats }[] = [];
-    for (const ent of fs.readdirSync(logDir, { withFileTypes: true })) {
-      if (!ent.isFile() || !/^cli-.*\.log$/i.test(ent.name)) continue;
-      const full = path.join(logDir, ent.name);
+    for (const logDir of dirs) {
       try {
-        const st = fs.statSync(full);
-        if (now - st.mtimeMs <= AGY_IMAGE_MAX_LOG_AGE_MS) {
-          candidates.push({ file: full, st });
+        if (!fs.existsSync(logDir)) continue;
+        for (const ent of fs.readdirSync(logDir, { withFileTypes: true })) {
+          if (!ent.isFile() || !/^cli-.*\.log$/i.test(ent.name)) continue;
+          const full = path.join(logDir, ent.name);
+          try {
+            const st = fs.statSync(full);
+            if (now - st.mtimeMs <= AGY_IMAGE_MAX_LOG_AGE_MS) {
+              candidates.push({ file: full, st });
+            }
+          } catch { /* vanished */ }
         }
-      } catch { /* vanished */ }
+      } catch { /* unreadable dir: isolate so other dirs still scan */ }
     }
     candidates.sort((a, b) => b.st.mtimeMs - a.st.mtimeMs);
     const MAX_FILES_CHECKED = 24;

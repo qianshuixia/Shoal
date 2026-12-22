@@ -5,6 +5,7 @@ import path from 'node:path';
 import pty from 'node-pty';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { delegationResultText, formatCoalescedDelegations } from '../shared/protocol.ts';
+import { buildTaskConversation } from './conversation.ts';
 import { createApp } from './http.ts';
 import {
   agyHookDisposition, agyPrimaryWorkspaces, claudePromptMatchesDelivery, claudeTextTriggersImageProbe,
@@ -2956,6 +2957,14 @@ describe('deep-agent post-Enter verification, menu/marker guards & delivery life
       const w0 = writesByAgent.get(key0)!;
       const d0 = dataCbs.get(key0)!;
       d0('\x1b[?1049h\x1b[?2004h\x1b[32;1H──────────────────────────────────────────\x1b[33;1H> \x1b[34;1H──────────────────────────────────────────');
+      // Release agy's launch gate via statusline RateLimits (keeps hookSeen === false since RateLimits is not a lifecycle hook).
+      mgr.hook({
+        sessionId: sNoHook.id,
+        agent: 'agy',
+        event: 'RateLimits',
+        at: Date.now(),
+        payload: { quota: { 'gemini-5h': { remaining_fraction: 0.9 } }, cycle_mode: 'auto' },
+      });
       await vi.advanceTimersByTimeAsync(6000);
       mgr.enqueue(sNoHook.id, 'no-hook-system-msg', { system: true });
       await vi.advanceTimersByTimeAsync(10_000);
@@ -3538,6 +3547,611 @@ describe('deep-agent post-Enter verification, menu/marker guards & delivery life
       const closing = mgr.killAll();
       await vi.advanceTimersByTimeAsync(15_000);
       await closing;
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+      fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+    }
+  });
+
+  it('holds agy deferred launch prompt behind launchGate (no -i), isolates same-second logs, respects startupBlocked & timeouts, and self-heals zero-hook turns via statusline', async () => {
+    vi.useFakeTimers();
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-agy-gate-'));
+    const prevAgyDir = process.env.AGY_CONFIG_DIR;
+    const fakeAgyCfg = path.join(tmp, 'agy-cfg');
+    process.env.AGY_CONFIG_DIR = fakeAgyCfg;
+
+    interface SpawnRec {
+      args: string[];
+      logFile: string;
+      writes: string[];
+      dataCb: (d: string) => void;
+      exitCb: (e: { exitCode: number }) => void;
+    }
+    const spawns: SpawnRec[] = [];
+    vi.spyOn(pty, 'spawn').mockImplementation(((_file: string, rawArgs: string[] | string) => {
+      const args = Array.isArray(rawArgs) ? rawArgs : [];
+      const logIdx = args.indexOf('--log-file');
+      const rec: SpawnRec = {
+        args,
+        logFile: logIdx >= 0 ? args[logIdx + 1] : '',
+        writes: [],
+        dataCb: () => {},
+        exitCb: () => {},
+      };
+      spawns.push(rec);
+      return {
+        pid: 61000 + spawns.length,
+        cols: 120,
+        rows: 36,
+        process: 'agy',
+        handleFlowControl: false,
+        onData: (cb: (d: string) => void) => { rec.dataCb = cb; return { dispose() {} }; },
+        onExit: (cb: (e: { exitCode: number }) => void) => { rec.exitCb = cb; return { dispose() {} }; },
+        write: (d: string) => { rec.writes.push(d); },
+        resize() {},
+        kill() { rec.exitCb({ exitCode: 0 }); },
+        pause() {},
+        resume() {},
+        clear() {},
+      };
+    }) as typeof pty.spawn);
+
+    const mgr = new SessionManager({
+      port: 47899,
+      token: 't',
+      stateDir: tmp,
+      conptyChunking: true,
+      agyLaunchGateTimeoutMs: 6_000,
+      agyIdleFallbackMs: 1_000,
+    });
+    const syntheticStops: Array<{ sessionId: string; reply: string; turnSeq: number }> = [];
+    mgr.setOnSyntheticStop(ev => syntheticStops.push({ sessionId: ev.sessionId, reply: ev.reply, turnSeq: ev.turnSeq }));
+
+    const drawIdle = (rec: SpawnRec) => {
+      rec.dataCb('\x1b[?1049h\x1b[?2004h\x1b[32;1H──────────────────────────────────────────\x1b[33;1H> \x1b[34;1H──────────────────────────────────────────');
+    };
+
+    try {
+      // 1. Two concurrent same-second agy launches with initial prompts: NO `-i`, unique `--log-file`, 4s quiet stays `starting`.
+      const prompt1 = '/review 第一行中文说明\n第二行详细要求';
+      const s1 = mgr.spawn({ taskId: 't1', projectId: 'p1', agent: 'agy', cwd: tmp, prompt: prompt1 });
+      const s2 = mgr.spawn({ taskId: 't2', projectId: 'p1', agent: 'agy', cwd: tmp, prompt: '第二任务' });
+      const r1 = spawns[0];
+      const r2 = spawns[1];
+      expect(r1.args).not.toContain('-i');
+      expect(r2.args).not.toContain('-i');
+      expect(r1.logFile).toBeTruthy();
+      expect(r2.logFile).toBeTruthy();
+      expect(r1.logFile).not.toBe(r2.logFile);
+
+      drawIdle(r1);
+      drawIdle(r2);
+      await vi.advanceTimersByTimeAsync(4_500);
+      // Must NOT flip to needs_you at 4s quiet and must NOT paste early.
+      expect(mgr.list().find(x => x.id === s1.id)?.status).toBe('starting');
+      expect(mgr.list().find(x => x.id === s2.id)?.status).toBe('starting');
+      expect(r1.writes).toEqual([]);
+      expect(r2.writes).toEqual([]);
+
+      // Writing `Experiments refreshed after login` to r1's log releases ONLY s1, preserving multiline & leading `/` via bracketed paste.
+      fs.writeFileSync(r1.logFile, 'I1222 17:55:07.722050 262 experiment_manager.go:118] Experiments refreshed after login\n');
+      await vi.advanceTimersByTimeAsync(700);
+      expect(r1.writes.join('')).toContain(`\x1b[200~${prompt1}\x1b[201~`);
+      expect(r1.writes.at(-1)).toBe('\r');
+      expect(r2.writes).toEqual([]); // s2 remains gated!
+
+      // First PreInvocation on s1 must NOT be treated as userTurn (initialPromptPending was armed at launch delivery).
+      const pre1 = mgr.hook({
+        sessionId: s1.id,
+        agent: 'agy',
+        event: 'PreInvocation',
+        at: Date.now(),
+        payload: { conversationId: '11111111-1111-4111-8111-111111111111', workspacePaths: [tmp, path.join(tmp, 'agy-hooks')] },
+      });
+      expect(pre1).toMatchObject({ userTurn: false });
+
+      // s2 hits hard timeout (no quota, no exp) -> fails closed without pasting and sets turnError.
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(r2.writes).toEqual([]);
+      expect(mgr.list().find(x => x.id === s2.id)?.status).toBe('needs_you');
+      expect(mgr.list().find(x => x.id === s2.id)?.turnError?.message).toContain('启动超时');
+
+      // 2. Trust folder (`startupBlocked`) during gate: must NOT paste into trust dialog; delivers once trust clears.
+      const s3 = mgr.spawn({ taskId: 't3', projectId: 'p1', agent: 'agy', cwd: tmp, prompt: '信任后执行的任务' });
+      const r3 = spawns[2];
+      r3.dataCb('Do you trust the files in this folder? (y/n)');
+      fs.writeFileSync(r3.logFile, 'Experiments refreshed after login\n');
+      await vi.advanceTimersByTimeAsync(4_500);
+      expect(r3.writes).toEqual([]);
+      expect(mgr.list().find(x => x.id === s3.id)?.blocked).toBe('startup');
+
+      // 3. Zero-hook session self-heals nativeSessionId + transcriptPath via statusline, guards against active subagents,
+      //    fires synthetic Stop once, and ignores a late real Stop hook (idempotency).
+      const convZero = '22222222-2222-4222-8222-222222222222';
+      const tpDir = path.join(fakeAgyCfg, 'brain', convZero, '.system_generated', 'logs');
+      fs.mkdirSync(tpDir, { recursive: true });
+      const tpFile = path.join(tpDir, 'transcript.jsonl');
+      const s4 = mgr.spawn({ taskId: 't4', projectId: 'p1', agent: 'agy', cwd: tmp, prompt: '零钩子兜底任务' });
+      const r4 = spawns[3];
+      drawIdle(r4);
+      // Open gate via timeout-fallback (quota seen + idle TUI, without log marker)
+      mgr.hook({ sessionId: s4.id, agent: 'agy', event: 'RateLimits', at: Date.now(), payload: { quota: { 'gemini-5h': { remaining_fraction: 0.95 } } } });
+      await vi.advanceTimersByTimeAsync(6_500);
+      expect(r4.writes.join('')).toContain('零钩子兜底任务');
+
+      // Write transcript user input + working statusline (NO lifecycle hooks!)
+      fs.writeFileSync(tpFile, JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>\n零钩子兜底任务\n</USER_REQUEST>' }) + '\n');
+      mgr.hook({
+        sessionId: s4.id,
+        agent: 'agy',
+        event: 'RateLimits',
+        at: Date.now(),
+        payload: { conversation_id: convZero, agent_state: 'working', quota: { 'gemini-5h': { remaining_fraction: 0.94 } } },
+      });
+      const bound4 = mgr.list().find(x => x.id === s4.id)!;
+      expect(bound4.nativeSessionId).toBe(convZero);
+      expect(bound4.transcriptPath).toBe(tpFile);
+      expect(bound4.status).toBe('working');
+
+      // Idle while subagents_active=1 -> must NOT settle yet.
+      fs.appendFileSync(tpFile, JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'VERDICT: PASS\n兜底成功' }) + '\n');
+      mgr.hook({
+        sessionId: s4.id,
+        agent: 'agy',
+        event: 'RateLimits',
+        at: Date.now(),
+        payload: { conversation_id: convZero, agent_state: 'idle', subagents_active: 1 },
+      });
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(syntheticStops).toHaveLength(0);
+
+      // Clean idle (subagents_active=0) -> settles after 1s stability window.
+      mgr.hook({
+        sessionId: s4.id,
+        agent: 'agy',
+        event: 'RateLimits',
+        at: Date.now(),
+        payload: { conversation_id: convZero, agent_state: 'idle', subagents_active: 0, tool_confirmation_pending: false, task_count: 0 },
+      });
+      await vi.advanceTimersByTimeAsync(1_200);
+      expect(syntheticStops).toHaveLength(1);
+      expect(syntheticStops[0]).toMatchObject({ sessionId: s4.id, reply: 'VERDICT: PASS\n兜底成功' });
+      expect(mgr.list().find(x => x.id === s4.id)?.status).toBe('needs_you');
+
+      // Late real Stop hook for the same turn MUST return alreadySettled: true so http.ts won't duplicate cards/relay.
+      const lateStop = mgr.hook({
+        sessionId: s4.id,
+        agent: 'agy',
+        event: 'Stop',
+        at: Date.now(),
+        payload: { conversationId: convZero, transcriptPath: tpFile, fullyIdle: true },
+      });
+      expect(lateStop).toMatchObject({ alreadySettled: true });
+    } finally {
+      const closing = mgr.killAll();
+      await vi.advanceTimersByTimeAsync(15_000);
+      await closing;
+      if (prevAgyDir === undefined) delete process.env.AGY_CONFIG_DIR;
+      else process.env.AGY_CONFIG_DIR = prevAgyDir;
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+      fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+    }
+  });
+
+  it('HTTP end-to-end: zero-hook delegated agy child recovers Dialog conversation, settles via synthetic Stop once, and strips NUL in PreInvocation lastPrompt comparison', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-agy-e2e-'));
+    const projDir = path.join(tmp, 'proj');
+    const fakeAgyCfg = path.join(tmp, 'agy-cfg');
+    fs.mkdirSync(projDir, { recursive: true });
+    const prevAgyDir = process.env.AGY_CONFIG_DIR;
+    process.env.AGY_CONFIG_DIR = fakeAgyCfg;
+
+    const spawns: Array<{ args: string[]; env?: Record<string, string>; dataCb: (d: string) => void; exitCb: (e: { exitCode: number }) => void; writes: string[] }> = [];
+    const spawnSpy = vi.spyOn(pty, 'spawn').mockImplementation(((_file: string, rawArgs: string[] | string, opts: pty.IPtyForkOptions | pty.IWindowsPtyForkOptions) => {
+      const rec = {
+        args: Array.isArray(rawArgs) ? rawArgs : [],
+        env: opts?.env as Record<string, string> | undefined,
+        dataCb: (_d: string) => {},
+        exitCb: (_e: { exitCode: number }) => {},
+        writes: [] as string[],
+      };
+      spawns.push(rec);
+      return {
+        pid: 62000 + spawns.length,
+        cols: 120,
+        rows: 36,
+        process: 'agy',
+        handleFlowControl: false,
+        onData: (cb: (d: string) => void) => { rec.dataCb = cb; return { dispose() {} }; },
+        onExit: (cb: (e: { exitCode: number }) => void) => { rec.exitCb = cb; return { dispose() {} }; },
+        write: (d: string) => { rec.writes.push(d); },
+        resize() {},
+        kill() { rec.exitCb({ exitCode: 0 }); },
+        pause() {},
+        resume() {},
+        clear() {},
+      };
+    }) as typeof pty.spawn);
+
+    const store = createFileStore(path.join(tmp, 'state.json'));
+    const token = 'tok-agy-e2e';
+    const net = await import('node:net');
+    const port = await new Promise<number>((resolve, reject) => {
+      const srv = net.createServer();
+      srv.listen(0, '127.0.0.1', () => {
+        const p = (srv.address() as AddressInfo).port;
+        srv.close(err => (err ? reject(err) : resolve(p)));
+      });
+    });
+    const sessions = new SessionManager({ port, token, stateDir: tmp, agyLaunchGateTimeoutMs: 500, agyIdleFallbackMs: 80 });
+    const usage = createUsage({
+      stateDir: tmp,
+      source: {
+        sessions: () => sessions.list(),
+        tasks: () => store.tasks(),
+        projects: () => store.projects(),
+      },
+    });
+    const app = createApp({ port, token, stateDir: tmp, store, sessions, usage });
+    await new Promise<void>(r => app.server.listen(port, '127.0.0.1', r));
+    const base = `http://127.0.0.1:${port}`;
+    const api = async (method: string, url: string, body?: unknown, auth?: string) => {
+      const res = await fetch(`${base}${url}`, {
+        method,
+        headers: {
+          ...(auth ? { authorization: `Bearer ${auth}` } : {}),
+          ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+        },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      });
+      return { status: res.status, json: res.status === 204 ? null : await res.json() };
+    };
+
+    try {
+      const proj = (await api('POST', '/api/projects', { name: 'Demo', path: projDir })).json;
+      const parent = (await api('POST', '/api/tasks', { projectId: proj.id, agent: 'codex', title: '主任务', prompt: '' })).json;
+      const parentToken = spawns[0].env!.WORKBENCH_PEER_TOKEN;
+
+      // Delegate to agy child
+      const deleg = (await api('POST', '/api/peer/delegate', {
+        agent: 'agy',
+        review: true,
+        title: '评审-Gemini',
+        note: '请只读评审音频方案',
+      }, parentToken)).json;
+      const childTaskId = deleg.task.id as string;
+      const childSid = store.getTask(childTaskId)!.sessionId!;
+      const childSpawn = spawns[1];
+      const childLogIdx = childSpawn.args.indexOf('--log-file');
+      expect(childLogIdx).toBeGreaterThanOrEqual(0);
+      expect(childSpawn.args).not.toContain('-i');
+
+      // Open gate by writing experiment marker + idle TUI
+      childSpawn.dataCb('\x1b[?1049h\x1b[?2004h\x1b[32;1H──────────────────────────────────────────\x1b[33;1H> \x1b[34;1H──────────────────────────────────────────');
+      fs.writeFileSync(childSpawn.args[childLogIdx + 1], 'Experiments refreshed after login\n');
+      await new Promise(r => setTimeout(r, 350));
+      expect(childSpawn.writes.join('')).toContain('请只读评审音频方案');
+
+      // Simulate ZERO lifecycle hooks: only statusline + transcript on disk.
+      const convId = '33333333-3333-4333-8333-333333333333';
+      const tpDir = path.join(fakeAgyCfg, 'brain', convId, '.system_generated', 'logs');
+      fs.mkdirSync(tpDir, { recursive: true });
+      const tpFile = path.join(tpDir, 'transcript.jsonl');
+      const fullPrompt = store.getTask(childTaskId)!.prompt;
+      fs.writeFileSync(tpFile, [
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: `<USER_REQUEST>\n${fullPrompt}\n</USER_REQUEST>` }),
+        JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'VERDICT: PASS\n零钩子场景也完整回传' }),
+      ].join('\n') + '\n');
+
+      const h1 = await api('POST', '/hook', {
+        sessionId: childSid,
+        agent: 'agy',
+        event: 'RateLimits',
+        at: Date.now(),
+        payload: { conversation_id: convId, agent_state: 'working', quota: { 'gemini-5h': { remaining_fraction: 0.9 } } },
+      }, token);
+      expect(h1.status).toBe(204);
+      const boundChild = sessions.list().find(x => x.id === childSid);
+      expect(boundChild?.nativeSessionId).toBe(convId);
+      expect(boundChild?.transcriptPath).toBe(tpFile);
+
+      // Dialog conversation builder immediately sees the assistant reply (no longer stuck on prompt-only).
+      const convRes = buildTaskConversation({
+        task: store.getTask(childTaskId)!,
+        session: boundChild,
+        cards: store.cards(),
+        activity: null,
+      });
+      expect(convRes.items.some(it => it.kind === 'assistant' && it.text.includes('零钩子场景也完整回传'))).toBe(true);
+
+      // Transition statusline to clean idle -> synthetic Stop fires once -> review + 1 result card.
+      await api('POST', '/hook', {
+        sessionId: childSid,
+        agent: 'agy',
+        event: 'RateLimits',
+        at: Date.now(),
+        payload: { conversation_id: convId, agent_state: 'idle', tool_confirmation_pending: false, subagents_active: 0, task_count: 0 },
+      }, token);
+      await new Promise(r => setTimeout(r, 250));
+      expect(store.getTask(childTaskId)?.phase).toBe('review');
+      expect(store.cards().filter(c => c.taskId === childTaskId && c.kind === 'result')).toHaveLength(1);
+
+      // Late real Stop hook must NOT create a second result card.
+      await api('POST', '/hook', {
+        sessionId: childSid,
+        agent: 'agy',
+        event: 'Stop',
+        at: Date.now(),
+        payload: { conversationId: convId, transcriptPath: tpFile, fullyIdle: true },
+      }, token);
+      expect(store.cards().filter(c => c.taskId === childTaskId && c.kind === 'result')).toHaveLength(1);
+
+      // NUL-polluted PreInvocation.lastUserInput must NOT overwrite delegated task's brief lastPrompt.
+      const beforeLastPrompt = store.getTask(childTaskId)!.lastPrompt;
+      await api('POST', '/hook', {
+        sessionId: childSid,
+        agent: 'agy',
+        event: 'PreInvocation',
+        at: Date.now(),
+        payload: { conversationId: convId, lastUserInput: fullPrompt.slice(0, 10) + '\u0000' + fullPrompt.slice(10) },
+      }, token);
+      expect(store.getTask(childTaskId)!.lastPrompt).toBe(beforeLastPrompt);
+    } finally {
+      await sessions.killAll();
+      await app.mobile?.close();
+      await new Promise<void>(r => app.server.close(() => r()));
+      spawnSpy.mockRestore();
+      if (prevAgyDir === undefined) delete process.env.AGY_CONFIG_DIR;
+      else process.env.AGY_CONFIG_DIR = prevAgyDir;
+      fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  }, 15_000);
+
+  it('guards agy edge cases: marginal timeout grace, trust pause/resume without early race, prompt echoing Trust text, dropQueued cancel, fallback failure recovery, resume offset anchor, foreign conv idle, stale working after Stop, and Turn A late Stop during Turn B', async () => {
+    vi.useFakeTimers();
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-agy-edge-'));
+    const prevAgyDir = process.env.AGY_CONFIG_DIR;
+    const fakeAgyCfg = path.join(tmp, 'agy-cfg');
+    process.env.AGY_CONFIG_DIR = fakeAgyCfg;
+
+    interface SpawnRec {
+      args: string[];
+      logFile: string;
+      writes: string[];
+      dataCb: (d: string) => void;
+      exitCb: (e: { exitCode: number }) => void;
+    }
+    const spawns: SpawnRec[] = [];
+    vi.spyOn(pty, 'spawn').mockImplementation(((_file: string, rawArgs: string[] | string) => {
+      const args = Array.isArray(rawArgs) ? rawArgs : [];
+      const logIdx = args.indexOf('--log-file');
+      const rec: SpawnRec = {
+        args,
+        logFile: logIdx >= 0 ? args[logIdx + 1] : '',
+        writes: [],
+        dataCb: () => {},
+        exitCb: () => {},
+      };
+      spawns.push(rec);
+      return {
+        pid: 63000 + spawns.length,
+        cols: 120,
+        rows: 36,
+        process: 'agy',
+        handleFlowControl: false,
+        onData: (cb: (d: string) => void) => { rec.dataCb = cb; return { dispose() {} }; },
+        onExit: (cb: (e: { exitCode: number }) => void) => { rec.exitCb = cb; return { dispose() {} }; },
+        write: (d: string) => { rec.writes.push(d); },
+        resize() {},
+        kill() { rec.exitCb({ exitCode: 0 }); },
+        pause() {},
+        resume() {},
+        clear() {},
+      };
+    }) as typeof pty.spawn);
+
+    const mgr = new SessionManager({
+      port: 47899,
+      token: 't',
+      stateDir: tmp,
+      conptyChunking: true,
+      agyLaunchGateTimeoutMs: 3_000,
+      agyIdleFallbackMs: 600,
+    });
+    const synthStops: Array<{ sessionId: string; reply: string; systemInjected?: boolean }> = [];
+    const synthFails: Array<{ sessionId: string; message: string }> = [];
+    mgr.setOnSyntheticStop(ev => synthStops.push({ sessionId: ev.sessionId, reply: ev.reply, systemInjected: ev.systemInjected }));
+    mgr.setOnSyntheticFailure(ev => synthFails.push({ sessionId: ev.sessionId, message: ev.message }));
+
+    const drawIdle = (rec: SpawnRec) => {
+      rec.dataCb('\x1b[?1049h\x1b[?2004h\x1b[32;1H──────────────────────────────────────────\x1b[33;1H> \x1b[34;1H──────────────────────────────────────────');
+    };
+
+    try {
+      // Edge 1: Marginal timeout — quota arrives at 2.7s (grace 750ms extends past 3s); exp at 3.2s MUST still deliver!
+      const sMarg = mgr.spawn({ taskId: 'tm', projectId: 'p1', agent: 'agy', cwd: tmp, prompt: '临界超时不丢消息' });
+      const rMarg = spawns[0];
+      drawIdle(rMarg);
+      await vi.advanceTimersByTimeAsync(2_700);
+      mgr.hook({ sessionId: sMarg.id, agent: 'agy', event: 'RateLimits', at: Date.now(), payload: { quota: { 'gemini-5h': { remaining_fraction: 0.9 } } } });
+      await vi.advanceTimersByTimeAsync(450); // t=3.15s: past 3s timeout, inside quota grace -> NOT dropped!
+      expect(rMarg.writes).toEqual([]);
+      expect(synthFails.filter(f => f.sessionId === sMarg.id)).toHaveLength(0);
+      fs.writeFileSync(rMarg.logFile, 'Experiments refreshed after login\n');
+      await vi.advanceTimersByTimeAsync(600);
+      expect(rMarg.writes.join('')).toContain('临界超时不丢消息');
+
+      // Edge 2: Trust folder pauses gate (and timeout clock); after user accepts trust, still waits for expReady before delivering,
+      // AND echoing "Trust this project" inside launch prompt never re-triggers startupBlocked.
+      const sTrust = mgr.spawn({ taskId: 'tt', projectId: 'p1', agent: 'agy', cwd: tmp, prompt: '请检查 Trust this project 逻辑' });
+      const rTrust = spawns[1];
+      rTrust.dataCb('Do you trust the files in this folder? (y/n)');
+      await vi.advanceTimersByTimeAsync(5_000); // > 3s timeout while blocked: must NOT timeout or paste!
+      expect(rTrust.writes).toEqual([]);
+      expect(mgr.list().find(x => x.id === sTrust.id)?.blocked).toBe('startup');
+      // User approves trust via Enter -> startupBlocked clears, TUI draws idle, but exp not refreshed yet -> still gated!
+      mgr.input(sTrust.id, '\r');
+      drawIdle(rTrust);
+      await vi.advanceTimersByTimeAsync(600);
+      expect(rTrust.writes).toEqual(['\r']); // only user's Enter, launch prompt NOT pasted early!
+      // Now exp refreshes -> launch prompt delivers and echoing "Trust this project" does NOT trigger startupBlocked!
+      fs.writeFileSync(rTrust.logFile, 'Experiments refreshed after login\n');
+      await vi.advanceTimersByTimeAsync(700);
+      expect(rTrust.writes.join('')).toContain('请检查 Trust this project 逻辑');
+      rTrust.dataCb('请检查 Trust this project 逻辑');
+      expect(mgr.list().find(x => x.id === sTrust.id)?.blocked).toBeUndefined();
+
+      // Edge 3: dropQueued during gate cancels pendingPrompt completely (room panic-stop).
+      const sCancel = mgr.spawn({ taskId: 'tc', projectId: 'p1', agent: 'agy', cwd: tmp, prompt: '将被急停取消' });
+      const rCancel = spawns[2];
+      drawIdle(rCancel);
+      mgr.dropQueued(sCancel.id);
+      fs.writeFileSync(rCancel.logFile, 'Experiments refreshed after login\n');
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(rCancel.writes).toEqual([]);
+
+      // Edge 4: Zero-hook fallback ERROR_MESSAGE -> does NOT wedge in `working`; clears initialPromptPending, fires onSyntheticFailure,
+      // transitions to needs_you, and allows next queued message to drain!
+      const convErr = '44444444-4444-4444-8444-444444444444';
+      const errDir = path.join(fakeAgyCfg, 'brain', convErr, '.system_generated', 'logs');
+      fs.mkdirSync(errDir, { recursive: true });
+      const errTp = path.join(errDir, 'transcript.jsonl');
+      const sErr = mgr.spawn({ taskId: 'te', projectId: 'p1', agent: 'agy', cwd: tmp, prompt: '出错的零钩子任务' });
+      const rErr = spawns[3];
+      drawIdle(rErr);
+      fs.writeFileSync(rErr.logFile, 'Experiments refreshed after login\n');
+      await vi.advanceTimersByTimeAsync(700);
+      fs.writeFileSync(errTp, [
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '出错的零钩子任务' }),
+        JSON.stringify({ step_index: 1, source: 'MODEL', type: 'ERROR_MESSAGE', status: 'DONE', error: 'HTTP 429' }),
+      ].join('\n') + '\n');
+      mgr.hook({ sessionId: sErr.id, agent: 'agy', event: 'RateLimits', at: Date.now(), payload: { conversation_id: convErr, agent_state: 'working' } });
+      expect(mgr.list().find(x => x.id === sErr.id)?.status).toBe('working');
+      // Foreign conversation_id idle must NOT trigger sErr's fallback timer!
+      mgr.hook({ sessionId: sErr.id, agent: 'agy', event: 'RateLimits', at: Date.now(), payload: { conversation_id: '99999999-9999-4999-8999-999999999999', agent_state: 'idle' } });
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(mgr.list().find(x => x.id === sErr.id)?.status).toBe('working');
+      // Matching convErr idle -> hits ERROR_MESSAGE -> settles as failure immediately (no retries), moves to needs_you, notifies failure, unblocks queue!
+      mgr.hook({ sessionId: sErr.id, agent: 'agy', event: 'RateLimits', at: Date.now(), payload: { conversation_id: convErr, agent_state: 'idle' } });
+      await vi.advanceTimersByTimeAsync(800);
+      expect(mgr.list().find(x => x.id === sErr.id)?.status).toBe('needs_you');
+      expect(synthFails.some(f => f.sessionId === sErr.id)).toBe(true);
+      rErr.writes.length = 0;
+      mgr.enqueue(sErr.id, '重试下一轮', { system: true });
+      await vi.advanceTimersByTimeAsync(2_500);
+      expect(rErr.writes.join('')).toContain('重试下一轮');
+
+      // Edge 5: Resumed session anchors agyLastSettledBytes to prior EOF — working->idle without new USER_INPUT NEVER bleeds Turn 1 reply!
+      const convRes = '55555555-5555-4555-8555-555555555555';
+      const resDir = path.join(fakeAgyCfg, 'brain', convRes, '.system_generated', 'logs');
+      fs.mkdirSync(resDir, { recursive: true });
+      const resTp = path.join(resDir, 'transcript.jsonl');
+      fs.writeFileSync(resTp, [
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '历史轮输入' }),
+        JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '历史旧回复绝对不能串读' }),
+      ].join('\n') + '\n');
+      const sRes = mgr.spawn({ taskId: 'tr', projectId: 'p1', agent: 'agy', cwd: tmp, prompt: '', resume: convRes });
+      mgr.hook({ sessionId: sRes.id, agent: 'agy', event: 'RateLimits', at: Date.now(), payload: { conversation_id: convRes, agent_state: 'working' } });
+      mgr.hook({ sessionId: sRes.id, agent: 'agy', event: 'RateLimits', at: Date.now(), payload: { conversation_id: convRes, agent_state: 'idle' } });
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(synthStops.filter(st => st.sessionId === sRes.id)).toHaveLength(0);
+
+      // Edge 6: Healthy hooked session — out-of-order `working` RateLimits arriving after real Stop MUST NOT spawn ghost turn or turnError!
+      const convOk = '66666666-6666-4666-8666-666666666666';
+      const sOk = mgr.spawn({ taskId: 'tok', projectId: 'p1', agent: 'agy', cwd: tmp, prompt: '' });
+      const rOk = spawns[5];
+      drawIdle(rOk);
+      const tPre = Date.now();
+      mgr.hook({ sessionId: sOk.id, agent: 'agy', event: 'PreInvocation', at: tPre, payload: { conversationId: convOk, lastUserInput: '正常轮', workspacePaths: [tmp, path.join(tmp, 'agy-hooks')] } });
+      const tStop = tPre + 500;
+      mgr.hook({ sessionId: sOk.id, agent: 'agy', event: 'Stop', at: tStop, payload: { conversationId: convOk, lastUserInput: '正常轮', fullyIdle: true } });
+      // Out-of-order working statusline emitted 100ms BEFORE Stop arrives AFTER Stop:
+      mgr.hook({ sessionId: sOk.id, agent: 'agy', event: 'RateLimits', at: tStop - 100, payload: { conversation_id: convOk, agent_state: 'working' } });
+      mgr.hook({ sessionId: sOk.id, agent: 'agy', event: 'RateLimits', at: tStop + 100, payload: { conversation_id: convOk, agent_state: 'idle' } });
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(mgr.list().find(x => x.id === sOk.id)?.turnError).toBeUndefined();
+      expect(synthFails.filter(f => f.sessionId === sOk.id)).toHaveLength(0);
+
+      // Edge 7: Turn A settled synthetically, Turn B starts, then Turn A's late real Stop arrives -> MUST NOT settle Turn B!
+      const convAB = '77777777-7777-4777-8777-777777777777';
+      const abDir = path.join(fakeAgyCfg, 'brain', convAB, '.system_generated', 'logs');
+      fs.mkdirSync(abDir, { recursive: true });
+      const abTp = path.join(abDir, 'transcript.jsonl');
+      const sAB = mgr.spawn({ taskId: 'tab', projectId: 'p1', agent: 'agy', cwd: tmp, prompt: '回合A问题' });
+      const rAB = spawns[6];
+      drawIdle(rAB);
+      fs.writeFileSync(rAB.logFile, 'Experiments refreshed after login\n');
+      await vi.advanceTimersByTimeAsync(700);
+      fs.writeFileSync(abTp, [
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '回合A问题' }),
+        JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '回合A答复' }),
+      ].join('\n') + '\n');
+      // Only SessionStart arrives (no PreInvocation/Stop) -> must NOT disable statusline fallback!
+      mgr.hook({ sessionId: sAB.id, agent: 'agy', event: 'SessionStart', at: Date.now(), payload: { conversationId: convAB, transcriptPath: abTp, workspacePaths: [tmp, path.join(tmp, 'agy-hooks')] } });
+      mgr.hook({ sessionId: sAB.id, agent: 'agy', event: 'RateLimits', at: Date.now(), payload: { conversation_id: convAB, agent_state: 'working' } });
+      mgr.hook({ sessionId: sAB.id, agent: 'agy', event: 'RateLimits', at: Date.now(), payload: { conversation_id: convAB, agent_state: 'idle' } });
+      await vi.advanceTimersByTimeAsync(800);
+      expect(synthStops.filter(st => st.sessionId === sAB.id)).toHaveLength(1);
+      // Now Turn B is enqueued & delivered (system: true) and ALREADY receives PreInvocation!
+      mgr.enqueue(sAB.id, '回合B问题', { system: true });
+      await vi.advanceTimersByTimeAsync(2_200);
+      mgr.hook({
+        sessionId: sAB.id,
+        agent: 'agy',
+        event: 'PreInvocation',
+        at: Date.now(),
+        payload: { conversationId: convAB, transcriptPath: abTp, lastUserInput: '回合B问题' },
+      });
+      expect(mgr.list().find(x => x.id === sAB.id)?.status).toBe('working');
+      // Turn A's late real Stop arrives while Turn B is working (even after Turn B PreInvocation!): MUST be rejected as alreadySettled without touching Turn B!
+      const lateA = mgr.hook({
+        sessionId: sAB.id,
+        agent: 'agy',
+        event: 'Stop',
+        at: Date.now(),
+        payload: { conversationId: convAB, transcriptPath: abTp, lastUserInput: '回合A问题', fullyIdle: true },
+      });
+      expect(lateA).toMatchObject({ alreadySettled: true });
+      expect(mgr.list().find(x => x.id === sAB.id)?.status).toBe('working');
+
+      // Edge 8: SessionStart-only manual turn (no PreInvocation/Stop) still settles via fallback, advances agyLastStopAt
+      // so stale working RateLimits never re-open it, and consumes systemInjectedPending on synthetic failure!
+      const convMan = '88888888-8888-4888-8888-888888888888';
+      const manDir = path.join(fakeAgyCfg, 'brain', convMan, '.system_generated', 'logs');
+      fs.mkdirSync(manDir, { recursive: true });
+      const manTp = path.join(manDir, 'transcript.jsonl');
+      const sMan = mgr.spawn({ taskId: 'tman', projectId: 'p1', agent: 'agy', cwd: tmp, prompt: '' });
+      const rMan = spawns[7];
+      drawIdle(rMan);
+      fs.writeFileSync(manTp, [
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', status: 'DONE', content: '手输测试' }),
+        JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '手输回复' }),
+      ].join('\n') + '\n');
+      mgr.hook({ sessionId: sMan.id, agent: 'agy', event: 'SessionStart', at: Date.now(), payload: { conversationId: convMan, transcriptPath: manTp, workspacePaths: [tmp, path.join(tmp, 'agy-hooks')] } });
+      const tWorkMan = Date.now();
+      mgr.hook({ sessionId: sMan.id, agent: 'agy', event: 'RateLimits', at: tWorkMan, payload: { conversation_id: convMan, agent_state: 'working' } });
+      mgr.hook({ sessionId: sMan.id, agent: 'agy', event: 'RateLimits', at: tWorkMan + 50, payload: { conversation_id: convMan, agent_state: 'idle' } });
+      await vi.advanceTimersByTimeAsync(800);
+      expect(synthStops.filter(st => st.sessionId === sMan.id)).toHaveLength(1);
+      // Stale working emitted BEFORE synthetic Stop must NOT re-open the settled turn:
+      mgr.hook({ sessionId: sMan.id, agent: 'agy', event: 'RateLimits', at: tWorkMan + 100, payload: { conversation_id: convMan, agent_state: 'working' } });
+      expect(mgr.list().find(x => x.id === sMan.id)?.status).toBe('needs_you');
+      // System-injected turn ending in synthetic failure must consume systemInjectedPending so next manual turn is userTurn: true!
+      mgr.enqueue(sMan.id, '系统消息失败', { system: true });
+      await vi.advanceTimersByTimeAsync(2_200);
+      fs.appendFileSync(manTp, JSON.stringify({ step_index: 2, source: 'MODEL', type: 'ERROR_MESSAGE', status: 'DONE', error: 'err' }) + '\n');
+      mgr.hook({ sessionId: sMan.id, agent: 'agy', event: 'RateLimits', at: Date.now(), payload: { conversation_id: convMan, agent_state: 'working' } });
+      mgr.hook({ sessionId: sMan.id, agent: 'agy', event: 'RateLimits', at: Date.now() + 10, payload: { conversation_id: convMan, agent_state: 'idle' } });
+      await vi.advanceTimersByTimeAsync(800);
+      const nextManual = mgr.hook({ sessionId: sMan.id, agent: 'agy', event: 'PreInvocation', at: Date.now(), payload: { conversationId: convMan, lastUserInput: '手动新问题' } });
+      expect(nextManual).toEqual({ userTurn: true });
+    } finally {
+      const closing = mgr.killAll();
+      await vi.advanceTimersByTimeAsync(15_000);
+      await closing;
+      if (prevAgyDir === undefined) delete process.env.AGY_CONFIG_DIR;
+      else process.env.AGY_CONFIG_DIR = prevAgyDir;
       vi.useRealTimers();
       vi.restoreAllMocks();
       fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });

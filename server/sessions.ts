@@ -9,8 +9,10 @@ import type { AgentKind, HookBody, InteractiveInputReason, InteractiveKey, Pendi
 
 const { Terminal: HeadlessTerminal } = xtermHeadless;
 import { formatCoalescedDelegations, isDeepAgent, isSingleLineSlashCommand, MAX_INTERACTIVE_TEXT, stripUnsafeControlChars } from '../shared/protocol.ts';
-import { agyConversationState, agyUserStatusLine, buildLaunch, codexPeerAuthPolicy, userStatusLine } from './agents.ts';
+import { agyConversationState, agySessionLogFile, agyTranscriptFile, agyUserStatusLine, buildLaunch, codexPeerAuthPolicy, pruneAgyLogs, userStatusLine } from './agents.ts';
 import type { LaunchCliMeta } from './agents.ts';
+import { isAgyTranscriptTerminalError, readAgyCompletedTurnReply } from './cards.ts';
+import { feedbackMatchesUserText } from '../shared/textMatch.ts';
 import { getRefreshedWinPathDirs } from './cliRegistry.ts';
 import { detectLimit, readResetsAt } from './quota.ts';
 import { prepareScreenReplay, renderScreen, SCREEN_TAIL_BYTES } from './prompt.ts';
@@ -22,6 +24,46 @@ import { extractHookTurnError } from '../shared/turnError.ts';
 const BUF_KEEP = 1024 * 1024;
 const BUF_MAX = BUF_KEEP + 256 * 1024; // trim in batches so we do not re-slice on every chunk
 const QUIET_MS = 4000;
+const AGY_LAUNCH_GATE_TIMEOUT_MS = 20_000;
+const AGY_LAUNCH_GATE_POLL_MS = 200;
+const AGY_IDLE_FALLBACK_SETTLE_MS = 3_000;
+const AGY_QUOTA_FALLBACK_GRACE_MS = 5_000;
+const AGY_CYCLE_MODE_SETTLE_MS = 300;
+const AGY_FALLBACK_MAX_RETRIES = 2;
+const AGY_EXP_REFRESHED_MARKER = 'Experiments refreshed after login';
+const AGY_CREATED_CONV_RE = /Created conversation ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi;
+const AGY_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function prepareAgyDeferredPrompt(prompt: string, sessionId: string, stateDir: string): string {
+  const p = stripUnsafeControlChars(prompt);
+  if (p.length > 8000) {
+    const file = path.join(stateDir, 'prompts', `${sessionId}.md`);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, p);
+    return `请先阅读 ${file} 中的任务说明，然后按说明执行。`;
+  }
+  return p;
+}
+
+export interface SyntheticStopEvent {
+  sessionId: string;
+  agent: AgentKind;
+  transcriptPath: string;
+  reply: string;
+  turnSeq: number;
+  systemInjected?: boolean;
+  at: number;
+}
+
+export interface SyntheticFailureEvent {
+  sessionId: string;
+  agent: AgentKind;
+  kind: 'error' | 'limit';
+  message: string;
+  turnSeq?: number;
+  undelivered?: boolean; // true when launch prompt never reached the CLI (e.g. cold-start gate timeout)
+  at: number;
+}
 const SCROLL_SAVE_MS = 30_000; // how often changed terminal output is written to `<stateDir>/scrollback`
 const QUEUE_TICK_MS = 250;
 const TYPING_QUIET_MS = 5000; // no user keystrokes this long before a queued message is pasted
@@ -413,6 +455,7 @@ interface QueuedMessage {
   text: string;
   system: boolean;
   silent?: boolean;
+  isLaunchPrompt?: boolean; // exclusive deferred first-turn prompt for agy launch gate (non-system, preserves seededInitialHop)
   queuedAt: number;
   tag?: string;
   coalesceGroup?: string;
@@ -420,6 +463,41 @@ interface QueuedMessage {
   coalesceWaitMs?: (now: number, queuedAt: number) => number;
   onDelivered?: (ctx?: DeliveryCallbackContext) => void;
   onDeliveryFailed?: () => void;
+}
+
+interface AgyLaunchGate {
+  active: boolean;
+  startedAt: number;
+  logPath: string;
+  logOffset: number;
+  logTail: string;
+  logConvIds: Set<string>;
+  expRefreshed: boolean;
+  quotaSeenAt: number;
+  cycleModeSeenAt: number;
+  pendingPrompt: string | null;
+  pollTimer: NodeJS.Timeout | null;
+}
+
+interface AgyTurnTracker {
+  turnSeq: number;
+  startedAt: number;
+  transcriptMinBytes: number;
+  expectedPrompt: string | null;
+  systemInjected: boolean;
+  lifecycleHookSeen: boolean;
+  sawStatuslineWorking: boolean;
+  settled: boolean;
+  retryCount: number;
+  idleTimer: NodeJS.Timeout | null;
+}
+
+interface AgySettledRecord {
+  convId: string;
+  userText: string | null;
+  fileSize: number;
+  settledByFallback: boolean;
+  settledAt: number;
 }
 
 type ScreenTermOp =
@@ -523,6 +601,15 @@ interface Live {
   firstOutAt: number; // 0 until the PTY first writes
   lastOutAt: number; // 0 until the PTY writes non-empty output
   initialPromptPending: boolean; // true until the launch prompt's first hook arrives, so spawn jitter cannot reorder tasks
+  agyLogFile?: string; // per-session `--log-file` path for agy
+  agyGate: AgyLaunchGate | null; // holds agy initial/early prompts until Mendel experiments refresh
+  agyHookUnverified: boolean; // true when agyGate opened via timeout fallback
+  agyTurnSeq: number;
+  agyTurn: AgyTurnTracker | null; // per-turn baseline for zero-hook statusline fallback & idempotent settlement
+  agyTurnHookSeen: boolean; // true once PreInvocation/PostInvocation/Stop/StopFailure was accepted (SessionStart alone does not count)
+  agyLastSettledBytes: number; // EOF byte offset anchored from resume or last settled turn (prevents cross-turn bleed)
+  agyLastStopAt: number; // timestamp of last accepted lifecycle Stop/StopFailure (filters out-of-order statusline working)
+  agyLastSettledTurn: AgySettledRecord | null; // last settled turn fingerprint so late Stop from Turn A never settles Turn B
 }
 
 // DEC private modes that change how the page's terminal behaves: alternate screen, mouse reporting (Claude Code's
@@ -544,6 +631,8 @@ export interface SessionManagerConfig {
   token: string;
   stateDir: string;
   conptyChunking?: boolean; // defaults to process.platform === 'win32'
+  agyLaunchGateTimeoutMs?: number; // defaults to AGY_LAUNCH_GATE_TIMEOUT_MS (20s)
+  agyIdleFallbackMs?: number; // defaults to AGY_IDLE_FALLBACK_SETTLE_MS (3s)
 }
 
 export interface SpawnOptions {
@@ -865,6 +954,7 @@ export interface DeliveryState {
   hasDraft?: boolean;
   interruptedByUser?: boolean;
   queuePaused?: boolean;
+  agyLaunchGate?: boolean;
 }
 
 export function enterReady(opts: {
@@ -1306,6 +1396,7 @@ export function deliverable(s: DeliveryState, now: number): boolean {
     && !s.hasDraft
     && !s.interruptedByUser
     && !s.queuePaused
+    && !s.agyLaunchGate
     && now >= (s.deliveringUntil ?? 0)
     && now >= (s.inputDisabledUntil ?? 0)
     && now - s.lastInputAt >= TYPING_QUIET_MS
@@ -1328,6 +1419,8 @@ export class SessionManager {
   private closingSessions = new Map<string, ActiveSessionRef>(); // dropped sessions awaiting real proc.onExit
   private repoGuard: SessionRepoGuard | null = null;
   private compiledMemoryProvider: ((cwd: string) => { text: string; warnings: string[] } | null) | null = null;
+  private onSyntheticStopCb: ((ev: SyntheticStopEvent) => void) | null = null;
+  private onSyntheticFailureCb: ((ev: SyntheticFailureEvent) => void) | null = null;
   private peerTokens = new Map<string, string>(); // peerToken -> sessionId
   private listeners = new Set<(m: ServerMsg) => void>();
   private cfg: SessionManagerConfig;
@@ -1352,6 +1445,14 @@ export class SessionManager {
 
   setCompiledMemoryProvider(provider: ((cwd: string) => { text: string; warnings: string[] } | null) | null) {
     this.compiledMemoryProvider = provider;
+  }
+
+  setOnSyntheticStop(cb: ((ev: SyntheticStopEvent) => void) | null) {
+    this.onSyntheticStopCb = cb;
+  }
+
+  setOnSyntheticFailure(cb: ((ev: SyntheticFailureEvent) => void) | null) {
+    this.onSyntheticFailureCb = cb;
   }
 
   activeRepoSessions(): ActiveSessionRef[] {
@@ -1721,14 +1822,25 @@ export class SessionManager {
     let proc: pty.IPty;
     const cols = clamp(o.cols ?? 120, 20, 500);
     const rows = clamp(o.rows ?? 36, 5, 200);
+    const spawnNow = Date.now();
+    const deferAgyPrompt = o.agent === 'agy' && !o.resume && Boolean(o.prompt.trim());
+    const deferredAgyPromptText = deferAgyPrompt ? prepareAgyDeferredPrompt(o.prompt, id, this.cfg.stateDir) : null;
+    const agyLogFile = o.agent === 'agy' ? agySessionLogFile(this.cfg.stateDir, id, spawnNow) : undefined;
+    if (agyLogFile) {
+      const activeFiles = new Set<string>([agyLogFile]);
+      for (const live of this.live.values()) {
+        if (live.agyLogFile) activeFiles.add(live.agyLogFile);
+      }
+      pruneAgyLogs(this.cfg.stateDir, { activeFiles, now: spawnNow });
+    }
     try {
       launch = buildLaunch({
-        agent: o.agent, sessionId: id, prompt: o.prompt, stateDir: this.cfg.stateDir,
+        agent: o.agent, sessionId: id, prompt: deferAgyPrompt ? '' : o.prompt, stateDir: this.cfg.stateDir,
         resume: o.resume, model: o.model, reasoningEffort: o.reasoningEffort, collabDir,
         extraDirs: o.extraDirs, instructionsDir: o.instructionsDir,
         instructions: effectiveInstructions,
         readOnly: o.readOnly,
-        permissionMode, peerAuthFile, cliMeta: o.cliMeta,
+        permissionMode, peerAuthFile, logFile: agyLogFile, cliMeta: o.cliMeta,
       });
       const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !ENV_STRIP.test(k))) as Record<string, string>;
       Object.assign(env, {
@@ -1789,10 +1901,39 @@ export class SessionManager {
       pasteWriter: null,
       systemInjectedPending: 0, systemInjectedUntil: 0, subagentWait: false,
       modes: new Map(), appCursorKeys: false, interactiveSteps: [], interactiveTimer: null, interactiveActive: null, tail: '', trimmed: false, scrollDirty: false, scrollWriting: false, scrollSaveGen: 0, firstOutAt: 0, lastOutAt: 0,
-      initialPromptPending: deep && Boolean(o.prompt && !o.resume),
+      initialPromptPending: deep && !deferAgyPrompt && Boolean(o.prompt && !o.resume),
+      agyLogFile,
+      agyGate: agyLogFile
+        ? {
+            active: true,
+            startedAt: now,
+            logPath: agyLogFile,
+            logOffset: 0,
+            logTail: '',
+            logConvIds: new Set<string>(),
+            expRefreshed: false,
+            quotaSeenAt: 0,
+            cycleModeSeenAt: 0,
+            pendingPrompt: deferredAgyPromptText,
+            pollTimer: null,
+          }
+        : null,
+      agyHookUnverified: false,
+      agyTurnSeq: 0,
+      agyTurn: null,
+      agyTurnHookSeen: false,
+      agyLastSettledBytes: (() => {
+        if (o.agent !== 'agy' || !o.resume) return 0;
+        const tp = agyTranscriptFile(o.resume);
+        if (!tp) return 0;
+        try { return fs.statSync(tp).size; } catch { return 0; }
+      })(),
+      agyLastStopAt: 0,
+      agyLastSettledTurn: null,
     };
     this.live.set(id, s);
     if (peerToken) this.peerTokens.set(peerToken, id);
+    if (s.agyGate) this.startAgyLaunchGate(s);
     this.armQuiet(s);
     this.armScrollSave();
     proc.onData(d => {
@@ -1831,6 +1972,12 @@ export class SessionManager {
             this.cancelPasteWriter(s, true);
             s.hasDraft = s.draftComplex = true;
             stateChanged = this.syncDraft(s);
+          }
+          if (s.agyGate?.active) {
+            // Trust / hooks-review prompt blocks startup: keep the launch gate active (paused while startupBlocked)
+            // so pendingPrompt is NEVER delivered before Mendel experiments finish after trust is accepted, while
+            // armQuiet immediately surfaces needs_you + blocked:'startup' for the user.
+            this.armQuiet(s);
           }
           if ((this.syncBlocked(s) || stateChanged) && !s.removed) this.emit({ t: 'session', session: s.info });
         }
@@ -1899,6 +2046,15 @@ export class SessionManager {
       this.removePeerAuthFile(s.peerAuthFile);
       s.peerAuthFile = undefined;
       if (s.quiet) clearTimeout(s.quiet);
+      this.stopAgyLaunchGate(s);
+      this.clearAgyTurnTimer(s);
+      if (s.agyLogFile) {
+        const activeFiles = new Set<string>();
+        for (const live of this.live.values()) {
+          if (live.info.id !== id && live.agyLogFile) activeFiles.add(live.agyLogFile);
+        }
+        pruneAgyLogs(this.cfg.stateDir, { activeFiles });
+      }
       this.clearEscInterrupt(s);
       this.clearLastPtyInterrupt(s);
       this.clearPromptWait(s);
@@ -1948,10 +2104,335 @@ export class SessionManager {
   private armQuiet(s: Live) {
     if (s.quiet) clearTimeout(s.quiet);
     s.quiet = setTimeout(() => {
+      // While agy's launch gate is actively waiting for Mendel experiment refresh (typically 7-12s), keep status
+      // as `starting` so the 4s quiet fallback never falsely flips a healthy cold-start into `needs_you`.
+      if (s.agyGate?.active && !s.startupBlocked) return;
       // Fallback for CLIs that start quietly without emitting UserPromptSubmit: never leave initialPromptPending wedged.
       if (s.info.status === 'starting') s.initialPromptPending = false;
       this.apply(s, isDeepAgent(s.info.agent) ? { type: 'quiet' } : { type: 'ready' });
     }, QUIET_MS);
+  }
+
+  private stopAgyLaunchGate(s: Live) {
+    const g = s.agyGate;
+    if (!g) return;
+    g.active = false;
+    if (g.pollTimer) {
+      clearInterval(g.pollTimer);
+      g.pollTimer = null;
+    }
+  }
+
+  private clearAgyTurnTimer(s: Live) {
+    if (s.agyTurn?.idleTimer) {
+      clearTimeout(s.agyTurn.idleTimer);
+      s.agyTurn.idleTimer = null;
+    }
+  }
+
+  private currentAgyTranscriptSize(s: Live): number {
+    const tp = s.info.transcriptPath ?? (s.info.nativeSessionId ? agyTranscriptFile(s.info.nativeSessionId) : undefined);
+    if (!tp) return 0;
+    try {
+      return fs.statSync(tp).size;
+    } catch {
+      return 0;
+    }
+  }
+
+  private beginAgyTurn(
+    s: Live,
+    expectedPrompt: string | null,
+    now = Date.now(),
+    minBytesOverride?: number,
+    systemInjected = false,
+  ) {
+    if (s.info.agent !== 'agy') return;
+    this.clearAgyTurnTimer(s);
+    const minBytes = minBytesOverride !== undefined
+      ? minBytesOverride
+      : Math.max(s.agyLastSettledBytes, this.currentAgyTranscriptSize(s));
+    s.agyTurn = {
+      turnSeq: ++s.agyTurnSeq,
+      startedAt: now,
+      transcriptMinBytes: minBytes,
+      expectedPrompt: expectedPrompt && expectedPrompt.trim() ? stripUnsafeControlChars(expectedPrompt).trim() : null,
+      systemInjected,
+      lifecycleHookSeen: false,
+      sawStatuslineWorking: false,
+      settled: false,
+      retryCount: 0,
+      idleTimer: null,
+    };
+  }
+
+  private scanAgySessionLog(s: Live) {
+    const g = s.agyGate;
+    if (!g || !g.logPath) return;
+    let fd: number;
+    try {
+      fd = fs.openSync(g.logPath, 'r');
+    } catch {
+      return;
+    }
+    try {
+      const size = fs.fstatSync(fd).size;
+      if (size <= g.logOffset) return;
+      const toRead = Math.min(size - g.logOffset, 256 * 1024);
+      const buf = Buffer.allocUnsafe(toRead);
+      const got = fs.readSync(fd, buf, 0, toRead, g.logOffset);
+      g.logOffset += got;
+      const chunk = g.logTail + buf.subarray(0, got).toString('utf8');
+      if (!g.expRefreshed && chunk.includes(AGY_EXP_REFRESHED_MARKER)) {
+        g.expRefreshed = true;
+      }
+      AGY_CREATED_CONV_RE.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = AGY_CREATED_CONV_RE.exec(chunk)) !== null) {
+        g.logConvIds.add(m[1].toLowerCase());
+      }
+      g.logTail = chunk.slice(-256);
+    } catch { /* ignore transient read errors */ } finally {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+
+  private isAgyTuiPromptReady(s: Live): boolean {
+    if (s.startupBlocked || s.permBlocked || s.menuBlocked) return false;
+    if (s.screenTerm) {
+      if (s.outSeq === 0) return false;
+      const lines = this.readSyncedScreenLines(s);
+      if (lines === null) {
+        if (!s.screenWriting && (s.screenOps.length > 0 || s.screenNeedsResync)) {
+          this.drainScreenTerm(s);
+        }
+        return false;
+      }
+      const scr = inspectDeliveryScreen('agy', lines);
+      if (scr.menu || scr.busy) return false;
+      return scr.promptRow >= 0 && scr.promptText === '';
+    }
+    return s.outSeq > 0;
+  }
+
+  private startAgyLaunchGate(s: Live) {
+    const g = s.agyGate;
+    if (!g || !g.active) return;
+    g.pollTimer = setInterval(() => this.tickAgyLaunchGate(s), AGY_LAUNCH_GATE_POLL_MS);
+    g.pollTimer.unref?.();
+  }
+
+  private releaseAgyLaunchGate(s: Live, reason: 'ready' | 'timeout-fallback' | 'lifecycle-hook', now: number) {
+    const g = s.agyGate;
+    if (!g || !g.active) return;
+    const pending = g.pendingPrompt;
+    const startedAt = g.startedAt;
+    g.pendingPrompt = null;
+    this.stopAgyLaunchGate(s);
+    this.log({
+      kind: 'agy-gate-open',
+      sessionId: s.info.id,
+      reason,
+      elapsedMs: Math.max(0, now - startedAt),
+      hadPrompt: Boolean(pending),
+      at: now,
+    });
+    if (pending) {
+      s.queue.unshift({
+        id: `p-${++s.pendingSeq}`,
+        text: pending,
+        system: false,
+        silent: true,
+        isLaunchPrompt: true,
+        queuedAt: startedAt,
+      });
+      if (s.info.status === 'starting') this.apply(s, { type: 'ready' });
+      if (
+        !s.removed &&
+        s.info.status !== 'exited' &&
+        !s.startupBlocked &&
+        !s.permBlocked &&
+        !s.menuBlocked &&
+        !s.enterPending &&
+        !s.pasteWriter
+      ) {
+        this.deliver(s, now);
+      }
+      // If repoGuard or any transient guard skipped delivery above, keep queueTimer armed so drain() retries.
+      if (s.queue.length > 0) {
+        this.queueTimer ??= setInterval(() => this.drain(), QUEUE_TICK_MS);
+      }
+      return;
+    }
+    if (s.info.status === 'starting' && reason !== 'lifecycle-hook') {
+      this.apply(s, { type: 'ready' });
+    }
+    if (s.queue.length) {
+      this.queueTimer ??= setInterval(() => this.drain(), QUEUE_TICK_MS);
+      this.drain();
+    }
+  }
+
+  private tickAgyLaunchGate(s: Live) {
+    const g = s.agyGate;
+    if (!g || !g.active || s.removed || s.info.status === 'exited') {
+      this.stopAgyLaunchGate(s);
+      return;
+    }
+    this.scanAgySessionLog(s);
+    if (s.startupBlocked) {
+      // Do not burn the startup timeout clock while the user is reading a Trust Folder prompt.
+      g.startedAt = Date.now();
+      return;
+    }
+    const now = Date.now();
+    const cycleSettleMs = Math.min(AGY_CYCLE_MODE_SETTLE_MS, Math.max(50, Math.floor((this.cfg.agyLaunchGateTimeoutMs ?? AGY_LAUNCH_GATE_TIMEOUT_MS) / 20)));
+    const expReady = g.expRefreshed || (g.cycleModeSeenAt > 0 && now - g.cycleModeSeenAt >= cycleSettleMs && g.quotaSeenAt > 0);
+    const tuiReady = this.isAgyTuiPromptReady(s);
+    if (expReady && tuiReady) {
+      this.releaseAgyLaunchGate(s, 'ready', now);
+      return;
+    }
+    const timeoutMs = this.cfg.agyLaunchGateTimeoutMs ?? AGY_LAUNCH_GATE_TIMEOUT_MS;
+    if (now - g.startedAt < timeoutMs) return;
+
+    // Timeout reached: if login/quota arrived late (e.g. at 15-20s), grant a bounded grace window for it to settle
+    // instead of prematurely dropping pendingPrompt on the very first post-timeout tick.
+    const quotaGraceMs = Math.min(AGY_QUOTA_FALLBACK_GRACE_MS, Math.max(50, Math.floor(timeoutMs / 4)));
+    if (g.quotaSeenAt > 0) {
+      if (now - g.quotaSeenAt < quotaGraceMs) return;
+      if (tuiReady) {
+        s.agyHookUnverified = true;
+        this.releaseAgyLaunchGate(s, 'timeout-fallback', now);
+        return;
+      }
+      if (now - g.startedAt < timeoutMs + quotaGraceMs) return;
+    }
+
+    const droppedPrompt = g.pendingPrompt;
+    g.pendingPrompt = null;
+    this.stopAgyLaunchGate(s);
+    this.log({
+      kind: 'agy-gate-timeout',
+      sessionId: s.info.id,
+      elapsedMs: now - g.startedAt,
+      expRefreshed: g.expRefreshed,
+      quotaSeen: g.quotaSeenAt > 0,
+      tuiReady,
+      hadPrompt: Boolean(droppedPrompt),
+      at: now,
+    });
+    if (droppedPrompt) {
+      const msg = 'Antigravity CLI 启动超时（未完成登录与实验初始化），首轮消息未发送，请检查终端';
+      s.info.turnError = { kind: 'error', message: msg, at: now };
+      this.apply(s, { type: 'quiet' });
+      this.onSyntheticFailureCb?.({ sessionId: s.info.id, agent: 'agy', kind: 'error', message: msg, undelivered: true, at: now });
+    } else if (s.info.status === 'starting') {
+      this.apply(s, { type: 'quiet' });
+    }
+  }
+
+  private tryAgyStatuslineFallbackStop(s: Live, turnSeq: number) {
+    if (s.removed || s.info.status === 'exited') return;
+    const turn = s.agyTurn;
+    if (!turn || turn.turnSeq !== turnSeq) return;
+    turn.idleTimer = null;
+    if (turn.lifecycleHookSeen || turn.settled) return;
+    if (s.permBlocked || s.questionWaiting || s.startupBlocked) return;
+
+    const now = Date.now();
+    const tp = s.info.transcriptPath ?? (s.info.nativeSessionId ? agyTranscriptFile(s.info.nativeSessionId) : undefined);
+    if (tp && !s.info.transcriptPath) {
+      s.info.transcriptPath = tp;
+    }
+    const match = tp
+      ? readAgyCompletedTurnReply({
+          transcriptPath: tp,
+          minByteOffset: turn.transcriptMinBytes,
+          expectedUserText: turn.expectedPrompt ?? undefined,
+        })
+      : null;
+
+    if (!match || !tp) {
+      const terminalErr = Boolean(tp && isAgyTranscriptTerminalError(tp, turn.transcriptMinBytes));
+      if (!terminalErr && turn.retryCount < AGY_FALLBACK_MAX_RETRIES) {
+        turn.retryCount++;
+        const settleMs = this.cfg.agyIdleFallbackMs ?? AGY_IDLE_FALLBACK_SETTLE_MS;
+        const retryDelay = Math.min(1500, Math.max(50, Math.floor(settleMs / 2)));
+        turn.idleTimer = setTimeout(() => this.tryAgyStatuslineFallbackStop(s, turnSeq), retryDelay);
+        turn.idleTimer.unref?.();
+        return;
+      }
+      // Exhausted retries or explicit ERROR_MESSAGE: never leave session wedged in `working` or queue blocked.
+      turn.settled = true;
+      s.agyLastStopAt = Math.max(s.agyLastStopAt, now);
+      if (s.postEnterSystemArmed) {
+        s.postEnterSystemArmed = false;
+        if (s.systemInjectedPending > 0) s.systemInjectedPending--;
+        if (s.systemInjectedPending === 0) s.systemInjectedUntil = 0;
+      } else if (turn.systemInjected && s.systemInjectedPending > 0) {
+        s.systemInjectedPending--;
+        if (s.systemInjectedPending === 0) s.systemInjectedUntil = 0;
+      }
+      s.initialPromptPending = false;
+      s.deliveringUntil = 0;
+      this.clearPostEnter(s, 'disarm');
+      s.firstTurnSeen = true;
+      const latestSize = this.currentAgyTranscriptSize(s);
+      if (latestSize > s.agyLastSettledBytes) s.agyLastSettledBytes = latestSize;
+      const msg = terminalErr
+        ? 'Antigravity CLI 本轮执行出错且未触发完成 Hook，请检查终端'
+        : 'Antigravity CLI 本轮未收到完成 Hook 且结果待核实，请检查终端';
+      s.info.turnError = { kind: 'error', message: msg, at: now };
+      this.apply(s, { type: 'hook', event: 'Stop' });
+      this.onSyntheticFailureCb?.({ sessionId: s.info.id, agent: 'agy', kind: 'error', message: msg, turnSeq, at: now });
+      return;
+    }
+
+    turn.settled = true;
+    turn.transcriptMinBytes = match.fileSize;
+    s.agyLastStopAt = Math.max(s.agyLastStopAt, now);
+    s.agyLastSettledBytes = Math.max(s.agyLastSettledBytes, match.fileSize);
+    if (s.info.nativeSessionId) {
+      s.agyLastSettledTurn = {
+        convId: s.info.nativeSessionId.toLowerCase(),
+        userText: turn.expectedPrompt,
+        fileSize: match.fileSize,
+        settledByFallback: true,
+        settledAt: now,
+      };
+    }
+    if (s.postEnterSystemArmed) {
+      s.postEnterSystemArmed = false;
+      if (s.systemInjectedPending > 0) s.systemInjectedPending--;
+      if (s.systemInjectedPending === 0) s.systemInjectedUntil = 0;
+    } else if (turn.systemInjected && s.systemInjectedPending > 0) {
+      s.systemInjectedPending--;
+      if (s.systemInjectedPending === 0) s.systemInjectedUntil = 0;
+    }
+    s.initialPromptPending = false;
+    s.deliveringUntil = 0;
+    this.clearPostEnter(s, 'disarm');
+    s.firstTurnSeen = true;
+    if (s.info.turnError) delete s.info.turnError;
+    this.log({
+      kind: 'agy-synthetic-stop',
+      sessionId: s.info.id,
+      nativeSessionId: s.info.nativeSessionId,
+      turnSeq,
+      replyChars: match.reply.length,
+      at: now,
+    });
+    this.apply(s, { type: 'hook', event: 'Stop' });
+    this.onSyntheticStopCb?.({
+      sessionId: s.info.id,
+      agent: 'agy',
+      transcriptPath: tp,
+      reply: match.reply,
+      turnSeq,
+      systemInjected: turn.systemInjected,
+      at: now,
+    });
   }
 
   private clearLastPtyInterrupt(s: Live) {
@@ -2031,7 +2512,7 @@ export class SessionManager {
     this.emit({ t: 'session', session: s.info });
   }
 
-  hook(body: HookBody): false | { userTurn: boolean; intermediateStop?: boolean; systemInjected?: boolean } {
+  hook(body: HookBody): false | { userTurn: boolean; intermediateStop?: boolean; systemInjected?: boolean; alreadySettled?: boolean; statuslineBound?: boolean } {
     this.log({ kind: 'hook', ...body });
     const s = this.live.get(body.sessionId);
     if (!s) {
@@ -2042,7 +2523,102 @@ export class SessionManager {
     const beforeStatus = s.info.status;
     const beforeNative = s.info.nativeSessionId;
     let changed = false;
+    let alreadySettled = false;
+    let statuslineBound = false;
     if (s.info.agent === 'agy') {
+      if (body.event === 'RateLimits') {
+        const now = Date.now();
+        const convId = typeof p.conversation_id === 'string' ? p.conversation_id.trim() : '';
+        const agentState = typeof p.agent_state === 'string' ? p.agent_state.trim().toLowerCase() : '';
+        const cycleMode = typeof p.cycle_mode === 'string' ? p.cycle_mode.trim() : '';
+        const toolConfirm = p.tool_confirmation_pending === true;
+        const subagentsActive = typeof p.subagents_active === 'number' && Number.isFinite(p.subagents_active) ? p.subagents_active : 0;
+        const taskCount = typeof p.task_count === 'number' && Number.isFinite(p.task_count) ? p.task_count : 0;
+        const hasQuota = Boolean(p.quota && typeof p.quota === 'object' && !Array.isArray(p.quota) && Object.keys(p.quota as object).length > 0);
+
+        if (s.agyGate) {
+          if (hasQuota && !s.agyGate.quotaSeenAt) s.agyGate.quotaSeenAt = now;
+          if (cycleMode && !s.agyGate.cycleModeSeenAt) s.agyGate.cycleModeSeenAt = now;
+        }
+
+        // Self-heal nativeSessionId + transcriptPath from agy's own process-scoped statusline when lifecycle hooks
+        // were skipped; always derive real transcript path via agyTranscriptFile() (statusline omits `-cli`).
+        if (convId && AGY_UUID_RE.test(convId) && s.info.nativeSessionId === null) {
+          const st = agyConversationState(convId);
+          if (st.kind !== 'subagent' || st.hasUserTurn) {
+            const resolvedTp = agyTranscriptFile(convId);
+            s.info.nativeSessionId = convId;
+            s.info.resumable = true;
+            if (resolvedTp) s.info.transcriptPath = resolvedTp;
+            changed = true;
+            statuslineBound = true;
+          }
+        } else if (s.info.nativeSessionId && !s.info.transcriptPath) {
+          const resolvedTp = agyTranscriptFile(s.info.nativeSessionId);
+          if (resolvedTp) {
+            s.info.transcriptPath = resolvedTp;
+            changed = true;
+            statuslineBound = true;
+          }
+        }
+
+        // Only honor statusline agent_state transitions for the bound primary conversation (never let a different
+        // conversationId's idle/working drive this session's fallback timer).
+        const convMatches = !convId || !s.info.nativeSessionId || convId.toLowerCase() === s.info.nativeSessionId.toLowerCase();
+        const eventAt = typeof body.at === 'number' && Number.isFinite(body.at) ? body.at : now;
+
+        if (convMatches && agentState === 'working') {
+          // Ignore out-of-order statusline `working` events older than the last real Stop (prevents ghost turns on
+          // healthy hooked sessions where an async statusline child process arrives right after Stop).
+          const staleAfterStop = s.agyLastStopAt > 0 && eventAt <= s.agyLastStopAt;
+          if (!staleAfterStop) {
+            if (!s.agyTurn || s.agyTurn.settled) {
+              // Only synthesize a brand-new statusline turn when turn-level lifecycle hooks have not been verified
+              // (SessionStart alone does not count, since a session can emit SessionStart then miss PreInvocation/Stop).
+              if (!s.agyTurnHookSeen || s.agyHookUnverified) {
+                this.beginAgyTurn(s, null, now, s.agyLastSettledBytes);
+              }
+            }
+            if (s.agyTurn && !s.agyTurn.lifecycleHookSeen && !s.agyTurn.settled) {
+              s.agyTurn.sawStatuslineWorking = true;
+              this.clearAgyTurnTimer(s);
+              if (
+                (s.info.status === 'starting' || s.info.status === 'idle' || s.info.status === 'needs_you') &&
+                !s.permBlocked &&
+                !s.questionWaiting &&
+                !s.startupBlocked
+              ) {
+                s.info.status = 'working';
+                s.info.statusSince = now;
+                if (s.quiet) {
+                  clearTimeout(s.quiet);
+                  s.quiet = null;
+                }
+                changed = true;
+              }
+            }
+          }
+        } else if (convMatches && agentState === 'idle') {
+          const turn = s.agyTurn;
+          if (turn && turn.sawStatuslineWorking && !turn.lifecycleHookSeen && !turn.settled) {
+            if (toolConfirm || subagentsActive > 0 || taskCount > 0 || s.permBlocked || s.questionWaiting || s.startupBlocked) {
+              this.clearAgyTurnTimer(s);
+            } else if (!turn.idleTimer) {
+              const turnSeq = turn.turnSeq;
+              const settleMs = this.cfg.agyIdleFallbackMs ?? AGY_IDLE_FALLBACK_SETTLE_MS;
+              turn.idleTimer = setTimeout(() => this.tryAgyStatuslineFallbackStop(s, turnSeq), settleMs);
+              turn.idleTimer.unref?.();
+            }
+          }
+        } else if (convMatches && agentState && s.agyTurn?.idleTimer) {
+          this.clearAgyTurnTimer(s);
+        }
+
+        if (changed) this.emit({ t: 'session', session: s.info });
+        if (s.agyGate?.active) this.tickAgyLaunchGate(s);
+        return { userTurn: false, ...(statuslineBound && { statuslineBound: true }) };
+      }
+
       const act = agyHookDisposition({
         currentId: s.info.nativeSessionId,
         event: body.event,
@@ -2053,6 +2629,17 @@ export class SessionManager {
         extraDirs: s.extraDirs,
       });
       if (act.kind === 'ignore') return false;
+      if (s.agyGate?.active) {
+        if (!s.agyGate.pendingPrompt) {
+          this.releaseAgyLaunchGate(s, 'lifecycle-hook', Date.now());
+        } else if (body.event === 'SessionStart' || body.event === 'PreInvocation' || body.event === 'Stop') {
+          // A real lifecycle hook arrived before the deferred launch prompt was sent (e.g. user typed directly or
+          // test harness injected hooks): log and clear the gate so it never double-submits or fires a stale timeout.
+          this.log({ kind: 'agy-gate-superseded', sessionId: s.info.id, event: body.event, at: Date.now() });
+          s.agyGate.pendingPrompt = null;
+          this.stopAgyLaunchGate(s);
+        }
+      }
       if (act.nativeId && act.nativeId !== s.info.nativeSessionId) {
         s.info.nativeSessionId = act.nativeId;
         if (act.resumable !== undefined) s.info.resumable = act.resumable;
@@ -2063,6 +2650,43 @@ export class SessionManager {
         s.info.transcriptPath = tp;
         changed = true;
       }
+      const eventConv = (typeof p.conversationId === 'string' ? p.conversationId : s.info.nativeSessionId ?? '').toLowerCase();
+      // Guard against a late real Stop from a synthetically-settled Turn A arriving after Turn B has started
+      // (whether or not Turn B has already emitted PreInvocation): reject BEFORE mutating Turn B or session status.
+      if ((body.event === 'Stop' || body.event === 'StopFailure') && act.kind !== 'intermediate-stop') {
+        const lastSettled = s.agyLastSettledTurn;
+        const rawInput = typeof p.lastUserInput === 'string' ? stripUnsafeControlChars(p.lastUserInput).trim() : '';
+        const curSize = this.currentAgyTranscriptSize(s);
+        const isDuplicateOfLastSettled = Boolean(
+          lastSettled &&
+          lastSettled.settledByFallback &&
+          eventConv &&
+          lastSettled.convId === eventConv &&
+          (
+            (s.agyTurn?.settled === true) ||
+            (
+              s.agyTurn &&
+              (
+                (rawInput && lastSettled.userText && feedbackMatchesUserText(lastSettled.userText, rawInput) &&
+                  (!s.agyTurn.expectedPrompt || !feedbackMatchesUserText(s.agyTurn.expectedPrompt, rawInput))) ||
+                (lastSettled.fileSize > 0 && curSize <= lastSettled.fileSize)
+              )
+            )
+          ),
+        );
+        if (isDuplicateOfLastSettled) {
+          if (changed) this.emit({ t: 'session', session: s.info });
+          return { userTurn: false, alreadySettled: true };
+        }
+      }
+      // Only mark agyTurnHookSeen / lifecycleHookSeen on turn-progress/completion hooks (NOT SessionStart alone).
+      if (body.event !== 'SessionStart') {
+        s.agyTurnHookSeen = true;
+        if (s.agyTurn) {
+          s.agyTurn.lifecycleHookSeen = true;
+          this.clearAgyTurnTimer(s);
+        }
+      }
       if (act.kind === 'intermediate-stop') {
         s.hookSeen = true;
         s.subagentWait = true;
@@ -2071,7 +2695,30 @@ export class SessionManager {
         if (changed && s.info.status === prevStatus) this.emit({ t: 'session', session: s.info });
         return { userTurn: false, intermediateStop: true };
       }
-      if (body.event !== 'RateLimits') s.subagentWait = false;
+      s.subagentWait = false;
+      if (body.event === 'PreInvocation' && (!s.agyTurn || s.agyTurn.settled)) {
+        const inputText = typeof p.lastUserInput === 'string' ? p.lastUserInput : null;
+        this.beginAgyTurn(s, inputText, Date.now(), s.agyLastSettledBytes);
+        if (s.agyTurn) s.agyTurn.lifecycleHookSeen = true;
+      }
+      if (body.event === 'Stop' || body.event === 'StopFailure') {
+        const stopAt = typeof body.at === 'number' && Number.isFinite(body.at) ? body.at : Date.now();
+        s.agyLastStopAt = Math.max(s.agyLastStopAt, stopAt);
+        const curSize = this.currentAgyTranscriptSize(s);
+        if (curSize > s.agyLastSettledBytes) s.agyLastSettledBytes = curSize;
+        if (s.agyTurn?.settled) {
+          alreadySettled = true;
+        } else {
+          const userText = s.agyTurn?.expectedPrompt ?? (typeof p.lastUserInput === 'string' ? stripUnsafeControlChars(p.lastUserInput).trim() || null : null);
+          if (s.agyTurn) {
+            s.agyTurn.settled = true;
+            s.agyTurn.transcriptMinBytes = s.agyLastSettledBytes;
+          }
+          if (eventConv) {
+            s.agyLastSettledTurn = { convId: eventConv, userText, fileSize: s.agyLastSettledBytes, settledByFallback: false, settledAt: stopAt };
+          }
+        }
+      }
       const isStalePostInterruptPreInvocation =
         body.event === 'PreInvocation' &&
         beforeStatus === 'needs_you' &&
@@ -2264,7 +2911,11 @@ export class SessionManager {
       this.apply(s, { type: 'hook', event: body.event });
     }
     if (changed && s.info.status === before) this.emit({ t: 'session', session: s.info });
-    return { userTurn, ...(systemInjected && { systemInjected: true }) };
+    return {
+      userTurn,
+      ...(systemInjected && { systemInjected: true }),
+      ...(alreadySettled && { alreadySettled: true }),
+    };
   }
 
   private conptyChunks(data: string): string[] {
@@ -2471,6 +3122,10 @@ export class SessionManager {
     if (d.includes('\x03')) {
       this.clearEscInterrupt(s);
       this.clearPromptWait(s);
+      if (s.agyGate?.active && s.agyGate.pendingPrompt) {
+        // Cancel the pending launch prompt while keeping the gate active so any follow-up message still waits for expReady.
+        s.agyGate.pendingPrompt = null;
+      }
       s.questionWaiting = false;
       this.cancelPasteWriter(s, true);
       this.resetDraft(s);
@@ -2490,7 +3145,7 @@ export class SessionManager {
             this.clearEscInterrupt(s);
             this.resetDraft(s);
             s.interruptedByUser = false;
-            s.startupBlocked = false;
+            if (s.startupBlocked) { s.startupBlocked = false; s.startupTail = ''; s.tail = ''; }
             s.initialPromptPending = false;
             if (this.syncDraft(s)) this.emit({ t: 'session', session: s.info });
           };
@@ -2526,16 +3181,16 @@ export class SessionManager {
       this.clearEscInterrupt(s);
       this.resetDraft(s);
       s.interruptedByUser = false;
-      s.startupBlocked = false;
+      if (s.startupBlocked) { s.startupBlocked = false; s.startupTail = ''; s.tail = ''; }
       s.initialPromptPending = false;
     } else if (d === '\x15') {
       this.resetDraft(s);
     } else if (isBareEsc) {
       if (s.hasDraft) s.draftComplex = true;
       if (!wasPermBlocked) this.armEscInterrupt(s);
-      if (opts?.promptAnswer) s.startupBlocked = false;
+      if (opts?.promptAnswer && s.startupBlocked) { s.startupBlocked = false; s.startupTail = ''; s.tail = ''; }
     } else {
-      if (opts?.promptAnswer && promptKeyChunks !== null) s.startupBlocked = false;
+      if (opts?.promptAnswer && promptKeyChunks !== null && s.startupBlocked) { s.startupBlocked = false; s.startupTail = ''; s.tail = ''; }
       this.applyDraftInput(s, d, paste, wasPermBlocked);
     }
     if (!d.includes('\x03') && s.midTurnWait && s.info.status === 'needs_you') {
@@ -2922,9 +3577,19 @@ export class SessionManager {
   // Drops pending queued messages for a session (used by room panic-stop before sending Ctrl+C to busy sessions).
   dropQueued(id: string): void {
     const s = this.live.get(id);
-    if (!s || s.queue.length === 0) return;
-    const dropped = s.queue.splice(0);
-    for (const item of dropped) item.onDeliveryFailed?.();
+    if (!s) return;
+    let changed = false;
+    if (s.agyGate?.active && s.agyGate.pendingPrompt) {
+      // Cancel pending launch prompt while keeping the gate active so any immediately re-dispatched message still waits for expReady.
+      s.agyGate.pendingPrompt = null;
+      changed = true;
+    }
+    if (s.queue.length > 0) {
+      const dropped = s.queue.splice(0);
+      for (const item of dropped) item.onDeliveryFailed?.();
+      changed = true;
+    }
+    if (!changed) return;
     this.emitQueue(s);
     this.stopQueueTimerIfIdle();
   }
@@ -3136,7 +3801,7 @@ export class SessionManager {
           s.menuBlockedOutSeq = s.outSeq;
         }
       }
-      if (deliverable({ ...s, status: s.info.status, statusSince: s.info.statusSince, enterPending: s.enterTimer !== null || s.enterPending || s.pasteWriter !== null, interactivePending: s.interactiveActive !== null || s.interactiveSteps.length > 0 }, now)) {
+      if (deliverable({ ...s, status: s.info.status, statusSince: s.info.statusSince, agyLaunchGate: Boolean(s.agyGate?.active), enterPending: s.enterTimer !== null || s.enterPending || s.pasteWriter !== null, interactivePending: s.interactiveActive !== null || s.interactiveSteps.length > 0 }, now)) {
         if (isRealDeepTui(s.info.agent) && s.outSeq > 0 && s.screenTerm) {
           const lines = this.readSyncedScreenLines(s);
           if (lines === null) {
@@ -3779,7 +4444,7 @@ export class SessionManager {
           for (const b of batch) b.onDeliveryFailed?.();
         }
       : undefined;
-    const rawSlash = isSingleLineSlashCommand(text);
+    const rawSlash = !item.isLaunchPrompt && isSingleLineSlashCommand(text);
     const cleanText = rawSlash ? sanitizePaste(text.trim()) : sanitizePaste(text);
     const cleanChars = cleanText.length;
     const pasteStartAt = now;
@@ -3788,14 +4453,22 @@ export class SessionManager {
     const pasteCache: ClaudePasteProbeCache = { outSeq: -1, pending: false, wasPending: false };
     // Single-line CLI slash commands must be typed directly rather than wrapped in bracketed paste,
     // otherwise TUI input handlers (Claude Code / Codex / agy) treat them as pasted text instead of commands.
+    // agy always supports bracketed paste (DEC 2004); never collapse multiline launch prompts to one line.
+    const useBracketed = s.modes.get(2004) === true || (s.info.agent === 'agy' && s.modes.get(2004) !== false);
     const frame = rawSlash
       ? cleanText
-      : pasteFrame(text, s.modes.get(2004) === true, s.info.agent === 'codex' && process.platform === 'win32' ? CODEX_NEWLINE : '\n');
+      : pasteFrame(text, useBracketed, s.info.agent === 'codex' && process.platform === 'win32' ? CODEX_NEWLINE : '\n');
     const chunks = this.conptyChunks(frame);
     const estChunkMs = chunks.length > 1 ? (chunks.length - 1) * CONPTY_WRITE_GAP_MS + CONPTY_PASTE_END_GAP_MS : 0;
     const initialEst = enterReady({ agent: s.info.agent, chars: cleanChars, injectAt: now, lastOutAt: s.lastOutAt, now });
     s.lastDeliveryAt = now;
     s.deliveringUntil = now + estChunkMs + initialEst.nextDelayMs + DELIVERY_INFLIGHT_MS;
+    if (item.isLaunchPrompt) {
+      s.initialPromptPending = true;
+      // Launch prompt text may mention phrases like "Trust this project"; stop scanning echoed PTY bytes as startup trust prompts.
+      s.firstTurnSeen = true;
+    }
+    if (s.info.agent === 'agy' && !rawSlash) this.beginAgyTurn(s, cleanText, now, undefined, system);
     s.permBlocked = false;
     s.questionWaiting = false;
     this.clearPromptWait(s);
@@ -4183,6 +4856,8 @@ export class SessionManager {
     s.enterPending = false;
     s.enterGen++;
     if (s.quiet) clearTimeout(s.quiet);
+    this.stopAgyLaunchGate(s);
+    this.clearAgyTurnTimer(s);
     if (s.enterTimer) {
       clearTimeout(s.enterTimer);
       s.enterTimer = null;

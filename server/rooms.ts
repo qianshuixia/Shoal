@@ -2113,9 +2113,10 @@ export function createRoomManager(deps: RoomManagerDeps) {
     session: SessionInfo;
     replyText: string | null;
     canceledOrLimit: boolean;
+    undelivered?: boolean;
     failure?: { kind: 'limit' | 'error'; message: string };
   }): Promise<void> {
-    const { task, session, replyText, canceledOrLimit, failure } = opts;
+    const { task, session, replyText, canceledOrLimit, undelivered, failure } = opts;
     if (!task.roomId || !task.roomRoleId) return;
     const active = armedBySession.get(session.id);
     // Ignore stops from manual terminal typing when no room dispatch was armed
@@ -2144,12 +2145,16 @@ export function createRoomManager(deps: RoomManagerDeps) {
       const reason = failure?.message
         ? `@${role.name} 本轮因限流或异常中断：${failure.message}`
         : `@${role.name} 本轮已取消`;
+      const rollbackSeq = undelivered && member.lastDeliveredSeq === active.deliveredSeq
+        ? active.prevDeliveredSeq
+        : member.lastDeliveredSeq;
       persistAndEmitRoom({
         ...room,
         members: {
           ...room.members,
           [role.id]: {
             ...member,
+            lastDeliveredSeq: rollbackSeq,
             status: failure?.kind === 'limit' ? 'needs_you' : 'idle',
             lastError: failure?.message,
             queueReason: undefined,
