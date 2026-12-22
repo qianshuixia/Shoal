@@ -73,6 +73,7 @@ import {
   type InteractiveActionWait,
 } from './stream/interactiveActions.ts';
 import { FOOTER_CLEAR_GRACE_MS, mergeBgTasks } from './stream/bgTasks.ts';
+import { createLiveStitcher } from './stream/liveText.ts';
 import { mergeSubagents } from './stream/subagents.ts';
 import { buildFlow, WINDOW_SIZE, windowFlow } from './stream/steps.ts';
 import { parseUserMessage } from './stream/attachments.ts';
@@ -307,6 +308,14 @@ function StreamViewImpl({
     lastUserRef.current = lastUserPrompt;
   }, [lastUserPrompt]);
 
+  const toolRunning = activity?.phase === 'tool' || activity?.phase === 'subagent' ||
+    blocks.some((b) => b.kind === 'step' && b.active === true && b.tools.some((t) => t.status === 'running'));
+  const runningTool = toolRunning ? `tool-${activity?.stepCount ?? 0}` : null; // a new value for every tool call
+  const runningToolRef = useRef(runningTool);
+  useLayoutEffect(() => {
+    runningToolRef.current = runningTool;
+  }, [runningTool]);
+
   const fresh = useFreshBlocks(sessionId, streamState, blocks, lastLiveAnswerLenRef);
 
   const fallbackDismissed =
@@ -338,6 +347,7 @@ function StreamViewImpl({
       setPtyExtract((prev) => (samePtyLiveExtract(prev, next) ? prev : next));
     };
     const holdBuffer = createPtyLiveHoldBuffer(HOLD_MS, emitMerged);
+    const stitcher = createLiveStitcher();
 
     const sample = () => {
       throttleTimer = undefined;
@@ -384,8 +394,9 @@ function StreamViewImpl({
       if (nextInteractive) {
         // Purge any mid-draw question fragment held in `heldAnswer` so it cannot flash when QuestionCard closes.
         holdBuffer.clearAnswer();
+        stitcher.reset();
       }
-      const ext = extractPtyLiveFromLines(agent, snap.lines, lastUserRef.current, snap.isAlternate);
+      const ext = stitcher.push(extractPtyLiveFromLines(agent, snap.lines, lastUserRef.current, snap.isAlternate), runningToolRef.current);
       liveExtRef.current = ext;
       if (ext.answerText) lastLiveAnswerLenRef.current = ext.answerText.length;
 
@@ -1886,6 +1897,14 @@ function StreamViewImpl({
   const canPullTermDraft = termGuard?.mode === 'draft' && !termGuard.draft.hasOpaqueToken && !input.trim();
 
   const flow = useMemo(() => buildFlow(blocks), [blocks]);
+  // While the user reads history, grow the window instead of dropping its first item, which would shift the text being read.
+  const [flowLen, setFlowLen] = useState(flow.length);
+  if (flow.length !== flowLen) {
+    setFlowLen(flow.length);
+    if (flow.length > flowLen && flow.length > visibleLimit && !scroll.isSticking()) {
+      setVisibleLimit((n) => n + flow.length - flowLen);
+    }
+  }
   const windowed = windowFlow(flow, visibleLimit);
   const lastNonPendingBlockId = useMemo(() => {
     for (let i = blocks.length - 1; i >= 0; i--) {

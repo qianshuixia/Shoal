@@ -1,7 +1,8 @@
-import { memo } from 'react';
+import { memo, useMemo } from 'react';
 import type { SessionStreamState } from '../../../shared/protocol.ts';
 import { SmoothText, StreamMarkdown } from '../StreamMarkdown.tsx';
 import { fmtCompactSec } from './format.ts';
+import { liveTextToMarkdown } from './liveText.ts';
 import { useTick } from './useTick.ts';
 
 export const LiveTail = memo(function LiveTail({
@@ -23,6 +24,7 @@ export const LiveTail = memo(function LiveTail({
 }) {
   // The only per-second clock in the whole flow: it lives in this leaf, history blocks never see it.
   const now = useTick(true);
+  const answerMarkdown = useMemo(() => liveTextToMarkdown(live.answerText ?? ''), [live.answerText]);
   if (live.phase === 'tool' && hasActiveStepTail && !live.thinkingText) return null;
   const elapsedSec = Math.max(0, Math.floor((now - live.startedAt) / 1000));
   const elapsedTag = elapsedSec > 0 ? ` (${fmtCompactSec(elapsedSec)})` : '';
@@ -93,13 +95,12 @@ export const LiveTail = memo(function LiveTail({
       {live.phase === 'answering' && live.answerText && (
         <div className="sv-assistant is-streaming" data-testid="sv-live-answer" data-private="">
           <StreamMarkdown
-            content={live.answerText}
+            content={answerMarkdown}
             projectPath={projectPath}
             onInspectFile={onInspectFile}
             streaming
             privacy={privacy}
           />
-          <span className="sv-caret" aria-hidden="true" />
         </div>
       )}
     </section>

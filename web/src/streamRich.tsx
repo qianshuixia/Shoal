@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import type { Tokens } from 'marked';
+import type { Token, Tokens } from 'marked';
+import { writeClipboard } from './stream/useCopy.ts';
 import { sanitizeEChartsOption, sanitizeSvgMarkup } from './streamRichSanitize.ts';
 
 // Copy-success flag that auto-resets and never fires after unmount (clears its timer on cleanup).
@@ -20,6 +21,20 @@ function useCopyFlag<T = true>(ms = 1600): [T | null, (v: T) => void] {
 function useSvgUid(tag: string): string {
   const raw = useId();
   return `${tag}-${raw.replace(/[^A-Za-z0-9_-]/g, '')}`;
+}
+
+// Small cache so a remounted card (view toggle, live text -> final message) paints its finished state on the first frame.
+function createCardCache<V>(max: number) {
+  const map = new Map<string, V>();
+  return {
+    // Read during render, so it must not reorder entries.
+    get: (key: string): V | undefined => map.get(key),
+    set(key: string, value: V) {
+      map.delete(key);
+      map.set(key, value);
+      if (map.size > max) map.delete(map.keys().next().value!);
+    },
+  };
 }
 
 // ---- Synchronous Fallback Highlighter (instant paint while Shiki grammar loads) ----
@@ -239,6 +254,8 @@ async function highlightWithShiki(code: string, lang: string): Promise<ShikiToke
   })));
 }
 
+const shikiCache = createCardCache<ShikiTokenLine[]>(160);
+
 export const CodeBlockCard = memo(function CodeBlockCard({
   lang,
   text,
@@ -253,37 +270,31 @@ export const CodeBlockCard = memo(function CodeBlockCard({
 }) {
   const [copied, markCopied] = useCopyFlag();
   const [wrapped, setWrapped] = useState(false);
-  const [shikiLines, setShikiLines] = useState<ShikiTokenLine[] | null>(null);
 
   const normalizedLang = useMemo(() => resolveShikiLang(lang), [lang]);
   const isDiff = normalizedLang === 'diff';
+  const shikiKey = streaming || !normalizedLang || isDiff || text.length > 48_000 ? null : `${normalizedLang}\0${text}`;
+  const [loaded, setLoaded] = useState<{ key: string; lines: ShikiTokenLine[] } | null>(null);
+  const shikiLines = shikiKey === null ? null : loaded?.key === shikiKey ? loaded.lines : shikiCache.get(shikiKey) ?? null;
   const fallbackSpans = useMemo(() => (streaming ? [] : highlightCodeFallback(text, lang)), [text, lang, streaming]);
 
   useEffect(() => {
-    if (streaming || !normalizedLang || isDiff || text.length > 48_000) {
-      setShikiLines(null);
-      return;
-    }
+    if (shikiKey === null || !normalizedLang || shikiCache.get(shikiKey)) return;
     let cancelled = false;
     void highlightWithShiki(text, normalizedLang)
       .then((lines) => {
-        if (!cancelled) setShikiLines(lines);
+        if (!lines) return;
+        shikiCache.set(shikiKey, lines);
+        if (!cancelled) setLoaded({ key: shikiKey, lines });
       })
-      .catch(() => {
-        if (!cancelled) setShikiLines(null);
-      });
+      .catch(() => { /* keep the synchronous fallback colors */ });
     return () => {
       cancelled = true;
     };
-  }, [text, normalizedLang, isDiff, streaming]);
+  }, [text, normalizedLang, shikiKey]);
 
   const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(text);
-      markCopied(true);
-    } catch {
-      /* ignore clipboard denial */
-    }
+    if (await writeClipboard(text)) markCopied(true);
   };
 
   return (
@@ -521,6 +532,8 @@ function downloadDataUrl(url: string, filename: string) {
   a.click();
 }
 
+const mermaidCache = createCardCache<{ svg: string; engine: 'beautiful' | 'mermaid' }>(40);
+
 export const MermaidDiagramCard = memo(function MermaidDiagramCard({
   code,
   streaming = false,
@@ -529,8 +542,8 @@ export const MermaidDiagramCard = memo(function MermaidDiagramCard({
   // Unclosed fence still growing: show a fixed-height skeleton instead of rebuilding SVG per frame.
   streaming?: boolean;
 }) {
-  const [rawSvg, setRawSvg] = useState<string | null>(null);
-  const [engine, setEngine] = useState<'beautiful' | 'mermaid' | null>(null);
+  const [rawSvg, setRawSvg] = useState<string | null>(() => (streaming ? null : mermaidCache.get(code.trim())?.svg ?? null));
+  const [engine, setEngine] = useState<'beautiful' | 'mermaid' | null>(() => mermaidCache.get(code.trim())?.engine ?? null);
   const [err, setErr] = useState<string | null>(null);
   const [showSource, setShowSource] = useState(false);
   const [zoomed, setZoomed] = useState(false);
@@ -555,8 +568,15 @@ export const MermaidDiagramCard = memo(function MermaidDiagramCard({
     if (streaming) return;
     let cancelled = false;
     setErr(null);
+    const cached = mermaidCache.get(trimmed);
+    if (cached) {
+      setRawSvg(cached.svg);
+      setEngine(cached.engine);
+      return;
+    }
     void renderMermaidDualEngine(trimmed)
       .then((res) => {
+        mermaidCache.set(trimmed, res);
         if (!cancelled) {
           setRawSvg(res.svg);
           setEngine(res.engine);
@@ -576,21 +596,11 @@ export const MermaidDiagramCard = memo(function MermaidDiagramCard({
 
   const copySvg = async () => {
     if (!svg) return;
-    try {
-      await navigator.clipboard.writeText(svg);
-      markCopiedSvg(true);
-    } catch {
-      /* ignore */
-    }
+    if (await writeClipboard(svg)) markCopiedSvg(true);
   };
 
   const copySource = async () => {
-    try {
-      await navigator.clipboard.writeText(code);
-      markCopiedSrc(true);
-    } catch {
-      /* ignore */
-    }
+    if (await writeClipboard(code)) markCopiedSrc(true);
   };
 
   const exportPng = () => {
@@ -927,12 +937,7 @@ export const EChartsDiagramCard = memo(function EChartsDiagramCard({
   };
 
   const copySource = async () => {
-    try {
-      await navigator.clipboard.writeText(code);
-      markCopiedSrc(true);
-    } catch {
-      /* ignore */
-    }
+    if (await writeClipboard(code)) markCopiedSrc(true);
   };
 
   if (!themedOption && !streaming) {
@@ -1012,38 +1017,49 @@ export const EChartsDiagramCard = memo(function EChartsDiagramCard({
 
 // ---- Lazy KaTeX Math Renderer ----
 
+let katexReady: typeof import('katex').default | null = null;
 let katexLoader: Promise<typeof import('katex').default> | null = null;
 
 function loadKatex(): Promise<typeof import('katex').default> {
   if (!katexLoader) {
-    katexLoader = Promise.all([import('katex'), import('katex/dist/katex.min.css')]).then(([mod]) => mod.default);
+    katexLoader = Promise.all([import('katex'), import('katex/dist/katex.min.css')]).then(([mod]) => (katexReady = mod.default));
   }
   return katexLoader;
 }
 
-export const KatexMath = memo(function KatexMath({ expr, display }: { expr: string; display: boolean }) {
-  const [html, setHtml] = useState<string | null>(null);
+export const KatexMath = memo(function KatexMath({
+  expr,
+  display,
+  streaming = false,
+}: {
+  expr: string;
+  display: boolean;
+  // Half-written formula: show its source, since KaTeX would flash a red error on every frame.
+  streaming?: boolean;
+}) {
+  const [katex, setKatex] = useState<typeof import('katex').default | null>(() => katexReady);
 
   useEffect(() => {
+    if (katex || streaming) return;
     let cancelled = false;
     void loadKatex()
-      .then((katex) => {
-        if (cancelled) return;
-        const rendered = katex.renderToString(expr.trim(), {
-          displayMode: display,
-          throwOnError: false,
-          strict: false,
-          trust: false,
-        });
-        setHtml(rendered);
+      .then((mod) => {
+        if (!cancelled) setKatex(() => mod);
       })
-      .catch(() => {
-        if (!cancelled) setHtml(null);
-      });
+      .catch(() => { /* keep showing the source */ });
     return () => {
       cancelled = true;
     };
-  }, [expr, display]);
+  }, [katex, streaming]);
+
+  const html = useMemo(() => {
+    if (!katex || streaming) return null;
+    try {
+      return katex.renderToString(expr.trim(), { displayMode: display, throwOnError: false, strict: false, trust: false });
+    } catch {
+      return null;
+    }
+  }, [katex, expr, display, streaming]);
 
   if (!html) {
     return display
@@ -1075,8 +1091,19 @@ export function detectCellStatusTone(rawText: string): StatusTone | null {
   return null;
 }
 
+// Visible text of inline Markdown. Stripping marker characters from the source would also eat `my_var_name`.
+function inlinePlainText(tokens: Token[] | undefined): string {
+  return (tokens ?? [])
+    .map((t) => {
+      if (t.type === 'br' || (t.type === 'html' && /^<br\s*\/?>$/i.test(t.raw.trim()))) return ' ';
+      if ('tokens' in t && t.tokens?.length) return inlinePlainText(t.tokens);
+      return 'text' in t && typeof t.text === 'string' ? t.text : t.raw;
+    })
+    .join('');
+}
+
 function cellPlainText(cell: Tokens.TableCell): string {
-  return (cell.text ?? '').replace(/[`*_~]/g, '').trim();
+  return inlinePlainText(cell.tokens).replace(/\s+/g, ' ').trim();
 }
 
 function RichTableCardImpl({
@@ -1113,17 +1140,8 @@ function RichTableCardImpl({
     const rows = table.rows.map((r) => r.map((c) => cellPlainText(c)));
     const text = mode === 'tsv'
       ? [headers.join('\t'), ...rows.map((r) => r.join('\t'))].join('\n')
-      : [
-          `| ${headers.join(' | ')} |`,
-          `| ${headers.map(() => '---').join(' | ')} |`,
-          ...rows.map((r) => `| ${r.join(' | ')} |`),
-        ].join('\n');
-    try {
-      await navigator.clipboard.writeText(text);
-      markCopiedMode(mode);
-    } catch {
-      /* ignore */
-    }
+      : table.raw.trim();
+    if (await writeClipboard(text)) markCopiedMode(mode);
   };
 
   return (

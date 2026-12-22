@@ -1252,6 +1252,45 @@ describe('PTY live extraction & deduplication (agy 1.5.15+ regression guards)', 
     }
   });
 
+  it.each([0, 4_700])('delivers a final reply written %i ms after the session exited', async (delay) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shoal-stream-exit-'));
+    dirs.push(dir);
+    const tp = path.join(dir, 'transcript.jsonl');
+    fs.writeFileSync(tp, jl({ type: 'user', uuid: 'u1', timestamp: new Date().toISOString(), message: { role: 'user', content: '最后一问' } }) + '\n');
+    const task: Task = {
+      id: 't-exit', projectId: 'p1', title: '退出补读', prompt: '最后一问', titleAuto: false,
+      color: '#fff', agent: 'claude', sessionId: 's-exit', createdAt: 1000, phase: 'active', phaseSince: 1000,
+    };
+    let session: SessionInfo = {
+      id: 's-exit', taskId: 't-exit', agent: 'claude', nativeSessionId: 'n-exit',
+      status: 'working', statusSince: 1000, startedAt: 1000, exitCode: null, cols: 120, rows: 36, transcriptPath: tp,
+    };
+    let clock = Date.now();
+    let last: SessionStreamState | undefined;
+    const client = { readyState: 1, send: (data: string) => { last = (JSON.parse(data) as { state: SessionStreamState }).state; } };
+    const watcher = createStreamWatcher({
+      getSession: () => session, getTask: () => task, getCards: () => [], getActivity: () => null, getPromptWait: () => null,
+      now: () => clock,
+    });
+    try {
+      watcher.watch(client, 's-exit');
+      session = { ...session, status: 'exited', statusSince: clock, exitCode: 0 };
+      watcher.onSessionChange(session);
+      if (delay) {
+        // The next poll only runs once the window has already closed.
+        clock += delay;
+        await new Promise(r => setTimeout(r, 200));
+        clock = session.statusSince + 5_040;
+      }
+      fs.appendFileSync(tp, jl({ type: 'assistant', uuid: 'a1', timestamp: new Date().toISOString(), message: { role: 'assistant', content: [{ type: 'text', text: '最后一条回复' }] } }) + '\n');
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline && !last?.blocks.some(b => b.kind === 'assistant')) await new Promise(r => setTimeout(r, 40));
+      expect(last?.blocks.at(-1)).toMatchObject({ kind: 'assistant', text: '最后一条回复' });
+    } finally {
+      watcher.close();
+    }
+  });
+
   it('guards stale out-of-order replies (bound & unbound), disambiguates >2048-char shared-head+tail prompts differing in the middle, and avoids TOCTOU watcher sig caching', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shoal-stream-r2-edge-'));
     dirs.push(dir);

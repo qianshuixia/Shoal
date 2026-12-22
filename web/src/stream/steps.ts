@@ -62,7 +62,7 @@ export function summarizeStepGroup(blocks: StepBlock[]): StepSummary {
 
 export function formatStepSummary(s: StepSummary): string {
   const parts = [`思考与执行 · ${s.steps} 步`];
-  if (s.reads > 0) parts.push(`读取 ${s.reads} 个文件`);
+  if (s.reads > 0) parts.push(`读取 ${s.reads} 次`);
   if (s.commands > 0) parts.push(`运行 ${s.commands} 次命令`);
   if (s.edits > 0) parts.push(`编辑 ${s.edits} 处`);
   if (s.failed > 0) parts.push(`${s.failed} 处失败`);

@@ -4,11 +4,14 @@ export interface TermLineSample {
   startRow: number;
   text: string;
   muted?: boolean;
+  /** True when a background color spans the whole row. Pi paints user messages and tool blocks this way, never replies. */
+  filled?: boolean;
   /** True when the text after a leading prompt glyph (`>` / `❯` / `›`) is dim/muted placeholder text. */
   promptTextMuted?: boolean;
 }
 
 export interface XtermCellLike {
+  isBgDefault?(): boolean;
   getChars(): string;
   isDim(): number | boolean;
   isItalic(): number | boolean;
@@ -134,7 +137,9 @@ export function readTermBufferSnapshot(
         promptTextMuted = firstAfterMuted;
       }
     }
-    lines.push({ startRow: i, text, muted, ...(promptTextMuted !== undefined ? { promptTextMuted } : {}) });
+    const hasBg = (x: number) => line.getCell(x, probe)?.isBgDefault?.() === false;
+    const filled = line.length > 0 && hasBg(0) && hasBg(line.length - 1);
+    lines.push({ startRow: i, text, muted, ...(filled ? { filled } : {}), ...(promptTextMuted !== undefined ? { promptTextMuted } : {}) });
   }
   while (lines.length > 0 && !lines[lines.length - 1].text.trim()) lines.pop();
   return { lines, isAlternate };
@@ -205,6 +210,15 @@ export interface PtyLiveExtract {
   answerText?: string;
   spinnerText?: string;
   subagents?: PtyLiveSubagent[];
+  /**
+   * Visible reply rows when the reply's first row has already scrolled above the viewport. The rows alone are not a
+   * complete answer: `createLiveStitcher` joins them onto the text captured while the first row was still visible.
+   */
+  continuation?: string;
+  /** Pi only: a painted block (user message or tool call) was visible, so this theme does paint them. */
+  painted?: boolean;
+  /** True when a turn/tool boundary is visible with no answer after it, so earlier captured text is finished. */
+  boundary?: boolean;
 }
 
 export interface PtyBgTasksState {
@@ -227,6 +241,9 @@ export function normForDedupe(s: string): string {
     .replace(/```[a-zA-Z0-9_-]*\n?/g, ' ')
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
     .replace(/(^|\n)\s{0,3}(?:#{1,6}\s+|>\s+|[-*+]\s+|\d+\.\s+)/g, '$1')
+    .replace(/^[ \t]*\|?(?:[ \t]*:?-{3,}:?[ \t]*\|)+[ \t:-]*$/gm, ' ')
+    .replace(/^[ \t]*\|.*\|[ \t]*$/gm, (row) => row.replaceAll('|', ' '))
+    .replace(/[│┌┐└┘├┤┬┴┼─]/g, ' ')
     .replace(/[*_`~]/g, '')
     .replace(/\s+/g, ' ')
     .trim();
@@ -234,6 +251,8 @@ export function normForDedupe(s: string): string {
 
 const RULE_RE = /^[\s─━═\-]{10,}$/;
 const EMBEDDED_RULE_RE = /[─━═]{10,}/;
+// Table borders drawn by the CLIs. Kept in live answers so `liveTextToMarkdown` can rebuild the table.
+const TABLE_BORDER_RE = /^[┌├└][─┬┼┴]+[┐┤┘]$/;
 const BRAILLE_SPINNER_RE = /^([⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷])(?:\s+(.*))?$/;
 const STEP_PREFIX_RE = /^\d+\/\d+\s+steps?\s*·\s*/i;
 const CLAUDE_SPINNER_RE = /^([✢✳✶✻✽·*⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷])\s+(.+)$/;
@@ -403,6 +422,29 @@ function isChromeLine(agent: AgentKind, raw: string): boolean {
   return false;
 }
 
+// Paragraph breaks and table borders look like chrome but carry the reply's layout.
+function keepAnswerLayoutLine(raw: string, out: string[]): boolean {
+  if (out.length === 0) return false;
+  const t = raw.trim();
+  if (!t) {
+    out.push('');
+    return true;
+  }
+  if (!TABLE_BORDER_RE.test(t)) return false;
+  out.push(raw.replace(/^ {2}/, ''));
+  return true;
+}
+
+// Claude Code frames its input box with rules and prints the user's own status line (any text) below it.
+// Returns the row where that area starts, so none of it is mistaken for reply text.
+function claudeComposerTop(lines: TermLineSample[]): number {
+  for (let i = lines.length - 1; i > 0 && i >= lines.length - 24; i--) {
+    if (!/^\s*❯/.test(lines[i].text) || !RULE_RE.test(lines[i - 1].text.trim())) continue;
+    if (lines.slice(i + 1).some((l) => RULE_RE.test(l.text.trim()))) return i - 1;
+  }
+  return lines.length;
+}
+
 // Pure extractor operating on unwrapped lines from a clean live terminal buffer (browser xterm.js).
 // Never scrapes alternate-screen interactive menus/pickers, and strictly filters TUI chrome, todolists & spinners.
 export function extractPtyLiveFromLines(
@@ -414,7 +456,7 @@ export function extractPtyLiveFromLines(
   if (isAlternate || lines.length === 0) return {};
 
   // 1. Strip bottom TUI chrome (status footer, subagent bars, prompt box, promo banner, todolist panel, rules, tips, spinners).
-  let end = lines.length;
+  let end = agent === 'claude' ? claudeComposerTop(lines) : lines.length;
   let spinnerText: string | undefined;
   let spinnerThinking: string | undefined;
   const subagents: PtyLiveSubagent[] = [];
@@ -514,7 +556,7 @@ export function extractPtyLiveFromLines(
     for (let i = body.length - 1; i >= 0; i--) {
       const t = body[i].text.trim();
       if (!t) continue;
-      if (AGY_MARKER_RE.test(t) || AGY_STATS_RE.test(t) || RULE_RE.test(t) || EMBEDDED_RULE_RE.test(t) || AGY_BANNER_RE.test(t)) {
+      if (AGY_MARKER_RE.test(t) || AGY_STATS_RE.test(t) || (!TABLE_BORDER_RE.test(t) && (RULE_RE.test(t) || EMBEDDED_RULE_RE.test(t))) || AGY_BANNER_RE.test(t)) {
         anchor = i + 1;
         break;
       }
@@ -526,13 +568,8 @@ export function extractPtyLiveFromLines(
         }
       }
     }
-    if (anchor < 0) {
-      return {
-        ...(spinnerThinking ? { thinkingText: spinnerThinking } : {}),
-        ...(spinnerText ? { spinnerText } : {}),
-        ...subPatch,
-      };
-    }
+    const unanchored = anchor < 0;
+    if (unanchored) anchor = 0;
 
     const mutedLines: string[] = [];
     const answerLines: string[] = [];
@@ -545,10 +582,7 @@ export function extractPtyLiveFromLines(
       }
       const l = agySlice[i];
       const t = l.text.trim();
-      if (!t) {
-        if (answerLines.length > 0) answerLines.push('');
-        continue;
-      }
+      if (keepAnswerLayoutLine(l.text, answerLines) || !t) continue;
       const sp = BRAILLE_SPINNER_RE.exec(t);
       if (sp) {
         const parsed = cleanSpinnerMessage(sp[2] ?? '');
@@ -571,9 +605,17 @@ export function extractPtyLiveFromLines(
 
     const thinkingText = mutedLines.join('\n').trim() || spinnerThinking;
     const answerText = answerLines.join('\n').trim();
+    if (unanchored) {
+      return {
+        ...(spinnerThinking ? { thinkingText: spinnerThinking } : {}),
+        ...(answerText ? { continuation: answerText } : {}),
+        ...(spinnerText ? { spinnerText } : {}),
+        ...subPatch,
+      };
+    }
     return {
       ...(thinkingText ? { thinkingText: capLive(thinkingText, 6_000) } : {}),
-      ...(answerText ? { answerText: capLive(answerText) } : {}),
+      ...(answerText ? { answerText: capLive(answerText) } : { boundary: true }),
       ...(spinnerText ? { spinnerText } : {}),
       ...subPatch,
     };
@@ -587,27 +629,47 @@ export function extractPtyLiveFromLines(
         anchor = i;
         break;
       }
-      if (/^❯\s+\S/.test(t)) {
+      // The user's own prompt is echoed at column 0; an indented `❯` is quoted inside the reply.
+      if (/^❯\s+\S/.test(body[i].text)) {
         anchor = i + 1;
         break;
       }
     }
-    if (anchor < 0 || anchor >= body.length) {
+    const unanchored = anchor < 0;
+    if (unanchored) anchor = 0;
+    if (anchor >= body.length) {
       return {
+        boundary: true,
         ...(spinnerThinking ? { thinkingText: spinnerThinking } : {}),
         ...(spinnerText ? { spinnerText } : {}),
         ...subPatch,
       };
     }
     const first = body[anchor].text.trim();
-    if (CLAUDE_TOOL_HEADER_RE.test(first)) {
+    if (!unanchored && CLAUDE_TOOL_HEADER_RE.test(first)) {
       return {
+        boundary: true,
         ...(spinnerThinking ? { thinkingText: spinnerThinking } : {}),
         ...(spinnerText ? { spinnerText } : {}),
         ...subPatch,
       };
     }
     const claudeSlice = body.slice(anchor);
+    // Newer Claude Code titles a running tool with its description (`⏺ Running tests · 3s`), so the header alone looks
+    // like prose. A tool call has an indented `⎿` result row below its title and command, with no blank row between.
+    const firstBlank = claudeSlice.findIndex((l) => !l.text.trim());
+    const belowTitle = claudeSlice.slice(1, firstBlank < 0 ? undefined : firstBlank);
+    if (!unanchored && (
+      belowTitle.some(({ text }) => /^\s{2,}⎿\s{2}\S/.test(text) && !CLI_INTERRUPTED_PREFIX_RE.test(text.trim())) ||
+      claudeSlice.some(({ text }) => text.trim() === '(ctrl+b to run in background)')
+    )) {
+      return {
+        boundary: true,
+        ...(spinnerThinking ? { thinkingText: spinnerThinking } : {}),
+        ...(spinnerText ? { spinnerText } : {}),
+        ...subPatch,
+      };
+    }
     const linesOut: string[] = [];
     for (let i = 0; i < claudeSlice.length; i++) {
       const intEnd = matchWrappedCliInterrupted(claudeSlice, i);
@@ -615,13 +677,14 @@ export function extractPtyLiveFromLines(
         i = intEnd;
         continue;
       }
+      if (keepAnswerLayoutLine(claudeSlice[i].text, linesOut)) continue;
       if ((i > 0 || !/^[⏺●]\s/.test(claudeSlice[i].text.trim())) && isChromeLine('claude', claudeSlice[i].text)) continue;
       linesOut.push(i === 0 ? claudeSlice[i].text.trim().replace(/^[⏺●]\s+/, '') : claudeSlice[i].text.replace(/^ {2}/, ''));
     }
     const answerText = linesOut.join('\n').trim();
     return {
       ...(spinnerThinking ? { thinkingText: spinnerThinking } : {}),
-      ...(answerText ? { answerText: capLive(answerText) } : {}),
+      ...(answerText ? (unanchored ? { continuation: answerText } : { answerText: capLive(answerText) }) : {}),
       ...(spinnerText ? { spinnerText } : {}),
       ...subPatch,
     };
@@ -640,16 +703,20 @@ export function extractPtyLiveFromLines(
         break;
       }
     }
-    if (anchor < 0 || anchor >= body.length) {
+    const unanchored = anchor < 0;
+    if (unanchored) anchor = 0;
+    if (anchor >= body.length) {
       return {
+        boundary: true,
         ...(spinnerThinking ? { thinkingText: spinnerThinking } : {}),
         ...(spinnerText ? { spinnerText } : {}),
         ...subPatch,
       };
     }
     const first = body[anchor].text.trim();
-    if (/^•\s+(Ran|Explored|Edited|Created|Working|Thinking)\b/.test(first)) {
+    if (!unanchored && /^•\s+(Ran|Explored|Edited|Created|Working|Thinking)\b/.test(first)) {
       return {
+        boundary: true,
         ...(spinnerThinking ? { thinkingText: spinnerThinking } : {}),
         ...(spinnerText ? { spinnerText } : {}),
         ...subPatch,
@@ -663,13 +730,14 @@ export function extractPtyLiveFromLines(
         i = intEnd;
         continue;
       }
+      if (keepAnswerLayoutLine(codexSlice[i].text, linesOut)) continue;
       if ((i > 0 || !/^•\s/.test(codexSlice[i].text.trim())) && isChromeLine('codex', codexSlice[i].text)) continue;
       linesOut.push(i === 0 ? codexSlice[i].text.trim().replace(/^•\s+/, '') : codexSlice[i].text.replace(/^ {2}/, ''));
     }
     const answerText = linesOut.join('\n').trim();
     return {
       ...(spinnerThinking ? { thinkingText: spinnerThinking } : {}),
-      ...(answerText ? { answerText: capLive(answerText) } : {}),
+      ...(answerText ? (unanchored ? { continuation: answerText } : { answerText: capLive(answerText) }) : {}),
       ...(spinnerText ? { spinnerText } : {}),
       ...subPatch,
     };
@@ -677,15 +745,19 @@ export function extractPtyLiveFromLines(
 
   if (agent === 'pi') {
     let anchor = 0;
+    let unanchored = true;
+    const painted = body.some((l) => l.filled);
     for (let i = body.length - 1; i >= 0; i--) {
       const t = body[i].text.trim();
-      if (!t) continue;
-      if (promptFirstLine && normForDedupe(t).includes(promptFirstLine)) {
+      if (!t && !body[i].filled) continue;
+      if (body[i].filled || (promptFirstLine && normForDedupe(t).includes(promptFirstLine))) {
         anchor = i + 1;
+        unanchored = false;
         break;
       }
-      if (RULE_RE.test(t) || EMBEDDED_RULE_RE.test(t)) {
+      if (!TABLE_BORDER_RE.test(t) && (RULE_RE.test(t) || EMBEDDED_RULE_RE.test(t))) {
         anchor = i + 1;
+        unanchored = false;
         break;
       }
     }
@@ -699,6 +771,7 @@ export function extractPtyLiveFromLines(
         continue;
       }
       const l = piSlice[i];
+      if (keepAnswerLayoutLine(l.text, answerLines)) continue;
       if (isChromeLine('pi', l.text)) continue;
       if (l.muted && answerLines.length === 0) {
         mutedLines.push(l.text.trim());
@@ -710,7 +783,10 @@ export function extractPtyLiveFromLines(
     const answerText = answerLines.join('\n').trim();
     return {
       ...(thinkingText ? { thinkingText: capLive(thinkingText) } : {}),
-      ...(answerText ? { answerText: capLive(answerText) } : {}),
+      ...(answerText
+        ? { answerText: capLive(answerText), ...(unanchored ? { continuation: answerText } : {}) }
+        : unanchored ? {} : { boundary: true }),
+      ...(painted ? { painted } : {}),
       ...(spinnerText ? { spinnerText } : {}),
       ...subPatch,
     };
@@ -736,6 +812,7 @@ export function extractPtyLiveFromLines(
       }
       const l = fakeSlice[i];
       const t = l.text.trim();
+      if (keepAnswerLayoutLine(l.text, answerLines)) continue;
       if (!t || AGY_MARKER_RE.test(t) || TIP_LINE_RE.test(t) || FOOTER_NOISE_RE.test(t) || RULE_RE.test(t) || CLI_INTERRUPTED_LINE_RE.test(t)) continue;
       if (t.startsWith('thinking:')) {
         fakeThinking = t.slice('thinking:'.length).trim();
@@ -2145,8 +2222,55 @@ export function extractPtyInteractivePrompt(
 
 // Removes live PTY answer text (whole or leading lines) once the authoritative transcript has already committed
 // those assistant messages, and guards against replaying previous-turn prose before the CLI echoes a new prompt.
+/**
+ * Smallest prefix length of `raw` whose normalized text is exactly `lead`, or -1.
+ * Normalized length is not monotonic (a link shrinks once its URL is closed), so this walks forward instead of bisecting.
+ */
+function committedLeadEnd(raw: string, lead: string): number {
+  let cut = lead.length;
+  for (let tries = 0; cut <= raw.length && tries < 400; tries++) {
+    const norm = normForDedupe(raw.slice(0, cut));
+    if (norm === lead) return cut;
+    // One more raw character adds at most one normalized character, plus a space that was trimmed.
+    const short = lead.length - norm.length;
+    if (short > 1) {
+      cut += short - 1;
+      continue;
+    }
+    const link = /\[[^\]]+\]\([^)]*$/.exec(raw.slice(Math.max(0, cut - 2_000), cut));
+    const close = link ? raw.indexOf(')', cut) : -1;
+    cut = close >= 0 ? close + 1 : cut + 1;
+  }
+  return -1;
+}
+
+/** Drops markers that close formatting opened in `before`, but keeps ones that open new formatting (`` `HEAD` ``). */
+function dropClosingMarkers(before: string, after: string): string {
+  // Markers inside inline code are literal text.
+  const counted = before.replace(/(?<!`)(`+)(?!`)[^\n]*?(?<!`)\1(?!`)/g, '');
+  let rest = after;
+  for (;;) {
+    const mark = /^(?:\*{1,3}|_{1,3}|`+|~~)/.exec(rest)?.[0];
+    if (!mark || counted.split(mark).length % 2 === 1) return rest;
+    rest = rest.slice(mark.length);
+  }
+}
+
+/**
+ * Written by `createLiveStitcher` where rows were lost between two samples. The invisible word joiner tells it apart
+ * from an ellipsis that the agent wrote on a line of its own.
+ */
+export const LIVE_GAP_MARK = '\u2060…';
+const LIVE_GAP = `\n\n${LIVE_GAP_MARK}\n\n`;
+
 export function dedupeLiveAnswer(answerText: string | undefined, blocks: StreamBlock[]): string | undefined {
   if (!answerText) return undefined;
+  if (answerText.includes(LIVE_GAP)) {
+    // Either side of a gap can be committed on its own, or both within one block.
+    const parts = answerText.split(LIVE_GAP).map((part) => dedupeLiveAnswer(part, blocks) ?? '');
+    while (parts.length > 0 && !parts[parts.length - 1]) parts.pop();
+    return parts.join(LIVE_GAP).trim() || undefined;
+  }
   const recentCommitted: string[] = [];
   for (let i = blocks.length - 1; i >= 0 && recentCommitted.length < 6; i--) {
     const b = blocks[i];
@@ -2157,18 +2281,25 @@ export function dedupeLiveAnswer(answerText: string | undefined, blocks: StreamB
   }
   if (recentCommitted.length === 0) return answerText;
 
-  const matchesCommitted = (normText: string): boolean => {
+  const matchesCommitted = (normText: string): boolean =>
+    recentCommitted.some((c) => c === normText || c.startsWith(normText) || (normText.length >= 10 && c.includes(normText.slice(0, 48))));
+
+  // Cuts committed text off the front of `raw`, keeping whatever was streamed after it on the same line.
+  const stripCommittedLead = (raw: string): string | null => {
+    const norm = normForDedupe(raw);
     for (const c of recentCommitted) {
-      if (
-        c === normText ||
-        c.startsWith(normText) ||
-        (c.length >= 16 && normText.startsWith(c)) ||
-        (normText.length >= 10 && c.includes(normText.slice(0, Math.min(48, normText.length))))
-      ) {
-        return true;
+      let lead = c.length >= 16 && norm.startsWith(c) ? c : '';
+      if (!lead && norm.length > 48) {
+        const at = c.indexOf(norm.slice(0, 48));
+        const tail = at >= 0 ? c.slice(at) : '';
+        if (tail && norm.startsWith(tail)) lead = tail;
       }
+      if (!lead) continue;
+      const cut = committedLeadEnd(raw, lead);
+      if (cut < 0) continue;
+      return dropClosingMarkers(raw.slice(0, cut), raw.slice(cut)).trim();
     }
-    return false;
+    return null;
   };
 
   // Matches a short wrapped trailing fragment (e.g. standalone "评审结论。" when the first half of the wrapped line
@@ -2215,7 +2346,12 @@ export function dedupeLiveAnswer(answerText: string | undefined, blocks: StreamB
     if (matchedEnd > startIdx) startIdx = matchedEnd;
     else break;
   }
-  const remaining = rawLines.slice(startIdx).join('\n').trim();
+  let remaining = rawLines.slice(startIdx).join('\n').trim();
+  for (let i = 0; i < recentCommitted.length && remaining; i++) {
+    const rest = stripCommittedLead(remaining);
+    if (rest === null) break;
+    remaining = rest;
+  }
   if (!remaining) return undefined;
 
   // 2. Compare the remaining live tail against recently committed full blocks.

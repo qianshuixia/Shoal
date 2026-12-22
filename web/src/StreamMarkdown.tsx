@@ -1,16 +1,23 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import { Marked, type Token, type Tokens } from 'marked';
-import remend from 'remend';
+import type { Token, Tokens } from 'marked';
 import { contextMenuPointForElement, isContextMenuKey } from './ContextMenu.tsx';
 import { ImageLightbox } from './ImageViewer.tsx';
 import { usePrivacyState } from './privacy.ts';
 import {
-  findNextExplicitFilePathStart,
   isSingleExplicitFilePath,
-  matchExplicitFilePathAtStart,
   splitExplicitFilePaths,
 } from './linkParse.ts';
+import {
+  joinCjkSoftBreaks,
+  stabilizePartialMarkdown,
+  streamMarked,
+  type FootnoteDefToken,
+  type FootnoteRefToken,
+  type LocalFilePathToken,
+  type MathBlockToken,
+  type MathInlineToken,
+} from './stream/markdown.ts';
 import { LocalMediaCard, StreamMediaGallery } from './stream/MediaGallery.tsx';
 import {
   classifyLocalMedia,
@@ -28,77 +35,6 @@ import {
   MermaidDiagramCard,
   RichTableCard,
 } from './streamRich.tsx';
-
-// ---- Dedicated Marked Instance with Display & Inline Math Extensions ----
-
-interface MathBlockToken {
-  type: 'mathBlock';
-  raw: string;
-  text: string;
-}
-
-interface MathInlineToken {
-  type: 'mathInline';
-  raw: string;
-  text: string;
-}
-
-interface LocalFilePathToken {
-  type: 'localFilePath';
-  raw: string;
-  path: string;
-}
-
-const streamMarked = new Marked({
-  gfm: true,
-  extensions: [
-    {
-      name: 'mathBlock',
-      level: 'block',
-      start(src: string) {
-        return src.indexOf('$$');
-      },
-      tokenizer(src: string): MathBlockToken | undefined {
-        const m = /^\$\$([ \t]*\n)?([\s\S]+?)(?:\n[ \t]*)?\$\$(?=\s*(?:\n|$))/.exec(src);
-        if (!m) return undefined;
-        return { type: 'mathBlock', raw: m[0], text: m[2].trim() };
-      },
-    },
-    {
-      name: 'mathInline',
-      level: 'inline',
-      start(src: string) {
-        return src.indexOf('$');
-      },
-      tokenizer(src: string): MathInlineToken | undefined {
-        // Avoid currency values like "$5", "$199.99": forbid leading/trailing space, forbid `$$`, and require non-digit after closing `$`.
-        const m = /^\$(?!\$|\s)((?:\\\$|[^$\n])+?)(?<!\s)\$(?!\d)/.exec(src);
-        if (!m) return undefined;
-        const expr = m[1];
-        // Ignore pure numeric ranges/currency-like expressions without math operators/letters.
-        if (/^[\d.,\s]+$/.test(expr)) return undefined;
-        return { type: 'mathInline', raw: m[0], text: expr };
-      },
-    },
-    {
-      // Runs before CommonMark's `escape` and `em` rules so Windows paths like `G:\proj\.studio\a_b_c.jpg`
-      // never lose their `\.` backslash or get split into italics.
-      name: 'localFilePath',
-      level: 'inline',
-      start(src: string) {
-        return findNextExplicitFilePathStart(src);
-      },
-      tokenizer(src: string, tokens: Token[]): LocalFilePathToken | undefined {
-        const prev = tokens[tokens.length - 1];
-        const prevRaw = prev && 'raw' in prev ? String(prev.raw ?? '') : '';
-        const prevChar = prevRaw ? prevRaw[prevRaw.length - 1] : undefined;
-        const hit = matchExplicitFilePathAtStart(src, prevChar);
-        if (!hit) return undefined;
-        return { type: 'localFilePath', raw: hit.raw, path: hit.path };
-      },
-    },
-  ],
-});
 
 // ---- GitHub Alerts / Callouts Detection (> [!NOTE] / TIP / IMPORTANT / WARNING / CAUTION) ----
 
@@ -486,7 +422,7 @@ function renderInlineTokens(list: Token[] | undefined, keyPrefix: string, ctx: I
             );
           }
         }
-        return t.text;
+        return joinCjkSoftBreaks(t.text);
       }
       case 'localFilePath': {
         const fp = tok as unknown as LocalFilePathToken;
@@ -619,7 +555,10 @@ function renderInlineTokens(list: Token[] | undefined, keyPrefix: string, ctx: I
         }
         return <span key={k} className="sv-md-img-fallback">{alt && !ctx.privacyFull ? `[图片：${alt}]` : '[图片]'}</span>;
       }
+      case 'footnoteRef':
+        return <sup key={k} className="sv-fn-ref">{(tok as unknown as FootnoteRefToken).label}</sup>;
       case 'html':
+        if (/^<br\s*\/?>$/i.test((tok as Tokens.HTML).raw.trim())) return <br key={k} />;
         return <code key={k} className="sv-inline-code">{(tok as Tokens.HTML).raw}</code>;
       default:
         return 'raw' in tok ? String(tok.raw ?? '') : null;
@@ -641,20 +580,13 @@ export interface StreamMarkdownProps {
   pathMutations?: readonly PathMutationEvent[];
   onClearDeleted?: (key: string) => void;
   animateEntrance?: boolean;
-  initialRevealedChars?: number;
   // Live (still growing) text: skip Shiki / chart rendering until settled, show light skeletons for unclosed viz fences.
   streaming?: boolean;
   // Privacy mode: never expose full local absolute paths in link/file-chip titles.
   privacy?: boolean;
 }
 
-// Self-heals incomplete streaming Markdown (unclosed fences, bold/italic, links, math blocks) via `remend`.
-function stabilizePartialMarkdown(slice: string): string {
-  let healed = remend(slice, { linkMode: 'text-only', singleTilde: true });
-  const fences = healed.match(/^```/gm);
-  if (fences && fences.length % 2 === 1) healed = `${healed}\n\`\`\``;
-  return healed;
-}
+const MEDIA_HINT_RE = /!\[|\.(?:png|jpe?g|gif|webp|svg|bmp|avif|ico|mp4|webm|mov|m4v|mp3|wav|ogg|m4a|flac|aac)\b/i;
 
 export const StreamMarkdown = memo(function StreamMarkdown({
   content,
@@ -670,15 +602,14 @@ export const StreamMarkdown = memo(function StreamMarkdown({
   pathMutations,
   onClearDeleted,
   animateEntrance = false,
-  initialRevealedChars: _initialRevealedChars = 0,
   streaming = false,
   privacy = false,
 }: StreamMarkdownProps) {
   // Render settled blocks immediately at their final height (with an opacity-only fade-in) instead of
   // stepping character count across frames, which caused Markdown tables/code/diagram cards to morph height
   // and made `.sv-scroll` jump repeatedly during streaming transitions and refreshes.
-  const visibleContent = useMemo(
-    () => (streaming ? stabilizePartialMarkdown(content) : content),
+  const { text: visibleContent, tailOpen } = useMemo(
+    () => (streaming ? stabilizePartialMarkdown(content) : { text: content, tailOpen: false }),
     [content, streaming],
   );
   const tokens = useMemo(() => streamMarked.lexer(visibleContent), [visibleContent]);
@@ -686,11 +617,9 @@ export const StreamMarkdown = memo(function StreamMarkdown({
     () => (showMediaGallery && !streaming ? extractMessageMedia(tokens, projectPath) : []),
     [showMediaGallery, streaming, tokens, projectPath],
   );
-  // True while the last fence is still open: only that tail block is "growing" (settled blocks above render normally).
-  const unclosedFence = useMemo(
-    () => streaming && ((content.match(/^```/gm)?.length ?? 0) % 2 === 1),
-    [content, streaming],
-  );
+  // Window refocus / turn end bumps `imageEpoch`; only messages that show media need to follow it.
+  const hasMedia = useMemo(() => MEDIA_HINT_RE.test(content), [content]);
+  const mediaEpoch = hasMedia ? imageEpoch : 0;
 
   const privacyFull = usePrivacyState().full;
   const inlineCtx = useMemo<InlineCtx>(
@@ -702,13 +631,13 @@ export const StreamMarkdown = memo(function StreamMarkdown({
       onFileContextMenu,
       blockAt,
       mediaRev,
-      imageEpoch,
+      imageEpoch: mediaEpoch,
       pathMutations,
       onClearDeleted,
       privacy,
       privacyFull,
     }),
-    [projectPath, onInspectFile, onOpenExternal, inProject, onFileContextMenu, blockAt, mediaRev, imageEpoch, pathMutations, onClearDeleted, privacy, privacyFull],
+    [projectPath, onInspectFile, onOpenExternal, inProject, onFileContextMenu, blockAt, mediaRev, mediaEpoch, pathMutations, onClearDeleted, privacy, privacyFull],
   );
   // Stable identity (only changes with the ctx) so memoized children such as RichTableCard are not rebuilt per frame.
   const renderInline = useCallback(
@@ -716,9 +645,14 @@ export const StreamMarkdown = memo(function StreamMarkdown({
     [inlineCtx],
   );
 
-  const renderBlocks = (list: Token[], keyPrefix: string, stagger = false): ReactNode =>
-    list.map((tok, idx) => {
+  // `growing` marks the path down to the last block while its fence or formula is still open: that block alone skips
+  // highlighting, charts and KaTeX, including when it sits inside a list or quote.
+  const renderBlocks = (list: Token[], keyPrefix: string, stagger = false, growing = false): ReactNode => {
+    let lastIdx = list.length - 1;
+    while (lastIdx > 0 && list[lastIdx].type === 'space') lastIdx--;
+    return list.map((tok, idx) => {
       const k = `${keyPrefix}-${idx}`;
+      const isTailBlock = growing && idx === lastIdx;
       const cls = stagger ? 'sv-block-enter' : undefined;
       const delayStyle = stagger ? { animationDelay: `${Math.min(idx * 24, 140)}ms` } : undefined;
       switch (tok.type) {
@@ -739,18 +673,17 @@ export const StreamMarkdown = memo(function StreamMarkdown({
           return <p key={k} className={cls} style={delayStyle}>{renderInline((tok as Tokens.Paragraph).tokens, k)}</p>;
         case 'text': {
           const t = tok as Tokens.Text;
-          return <p key={k} className={cls} style={delayStyle}>{t.tokens ? renderInline(t.tokens, k) : t.text}</p>;
+          return <p key={k} className={cls} style={delayStyle}>{t.tokens ? renderInline(t.tokens, k) : joinCjkSoftBreaks(t.text)}</p>;
         }
         case 'mathBlock':
           return (
             <div key={k} className={cls} style={delayStyle}>
-              <KatexMath expr={(tok as unknown as MathBlockToken).text} display />
+              <KatexMath expr={(tok as unknown as MathBlockToken).text} display streaming={isTailBlock} />
             </div>
           );
         case 'code': {
           const c = tok as Tokens.Code;
           const lang = (c.lang ?? '').trim().toLowerCase().split(/[\s{]/)[0] ?? '';
-          const isTailBlock = unclosedFence && idx === list.length - 1 && list === tokens;
           if (lang === 'mermaid') {
             return (
               <div key={k} className={cls} style={delayStyle}>
@@ -768,7 +701,7 @@ export const StreamMarkdown = memo(function StreamMarkdown({
           if (lang === 'math' || lang === 'latex' || lang === 'katex') {
             return (
               <div key={k} className={cls} style={delayStyle}>
-                <KatexMath expr={c.text} display />
+                <KatexMath expr={c.text} display streaming={isTailBlock} />
               </div>
             );
           }
@@ -797,11 +730,11 @@ export const StreamMarkdown = memo(function StreamMarkdown({
                   </svg>
                   <span>{meta.label}</span>
                 </div>
-                <div className="sv-callout-body">{renderBlocks(callout.bodyTokens, `${k}-co`)}</div>
+                <div className="sv-callout-body">{renderBlocks(callout.bodyTokens, `${k}-co`, false, isTailBlock)}</div>
               </aside>
             );
           }
-          return <blockquote key={k} className={cls} style={delayStyle}>{renderBlocks(bq.tokens, k)}</blockquote>;
+          return <blockquote key={k} className={cls} style={delayStyle}>{renderBlocks(bq.tokens, k, false, isTailBlock)}</blockquote>;
         }
         case 'list': {
           const l = tok as Tokens.List;
@@ -809,8 +742,8 @@ export const StreamMarkdown = memo(function StreamMarkdown({
             const ik = `${k}-li-${ii}`;
             return (
               <li key={ik} className={item.task ? 'sv-task-item' : undefined}>
-                {item.task && <input type="checkbox" checked={!!item.checked} readOnly tabIndex={-1} />}
-                <div className="sv-li-body">{renderBlocks(item.tokens, ik)}</div>
+                {item.task && <input type="checkbox" checked={!!item.checked} readOnly tabIndex={-1} aria-label={item.checked ? '已完成' : '未完成'} />}
+                <div className="sv-li-body">{renderBlocks(item.tokens, ik, false, isTailBlock && ii === l.items.length - 1)}</div>
               </li>
             );
           });
@@ -826,6 +759,14 @@ export const StreamMarkdown = memo(function StreamMarkdown({
             </div>
           );
         }
+        case 'footnoteDef': {
+          const fn = tok as unknown as FootnoteDefToken;
+          return (
+            <p key={k} className={`sv-footnote ${cls ?? ''}`} style={delayStyle} data-testid="sv-footnote">
+              <sup className="sv-fn-ref">{fn.label}</sup> {renderInline(fn.tokens, k)}
+            </p>
+          );
+        }
         case 'html': {
           const rawHtml = (tok as Tokens.HTML).raw;
           if (/^\s*<!--[\s\S]*-->\s*$/.test(rawHtml)) return null;
@@ -835,10 +776,11 @@ export const StreamMarkdown = memo(function StreamMarkdown({
           return null;
       }
     });
+  };
 
   return (
     <div className="sv-md" data-testid="sv-markdown">
-      {renderBlocks(tokens, 'sv', animateEntrance && !streaming)}
+      {renderBlocks(tokens, 'sv', animateEntrance && !streaming, streaming && tailOpen)}
       {galleryItems.length > 0 && (
         <StreamMediaGallery
           items={galleryItems}

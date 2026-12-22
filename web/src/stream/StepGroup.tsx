@@ -1,4 +1,5 @@
 import { memo, useMemo, useState } from 'react';
+import type { KeyboardEvent } from 'react';
 import type { StreamBgTaskStatus, StreamToolEntry } from '../../../shared/protocol.ts';
 import { contextMenuPointForElement, isContextMenuKey } from '../ContextMenu.tsx';
 import { fileBase, fmtSec } from './format.ts';
@@ -66,7 +67,22 @@ function ToolRow({
           {effectiveStatus === 'running' ? '' : effectiveStatus === 'error' ? '!' : '✓'}
         </span>
         <ToolGlyph cls={classifyTool(tool.name)} />
-        <span className="sv-tool-summary" data-private="">{tool.summary}</span>
+        <span
+          className="sv-tool-summary"
+          data-private=""
+          {...(tool.detail && {
+            role: 'button',
+            tabIndex: 0,
+            'aria-expanded': detailOpen,
+            onKeyDown: (e: KeyboardEvent) => {
+              if (e.key !== 'Enter' && e.key !== ' ') return;
+              e.preventDefault();
+              setOpen((v) => !v);
+            },
+          })}
+        >
+          {tool.summary}
+        </span>
         {subRunning && <span className="sv-tool-sub-badge">后台运行中</span>}
         {!subRunning && bgBadgeLabel && (
           onFocusBgTasks ? (
@@ -242,7 +258,7 @@ function sameBlocks(a: StepBlock[], b: StepBlock[]): boolean {
   return a.length === b.length && a.every((x, i) => x === b[i]);
 }
 
-// One-line capsule for a run of finished steps: "思考与执行 · 8 步 · 读取 3 个文件 · … · 14s". Click to expand the timeline.
+// One-line capsule for a run of finished steps: "思考与执行 · 8 步 · 读取 3 次 · … · 14s". Click to expand the timeline.
 export const StepGroup = memo(
   function StepGroup({
     blocks,

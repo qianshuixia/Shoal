@@ -56,8 +56,8 @@ export const AssistantMessage = memo(function AssistantMessage({
         imageEpoch={mediaEpoch}
         pathMutations={pathMutations}
         onClearDeleted={onClearDeleted}
-        animateEntrance={fresh}
-        initialRevealedChars={initialChars}
+        // Text already read in the live tail must not fade in from transparent a second time.
+        animateEntrance={fresh && initialChars === 0}
         privacy={privacy}
       />
       <div className="sv-assistant-foot" data-testid="sv-assistant-foot">

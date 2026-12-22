@@ -21,6 +21,45 @@ it('keeps identical live answers across committed turns and ignores still-pendin
   expect(dedupeLiveAnswer('好的。', [...blocks, { id: 'second', kind: 'user', text: '第二轮' }])).toBe('好的。');
 });
 
+it('keeps paragraph breaks and table borders in live answers', () => {
+  const table = ['  ┌──────────────┬────────────┐', '  │ 方案         │ 结论       │', '  └──────────────┴────────────┘'];
+  for (const [agent, first] of [['claude', '⏺ 第一段'], ['codex', '• 第一段']] as const) {
+    const rows = [agent === 'claude' ? '❯ 你好' : '› 你好', first, '', '  第二段', '', ...table, '', '  结尾'];
+    expect(extractPtyLiveFromLines(agent, mkLines(rows), '你好').answerText).toBe(
+      ['第一段', '', '第二段', '', ...table.map((l) => l.slice(2)), '', '结尾'].join('\n'),
+    );
+  }
+});
+
+it('keeps the input box and custom status line out of the live Claude answer', () => {
+  const rows = ['❯ 你好', '⏺ 回答正文', '', '✻ Cooking… (3s · esc to interrupt)', '', '─'.repeat(60), '❯ ', '─'.repeat(60), '  G:\\proj  main ?1', '  Opus (high) · 0s · $0.00'];
+  expect(extractPtyLiveFromLines('claude', mkLines(rows), '你好').answerText).toBe('回答正文');
+});
+
+it('keeps text streamed onto the same line after an already committed message', () => {
+  const done = 'The deploy preview succeeded and returned status 200.';
+  const blocks: StreamBlock[] = [{ id: 'u', kind: 'user', text: 'go' }, { id: 'a', kind: 'assistant', text: done }];
+  expect(dedupeLiveAnswer(`${done} The actual release failed.`, blocks)).toBe('The actual release failed.');
+  expect(dedupeLiveAnswer(`${done} 新的一段\n第二行`, blocks)).toBe('新的一段\n第二行');
+  expect(dedupeLiveAnswer(`${done} \`HEAD\` moved.`, blocks)).toBe('`HEAD` moved.');
+  expect(dedupeLiveAnswer(done, blocks)).toBeUndefined();
+  const linked = '详细请看 [开发文档说明](https://example.com/very/long/path/to/docs.html) 的 **第三章**，另见 [附录](https://example.com/b)。';
+  const linkedBlocks: StreamBlock[] = [{ id: 'l', kind: 'assistant', text: linked }];
+  expect(dedupeLiveAnswer(`${linked} 补充：新的说明内容`, linkedBlocks)).toBe('补充：新的说明内容');
+  expect(dedupeLiveAnswer(`${linked}补充`, linkedBlocks)).toBe('补充');
+  expect(dedupeLiveAnswer(`${linked}**「文件」**。`, linkedBlocks)).toBe('**「文件」**。');
+  const double = 'Markdown 的加粗标记写作 `` **` ``，前后需要成对使用。';
+  expect(dedupeLiveAnswer(`${double}**New bold**.`, [{ id: 'd', kind: 'assistant', text: double }])).toBe('**New bold**.');
+  const literal = 'Markdown 的加粗标记写作 `**`，前后需要成对使用才会生效。';
+  expect(dedupeLiveAnswer(`${literal}**「文件」**。`, [{ id: 'm', kind: 'assistant', text: literal }])).toBe('**「文件」**。');
+  expect(dedupeLiveAnswer('cat file | sort', [{ id: 'a', kind: 'assistant', text: 'cat file sort' }])).toBe('cat file | sort');
+});
+
+it('recognizes a committed Markdown table in its box-drawn form', () => {
+  const blocks: StreamBlock[] = [{ id: 'a', kind: 'assistant', text: '对比如下：\n\n| 方案 | 结论 |\n|---|---|\n| 甲方案 | 可行 |' }];
+  expect(dedupeLiveAnswer('对比如下：\n\n┌────┬────┐\n│ 方案 │ 结论 │\n├────┼────┤\n│ 甲方案 │ 可行 │\n└────┴────┘', blocks)).toBeUndefined();
+});
+
 it('does not misclassify an unframed multi-line draft ending with a bare glyph as empty', () => {
   const threeLines = [
     { startRow: 0, text: '> first line of draft', wrapped: false },

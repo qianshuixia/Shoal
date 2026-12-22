@@ -1,4 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import type { KeyboardEvent } from 'react';
 import type {
   DelegationState, StreamBgTask, StreamBgTaskKind, StreamSubagentStatus, StreamTodoItem,
 } from '../../../shared/protocol.ts';
@@ -437,7 +438,22 @@ export const DockTray = memo(function DockTray({
           <span className={`sv-sub-mark is-${bg.status}`} aria-hidden="true">
             {bg.status === 'running' ? '' : bg.status === 'error' ? '!' : bg.status === 'stopped' ? '■' : '✓'}
           </span>
-          <span className="sv-sub-name" data-private="">{bg.name}</span>
+          <span
+            className="sv-sub-name"
+            data-private=""
+            {...(hasDetail && {
+              role: 'button',
+              tabIndex: 0,
+              'aria-expanded': isOpen,
+              onKeyDown: (e: KeyboardEvent) => {
+                if (e.key !== 'Enter' && e.key !== ' ') return;
+                e.preventDefault();
+                setExpandedItemId((cur) => (cur === key ? null : key));
+              },
+            })}
+          >
+            {bg.name}
+          </span>
           <span className="sv-sub-tag">{BG_TASK_KIND_LABEL[bg.kind]}</span>
           {bg.exitCode !== undefined && bg.status !== 'running' && (
             <span className={`sv-sub-chip ${exitTone}`}>退出码 {bg.exitCode}</span>
@@ -528,7 +544,20 @@ export const DockTray = memo(function DockTray({
           <span className={`sv-sub-mark is-${sub.status}`} aria-hidden="true">
             {sub.status === 'running' ? '' : sub.status === 'error' ? '!' : '✓'}
           </span>
-          <span className="sv-sub-name" data-private="">
+          <span
+            className="sv-sub-name"
+            data-private=""
+            {...(hasDetail && {
+              role: 'button',
+              tabIndex: 0,
+              'aria-expanded': isOpen,
+              onKeyDown: (e: KeyboardEvent) => {
+                if (e.key !== 'Enter' && e.key !== ' ') return;
+                e.preventDefault();
+                setExpandedItemId((cur) => (cur === key ? null : key));
+              },
+            })}
+          >
             {sub.name}
             {sub.role ? ` · ${sub.role}` : ''}
           </span>

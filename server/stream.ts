@@ -40,6 +40,8 @@ const MAX_VISIBLE_SUBAGENTS = 8;
 const MAX_VISIBLE_BG_TASKS = 8;
 const TRANSCRIPT_POLL_MS = 120;
 const PROMPT_POLL_MS = 350;
+// The CLI may flush its last transcript record after the PTY has already exited.
+const EXIT_FLUSH_MS = 5_000;
 
 const SKIP_USER_PREFIX = ['<command-', '<local-command', '<system-reminder>', '<task-notification'];
 const CLAUDE_USER_INTERRUPTED_RE = /^\[Request interrupted by user(?:\s+for\s+tool\s+use)?\]$/i;
@@ -3009,6 +3011,8 @@ interface WatchedSession {
   lastSentJson: string;
   lastFrame: string;
   disposed: boolean;
+  /** The closing read after `EXIT_FLUSH_MS` has been done. */
+  exitSettled: boolean;
 }
 
 export interface StreamWatcherDeps {
@@ -3254,7 +3258,11 @@ export function createStreamWatcher(deps: StreamWatcherDeps) {
       const session = deps.getSession(w.sessionId);
       if (!session) continue;
       const pending = deps.getPendingInputs?.(w.sessionId);
-      if (session.status !== 'exited' && refreshBlocks(w, false, pending)) {
+      // Read once more after the window closes, so a record written between the last poll and the deadline is not lost.
+      const settled = session.status === 'exited' && at - session.statusSince >= EXIT_FLUSH_MS;
+      const mayStillFlush = !settled || !w.exitSettled;
+      w.exitSettled = settled;
+      if (mayStillFlush && refreshBlocks(w, false, pending)) {
         emitState(w);
         changed = true;
       }
@@ -3298,6 +3306,7 @@ export function createStreamWatcher(deps: StreamWatcherDeps) {
           lastSentJson: '',
           lastFrame: '',
           disposed: false,
+          exitSettled: false,
         };
         watched.set(sessionId, w);
       }

@@ -38,7 +38,7 @@ describe('summarizeStepGroup / formatStepSummary', () => {
     ];
     const s = summarizeStepGroup(blocks);
     expect(s).toEqual({ steps: 5, reads: 2, commands: 2, edits: 1, failed: 1, durationSec: 10 });
-    expect(formatStepSummary(s)).toBe('思考与执行 · 5 步 · 读取 2 个文件 · 运行 2 次命令 · 编辑 1 处 · 1 处失败 · 10s');
+    expect(formatStepSummary(s)).toBe('思考与执行 · 5 步 · 读取 2 次 · 运行 2 次命令 · 编辑 1 处 · 1 处失败 · 10s');
   });
 
   it('counts a thinking-only block as one step and omits zero parts', () => {
