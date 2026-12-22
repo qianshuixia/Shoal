@@ -252,7 +252,11 @@ function scanMarkdownCommandsDir(
   return out;
 }
 
-function scanSkillsDir(rootDir: string, source: SlashCommandSource): SlashCommandItem[] {
+function scanSkillsDir(
+  rootDir: string,
+  source: SlashCommandSource,
+  opts?: { prefix?: '/' | '$' },
+): SlashCommandItem[] {
   const out: SlashCommandItem[] = [];
   let entries: fs.Dirent[];
   try {
@@ -281,6 +285,8 @@ function scanSkillsDir(rootDir: string, source: SlashCommandSource): SlashComman
       description: meta.description,
       source,
       behavior: 'chat',
+      isSkill: true,
+      ...(opts?.prefix ? { prefix: opts.prefix } : {}),
       ...(meta.argHint ? { argHint: meta.argHint } : {}),
     });
   }
@@ -330,22 +336,25 @@ export function getSlashCommands(
       projectItems.push(...scanMarkdownCommandsDir(path.join(proj, '.claude', 'commands'), 'project'));
       projectItems.push(...scanSkillsDir(path.join(proj, '.claude', 'skills'), 'project'));
       projectItems.push(...scanSkillsDir(path.join(proj, '.agents', 'skills'), 'project'));
+      projectItems.push(...scanSkillsDir(path.join(proj, '.agent', 'skills'), 'project'));
     }
     userItems.push(...scanMarkdownCommandsDir(path.join(home, '.claude', 'commands'), 'user'));
     userItems.push(...scanSkillsDir(path.join(home, '.claude', 'skills'), 'user'));
     userItems.push(...scanSkillsDir(path.join(home, '.agents', 'skills'), 'user'));
   } else if (agent === 'codex') {
     if (proj) {
-      projectItems.push(...scanSkillsDir(path.join(proj, '.codex', 'skills'), 'project'));
-      projectItems.push(...scanSkillsDir(path.join(proj, '.agents', 'skills'), 'project'));
+      projectItems.push(...scanSkillsDir(path.join(proj, '.codex', 'skills'), 'project', { prefix: '$' }));
+      projectItems.push(...scanSkillsDir(path.join(proj, '.agents', 'skills'), 'project', { prefix: '$' }));
+      projectItems.push(...scanSkillsDir(path.join(proj, '.agent', 'skills'), 'project', { prefix: '$' }));
     }
     userItems.push(...scanMarkdownCommandsDir(path.join(home, '.codex', 'prompts'), 'user', { prefix: 'prompts:', maxDepth: 1 }));
-    userItems.push(...scanSkillsDir(path.join(home, '.codex', 'skills'), 'user'));
-    userItems.push(...scanSkillsDir(path.join(home, '.agents', 'skills'), 'user'));
+    userItems.push(...scanSkillsDir(path.join(home, '.codex', 'skills'), 'user', { prefix: '$' }));
+    userItems.push(...scanSkillsDir(path.join(home, '.agents', 'skills'), 'user', { prefix: '$' }));
   } else if (agent === 'agy') {
     if (proj) {
       projectItems.push(...scanSkillsDir(path.join(proj, '.gemini', 'skills'), 'project'));
       projectItems.push(...scanSkillsDir(path.join(proj, '.agents', 'skills'), 'project'));
+      projectItems.push(...scanSkillsDir(path.join(proj, '.agent', 'skills'), 'project'));
     }
     userItems.push(...scanSkillsDir(path.join(home, '.gemini', 'skills'), 'user'));
     userItems.push(...scanSkillsDir(path.join(home, '.agents', 'skills'), 'user'));
@@ -356,9 +365,16 @@ export function getSlashCommands(
       projectItems.push(...scanMarkdownCommandsDir(path.join(proj, '.pi', 'prompts'), 'project'));
       projectItems.push(...scanSkillsDir(path.join(proj, '.pi', 'skills'), 'project'));
       projectItems.push(...scanSkillsDir(path.join(proj, '.agents', 'skills'), 'project'));
+      projectItems.push(...scanSkillsDir(path.join(proj, '.agent', 'skills'), 'project'));
     }
     userItems.push(...scanMarkdownCommandsDir(path.join(piDir, 'prompts'), 'user'));
     userItems.push(...scanSkillsDir(path.join(piDir, 'skills'), 'user'));
+    userItems.push(...scanSkillsDir(path.join(home, '.agents', 'skills'), 'user'));
+  } else if (agent === 'fake') {
+    if (proj) {
+      projectItems.push(...scanSkillsDir(path.join(proj, '.agents', 'skills'), 'project'));
+      projectItems.push(...scanSkillsDir(path.join(proj, '.agent', 'skills'), 'project'));
+    }
     userItems.push(...scanSkillsDir(path.join(home, '.agents', 'skills'), 'user'));
   }
 

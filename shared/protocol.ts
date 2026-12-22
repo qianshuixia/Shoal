@@ -2721,11 +2721,13 @@ export type SlashCommandSource = 'builtin' | 'user' | 'project';
 export type SlashCommandBehavior = 'chat' | 'control' | 'terminal';
 
 export interface SlashCommandItem {
-  name: string;        // command token without leading '/', e.g. 'compact', 'prompts:review'
+  name: string;        // command token without leading '/' or '$', e.g. 'compact', 'prompts:review'
   description: string;
   source: SlashCommandSource;
   behavior: SlashCommandBehavior;
   argHint?: string;    // optional parameter hint, e.g. '<目标>' or '[说明]'
+  isSkill?: boolean;   // true when discovered from a SKILL.md directory
+  prefix?: '/' | '$';  // trigger prefix for this CLI (Codex skills use '$', others default to '/')
 }
 
 export interface SlashCommandsResult {

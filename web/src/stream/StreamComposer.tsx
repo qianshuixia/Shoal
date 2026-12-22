@@ -19,6 +19,8 @@ export function StreamComposer({
   onRemoveAttachment,
   onPickFiles,
   onTriggerSlash,
+  onTriggerSkills,
+  skillsOpen,
   textareaRef,
   input,
   onInputChange,
@@ -46,6 +48,8 @@ export function StreamComposer({
   onRemoveAttachment: (index: number) => void;
   onPickFiles: (files: File[]) => void;
   onTriggerSlash?: () => void;
+  onTriggerSkills?: () => void;
+  skillsOpen?: boolean;
   textareaRef: RefObject<HTMLTextAreaElement | null>;
   input: string;
   onInputChange: (value: string) => void;
@@ -207,7 +211,22 @@ export function StreamComposer({
             /
           </button>
         )}
-        <span className="sv-composer-hint">Enter 发送 · Shift+Enter 换行 · / 斜杠命令</span>
+        {onTriggerSkills && (
+          <button
+            type="button"
+            className={`sv-skill-trigger ${skillsOpen ? 'is-open' : ''}`}
+            data-testid="sv-skill-trigger"
+            title="按场景速选技能（支持中文关键词搜索，自动适配 / 与 Codex $ 前缀）"
+            aria-label="技能速选"
+            aria-expanded={Boolean(skillsOpen)}
+            disabled={disabled}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={onTriggerSkills}
+          >
+            技能
+          </button>
+        )}
+        <span className="sv-composer-hint">Enter 发送 · Shift+Enter 换行 · / 或 $ 命令与技能</span>
         <div className="sv-composer-btns">
           {working && onInterrupt && (
             <button

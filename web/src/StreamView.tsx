@@ -31,7 +31,18 @@ import { createPtyLiveHoldBuffer, samePtyLiveExtract } from './stream/ptyHold.ts
 import { PromptBanner } from './stream/PromptBanner.tsx';
 import { QuestionCard } from './stream/QuestionCard.tsx';
 import { SlashCommandMenu } from './stream/SlashCommandMenu.tsx';
-import { extractSlashQuery, filterSlashCommands, resolveSlashExecution, shouldAutoFillArgsOnEnter } from './stream/slashCommands.ts';
+import {
+  extractSlashQuery,
+  filterSlashCommands,
+  formatCommandToken,
+  matchesSlashTab,
+  readRecentSkills,
+  recordRecentSkill,
+  resolveSlashExecution,
+  shouldAutoFillArgsOnEnter,
+  SLASH_MENU_TABS,
+  type SlashMenuTab,
+} from './stream/slashCommands.ts';
 import { StepBlockView, StepGroup, type StepBgBadgeState } from './stream/StepGroup.tsx';
 import { StreamComposer } from './stream/StreamComposer.tsx';
 import {
@@ -172,6 +183,9 @@ function StreamViewImpl({
   const [slashLoading, setSlashLoading] = useState(false);
   const [slashDismissed, setSlashDismissed] = useState(false);
   const [slashIndex, setSlashIndex] = useState(0);
+  const [skillPickerOpen, setSkillPickerOpen] = useState(false);
+  const [slashTab, setSlashTab] = useState<SlashMenuTab>('all');
+  const [recentSkills, setRecentSkills] = useState<string[]>(() => readRecentSkills());
   const [sendErr, setSendErr] = useState('');
   const [sendErrGoto, setSendErrGoto] = useState(false); // offer a 「查看终端」 shortcut next to terminal-related errors
   const [promptBusy, setPromptBusy] = useState(false);
@@ -1093,26 +1107,56 @@ function StreamViewImpl({
   }, [task?.id, agent]);
 
   const slashQuery = useMemo(() => extractSlashQuery(input), [input]);
-  const filteredSlash = useMemo(
-    () => (slashQuery === null ? [] : filterSlashCommands(slashCommands, slashQuery)),
-    [slashCommands, slashQuery],
+  const isDollarQuery = slashQuery !== null && input.startsWith('$');
+  const effectiveSlashTab: SlashMenuTab = isDollarQuery && slashTab === 'all' ? 'skills' : slashTab;
+  const availableSlashTabs = useMemo(
+    () => SLASH_MENU_TABS.map((t) => t.id).filter((id) => id === 'all' || slashCommands.some((c) => matchesSlashTab(c, id))),
+    [slashCommands],
   );
-  const slashMenuOpen = slashQuery !== null && !slashDismissed && !exited && !sending && !termBusy;
+  const menuQuery = slashQuery ?? '';
+  const filteredSlash = useMemo(
+    () =>
+      slashQuery === null && !skillPickerOpen
+        ? []
+        : filterSlashCommands(slashCommands, menuQuery, {
+            tab: effectiveSlashTab,
+            recent: recentSkills,
+            onlyDollarSkills: isDollarQuery,
+          }),
+    [slashCommands, slashQuery, skillPickerOpen, menuQuery, effectiveSlashTab, recentSkills, isDollarQuery],
+  );
+  const slashMenuOpen = (slashQuery !== null || skillPickerOpen) && !slashDismissed && !exited && !sending && !termBusy;
   const activeSlashIdx = filteredSlash.length > 0 ? Math.min(slashIndex, filteredSlash.length - 1) : 0;
 
   useEffect(() => {
     setSlashIndex(0);
-  }, [slashQuery, agent]);
+  }, [slashQuery, effectiveSlashTab, skillPickerOpen, agent]);
+
+  // A tab only applies while the menu is open; otherwise the next typed "/" would still hide built-in commands.
+  useEffect(() => {
+    if (!slashMenuOpen) setSlashTab('all');
+  }, [slashMenuOpen]);
 
   const handleInputChange = (val: string) => {
     setInput(val);
     setSlashDismissed(false);
+    if (skillPickerOpen && val && !val.startsWith('/') && !val.startsWith('$')) {
+      setSkillPickerOpen(false);
+    }
   };
 
   const applySlashCompletion = (item: SlashCommandItem, withTrailingSpace: boolean) => {
-    const next = `/${item.name}${withTrailingSpace ? ' ' : ''}`;
+    const token = formatCommandToken(item);
+    const hasExistingText = skillPickerOpen && slashQuery === null && input.trim().length > 0;
+    const next = hasExistingText
+      ? `${token} ${input.trimStart()}`
+      : `${token}${withTrailingSpace ? ' ' : ''}`;
+    if (item.isSkill) {
+      setRecentSkills(recordRecentSkill(item.name));
+    }
     setInput(next);
-    setSlashDismissed(!withTrailingSpace);
+    setSkillPickerOpen(false);
+    setSlashDismissed(!withTrailingSpace && !hasExistingText);
     requestAnimationFrame(() => {
       const el = composerRef.current;
       if (el) {
@@ -1124,7 +1168,7 @@ function StreamViewImpl({
 
   const selectSlashItem = (item: SlashCommandItem, trigger: 'click' | 'enter' | 'tab') => {
     if (trigger === 'tab') {
-      const needSpace = item.behavior === 'chat' || Boolean(item.argHint);
+      const needSpace = item.behavior === 'chat' || Boolean(item.argHint) || Boolean(item.isSkill);
       applySlashCompletion(item, needSpace);
       return;
     }
@@ -1132,10 +1176,16 @@ function StreamViewImpl({
       applySlashCompletion(item, true);
       return;
     }
-    void submit(`/${item.name}`);
+    if (item.isSkill) {
+      setRecentSkills(recordRecentSkill(item.name));
+    }
+    setSkillPickerOpen(false);
+    void submit(formatCommandToken(item));
   };
 
   const triggerSlashMenu = () => {
+    setSkillPickerOpen(false);
+    setSlashTab('all');
     if (slashMenuOpen && input === '/') {
       setInput('');
       setSlashDismissed(false);
@@ -1154,6 +1204,18 @@ function StreamViewImpl({
     });
   };
 
+  const triggerSkillsMenu = () => {
+    if (skillPickerOpen && slashMenuOpen) {
+      setSkillPickerOpen(false);
+      composerRef.current?.focus();
+      return;
+    }
+    setSlashDismissed(false);
+    setSlashTab('skills');
+    setSkillPickerOpen(true);
+    requestAnimationFrame(() => composerRef.current?.focus());
+  };
+
   const onComposerKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (slashMenuOpen) {
@@ -1170,6 +1232,7 @@ function StreamViewImpl({
       if (e.key === 'Escape') {
         e.preventDefault();
         setSlashDismissed(true);
+        setSkillPickerOpen(false);
         return;
       }
       if (e.key === 'Tab' && filteredSlash.length > 0) {
@@ -2125,6 +2188,10 @@ function StreamViewImpl({
                   items={filteredSlash}
                   activeIndex={activeSlashIdx}
                   loading={slashLoading}
+                  activeTab={effectiveSlashTab}
+                  availableTabs={availableSlashTabs}
+                  recentNames={recentSkills}
+                  onTabChange={setSlashTab}
                   onHover={setSlashIndex}
                   onSelect={(item) => selectSlashItem(item, 'click')}
                 />
@@ -2160,6 +2227,8 @@ function StreamViewImpl({
             onRemoveAttachment={removeAttachment}
             onPickFiles={(files) => void uploadFiles(files)}
             onTriggerSlash={triggerSlashMenu}
+            onTriggerSkills={triggerSkillsMenu}
+            skillsOpen={skillPickerOpen && slashMenuOpen}
             textareaRef={composerRef}
             input={input}
             onInputChange={handleInputChange}

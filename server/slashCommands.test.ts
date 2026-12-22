@@ -118,6 +118,29 @@ describe('getSlashCommands', () => {
     expect(res.commands.find((c) => c.name === 'db-check')).toMatchObject({
       source: 'project',
       description: 'Check migrations',
+      isSkill: true,
+      prefix: '$',
+    });
+  });
+
+  it('discovers project skills from .agent/skills alongside .agents/skills', () => {
+    const home = mkTmp('shoal-slash-agentdir-home-');
+    const proj = mkTmp('shoal-slash-agentdir-proj-');
+    writeFile(path.join(proj, '.agent', 'skills', 'verify-app', 'SKILL.md'), '---\nname: verify-app\ndescription: 验证项目主路径\n---\n');
+
+    const codexRes = getSlashCommands('codex', proj, { homeDir: home, bypassCache: true });
+    expect(codexRes.commands.find((c) => c.name === 'verify-app')).toMatchObject({
+      source: 'project',
+      description: '验证项目主路径',
+      isSkill: true,
+      prefix: '$',
+    });
+
+    const agyRes = getSlashCommands('agy', proj, { homeDir: home, bypassCache: true });
+    expect(agyRes.commands.find((c) => c.name === 'verify-app')).toMatchObject({
+      source: 'project',
+      description: '验证项目主路径',
+      isSkill: true,
     });
   });
 

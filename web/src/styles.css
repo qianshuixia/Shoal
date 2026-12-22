@@ -4936,6 +4936,28 @@ button.sv-msg-chip:hover { background: rgba(255, 255, 255, .09); border-color: v
   border-color: color-mix(in srgb, var(--c) 45%, var(--line-2));
 }
 .sv-slash-trigger:disabled { opacity: .4; cursor: default; }
+.sv-skill-trigger {
+  height: 1.625rem;
+  padding: 0 0.5rem;
+  border-radius: 0.4375rem;
+  border: 1px solid var(--line);
+  background: var(--raised);
+  color: var(--text-2);
+  font-size: 0.7188rem;
+  font-weight: 500;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background .12s, color .12s, border-color .12s;
+}
+.sv-skill-trigger:hover:not(:disabled),
+.sv-skill-trigger.is-open {
+  background: color-mix(in srgb, var(--c) 14%, var(--raised));
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--c) 45%, var(--line-2));
+}
+.sv-skill-trigger:disabled { opacity: .4; cursor: default; }
 
 /* Slash command autocomplete popover floating above .sv-composer */
 .sv-slash-menu {
@@ -4973,6 +4995,38 @@ button.sv-msg-chip:hover { background: rgba(255, 255, 255, .09); border-color: v
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.sv-slash-tabs {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.3125rem 0.625rem;
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--raised) 65%, var(--surface));
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.sv-slash-tabs::-webkit-scrollbar { display: none; }
+.sv-slash-tab {
+  flex: none;
+  padding: 0.125rem 0.5rem;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 0.6875rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background .1s, color .1s, border-color .1s;
+}
+.sv-slash-tab:hover {
+  color: var(--text);
+  background: var(--raised);
+}
+.sv-slash-tab.is-active {
+  color: color-mix(in srgb, var(--c) 88%, var(--text));
+  background: color-mix(in srgb, var(--c) 16%, var(--raised));
+  border-color: color-mix(in srgb, var(--c) 38%, var(--line));
 }
 .sv-slash-list {
   max-height: 15.5rem;
@@ -5060,6 +5114,10 @@ button.sv-msg-chip:hover { background: rgba(255, 255, 255, .09); border-color: v
 .sv-slash-badge.is-project {
   color: color-mix(in srgb, var(--c) 85%, var(--text));
   border-color: color-mix(in srgb, var(--c) 35%, var(--line));
+}
+.sv-slash-badge.is-recent {
+  color: color-mix(in srgb, var(--ok, #6cc644) 85%, var(--text));
+  border-color: color-mix(in srgb, var(--ok, #6cc644) 35%, var(--line));
 }
 .sv-slash-badge.is-terminal {
   color: var(--warn, #e5b567);
