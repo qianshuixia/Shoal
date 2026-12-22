@@ -1079,6 +1079,9 @@ describe('cross-CLI delegation', () => {
     expect(DEFAULT_DELEGATION_RULES).toContain('7d ≥ 95%');
     expect(DEFAULT_DELEGATION_RULES).toContain('严禁悄悄切回 Gemini');
     expect(DEFAULT_DELEGATION_RULES).toContain('ego lite');
+    expect(DEFAULT_DELEGATION_RULES).toContain('轮次：不设上限');
+    expect(DEFAULT_DELEGATION_RULES).toContain(`单个评审会话满 ${MAX_DELEGATION_ROUNDS} 轮就新开一个`);
+    expect(DEFAULT_DELEGATION_RULES).not.toMatch(/最多 \d+ 轮/);
     expect(DEFAULT_DELEGATION_RULES).not.toContain('invoke_subagent');
     expect(DEFAULT_DELEGATION_RULES).not.toContain('内置浏览器');
 
@@ -1087,6 +1090,14 @@ describe('cross-CLI delegation', () => {
     expect(p).toContain('严禁调用任何工具');
     const rw = delegationReworkText({ title: 'T' }, 2, 'recheck', 'review');
     expect(rw).toContain('VERDICT: PASS/FAIL');
+
+    // A full reviewer session hands over to a fresh one (same agent and model) instead of ending the review.
+    const full = { id: 'abcdef123456', title: 'Rev', agent: 'agy' as const, round: MAX_DELEGATION_ROUNDS, mode: 'review' as const, model: 'claude-opus-5-5-medium' };
+    const fullText = delegationResultText(full, '结论：FAIL');
+    expect(fullText).toContain('shoal delegate agy --model claude-opus-5-5-medium --review --stdin');
+    expect(fullText).toContain('历史结论');
+    expect(fullText).not.toContain('shoal rework abcdef12');
+    expect(delegationResultText({ ...full, hopLimitReached: true }, '结论：FAIL')).not.toContain('shoal delegate');
 
     const resWithModel = delegationResultText(
       { id: 'abcdef123456', title: 'Rev', agent: 'agy', round: 1, mode: 'review', model: 'claude-opus-5-5-medium', hopLimitReached: true },

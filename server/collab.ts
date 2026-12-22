@@ -1222,7 +1222,7 @@ export function createCollabManager(deps: CollabDeps) {
     }
     const nextRound = d.round + 1;
     if (nextRound > MAX_DELEGATION_ROUNDS) {
-      const next = d.mode === 'review' ? '仍有 BLOCKING 的交给用户决定'
+      const next = d.mode === 'review' ? '还需要复核就先 shoal done 关闭它，再用 shoal delegate --review 新开一个评审会话，附上历史结论和未关闭的 BLOCKING'
         : d.mode === 'plan' ? '还有疑问的自己核实或问用户'
           : '请自己接手修改，或请用户决定下一步';
       throw new CollabError(409, `这个委派任务已经到第 ${d.round} 轮（上限 ${MAX_DELEGATION_ROUNDS} 轮），不能再返工；${next}`);

@@ -796,7 +796,8 @@ export const DEFAULT_DELEGATION_RULES = [
   '### 评审触发、裁决与轮次',
   '- 主动评审：动手前涉跨模块/迁移/安全/计费/权限/公开接口；交付前超约 300 行/跨多模块/难回滚；用户说「评审一下/三方评审」。高风险或点名做三方，其余中等改动请一位。',
   '- 裁决：仅后果严重且说得出触发路径（算错钱、丢数据、越权泄露、发错消息、发布事故、不达验收）才为 BLOCKING；同类缺陷同步写成类型检查或守卫测试。',
-  '- 轮次与格式：常规评审默认首评 + 1 次复核（最多 2 轮正式评审，纯补信息提问和限流失败不占轮次），复核仍有 BLOCKING 交用户拍板；`review-loop` 最多 3 轮；公开发布按 `agy-prepublish-review` 以最终文本 PASS 为准，brief 指定格式（如 `VERDICT: PASS/FAIL`）优先。',
+  '- 轮次：不设上限。改了 BLOCKING 必须送复核，直到没有 BLOCKING 或新一轮没有新信息；每轮要带新改动、新证据或更具体的问题。同一条连续两轮未关闭，先请评审者写清触发路径和期望结果再改；双方补过证据仍谈不拢的分歧才交用户拍板。单个评审会话满 4 轮就新开一个并附历史结论，第 5 轮时向用户简报一次，不停下等。',
+  '- 格式：公开发布按 `agy-prepublish-review` 以最终文本 PASS 为准，brief 指定格式（如 `VERDICT: PASS/FAIL`）优先。',
   '- 三方步骤：写项目内自包含 brief → 并行派另两家族 → 等待期间主会话先独立写结论防被带偏 → 收齐逐条裁决、`shoal done` 关闭并汇总各方结论、分歧与取舍。',
 ].join('\n');
 export const DEFAULT_SETTINGS: Settings = { aiTitles: false, closeAction: 'tray', autoDelegate: true, richOutputHints: true };
@@ -2214,10 +2215,10 @@ export function delegationResultText(
       reply.trim() || '（没有拿到这一轮的回复，请打开子任务的终端查看）',
       '',
       '## 下一步',
-      '- 逐条裁决：认可的自己修改；有异议的写明依据。BLOCKING 全部解决后再继续；复核次数按分工与评审规则，不再复核时仍有 BLOCKING 的，把分歧交给用户决定。',
+      '- 逐条裁决：认可的自己修改；有异议的写明依据。BLOCKING 全部解决后再继续；是否复核按分工与评审规则，双方补过证据仍谈不拢的分歧才交给用户决定。',
       ...hopNote,
       ...(!child.hopLimitReached ? [last
-        ? `- 已到第 ${MAX_DELEGATION_ROUNDS} 轮上限，不能再复核；仍有 BLOCKING 的交给用户决定`
+        ? `- 这个评审会话已满 ${MAX_DELEGATION_ROUNDS} 轮，不能再 rework；还需要复核就先关闭它，再用 \`shoal delegate ${child.agent}${child.model?.trim() ? ` --model ${child.model.trim()}` : ''} --review --stdin\` 新开一个，附上历史结论、未关闭的 BLOCKING 和本次改动`
         : `- 需要它复核修改或补充意见：\`shoal rework ${h} --stdin\`，写清改了什么、请它看什么`] : []),
       `- 评审结束：\`shoal done ${h}\``,
     ].join('\n');

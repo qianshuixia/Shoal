@@ -112,7 +112,7 @@
 ### 4.4 防失控
 
 - `MAX_DELEGATION_HOPS = 12`：从最近一次用户输入算起，主任务与子任务之间自动往返的跳数上限；子任务首轮 CLI 参数提示保留播种跳数不被清零，超过 12 跳后拒绝新的 `delegate` / `rework`（返回 `429`）；已完成子任务的结果在触及第 12 跳时仍可见回传给主任务并附跳数到达提示，不再静默丢弃。`send` / `ask` 仍然用 `MAX_AUTO_HOPS = 4`，且委派子任务禁止调用 `send` / `ask` / `delegate`。
-- `MAX_DELEGATION_ROUNDS = 4`：单个子任务最多 4 轮，再 `rework` 返回 `409`，提示主任务自己接手或请用户决定。
+- `MAX_DELEGATION_ROUNDS = 4`：单个子任务最多 4 轮，再 `rework` 返回 `409`。执行类提示主任务自己接手或请用户决定；评审类提示关闭后新开一个评审会话并附历史结论，评审总轮数不受此限。
 - `MAX_OPEN_DELEGATIONS = 6`：一个主任务同时未关闭的子任务上限。
 - 鉴权沿用 Layer 3 的会话级 `WORKBENCH_PEER_TOKEN`；`rework` / `done` / `cancel` 只能作用于调用方自己派出的子任务。
 
@@ -130,7 +130,7 @@ Antigravity 子任务和其他 agy 会话一样，用交互模式 `agy --dangero
 
 关闭后 `shoal` 命令照常可用，只是 agent 不会主动想到它。
 
-实际注入的是 `composeDelegationInstructions()` 的结果：`DELEGATION_INSTRUCTIONS`，加一行“本会话是哪个 CLI、本机装了哪些 CLI（只能委派给这些）”，再加设置项「分工与评审规则」（`Settings.delegationRules`）。规则字段没有设置时用内置的 `DEFAULT_DELEGATION_RULES`；设为 `''` 时不注入规则；上限 `DELEGATION_RULES_MAX`（4000 字）；改动只对之后新启动的会话生效。默认规则按「模型家族（Claude / OpenAI-Codex / Gemini）」与「CLI 宿主通道」解耦：三方评审要求 3 个独立模型家族各自评审；涉及 Claude 视角的只读评审、大方案与文案顾问**优先使用 Antigravity 自带 `3p` 共享池的 Claude 模型**（通过 `shoal quota --json` 核查非过期窗口，5h ≥ 90% 或 7d ≥ 95%、无可用模型或实测限流时才降级 Claude Code，严禁静默切回 Gemini），把 Claude Code 独立周额度留给重度编码、重构与前端视觉实现。各 CLI 内部工具细节留在各自的全局 overlay，不再挤占通用规则预算。常规评审默认首评加一次复核（不含纯补信息提问与限流失败），`review-loop` 最多 3 轮，公开发布门禁按 `agy-prepublish-review` 以最终待发文本 PASS 为准；服务端 `MAX_DELEGATION_ROUNDS = 4` 作防死循环硬熔断。资料来源：
+实际注入的是 `composeDelegationInstructions()` 的结果：`DELEGATION_INSTRUCTIONS`，加一行“本会话是哪个 CLI、本机装了哪些 CLI（只能委派给这些）”，再加设置项「分工与评审规则」（`Settings.delegationRules`）。规则字段没有设置时用内置的 `DEFAULT_DELEGATION_RULES`；设为 `''` 时不注入规则；上限 `DELEGATION_RULES_MAX`（4000 字）；改动只对之后新启动的会话生效。默认规则按「模型家族（Claude / OpenAI-Codex / Gemini）」与「CLI 宿主通道」解耦：三方评审要求 3 个独立模型家族各自评审；涉及 Claude 视角的只读评审、大方案与文案顾问**优先使用 Antigravity 自带 `3p` 共享池的 Claude 模型**（通过 `shoal quota --json` 核查非过期窗口，5h ≥ 90% 或 7d ≥ 95%、无可用模型或实测限流时才降级 Claude Code，严禁静默切回 Gemini），把 Claude Code 独立周额度留给重度编码、重构与前端视觉实现。各 CLI 内部工具细节留在各自的全局 overlay，不再挤占通用规则预算。评审不设轮数上限：改了 BLOCKING 必须送复核，直到没有 BLOCKING 或新一轮没有新信息，双方补过证据仍谈不拢的分歧才交用户拍板；第 5 轮时向用户简报一次。公开发布门禁按 `agy-prepublish-review` 以最终待发文本 PASS 为准；服务端 `MAX_DELEGATION_ROUNDS = 4` 只限制单个评审会话，满了就新开，防死循环由 `MAX_DELEGATION_HOPS = 12` 兜底（用户发话后重新计数）。资料来源：
 
 - Claude：[Models overview](https://platform.claude.com/docs/en/about-claude/models/overview)、[Claude Code model config](https://code.claude.com/docs/en/model-config)（2026-11 查阅）
 - Codex：[Codex models](https://learn.chatgpt.com/docs/models)、[Code review](https://learn.chatgpt.com/docs/code-review)、[Approvals & security](https://learn.chatgpt.com/docs/agent-approvals-security)、[Pricing](https://learn.chatgpt.com/docs/pricing)（2026-11 查阅）
