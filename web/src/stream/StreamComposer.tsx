@@ -216,7 +216,7 @@ export function StreamComposer({
             type="button"
             className={`sv-skill-trigger ${skillsOpen ? 'is-open' : ''}`}
             data-testid="sv-skill-trigger"
-            title="按场景速选技能（支持中文关键词搜索，自动适配 / 与 Codex $ 前缀）"
+            title="速选本机已安装的技能（支持中文关键词搜索，自动适配 / 与 Codex $ 前缀）"
             aria-label="技能速选"
             aria-expanded={Boolean(skillsOpen)}
             disabled={disabled}

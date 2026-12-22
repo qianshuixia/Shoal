@@ -1,4 +1,4 @@
-// Skill picker in the stream composer: the 技能 button, scene tabs, and hand-typed commands afterwards.
+// Skill picker in the stream composer: the 技能 button, its tabs, and hand-typed commands afterwards.
 import { test, expect } from '@playwright/test';
 import fs from 'node:fs';
 import path from 'node:path';

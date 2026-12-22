@@ -1,55 +1,13 @@
 import { parseSlashCommand } from '../../../shared/protocol.ts';
 import type { SlashCommandItem } from '../../../shared/protocol.ts';
 
-export type SlashMenuTab = 'all' | 'skills' | 'design' | 'verify' | 'growth' | 'builtin';
+export type SlashMenuTab = 'all' | 'skills' | 'builtin';
 
 export const SLASH_MENU_TABS: readonly { id: SlashMenuTab; label: string }[] = [
   { id: 'all', label: '全部' },
   { id: 'skills', label: '技能' },
-  { id: 'design', label: '理需求' },
-  { id: 'verify', label: '写与验' },
-  { id: 'growth', label: '增长内容' },
   { id: 'builtin', label: 'CLI' },
 ];
-
-const DESIGN_NAMES = new Set([
-  'grilling',
-  'grill-me',
-  'reframe',
-  'sharpen',
-  'plan',
-  'boost',
-  'deep-research',
-  'ai-niche-mining',
-  'web-ui-craft',
-  'sakurai',
-  'gemini-frontend-design',
-]);
-
-const VERIFY_NAMES = new Set([
-  'create-verification-skill',
-  'maintain-verification-skill',
-  'tdd-bugfix',
-  'correct',
-  'review',
-  'review-loop',
-  'cloudflare-audit-optimize',
-  'learn',
-  'web-perf',
-  'workers-best-practices',
-]);
-
-const GROWTH_NAMES = new Set([
-  'seo-geo-writing',
-  'agy-prepublish-review',
-  'daily-growth-run',
-  'hot-site-growth',
-  'site-data-review',
-  'reddit-warmup',
-  'gefei-seo-agent',
-  'seogroup-research',
-  'gemini-web',
-]);
 
 const RECENT_SKILLS_KEY = 'shoal.recentSkills.v1';
 const MAX_RECENT_SKILLS = 8;
@@ -63,7 +21,7 @@ export function formatCommandToken(item: Pick<SlashCommandItem, 'name' | 'prefix
 
 /**
  * Extracts the active slash (or Codex '$' skill) query while the user is typing a command token
- * at the start of a single-line composer input (e.g. "/" -> "", "/co" -> "co", "$gr" -> "gr").
+ * at the start of a single-line composer input (e.g. "/" -> "", "/co" -> "co", "$as" -> "as").
  * Returns null once the user types whitespace (arguments) or newlines.
  */
 export function extractSlashQuery(input: string): string | null {
@@ -73,14 +31,11 @@ export function extractSlashQuery(input: string): string | null {
   return rest;
 }
 
+// Tabs classify by where a command came from, never by name: skills are whatever is installed on the user's own machine.
 export function matchesSlashTab(item: SlashCommandItem, tab: SlashMenuTab): boolean {
   if (tab === 'all') return true;
   if (tab === 'builtin') return item.source === 'builtin';
   if (tab === 'skills') return Boolean(item.isSkill);
-  const name = item.name.toLowerCase();
-  if (tab === 'design') return DESIGN_NAMES.has(name);
-  if (tab === 'verify') return VERIFY_NAMES.has(name) || name.startsWith('verify-');
-  if (tab === 'growth') return GROWTH_NAMES.has(name);
   return true;
 }
 
@@ -124,7 +79,7 @@ export function filterSlashCommands(
   const q = query.trim().toLowerCase();
   if (!q) {
     if (tab === 'all' && !opts?.onlyDollarSkills) return [...scoped];
-    // In skill/scene tabs, float: recent skills -> project verify-* / project skills -> user skills -> builtins
+    // In the skill and CLI tabs, float: recent skills -> project verify-* / project skills -> user skills -> builtins
     return [...scoped].sort((a, b) => {
       const ra = recentOrder.has(a.name.toLowerCase()) ? recentOrder.get(a.name.toLowerCase())! : 999;
       const rb = recentOrder.has(b.name.toLowerCase()) ? recentOrder.get(b.name.toLowerCase())! : 999;
