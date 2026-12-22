@@ -1359,8 +1359,8 @@ process.stdout.write(JSON.stringify({
               summary: '2 站经中台发车',
               severity: 'info',
               items: [
-                { title: 'Screen Size Checker [Scale]', subtitle: '核对核心 SEO 页', badge: '待开局', tone: 'warn', projectPath: ${JSON.stringify(rDir)} },
-                { title: 'TheSiteMath [Scale]', subtitle: '核对 Tier 2 内链', badge: '待开局', tone: 'warn', projectPath: ${JSON.stringify(rDir)} }
+                { title: 'Sample Site One [Scale]', subtitle: '核对核心 SEO 页', badge: '待开局', tone: 'warn', projectPath: ${JSON.stringify(rDir)} },
+                { title: 'SampleSiteTwo [Scale]', subtitle: '核对 Tier 2 内链', badge: '待开局', tone: 'warn', projectPath: ${JSON.stringify(rDir)} }
               ],
               suggestedPlaybook: { playbookId: 'hub-growth', label: '发车' }
             }]
@@ -1403,7 +1403,7 @@ process.stdout.write(JSON.stringify({
       headers: { ...deskHeaders, 'idempotency-key': 't12-verified-1' },
       body: JSON.stringify({
         params: { projectId: project.id },
-        origin: { kind: 'card', cardId: 'hub-growth-card', cardItemKey: 'Screen Size Checker [Scale]' },
+        origin: { kind: 'card', cardId: 'hub-growth-card', cardItemKey: 'Sample Site One [Scale]' },
       }),
     });
     expect(resVerified.status).toBe(202);
@@ -1413,8 +1413,8 @@ process.stdout.write(JSON.stringify({
     };
     const taskVerified = state1.tasks.find(t => t.id === bodyVerified.run.linkedTaskId)!;
     expect(taskVerified).toBeTruthy();
-    expect(taskVerified.title).toContain('Screen Size Checker [Scale]');
-    expect(taskVerified.prompt).toContain('触发事项：Screen Size Checker [Scale]');
+    expect(taskVerified.title).toContain('Sample Site One [Scale]');
+    expect(taskVerified.prompt).toContain('触发事项：Sample Site One [Scale]');
 
     // 2. Trigger with forged/unverified cardItemKey -> MUST NOT inject attacker text into prompt or title!
     const resForged = await fetch(`${mainOrigin}/api/cockpit/playbooks/hub-growth/trigger`, {

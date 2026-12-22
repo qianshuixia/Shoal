@@ -638,7 +638,7 @@ export function CockpitView({
     }
   };
 
-  // Zero-modal 1-click site daily-growth launcher (single or batch)
+  // Zero-modal 1-click daily launcher (single or batch)
   const handleLaunchSites = async (projectIds: string[], forceOnLowQuota = false) => {
     if (projectIds.length === 0) return;
     const key = projectIds.length === 1 ? `launch:${projectIds[0]}` : 'launch:batch';
@@ -1419,9 +1419,9 @@ export function CockpitView({
 
           {plugins.map((p) => {
             const on = activeSubTab === p.id;
-            // Hard rule: Knowledge Base (fuxi-kb) NEVER displays red dots or numeric nag badges
-            const badge = p.id === 'fuxi-kb' ? undefined : pluginBadges[p.id];
-            const showDot = p.id !== 'fuxi-kb' && p.hasService && (p.serviceState === 'crashed' || p.serviceState === 'starting');
+            // Quiet plugins never display status dots or counts
+            const badge = p.quiet ? undefined : pluginBadges[p.id];
+            const showDot = !p.quiet && p.hasService && (p.serviceState === 'crashed' || p.serviceState === 'starting');
             return (
               <button
                 key={p.id}
@@ -1456,7 +1456,7 @@ export function CockpitView({
                 data-testid="jarvis-run-probes-btn"
                 disabled={busyId !== null || Boolean(jarvis?.probesRunning)}
                 onClick={() => void handleRunProbes()}
-                title="零 Token 并发运行所有出海站只读生产探针"
+                title="零 Token 并发运行所有站点的只读探针"
               >
                 {busyId === 'probes' || jarvis?.probesRunning ? '探针运行中…' : '预跑探针'}
               </button>
@@ -1498,7 +1498,7 @@ export function CockpitView({
           <div className="jarvis-subbar-acts">
             <span className="plugin-hub-status" title={activePlugin.serviceError || activePlugin.url}>
               <span
-                className={`plugin-dot ${activePlugin.id === 'fuxi-kb' ? 'is-muted' : stateDotClass(activePlugin)}`}
+                className={`plugin-dot ${activePlugin.quiet ? 'is-muted' : stateDotClass(activePlugin)}`}
                 aria-hidden="true"
               />
               <span>{stateLabel(activePlugin)}</span>
@@ -1631,7 +1631,7 @@ export function CockpitView({
                 data-testid="butler-cmd-input"
                 value={cmdText}
                 onChange={(e) => setCmdText(e.target.value)}
-                placeholder={cmdMode === 'todo' ? '记一条今日待办，Enter 入列…' : '随手记一条闪念，静默留存至知识库…'}
+                placeholder={cmdMode === 'todo' ? '记一条今日待办，Enter 入列…' : '随手记一条闪念，静默留存…'}
                 maxLength={cmdMode === 'idea' ? 1000 : 240}
               />
               {cmdMode === 'todo' && projects.length > 0 && (
@@ -1957,7 +1957,7 @@ export function CockpitView({
                   </button>
                 )}
 
-                {/* 1d. Converged Domain Decisions (Data Hub / Linkbase Anomaly / Site Probe / Creator) */}
+                {/* 1d. Converged Domain Decisions (configured sources and site probes) */}
                 {jarvisDecisions.map(renderDecisionItem)}
 
                 {/* 1e. Optional Folded Historical (>48h) Reviews */}
@@ -2003,7 +2003,7 @@ export function CockpitView({
             )}
           </section>
 
-          {/* Band 2: L2 一键发车台 (8-Site Daily Growth + Data Hub Review) */}
+          {/* Band 2: L2 一键发车台 (daily site launch + review) */}
           {(launchpadSites.length > 0 || reviewLaunch || triggerablePlaybooks.length > 0) && (
             <section className="jarvis-sec" data-testid="jarvis-launchpad">
               <div className="jarvis-sec-head">
@@ -2101,7 +2101,7 @@ export function CockpitView({
                 </div>
               )}
 
-              {/* Data Hub Review 1-Click Strip */}
+              {/* Review 1-Click Strip */}
               {reviewLaunch && (
                 <div className="jarvis-review-strip" data-testid="jarvis-review-strip">
                   <div className="jarvis-review-info">
@@ -2109,7 +2109,7 @@ export function CockpitView({
                       className={`jarvis-dot ${reviewLaunch.dueCount > 0 || reviewLaunch.readyExperimentsCount > 0 ? 'is-warn' : 'is-ok'}`}
                       aria-hidden="true"
                     />
-                    <strong>数据中台定时复盘</strong>
+                    <strong>{reviewLaunch.label}</strong>
                     <span className="butler-muted">{reviewLaunch.summary}</span>
                   </div>
                   <div className="jarvis-site-acts">
@@ -2122,7 +2122,7 @@ export function CockpitView({
                         onClick={() =>
                           void handleDirectPlaybookTrigger(
                             reviewPb,
-                            reviewLaunch.projectId ? { projectId: reviewLaunch.projectId, window: 'due-check' } : undefined,
+                            reviewLaunch.projectId ? { projectId: reviewLaunch.projectId, ...reviewLaunch.playbookParams } : undefined,
                             { kind: 'routine' },
                           )
                         }
@@ -2130,20 +2130,20 @@ export function CockpitView({
                         {busyId === `pb:${reviewPb.id}` ? '启动中…' : '一键发车复盘'}
                       </button>
                     )}
-                    {plugins.some((p) => p.id === 'site-data-hub') && (
+                    {reviewLaunch.pluginId && plugins.some((p) => p.id === reviewLaunch.pluginId) && (
                       <button
                         type="button"
                         className="butler-mini-btn"
-                        onClick={() => openPluginAt('site-data-hub', reviewLaunch.pluginRoute || '#review')}
+                        onClick={() => openPluginAt(reviewLaunch.pluginId!, reviewLaunch.pluginRoute)}
                       >
-                        进网站数据
+                        {reviewLaunch.pluginLabel || '看详情'}
                       </button>
                     )}
                   </div>
                 </div>
               )}
 
-              {/* Fallback Playbook Chips for minimal/custom configs without 8-site daily-checklist */}
+              {/* Fallback Playbook Chips for minimal/custom configs without daily-checklist sites */}
               {launchpadSites.length === 0 && triggerablePlaybooks.length > 0 && (
                 <div className="jarvis-pb-chips">
                   {triggerablePlaybooks.slice(0, 6).map((pb) => (
@@ -2285,7 +2285,7 @@ export function CockpitView({
             )}
           </section>
 
-          {/* Band 4: Serene Sanctuary Study Slot (Guoxue + Overseas Learning — ZERO badges / ZERO streaks) */}
+          {/* Band 4: Serene Sanctuary Study Slot (ZERO badges / ZERO streaks) */}
           {studyItems.length > 0 && (
             <section className="jarvis-sanctuary" data-testid="jarvis-sanctuary" aria-label="静谧学习">
               <div className="jarvis-sanctuary-head">
@@ -2309,7 +2309,7 @@ export function CockpitView({
                             className="butler-mini-btn"
                             onClick={() => openPluginAt(st.pluginId!, st.pluginRoute)}
                           >
-                            {st.id === 'guoxue' ? '继续阅读' : '继续学习'}
+                            {st.actionLabel || '继续学习'}
                           </button>
                         )}
                         {st.projectId && (
@@ -2320,9 +2320,8 @@ export function CockpitView({
                               void onQuickCreateTask(
                                 st.projectId!,
                                 resolvedLaunchAgent,
-                                st.id === 'guoxue'
-                                  ? `进入国学伴读模式：读取当前研习进度（${st.title}），帮我用简明现代语言串讲下一小节并提出 1 个启发思考问题。`
-                                  : `进入出海知识学习伴读：读取 ${st.title} 当前课程进度（${st.subtitle}），梳理下一节核心实战要点并结合我们现有出海站举 1 个可落地的例子。`,
+                                st.prompt
+                                  || `学习伴读：读取「${st.title}」的当前进度（${st.subtitle}），讲解下一小节并提出 1 个思考问题。`,
                               )
                             }
                           >
@@ -2374,7 +2373,7 @@ export function CockpitView({
                   <div className="plugin-hub-empty">
                     <div className="plugin-hub-empty-card">
                       <div className="plugin-hub-empty-head">
-                        <span className={`plugin-dot ${p.id === 'fuxi-kb' ? 'is-muted' : stateDotClass(p)}`} />
+                        <span className={`plugin-dot ${p.quiet ? 'is-muted' : stateDotClass(p)}`} />
                         <strong>{p.name}</strong>
                         <span className="plugin-hub-empty-state">{stateLabel(p)}</span>
                       </div>

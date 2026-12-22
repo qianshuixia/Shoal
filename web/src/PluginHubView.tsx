@@ -4,18 +4,7 @@ import type { CockpitPluginIcon, CockpitPluginView, CockpitSnapshot } from '../.
 const ACTIVE_PLUGIN_KEY = 'shoal.pluginHub.activeId';
 
 export function pluginShortLabel(plugin: CockpitPluginView): string {
-  switch (plugin.id) {
-    case 'site-data-hub':
-      return '网站数据';
-    case 'linkbase':
-      return '外链';
-    case 'creator-ops':
-      return '创作';
-    case 'fuxi-kb':
-      return '知识库';
-    default:
-      return plugin.name;
-  }
+  return plugin.shortName || plugin.name;
 }
 
 export function PluginIcon({ icon }: { icon?: CockpitPluginIcon }) {

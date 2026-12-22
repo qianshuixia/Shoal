@@ -15,6 +15,7 @@ import type {
   CockpitRiskLevel,
   Project,
 } from '../shared/protocol.ts';
+import { DEFAULT_JARVIS_CONFIG, parseJarvisConfig, type JarvisConfig } from './cockpitJarvisConfig.ts';
 import { atomicWriteJsonFile } from './cockpitLock.ts';
 
 export interface CockpitGroupRule {
@@ -96,6 +97,8 @@ export interface CockpitServiceConfig {
 export interface CockpitPluginConfig {
   id: string;
   name: string;
+  shortName?: string; // tab label; falls back to name
+  quiet?: boolean; // never shows a status dot or a count
   description?: string;
   icon: CockpitPluginIcon;
   order: number;
@@ -150,6 +153,7 @@ export interface LoadedCockpitConfig {
   projectsRegistry?: CockpitProjectsRegistryConfig;
   compiledMemory?: CockpitCompiledMemoryConfig;
   assistant: CockpitAssistantConfig;
+  jarvis: JarvisConfig;
   registryProjects: RegistryProjectEntry[];
   aliasToPrimaryPath: Map<string, string>; // canonical extra_path -> canonical primary path
   pathToRegistryId: Map<string, string>; // canonical primary/extra path -> registry project.id
@@ -737,6 +741,7 @@ function parsePluginObject(
     return null;
   }
   const description = typeof po.description === 'string' && po.description.trim() ? po.description.trim().slice(0, 140) : undefined;
+  const shortName = typeof po.shortName === 'string' && po.shortName.trim() ? po.shortName.trim().slice(0, 12) : undefined;
   const rawIcon = typeof po.icon === 'string' ? po.icon.trim() : '';
   const icon: CockpitPluginIcon = VALID_PLUGIN_ICONS.has(rawIcon as CockpitPluginIcon) ? (rawIcon as CockpitPluginIcon) : 'grid';
   const order = clampInt(po.order, 50, 0, 999);
@@ -759,6 +764,8 @@ function parsePluginObject(
     plugin: {
       id,
       name,
+      ...(shortName ? { shortName } : {}),
+      ...(po.quiet === true ? { quiet: true } : {}),
       ...(description ? { description } : {}),
       icon,
       order,
@@ -837,6 +844,7 @@ export function loadCockpitConfig(stateDir: string): LoadedCockpitConfig {
     warnings: [...warnings, ...manifestWarnings],
     timezone: defaultTz,
     assistant: { ...DEFAULT_ASSISTANT_CONFIG, briefingAiEnabled: false },
+    jarvis: DEFAULT_JARVIS_CONFIG,
     registryProjects: [],
     aliasToPrimaryPath: new Map(),
     pathToRegistryId: new Map(),
@@ -1002,6 +1010,9 @@ export function loadCockpitConfig(stateDir: string): LoadedCockpitConfig {
       warnings.push('assistant 必须为 JSON 对象，已忽略');
     }
   }
+
+  // 1d) Optional jarvis (decision sources, daily launch, review strip, study slot)
+  const jarvis = parseJarvisConfig(rawObj.jarvis, warnings);
 
   const defaultGroupId = projectsRegistry?.defaultGroup.id ?? DEFAULT_GROUP.id;
 
@@ -1287,6 +1298,7 @@ export function loadCockpitConfig(stateDir: string): LoadedCockpitConfig {
     ...(projectsRegistry ? { projectsRegistry } : {}),
     ...(compiledMemory ? { compiledMemory } : {}),
     assistant,
+    jarvis,
     registryProjects,
     aliasToPrimaryPath,
     pathToRegistryId,

@@ -1815,7 +1815,7 @@ export function SettingsView({
                   </div>
                   <span className="settings-item-desc">
                     {cockpitConfigured
-                      ? '已检测到 cockpit.json，默认开启；关闭后可隐藏顶栏「贾维斯」页签（融合决策与数据中台），退回纯净工作台'
+                      ? '已检测到 cockpit.json，默认开启；关闭后可隐藏顶栏「贾维斯」页签（融合决策与本地插件），退回纯净工作台'
                       : '未配置 cockpit.json 时默认隐藏，保持原版工作台；开启后可在顶栏使用轻量今日决策与待办聚合'}
                   </span>
                 </div>

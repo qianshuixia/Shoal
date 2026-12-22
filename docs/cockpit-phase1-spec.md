@@ -227,6 +227,18 @@
 | `playbooks[*]` (`cli_session`) | 通过统一 `SessionManager.spawn` 创建交互式 Shoal 会话（严禁无头调用 `agy`），受双向仓库互斥守卫约束。**`cli_session` 的 `paramsSchema` 严禁自由文本 `string`**，仅允许：`projectId`、**带非空 `enum` 的 `string`**、`number`、`boolean`。 |
 | 私有参数传参方式 | 对 `script` 类型 playbook，校验后的 `params` 通过环境变量 `SHOAL_RUN_PARAMS_JSON`、`SHOAL_RUN_ID`、`SHOAL_RUN_DIR`、`SHOAL_ARTIFACTS_DIR` 传入，**严禁拼接进 shell 字符串**。 |
 
+#### 贾维斯规则（可选 `jarvis` 字段）
+
+开源代码只带通用引擎和中性默认值；具体的数据源、插件、剧本、提示词和学习文件都写在本机 `cockpit.json` 的 `jarvis` 里，不写进源码。解析见 `server/cockpitJarvisConfig.ts`，无效条目只告警并跳过。
+
+- `daily`：`playbookId`（默认 `launch-daily-cli`）、`label`、`intro`（发车提示词首段）、`rules`（末段红线）。
+- `siteProbe`：站点探针告警的跳转，`pluginId` / `pluginRoute` / `pluginLabel`。
+- `sources[]`：按 `sourceIds`（连接器 ID）或 `cardIds` 匹配，末尾 `*` 表示前缀。`quiet: true` 的来源从不进入今日决策；其余条目命中 `tones`、`badges`、`cardSeverities`、`pattern` 或任一 `rules[]` 才显示，首条命中的规则决定分类、跳转、剧本和按钮文案。未配置的来源走通用规则：只显示降级、警告和紧急项。
+- `review`：复盘条，`label`、`project`（项目路径或名称）、`playbookId`、`playbookParams`、`idleSummary` 和插件跳转。
+- `study[]`：学习位，`id`、`label`、`file`（绝对路径）、`format`（`items` / `courses`）、`titles`、`project`、`actionLabel`、`prompt`（支持 `{{title}}`、`{{subtitle}}`）。
+
+插件清单另支持 `shortName`（页签短名）和 `quiet`（不显示状态点和角标）。
+
 ### 3.2 只读 `projects.yaml` 解析与单向映射规则
 
 - **解析器**：零依赖支持 `.json` 与受限 `.yaml`/`.yml`（`#` 注释、顶层键值、`projects:` 对象序列、标量/单双引号、行内数组、缩进块数组）。解析失败时降级为空映射并暴露诊断，绝不崩溃。

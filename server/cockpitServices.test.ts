@@ -55,8 +55,8 @@ describe('cockpitConfig services validation', () => {
         version: 1,
         services: [
           {
-            id: 'site-data-hub',
-            name: '数据中台',
+            id: 'demo-hub',
+            name: '示例服务',
             command: [process.execPath, '-v'],
             cwd: dir,
             healthUrl: 'http://127.0.0.1:47820/api/health',
@@ -81,7 +81,7 @@ describe('cockpitConfig services validation', () => {
     const cfg = loadCockpitConfig(dir);
     expect(cfg.configError).toBeUndefined();
     expect(cfg.services).toHaveLength(1);
-    expect(cfg.services[0].id).toBe('site-data-hub');
+    expect(cfg.services[0].id).toBe('demo-hub');
     expect(cfg.services[0].healthUrl).toBe('http://127.0.0.1:47820/api/health');
     expect(cfg.warnings.some(w => w.includes('bad-ssrf'))).toBe(true);
     expect(cfg.warnings.some(w => w.includes('bad-cmd'))).toBe(true);

@@ -181,11 +181,11 @@ describe('cockpitButler', () => {
     const dir = mkTmp();
     fs.writeFileSync(
       path.join(dir, 'cockpit.json'),
-      JSON.stringify({ version: 1, assistant: { name: '小虾管家', briefingAgent: 'agy' } }),
+      JSON.stringify({ version: 1, assistant: { name: '小助管家', briefingAgent: 'agy' } }),
       'utf8',
     );
     const cfg = loadCockpitConfig(dir);
-    expect(cfg.assistant.name).toBe('小虾管家');
+    expect(cfg.assistant.name).toBe('小助管家');
     expect(cfg.assistant.briefingAgent).toBe('claude');
     expect(cfg.warnings.some((w) => w.includes('严禁无头 agy'))).toBe(true);
   });

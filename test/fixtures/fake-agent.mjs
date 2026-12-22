@@ -478,7 +478,7 @@ function submit() {
       questions: [
         {
           header: '品质表现',
-          title: '虾哥，视频里难看的主要原因是「品质整件换色」。接下来走哪个方向？',
+          title: '用户，视频里难看的主要原因是「品质整件换色」。接下来走哪个方向？',
           multi: false,
           options: [
             '取消世界里的换色（推荐）',

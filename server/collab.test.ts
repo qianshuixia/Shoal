@@ -1078,7 +1078,8 @@ describe('cross-CLI delegation', () => {
     expect(DEFAULT_DELEGATION_RULES).toContain('5h ≥ 90%');
     expect(DEFAULT_DELEGATION_RULES).toContain('7d ≥ 95%');
     expect(DEFAULT_DELEGATION_RULES).toContain('严禁悄悄切回 Gemini');
-    expect(DEFAULT_DELEGATION_RULES).toContain('ego lite');
+    // Shipped to every user: no names of tools or skills that only exist on one machine.
+    expect(DEFAULT_DELEGATION_RULES).not.toMatch(/ego lite|prepublish-review|review-loop/);
     expect(DEFAULT_DELEGATION_RULES).toContain('轮次：不设上限');
     expect(DEFAULT_DELEGATION_RULES).toContain(`单个评审会话满 ${MAX_DELEGATION_ROUNDS} 轮就新开一个`);
     expect(DEFAULT_DELEGATION_RULES).not.toMatch(/最多 \d+ 轮/);

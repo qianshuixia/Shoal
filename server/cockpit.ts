@@ -2545,6 +2545,8 @@ export function createCockpitController(opts: CockpitControllerOptions) {
         return {
           id: p.id,
           name: p.name,
+          ...(p.shortName ? { shortName: p.shortName } : {}),
+          ...(p.quiet ? { quiet: true } : {}),
           ...(p.description ? { description: p.description } : {}),
           icon: p.icon,
           order: p.order,
@@ -2966,11 +2968,12 @@ export function createCockpitController(opts: CockpitControllerOptions) {
     const maxConcurrency = Math.min(5, Math.max(1, Number.isFinite(input.maxConcurrency) ? Math.floor(input.maxConcurrency!) : 3));
     const projects = opts.getProjects();
     const projectById = new Map(projects.map(p => [p.id, p]));
-    const dailyPb = config.playbooksById.get('launch-daily-growth-cli');
+    const { daily } = config.jarvis;
+    const dailyPb = config.playbooksById.get(daily.playbookId);
     if (dailyPb && (dailyPb.approvalOnly || dailyPb.riskLevel === 'external')) {
-      throw new CockpitRunError(403, '每日增长剧本已配置为需审批执行，禁止跳过审批直发', 'playbook-forbidden');
+      throw new CockpitRunError(403, `${daily.label}剧本已配置为需审批执行，禁止跳过审批直发`, 'playbook-forbidden');
     }
-    // Fail-closed on mobile: require valid cockpit config + cli_session kind + explicit allowMobile on launch-daily-growth-cli!
+    // Fail-closed on mobile: require valid cockpit config + cli_session kind + explicit allowMobile on the daily playbook!
     if (input.source === 'mobile') {
       if (
         !config.hasCockpitConfig ||
@@ -2979,7 +2982,7 @@ export function createCockpitController(opts: CockpitControllerOptions) {
         dailyPb.kind !== 'cli_session' ||
         !dailyPb.allowMobile
       ) {
-        throw new CockpitRunError(403, '手机端每日增长发车未授权或总控配置异常', 'playbook-forbidden');
+        throw new CockpitRunError(403, `手机端${daily.label}发车未授权或总控配置异常`, 'playbook-forbidden');
       }
     }
     const available = opts.getAvailableAgents?.() ?? [];
@@ -3011,7 +3014,7 @@ export function createCockpitController(opts: CockpitControllerOptions) {
     const activeByProject = new Map<string, { taskId?: string; sessionId?: string; runId: string }>();
     const countedSlotProjects = new Set<string>();
     for (const r of runs.getAllRuns()) {
-      if (r.playbookId !== 'launch-daily-growth-cli' && r.playbookId !== 'jarvis-daily-checklist') continue;
+      if (r.playbookId !== daily.playbookId && r.playbookId !== 'jarvis-daily-checklist') continue;
       if (!r.projectId) continue;
       let occupiesSlot = false;
       let blocksSameSite = false;
@@ -3078,7 +3081,7 @@ export function createCockpitController(opts: CockpitControllerOptions) {
           agent: launchAgent,
           status: 'failed',
           code: 'playbook-forbidden',
-          message: '该项目未纳入每日增长白名单站点',
+          message: `该项目未纳入${daily.label}白名单站点`,
         });
         continue;
       }
@@ -3093,7 +3096,7 @@ export function createCockpitController(opts: CockpitControllerOptions) {
           ...(active.taskId ? { taskId: active.taskId } : {}),
           ...(input.source === 'desktop' && active.sessionId ? { sessionId: active.sessionId } : {}),
           runId: active.runId,
-          message: '该项目今日增长会话已在运行中',
+          message: `该项目的${daily.label}会话已在运行中`,
         });
         continue;
       }
@@ -3121,14 +3124,14 @@ export function createCockpitController(opts: CockpitControllerOptions) {
         if (probe.todayRule) probeHintParts.push(`今日节奏：${probe.todayRule}`);
       }
       const promptLines = [
-        `开始今天的增长任务：读取并严格执行本项目专属技能 .agent/skills/daily-checklist/SKILL.md（若不存在则按全局 daily-growth-run 技能推进）。`,
+        daily.intro,
         ...(probeHintParts.length > 0 ? [`【贾维斯前置 L0 探针摘要】`, ...probeHintParts] : []),
-        `硬红线：全绿免琐事不写废话日志；涉及浏览器统一走 ego lite 并核对 browser-account-routing.md；公开发布前必过 agy-prepublish-review；默认不 commit/push/deploy。`,
+        daily.rules,
       ];
       const prompt = promptLines.join('\n');
       const playbookId = dailyPb ? dailyPb.id : 'jarvis-daily-checklist';
       const actionKey = computeActionKey(playbookId, pid);
-      const taskTitle = `每日增长 · ${project.name}`.slice(0, 80);
+      const taskTitle = `${daily.label} · ${project.name}`.slice(0, 80);
 
       try {
         const launchModel = dailyPb && launchAgent === dailyPb.agent ? dailyPb.model : undefined;
@@ -3145,7 +3148,7 @@ export function createCockpitController(opts: CockpitControllerOptions) {
           version: 1,
           runId,
           playbookId,
-          playbookName: dailyPb?.name ?? '贾维斯一键每日增长',
+          playbookName: dailyPb?.name ?? `贾维斯一键${daily.label}`,
           kind: 'cli_session',
           riskLevel: 'write-local',
           lockMode: 'none',
@@ -3153,7 +3156,7 @@ export function createCockpitController(opts: CockpitControllerOptions) {
           origin: { kind: 'routine', actionKey },
           actionKey,
           params: { projectId: pid },
-          groupId: dailyPb?.groupId ?? 'overseas-growth',
+          groupId: dailyPb?.groupId ?? grouping.projectLinks[pid]?.groupId ?? 'ungrouped',
           projectId: pid,
           status: 'running',
           linkedTaskId: created.task.id,

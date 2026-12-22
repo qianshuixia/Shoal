@@ -1959,7 +1959,7 @@ export function App() {
                     (c?.pendingApprovals.length ?? 0) +
                     (c?.schedules.filter((s) => s.missed && !s.missed.dismissed).length ?? 0) +
                     (c?.runs.filter((r) => r.status === 'unknown_outcome' || r.status === 'stalled').length ?? 0) +
-                    (c?.jarvis?.decisions.filter((d) => d.source !== 'fuxi').length ?? 0);
+                    (c?.jarvis?.decisions.length ?? 0);
                   return badge > 0 ? <span className="tab-live-dot">{badge}</span> : null;
                 })()}
               </button>

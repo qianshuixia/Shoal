@@ -351,10 +351,10 @@ describe('PTY live extraction & deduplication (agy 1.5.15+ regression guards)', 
   it('extracts live thinking headline past agy bottom todolist panel, promo banner, and wrapped footer', () => {
     const lines = [
       { startRow: 0, text: '  第 10 轮已返回，准备第 11 轮。', muted: false },
-      { startRow: 1, text: '⣷  2/6 steps · Defined specifications for crossingcams.com SEO rules...', muted: true },
+      { startRow: 1, text: '⣷  2/6 steps · Defined specifications for examplesites.com SEO rules...', muted: true },
       { startRow: 2, text: '  ⎿  ✓ 核实已购域名与项目归档结构', muted: true },
       { startRow: 3, text: '     ✓ 归档前期调研资料到新项目目录', muted: true },
-      { startRow: 4, text: '     ● 与哥飞 Agent 深度定死全站 SEO 规范', muted: false },
+      { startRow: 4, text: '     ● 与评审 Agent 深度定死全站 SEO 规范', muted: false },
       { startRow: 5, text: '     ○ 撰写 PRD 与整站架构及内链方案', muted: true },
       { startRow: 6, text: ' ┃ Introducing Gemini 4 Neon', muted: false },
       { startRow: 7, text: ' ┃ esc to dismiss', muted: true },
@@ -365,7 +365,7 @@ describe('PTY live extraction & deduplication (agy 1.5.15+ regression guards)', 
       { startRow: 12, text: ' 4 Neon · high', muted: true },
     ];
     const ext = extractPtyLiveFromLines('agy', lines);
-    expect(ext.thinkingText).toBe('Defined specifications for crossingcams.com SEO rules...');
+    expect(ext.thinkingText).toBe('Defined specifications for examplesites.com SEO rules...');
     expect(ext.answerText).toBeUndefined();
   });
 
@@ -373,13 +373,13 @@ describe('PTY live extraction & deduplication (agy 1.5.15+ regression guards)', 
     const agyTodos = extractTodosFromToolCall('default_api:update_steps', {
       steps: JSON.stringify([
         { title: '核实已购域名', status: 'done' },
-        { title: '哥飞 Agent 深度定稿', status: 'in_progress' },
+        { title: '评审 Agent 深度定稿', status: 'in_progress' },
         { title: '三方交叉评审', status: 'pending' },
       ]),
     });
     expect(agyTodos).toEqual([
       { title: '核实已购域名', status: 'done' },
-      { title: '哥飞 Agent 深度定稿', status: 'in_progress' },
+      { title: '评审 Agent 深度定稿', status: 'in_progress' },
       { title: '三方交叉评审', status: 'pending' },
     ]);
 
@@ -940,7 +940,7 @@ describe('PTY live extraction & deduplication (agy 1.5.15+ regression guards)', 
       { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-11-25T14:10:00Z', content: '已完成多文件粘贴支持。' },
       // Later turn came via Shoal delegation forward or Terminal typing (no feedback card created).
       { step_index: 2, type: 'USER_INPUT', source: 'USER_EXPLICIT', created_at: '2026-11-25T14:29:24Z', content: '<USER_REQUEST>\n评审者（Codex，第 2 轮）给出了评审结论\n</USER_REQUEST>' },
-      { step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-11-25T14:29:40Z', content: '虾哥，刚才已修复并关闭评审会话。' },
+      { step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-11-25T14:29:40Z', content: '用户，刚才已修复并关闭评审会话。' },
     ) + '\n');
 
     const task: Task = {
@@ -957,12 +957,12 @@ describe('PTY live extraction & deduplication (agy 1.5.15+ regression guards)', 
 
     // 1. Offline / fallback path (no pendingInputs): earlier fb1 already appeared at step 0, must NOT resurrect after step 3!
     const fallbackRes = buildStreamData({ task, session, cards });
-    expect(fallbackRes.blocks.at(-1)).toMatchObject({ kind: 'assistant', text: '虾哥，刚才已修复并关闭评审会话。' });
+    expect(fallbackRes.blocks.at(-1)).toMatchObject({ kind: 'assistant', text: '用户，刚才已修复并关闭评审会话。' });
     expect(fallbackRes.blocks.filter(b => b.kind === 'user' && b.text.includes('md 和视频'))).toHaveLength(1);
 
     // 2. Live runtime path with empty queue: zero resurrection!
     const liveIdleRes = buildStreamData({ task, session, cards, pendingInputs: [] });
-    expect(liveIdleRes.blocks.at(-1)).toMatchObject({ kind: 'assistant', text: '虾哥，刚才已修复并关闭评审会话。' });
+    expect(liveIdleRes.blocks.at(-1)).toMatchObject({ kind: 'assistant', text: '用户，刚才已修复并关闭评审会话。' });
     expect(liveIdleRes.blocks.filter(b => b.kind === 'user')).toHaveLength(2);
 
     // 3. Consecutive multi-send while working: both queued messages appear in FIFO order tagged `pending: 'queued'`,

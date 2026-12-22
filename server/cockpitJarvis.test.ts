@@ -69,7 +69,7 @@ describe('Jarvis L0-L3 convergence, zombie filtering, one-click launch & mobile 
       path.join(kbDir, 'learning', 'progress.json'),
       JSON.stringify({
         items: {
-          yu_guangzhong_chinese_norms: { status: 'learning', progress_pct: 25, updated_at: '2026-12-20T10:00:00Z' },
+          sample_book: { status: 'learning', progress_pct: 25, updated_at: '2026-12-20T10:00:00Z' },
         },
       }),
     );
@@ -77,7 +77,7 @@ describe('Jarvis L0-L3 convergence, zombie filtering, one-click launch & mobile 
       path.join(kbDir, 'learning', 'course_progress.json'),
       JSON.stringify({
         courses: {
-          'webcafe-newbie': {
+          'sample-course': {
             done: { a: '2026-11-01Z', b: '2026-11-02Z' },
             last: { stage_id: 's0', at: '2026-12-05T10:00:00Z' },
           },
@@ -112,23 +112,23 @@ describe('Jarvis L0-L3 convergence, zombie filtering, one-click launch & mobile 
       alerts: [],
     });
 
-    // Connector script emitting: fuxi routine warn (must NOT enter L1 or get fuxi-kb badge!), linkbase anomaly (MUST enter L1 + linkbase badge!)
+    // Connector script emitting: quiet source warn (must NOT enter L1 or get a badge), links anomaly (MUST enter L1 + its plugin badge)
     const connDir = path.join(root, 'conns');
     fs.mkdirSync(connDir, { recursive: true });
-    const linkbaseScript = path.join(connDir, 'lb.mjs');
+    const linksScript = path.join(connDir, 'lb.mjs');
     fs.writeFileSync(
-      linkbaseScript,
-      `process.stdout.write(JSON.stringify({ version: 0, schemaVersion: 'shoal.connector.v0', generatedAt: ${fixedNow}, cards: [{ id: 'linkbase-anomaly-guard', title: '外链异常看门狗', summary: '1项异常', severity: 'urgent', groupId: 'overseas-growth', items: [{ title: '外链 Bot 异常：铺链中断', subtitle: '需排查 ${root.replace(/\\/g, '/')}', badge: '外链异常', tone: 'danger', category: 'backlink_anomaly', pluginId: 'linkbase', pluginRoute: '#/' }] }] }));`,
+      linksScript,
+      `process.stdout.write(JSON.stringify({ version: 0, schemaVersion: 'shoal.connector.v0', generatedAt: ${fixedNow}, cards: [{ id: 'links-anomaly-guard', title: '链接异常看门狗', summary: '1项异常', severity: 'urgent', groupId: 'sites', items: [{ title: '外链 Bot 异常：铺链中断', subtitle: '需排查 ${root.replace(/\\/g, '/')}', badge: '外链异常', tone: 'danger', category: 'backlink_anomaly', pluginId: 'links', pluginRoute: '#/' }] }] }));`,
     );
-    const fuxiScript = path.join(connDir, 'fuxi.mjs');
+    const notesScript = path.join(connDir, 'notes.mjs');
     fs.writeFileSync(
-      fuxiScript,
-      `process.stdout.write(JSON.stringify({ version: 0, schemaVersion: 'shoal.connector.v0', generatedAt: ${fixedNow}, cards: [{ id: 'fuxi-memory-pulse', title: 'fuxi 记忆库', summary: '手册过期', severity: 'warn', groupId: 'infra-tools', items: [{ title: '编译避坑手册已过期', subtitle: '需重编', badge: '手册过期', tone: 'warn' }] }] }));`,
+      notesScript,
+      `process.stdout.write(JSON.stringify({ version: 0, schemaVersion: 'shoal.connector.v0', generatedAt: ${fixedNow}, cards: [{ id: 'notes-pulse', title: '笔记库', summary: '手册过期', severity: 'warn', groupId: 'infra', items: [{ title: '编译避坑手册已过期', subtitle: '需重编', badge: '手册过期', tone: 'warn' }] }] }));`,
     );
     const disabledScript = path.join(connDir, 'disabled-legacy.mjs');
     fs.writeFileSync(
       disabledScript,
-      `process.stdout.write(JSON.stringify({ version: 0, schemaVersion: 'shoal.playbook.v0', summary: 'old', cards: [{ id: 'zombie-card', title: '僵尸旧卡', summary: '不应回流', severity: 'warn', groupId: 'overseas-growth' }] }));`,
+      `process.stdout.write(JSON.stringify({ version: 0, schemaVersion: 'shoal.playbook.v0', summary: 'old', cards: [{ id: 'zombie-card', title: '僵尸旧卡', summary: '不应回流', severity: 'warn', groupId: 'sites' }] }));`,
     );
 
     fs.writeFileSync(
@@ -138,16 +138,31 @@ describe('Jarvis L0-L3 convergence, zombie filtering, one-click launch & mobile 
         timezone: 'Asia/Shanghai',
         assistant: { name: '贾维斯', briefingAiEnabled: false },
         projectsRegistry: { path: path.join(kbDir, 'work', 'projects.yaml'), groups: [] },
+        plugins: [
+          { id: 'links', name: '链接看板', shortName: '链接', url: 'http://127.0.0.1:9/' },
+          { id: 'notes', name: '笔记库', url: 'http://127.0.0.1:9/', quiet: true },
+        ],
+        jarvis: {
+          daily: { label: '每日巡检', intro: 'INTRO-LINE', rules: 'RULES-LINE' },
+          sources: [
+            { id: 'notes', sourceIds: ['notes-memory'], quiet: true, pluginId: 'notes' },
+            { id: 'links', sourceIds: ['links*'], tones: ['danger'], rules: [{ category: 'backlink_anomaly' }], pluginId: 'links', pluginRoute: '#/', pluginLabel: '看链接' },
+          ],
+          study: [
+            { id: 'book', label: '读书', file: path.join(kbDir, 'learning', 'progress.json'), titles: { sample_book: '示例书' }, pluginId: 'notes', pluginRoute: '#/learning', prompt: '伴读 {{title}}' },
+            { id: 'course', label: '课程', file: path.join(kbDir, 'learning', 'course_progress.json'), format: 'courses', pluginId: 'notes', pluginRoute: '#/course' },
+          ],
+        },
         connectors: [
-          { id: 'linkbase-anomaly', name: '外链异常', groupId: 'overseas-growth', command: [process.execPath, linkbaseScript], enabled: true },
-          { id: 'fuxi-memory', name: 'fuxi', groupId: 'infra-tools', command: [process.execPath, fuxiScript], enabled: true },
+          { id: 'links-anomaly', name: '链接异常', groupId: 'sites', command: [process.execPath, linksScript], enabled: true },
+          { id: 'notes-memory', name: '笔记', groupId: 'infra', command: [process.execPath, notesScript], enabled: true },
         ],
         playbooks: [
           {
             id: 'legacy-scan',
             name: '已停用扫描',
             description: 'disabled schedule playbook',
-            groupId: 'overseas-growth',
+            groupId: 'sites',
             kind: 'script',
             riskLevel: 'read',
             lockMode: 'none',
@@ -156,10 +171,10 @@ describe('Jarvis L0-L3 convergence, zombie filtering, one-click launch & mobile 
             paramsSchema: [],
           },
           {
-            id: 'launch-daily-growth-cli',
-            name: '发车：每日增长',
-            description: 'daily growth',
-            groupId: 'overseas-growth',
+            id: 'launch-daily-cli',
+            name: '发车：每日任务',
+            description: 'daily',
+            groupId: 'sites',
             kind: 'cli_session',
             riskLevel: 'write-local',
             lockMode: 'exclusive',
@@ -251,11 +266,11 @@ describe('Jarvis L0-L3 convergence, zombie filtering, one-click launch & mobile 
       lockMode: 'none',
       trigger: { source: 'scheduler', actorId: 'scheduler', scheduleId: 'disabled-sched' },
       params: {},
-      groupId: 'overseas-growth',
+      groupId: 'sites',
       status: 'succeeded',
       createdAt: fixedNow - 3600_000,
       finishedAt: fixedNow - 3500_000,
-      cards: [{ id: 'zombie-card', title: '僵尸旧卡', summary: '旧卡', severity: 'warn', groupId: 'overseas-growth' }],
+      cards: [{ id: 'zombie-card', title: '僵尸旧卡', summary: '旧卡', severity: 'warn', groupId: 'sites' }],
     });
 
     await ctrl.connectors.refreshAll({ force: true });
@@ -265,15 +280,15 @@ describe('Jarvis L0-L3 convergence, zombie filtering, one-click launch & mobile 
     expect(snap.assistantName).toBe('贾维斯');
     expect(snap.cards.some(c => c.id === 'zombie-card')).toBe(false);
 
-    // 2) Jarvis L1 convergence & fuxi zero-badge invariant
+    // 2) Jarvis L1 convergence & quiet-source zero-badge invariant
     const jarvis = snap.jarvis!;
     expect(jarvis).toBeDefined();
-    expect(jarvis.decisions.some(d => d.source === 'linkbase')).toBe(true);
+    expect(jarvis.decisions.some(d => d.source === 'links')).toBe(true);
     expect(jarvis.decisions.some(d => d.source === 'site-probe' && d.projectId === 'p-alert')).toBe(true);
-    expect(jarvis.decisions.some(d => d.source === 'fuxi')).toBe(false); // routine fuxi warn never enters L1!
-    expect(jarvis.pluginBadges?.['linkbase']?.count).toBe(1);
-    expect(jarvis.pluginBadges?.['fuxi-kb']?.count).toBe(0);
-    expect(jarvis.pluginBadges?.['fuxi-kb']?.tone).toBe('none');
+    expect(jarvis.decisions.some(d => d.source === 'notes')).toBe(false); // quiet sources never enter L1
+    expect(jarvis.pluginBadges?.['links']?.count).toBe(1);
+    expect(jarvis.pluginBadges?.['notes']?.count).toBe(0);
+    expect(jarvis.pluginBadges?.['notes']?.tone).toBe('none');
 
     // 3) L2 Launchpad classification: passive green folded, alert/warn need attention
     const greenEntry = jarvis.launchpad.find(s => s.projectId === 'p-green')!;
@@ -284,12 +299,16 @@ describe('Jarvis L0-L3 convergence, zombie filtering, one-click launch & mobile 
     expect(alertEntry.needsAttention).toBe(true);
 
     // 4) Serene Sanctuary Study items loaded from knowledge-base
-    expect(jarvis.study.map(s => s.id)).toEqual(['guoxue', 'overseas']);
+    expect(jarvis.study.map(s => s.id)).toEqual(['book', 'course']);
+    expect(jarvis.study[0]).toMatchObject({ title: '示例书', prompt: '伴读 示例书' });
+    expect(jarvis.study[1].title).toBe('sample-course'); // no configured title: the raw id
+    expect(snap.plugins?.find(p => p.id === 'links')?.shortName).toBe('链接');
+    expect(snap.plugins?.find(p => p.id === 'notes')?.quiet).toBe(true);
     expect(jarvis.study[0].pluginRoute).toBe('#/learning');
     expect(jarvis.study[1].pluginRoute).toBe('#/course');
 
     // 5) Snooze & Unsnooze L1 decision
-    const lbDecision = jarvis.decisions.find(d => d.source === 'linkbase')!;
+    const lbDecision = jarvis.decisions.find(d => d.source === 'links')!;
     const afterSnooze = ctrl.snoozeJarvisDecision({ id: lbDecision.id, mode: '4h', source: 'desktop', actorId: 'desktop' });
     expect(afterSnooze.jarvis!.decisions.some(d => d.id === lbDecision.id)).toBe(false);
     expect(afterSnooze.jarvis!.snoozedCount).toBe(1);
@@ -307,6 +326,9 @@ describe('Jarvis L0-L3 convergence, zombie filtering, one-click launch & mobile 
     });
     expect(batch1.startedCount).toBe(3);
     expect(batch1.queuedLimitCount).toBe(1);
+    expect(tasks[0].title).toContain('每日巡检 · ');
+    expect(tasks[0].prompt).toContain('INTRO-LINE');
+    expect(tasks[0].prompt).toContain('RULES-LINE');
     expect(batch1.results.find(r => r.projectId === 'p-w3')?.status).toBe('queued_limit');
 
     const relaunch = ctrl.launchJarvisSite({
@@ -387,6 +409,7 @@ describe('Jarvis L0-L3 convergence, zombie filtering, one-click launch & mobile 
     for (const st of mobSnap.jarvis!.study) {
       expect(st.pluginId).toBeUndefined();
       expect(st.pluginRoute).toBeUndefined();
+      expect(st.prompt).toBeUndefined();
     }
     const mobLaunch = projectJarvisSiteLaunchForMobile(relaunch);
     expect(mobLaunch.results[0].sessionId).toBeUndefined();
@@ -394,7 +417,7 @@ describe('Jarvis L0-L3 convergence, zombie filtering, one-click launch & mobile 
     await ctrl.shutdown();
   });
 
-  it('fails closed on mobile launchJarvisSite when launch-daily-growth-cli is absent or is a read-only script, and blocks untrusted probe scripts', async () => {
+  it('fails closed on mobile launchJarvisSite when launch-daily-cli is absent or is a read-only script, and blocks untrusted probe scripts', async () => {
     const root = makeTmpDir('shoal-jarvis-failclosed-');
     const stateDir = path.join(root, 'state');
     fs.mkdirSync(stateDir, { recursive: true });
@@ -408,10 +431,10 @@ describe('Jarvis L0-L3 convergence, zombie filtering, one-click launch & mobile 
         timezone: 'Asia/Shanghai',
         playbooks: [
           {
-            id: 'launch-daily-growth-cli',
+            id: 'launch-daily-cli',
             name: '只读同名脚本',
             description: 'read script with same id must NOT authorize cli_session launch on mobile',
-            groupId: 'overseas-growth',
+            groupId: 'sites',
             kind: 'script',
             riskLevel: 'read',
             lockMode: 'none',

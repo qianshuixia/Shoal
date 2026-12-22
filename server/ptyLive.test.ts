@@ -435,7 +435,7 @@ it('keeps revisited single-select `✓` in select mode, supports spaced options 
     '',
     '  ↑/↓ Navigate · → Next · enter Select · esc Skip · ctrl+r Review',
     '  ⎿  ✓ 提交并推送双端第七、八项改动',
-    '     ● 与虾哥确认第九项改造方案',
+    '     ● 与用户确认第九项改造方案',
     'esc to cancel                                              auto · Gemini 4 Neon',
   ]);
   const parsedRev = extractPtyInteractivePrompt('agy', revisited, false);
@@ -683,7 +683,7 @@ it('extracts real Codex request_user_input layouts (unanswered progress, notes p
 it('filters CLI interrupted banners out of live thinkingText and answerText across agy, claude and codex', () => {
   const agyLines = mkLines([
     '> 没看到你说的 首页舞台右上角 Torch / 火把光按钮 啊 怎么进入',
-    '  马上查看虾哥发的截图并定位按钮未显示的原因。',
+    '  马上查看用户发的截图并定位按钮未显示的原因。',
     '● Read(~/AppData/Local/Temp/QQ_2026-12-04_16-50-44.png) (ctrl+o to expand)',
     '',
     { text: '  ⎿  Interrupted · What should Antigravity CLI do instead?', muted: true },
@@ -907,7 +907,7 @@ it('extracts Claude fullscreen (alternate screen) AskUserQuestion through real x
       + rule
       + fullRow('←  ☐ 品质表现  ☐ 光武光晕  ✔ Submit  →')
       + ' '.repeat(cols)
-      + fullRow('│ 虾哥，视频里难看的主要原因是「品质整件换色」。接下来走哪个方向？')
+      + fullRow('│ 用户，视频里难看的主要原因是「品质整件换色」。接下来走哪个方向？')
       + ' '.repeat(cols)
       + fullRow('❯ 1. 取消世界里的换色（推荐）')
       + `\x1b[38;2;153;153;153m${fullRow('     骑士和武器身上不再换色，扫光和描边也关掉。')}\x1b[m`
@@ -930,7 +930,7 @@ it('extracts Claude fullscreen (alternate screen) AskUserQuestion through real x
     const parsedQ1 = extractPtyInteractivePrompt('claude', snap1.lines, snap1.isAlternate);
     expect(parsedQ1).not.toBeNull();
     expect(parsedQ1?.mode).toBe('select');
-    expect(parsedQ1?.title).toBe('虾哥，视频里难看的主要原因是「品质整件换色」。接下来走哪个方向？');
+    expect(parsedQ1?.title).toBe('用户，视频里难看的主要原因是「品质整件换色」。接下来走哪个方向？');
     expect(parsedQ1?.subtitle).toBe('←  ☐ 品质表现  ☐ 光武光晕  ✔ Submit  →');
     expect(parsedQ1?.options).toHaveLength(5);
     expect(parsedQ1?.options[0]).toMatchObject({
@@ -1005,7 +1005,7 @@ it('extracts Claude fullscreen (alternate screen) AskUserQuestion through real x
       + ' '.repeat(cols)
       + fullRow('Review your answers')
       + ' '.repeat(cols)
-      + fullRow(' │ ● 虾哥，视频里难看的主要原因是「品质整件换色」。接下来走哪个方向？')
+      + fullRow(' │ ● 用户，视频里难看的主要原因是「品质整件换色」。接下来走哪个方向？')
       + fullRow('   → 取消世界里的换色（推荐）')
       + fullRow(' ● 枪头那圈柔边的光武光晕，要不要另开一个包改成像素硬边？')
       + fullRow('   → 开包改硬边（推荐）')

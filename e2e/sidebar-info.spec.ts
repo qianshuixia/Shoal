@@ -84,21 +84,21 @@ test('git chip: long CJK project names never crush the dirty pill into a circle 
     return (await res.json()) as { id: string };
   };
 
-  const pWechat = await mkRepo('wechat-article-个人创作资料中心', 'main', 12);
-  const pXiapost = await mkRepo('xiapost-浅水虾自媒体分发平台', 'main', 3);
-  const t1 = await createFakeTask(request, pXiapost.id, '任务一', 'exit 0');
-  const t2 = await createFakeTask(request, pXiapost.id, '任务二', 'exit 0');
+  const pArticle = await mkRepo('sample-article-示例内容资料中心', 'main', 12);
+  const pMedia = await mkRepo('sampler-示例的自媒体分发平台', 'main', 3);
+  const t1 = await createFakeTask(request, pMedia.id, '任务一', 'exit 0');
+  const t2 = await createFakeTask(request, pMedia.id, '任务二', 'exit 0');
 
   await page.goto('/');
   await expectStatus(page, t1.session.id, 'exited');
   await expectStatus(page, t2.session.id, 'exited');
-  await group(page, pXiapost.id).getByTestId('project-toggle').click();
+  await group(page, pMedia.id).getByTestId('project-toggle').click();
 
   for (const [widthRem, file] of [['15.75', 'git-long-cjk-default.png'], ['13', 'git-long-cjk-narrow.png']] as const) {
     await page.evaluate((w) => localStorage.setItem('wb.sideWidth', w), widthRem);
     await page.reload();
     const side = (await page.locator('aside.sidebar').boundingBox())!;
-    for (const pid of [pWechat.id, pXiapost.id]) {
+    for (const pid of [pArticle.id, pMedia.id]) {
       const g = group(page, pid);
       const nameBox = (await g.locator('.group-name').boundingBox())!;
       const chipBox = (await g.getByTestId('project-branch').boundingBox())!;
@@ -111,9 +111,9 @@ test('git chip: long CJK project names never crush the dirty pill into a circle 
       expect(dirtyBox.x + dirtyBox.width).toBeLessThanOrEqual(chipBox.x + chipBox.width + 0.5);
       expect(addBox.x + addBox.width).toBeLessThanOrEqual(side.x + side.width + 0.5);
     }
-    const countBox = (await group(page, pXiapost.id).locator('.group-count').boundingBox())!;
-    const xiaChip = (await group(page, pXiapost.id).getByTestId('project-branch').boundingBox())!;
-    expect(xiaChip.x + xiaChip.width).toBeLessThanOrEqual(countBox.x + 0.5);
+    const countBox = (await group(page, pMedia.id).locator('.group-count').boundingBox())!;
+    const mediaChip = (await group(page, pMedia.id).getByTestId('project-branch').boundingBox())!;
+    expect(mediaChip.x + mediaChip.width).toBeLessThanOrEqual(countBox.x + 0.5);
     await page.screenshot({ path: path.join(OUT, file), clip: { x: side.x, y: side.y, width: side.width, height: 380 } });
   }
   await page.evaluate(() => localStorage.removeItem('wb.sideWidth'));

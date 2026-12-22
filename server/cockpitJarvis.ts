@@ -8,7 +8,6 @@ import type {
   CockpitCardView,
   CockpitPlaybookView,
   CockpitProjectGroupLink,
-  JarvisAlertCategory,
   JarvisAlertSeverity,
   JarvisDecisionItem,
   JarvisLaunchpadSite,
@@ -22,6 +21,7 @@ import type {
   Task,
 } from '../shared/protocol.ts';
 import type { LoadedCockpitConfig } from './cockpitConfig.ts';
+import { classifyWithSource, findJarvisSource, type JarvisItemVerdict } from './cockpitJarvisConfig.ts';
 import { formatDatePartsInTz, nextDayStr } from './cockpitButler.ts';
 import { atomicWriteJsonFile, killProcessTree } from './cockpitLock.ts';
 import type { CockpitRunRecord } from './cockpitRuns.ts';
@@ -489,34 +489,18 @@ export class JarvisSiteProbeManager {
   }
 }
 
-// ---- 3. Serene Sanctuary Study Reader (Guoxue + Overseas Learning) ----
+// ---- 3. Serene Sanctuary Study Reader (files listed under jarvis.study) ----
 
-const KNOWN_LEARNING_TITLES: Record<string, string> = {
-  yu_guangzhong_chinese_norms: '余光中 · 论中文之常态与变态',
-};
+// Plain string comparison: this runs on every snapshot, so it must not touch the disk per project.
+function pathKey(raw: string): string {
+  const abs = path.resolve(raw);
+  return process.platform === 'win32' ? abs.toLowerCase() : abs;
+}
 
-const KNOWN_COURSE_TITLES: Record<string, string> = {
-  'webcafe-newbie': 'Web.Cafe 出海新手路径',
-};
-
-function resolveKnowledgeBaseRoot(config: LoadedCockpitConfig): string | null {
-  const candidates: string[] = [];
-  if (config.projectsRegistry?.path) {
-    // .../knowledge-base/work/projects.yaml -> .../knowledge-base
-    candidates.push(path.dirname(path.dirname(config.projectsRegistry.path)));
-  }
-  if (config.compiledMemory?.dir) {
-    // .../knowledge-base/work/compiled -> .../knowledge-base
-    candidates.push(path.dirname(path.dirname(config.compiledMemory.dir)));
-  }
-  for (const dir of candidates) {
-    try {
-      if (fs.existsSync(path.join(dir, 'learning'))) return dir;
-    } catch {
-      // ignore
-    }
-  }
-  return null;
+function findConfiguredProject(projects: readonly Project[], ref: string | undefined): Project | undefined {
+  if (!ref) return undefined;
+  const key = pathKey(ref);
+  return projects.find(p => p.name === ref || pathKey(p.path) === key);
 }
 
 function fmtShortIsoDay(raw: unknown): string {
@@ -525,97 +509,59 @@ function fmtShortIsoDay(raw: unknown): string {
   return m ? `${m[2]}-${m[3]}` : '';
 }
 
-export function readFuxiStudyItems(
-  config: LoadedCockpitConfig,
-  projects: readonly Project[],
-): JarvisStudyItem[] {
-  const kbRoot = resolveKnowledgeBaseRoot(config);
-  if (!kbRoot) return [];
+const objectOf = (v: unknown): Record<string, Record<string, unknown>> | null =>
+  v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, Record<string, unknown>>) : null;
 
-  const kbRootNorm = path.resolve(kbRoot).replace(/\\/g, '/').toLowerCase();
-  const kbParentNorm = path.dirname(kbRootNorm);
-  const wikiProject = projects.find(p => {
-    const norm = path.resolve(p.path).replace(/\\/g, '/').toLowerCase();
-    return (
-      norm === kbRootNorm
-      || norm === kbParentNorm
-      || kbRootNorm.startsWith(`${norm}/`)
-      || p.name.includes('知识库')
-    );
-  });
-
+export function readStudyItems(config: LoadedCockpitConfig, projects: readonly Project[]): JarvisStudyItem[] {
   const out: JarvisStudyItem[] = [];
-
-  // 1) Guoxue / Classical writing & literature learning (learning/progress.json)
-  const prog = safeReadJson(path.join(kbRoot, 'learning', 'progress.json'));
-  const itemsObj = prog?.items && typeof prog.items === 'object' && !Array.isArray(prog.items)
-    ? (prog.items as Record<string, Record<string, unknown>>)
-    : null;
-  if (itemsObj) {
-    const entries = Object.entries(itemsObj)
-      .filter(([, v]) => v && typeof v === 'object')
-      .sort((a, b) => Date.parse(String(b[1].updated_at ?? '')) - Date.parse(String(a[1].updated_at ?? '')));
-    const active = entries.find(([, v]) => v.status === 'learning') ?? entries[0];
-    if (active) {
-      const [itemId, val] = active;
-      const pct = typeof val.progress_pct === 'number' ? `${Math.round(val.progress_pct)}%` : '';
-      const day = fmtShortIsoDay(val.updated_at);
-      const title = KNOWN_LEARNING_TITLES[itemId] ?? itemId.replaceAll('_', ' ');
-      const parts = [pct ? `已读 ${pct}` : '', day ? `上次 ${day}` : ''].filter(Boolean);
-      const ts = Date.parse(String(val.updated_at ?? ''));
-      out.push({
-        id: 'guoxue',
-        label: '国学研习',
-        title,
-        subtitle: parts.length > 0 ? parts.join(' · ') : '继续上次停驻篇章',
-        pluginId: 'fuxi-kb',
-        pluginRoute: '#/learning',
-        ...(wikiProject ? { projectId: wikiProject.id } : {}),
-        ...(Number.isFinite(ts) ? { updatedAt: ts } : {}),
-      });
+  for (const st of config.jarvis.study) {
+    const data = safeReadJson(st.file);
+    let title = st.fallbackTitle;
+    let subtitle = st.fallbackSubtitle ?? '随时接续上次进度';
+    let ts = NaN;
+    if (st.format === 'items') {
+      // { items: { <id>: { status, progress_pct, updated_at } } }
+      const entries = Object.entries(objectOf(data?.items) ?? {})
+        .filter(([, v]) => v && typeof v === 'object')
+        .sort((a, b) => Date.parse(String(b[1].updated_at ?? '')) - Date.parse(String(a[1].updated_at ?? '')));
+      const active = entries.find(([, v]) => v.status === 'learning') ?? entries[0];
+      if (active) {
+        const [itemId, val] = active;
+        const pct = typeof val.progress_pct === 'number' ? `${Math.round(val.progress_pct)}%` : '';
+        const day = fmtShortIsoDay(val.updated_at);
+        title = st.titles[itemId] ?? itemId.replaceAll('_', ' ');
+        const parts = [pct ? `已读 ${pct}` : '', day ? `上次 ${day}` : ''].filter(Boolean);
+        subtitle = parts.length > 0 ? parts.join(' · ') : '继续上次停驻篇章';
+        ts = Date.parse(String(val.updated_at ?? ''));
+      }
+    } else {
+      // { courses: { <id>: { done: {...}, last: { stage_id, at } } } }
+      const first = Object.entries(objectOf(data?.courses) ?? {}).find(([, v]) => v && typeof v === 'object');
+      if (first) {
+        const [courseId, val] = first;
+        const last = (val.last && typeof val.last === 'object' ? val.last : {}) as Record<string, unknown>;
+        const stageId = typeof last.stage_id === 'string' && last.stage_id ? last.stage_id.toUpperCase() : 'S0';
+        const day = fmtShortIsoDay(last.at);
+        title = st.titles[courseId] ?? courseId;
+        subtitle = [`阶段 ${stageId}`, `已完成 ${Object.keys(objectOf(val.done) ?? {}).length} 节`, day ? `上次 ${day}` : ''].filter(Boolean).join(' · ');
+        ts = Date.parse(String(last.at ?? ''));
+      }
     }
-  } else {
+    if (!title) continue;
+    const project = findConfiguredProject(projects, st.project);
     out.push({
-      id: 'guoxue',
-      label: '国学研习',
-      title: '国学文心与声律研习',
-      subtitle: '随时进入研习中心继续阅读',
-      pluginId: 'fuxi-kb',
-      pluginRoute: '#/learning',
-      ...(wikiProject ? { projectId: wikiProject.id } : {}),
+      id: st.id,
+      label: st.label,
+      title,
+      subtitle,
+      ...(st.pluginId ? { pluginId: st.pluginId } : {}),
+      ...(st.pluginRoute ? { pluginRoute: st.pluginRoute } : {}),
+      ...(st.actionLabel ? { actionLabel: st.actionLabel } : {}),
+      ...(st.prompt ? { prompt: st.prompt.replaceAll('{{title}}', title).replaceAll('{{subtitle}}', subtitle) } : {}),
+      ...(project ? { projectId: project.id } : {}),
+      ...(Number.isFinite(ts) ? { updatedAt: ts } : {}),
     });
   }
-
-  // 2) Overseas / SEO course learning (learning/course_progress.json)
-  const courseProg = safeReadJson(path.join(kbRoot, 'learning', 'course_progress.json'));
-  const coursesObj = courseProg?.courses && typeof courseProg.courses === 'object' && !Array.isArray(courseProg.courses)
-    ? (courseProg.courses as Record<string, Record<string, unknown>>)
-    : null;
-  if (coursesObj) {
-    const courseEntries = Object.entries(coursesObj);
-    const first = courseEntries[0];
-    if (first) {
-      const [cid, val] = first;
-      const doneObj = val.done && typeof val.done === 'object' ? (val.done as Record<string, unknown>) : {};
-      const doneCount = Object.keys(doneObj).length;
-      const last = val.last && typeof val.last === 'object' ? (val.last as Record<string, unknown>) : {};
-      const stageId = typeof last.stage_id === 'string' && last.stage_id ? last.stage_id.toUpperCase() : 'S0';
-      const day = fmtShortIsoDay(last.at);
-      const parts = [`阶段 ${stageId}`, `已完成 ${doneCount} 节`, day ? `上次 ${day}` : ''].filter(Boolean);
-      const ts = Date.parse(String(last.at ?? ''));
-      out.push({
-        id: 'overseas',
-        label: '出海学习',
-        title: KNOWN_COURSE_TITLES[cid] ?? cid,
-        subtitle: parts.join(' · '),
-        pluginId: 'fuxi-kb',
-        pluginRoute: '#/course',
-        ...(wikiProject ? { projectId: wikiProject.id } : {}),
-        ...(Number.isFinite(ts) ? { updatedAt: ts } : {}),
-      });
-    }
-  }
-
   return out;
 }
 
@@ -625,104 +571,9 @@ function hashKey(s: string): string {
   return crypto.createHash('sha256').update(s).digest('hex').slice(0, 10);
 }
 
-function classifyCardItemForJarvis(
-  card: CockpitCardView,
-  item: CockpitCardItem,
-): {
-  include: boolean;
-  source: JarvisDecisionItem['source'];
-  category: JarvisAlertCategory;
-  severity: JarvisAlertSeverity;
-  pluginId?: string;
-  pluginRoute?: string;
-  pluginLabel?: string;
-  playbookId?: string;
-  launchLabel?: string;
-} {
-  const sid = card.sourceId.toLowerCase();
-  const cid = card.id.toLowerCase();
-  const badge = (item.badge ?? '').trim();
-  const title = item.title;
-
-  // Never surface fuxi memory / knowledge base items into L1 urgent decisions or top-bar badges (Sanctuary isolation)
-  if (sid === 'fuxi-memory' || cid.startsWith('fuxi')) {
-    return {
-      include: false,
-      source: 'fuxi',
-      category: 'exception',
-      severity: 'info',
-    };
-  }
-
-  // Linkbase: exception-first! Silence normal green overviews; surface ONLY real anomalies.
-  if (sid.startsWith('linkbase') || cid.startsWith('linkbase')) {
-    const isAnomaly =
-      item.category === 'backlink_anomaly' ||
-      item.tone === 'danger' ||
-      card.severity === 'urgent' ||
-      /异常|卡死|断崖|未回写|缺Profile|冲突|停用/.test(`${title} ${badge}`);
-    return {
-      include: isAnomaly,
-      source: 'linkbase',
-      category: item.category ?? 'backlink_anomaly',
-      severity: item.tone === 'danger' || card.severity === 'urgent' ? 'urgent' : 'warn',
-      pluginId: item.pluginId ?? 'linkbase',
-      pluginRoute: item.pluginRoute ?? '#/',
-      pluginLabel: '看外链',
-      playbookId: item.playbookId,
-      launchLabel: item.launchLabel ?? '排障发车',
-    };
-  }
-
-  // Site Data Hub: surface ONLY due reviews, ready experiments, P0/P1 growth actions, radar/health alerts
-  if (sid === 'site-data-hub' || cid.startsWith('site-hub') || cid.startsWith('site-review')) {
-    const isReadyExp = item.category === 'experiment_ready' || /可裁决/.test(`${badge} ${title}`);
-    const isDueReview = item.category === 'review_due' || /到期复盘|今日到期/.test(`${badge} ${title}`);
-    const isRadar = item.category === 'radar' || /雷达|SERP|竞品/.test(`${badge} ${title}`);
-    const isAlert = item.tone === 'danger' || item.tone === 'warn' || badge === 'P0' || badge === 'P1' || badge === '告警' || badge === '提醒';
-    const include = isReadyExp || isDueReview || isRadar || isAlert;
-    const category: JarvisAlertCategory =
-      item.category ??
-      (isReadyExp ? 'experiment_ready' : isDueReview ? 'review_due' : isRadar ? 'radar' : 'exception');
-    const severity: JarvisAlertSeverity =
-      item.tone === 'danger' || badge === 'P0' || badge === '告警' ? 'urgent' : 'warn';
-    const pluginRoute =
-      item.pluginRoute ?? (isReadyExp || isDueReview ? '#review' : isRadar ? '#radar' : '#overview');
-    return {
-      include,
-      source: 'site-data-hub',
-      category,
-      severity,
-      pluginId: item.pluginId ?? 'site-data-hub',
-      pluginRoute,
-      pluginLabel: '看数据中台',
-      playbookId:
-        item.playbookId ??
-        (isReadyExp || isDueReview ? 'launch-site-review-cli' : 'launch-daily-growth-cli'),
-      launchLabel: item.launchLabel ?? (isReadyExp || isDueReview ? '一键复盘' : '一键处理'),
-    };
-  }
-
-  // Creator Ops (WeChat Channels / Zhihu): ONLY surface urgent/warn or explicitly due today items
-  if (sid === 'wechat-channels' || sid === 'zhihu-ops' || cid.startsWith('wechat-channels') || cid.startsWith('zhihu-ops')) {
-    const isActionable =
-      item.tone === 'danger' ||
-      item.tone === 'warn' ||
-      card.severity === 'urgent' ||
-      card.severity === 'warn' ||
-      /今日|断更|复盘到期|待发表|待贴定稿/.test(`${badge} ${title}`);
-    return {
-      include: isActionable,
-      source: 'creator-ops',
-      category: item.category ?? 'creator_due',
-      severity: item.tone === 'danger' || card.severity === 'urgent' ? 'urgent' : 'warn',
-      pluginId: item.pluginId ?? 'creator-ops',
-      pluginRoute: item.pluginRoute ?? '#/',
-      pluginLabel: '看创作看板',
-      playbookId: item.playbookId ?? card.suggestedPlaybook?.playbookId,
-      launchLabel: item.launchLabel ?? '去推进',
-    };
-  }
+function classifyCardItemForJarvis(config: LoadedCockpitConfig, card: CockpitCardView, item: CockpitCardItem): JarvisItemVerdict {
+  const src = findJarvisSource(config.jarvis, card);
+  if (src) return classifyWithSource(src, card, item);
 
   // Generic connectors: surface ONLY degraded / warn / urgent items
   const include = Boolean(card.degraded) || item.tone === 'danger' || item.tone === 'warn' || card.severity === 'urgent';
@@ -762,11 +613,8 @@ export function buildJarvisSnapshot(args: {
   const sessById = new Map(args.sessions.map(s => [s.id, s]));
   const pbIds = new Set(args.playbooks.map(p => p.id));
 
-  // Locate data-hub project (google-data-analysis) if registered
-  const dataHubProject = args.projects.find(p => {
-    const norm = p.path.replace(/\\/g, '/').toLowerCase();
-    return norm.endsWith('/google-data-analysis') || p.name.toLowerCase() === 'google-data-analysis';
-  });
+  const { daily, review, siteProbe } = args.config.jarvis;
+  const reviewProject = findConfiguredProject(args.projects, review?.project);
 
   // Index today's daily-checklist runs & active tasks per projectId
   const siteLiveMap = new Map<string, { state: ButlerLiveState; taskId?: string; sessionId?: string }>();
@@ -775,9 +623,7 @@ export function buildJarvisSnapshot(args: {
 
   for (const r of args.allRuns) {
     if (!r.projectId) continue;
-    const isDailyGrowth =
-      r.playbookId === 'launch-daily-growth-cli' || r.playbookId === 'jarvis-daily-checklist';
-    if (!isDailyGrowth) continue;
+    if (r.playbookId !== daily.playbookId && r.playbookId !== 'jarvis-daily-checklist') continue;
     const rDate = formatDatePartsInTz(r.startedAt ?? r.createdAt, args.timezone).date;
     const isRelevant = rDate === todayDate || r.status === 'running';
     if (!isRelevant) continue;
@@ -843,7 +689,7 @@ export function buildJarvisSnapshot(args: {
       attentionReason = '会话等你回复';
     } else if (liveState === 'running') {
       needsAttention = true;
-      attentionReason = '每日增长执行中';
+      attentionReason = `${daily.label}执行中`;
     } else if (liveState === 'review') {
       needsAttention = true;
       attentionReason = '交付待验收';
@@ -863,7 +709,7 @@ export function buildJarvisSnapshot(args: {
       needsAttention = true;
       attentionReason = '今日待预探';
     } else if (probeStatus === 'green' && !isPassiveGreen && liveState !== 'done') {
-      // Has an active non-zero-minute daily rule today (e.g. IndieDirs W1 weekday micro-audit)
+      // Has an active non-zero-minute daily rule today
       needsAttention = true;
       attentionReason = '今日待推进';
     }
@@ -883,7 +729,7 @@ export function buildJarvisSnapshot(args: {
       liveState,
       ...(live?.taskId ? { linkedTaskId: live.taskId } : {}),
       ...(live?.sessionId ? { linkedSessionId: live.sessionId } : {}),
-      ...(pbIds.has('launch-daily-growth-cli') ? { playbookId: 'launch-daily-growth-cli' } : {}),
+      ...(pbIds.has(daily.playbookId) ? { playbookId: daily.playbookId } : {}),
     });
 
     // Promote true ALERT / ERROR site probes into L1 Decision Inbox
@@ -900,11 +746,9 @@ export function buildJarvisSnapshot(args: {
         badge: probeStatus === 'alert' ? '探针告警' : '探针异常',
         projectId: site.projectId,
         projectName: site.projectName,
-        ...(pbIds.has('launch-daily-growth-cli') ? { playbookId: 'launch-daily-growth-cli' } : {}),
+        ...(pbIds.has(daily.playbookId) ? { playbookId: daily.playbookId } : {}),
         launchLabel: '一键修复',
-        pluginId: 'site-data-hub',
-        pluginRoute: '#warroom',
-        pluginLabel: '看作战室',
+        ...siteProbe,
         liveState,
         ...(live?.taskId ? { linkedTaskId: live.taskId } : {}),
         ...(live?.sessionId ? { linkedSessionId: live.sessionId } : {}),
@@ -932,10 +776,9 @@ export function buildJarvisSnapshot(args: {
   let readyExpCount = 0;
 
   for (const card of args.cards) {
-    // Hard Sanctuary rule: fuxi-memory / fuxi-kb NEVER enters L1 decisions or top-bar badge, even when degraded
-    const cardSid = card.sourceId.toLowerCase();
-    const cardCid = card.id.toLowerCase();
-    if (cardSid === 'fuxi-memory' || cardCid.startsWith('fuxi')) continue;
+    // Quiet sources never enter L1 decisions or the top-bar badge, not even when degraded
+    const src = findJarvisSource(args.config.jarvis, card);
+    if (src?.quiet) continue;
 
     if (card.degraded) {
       pushDecision({
@@ -953,20 +796,13 @@ export function buildJarvisSnapshot(args: {
 
     const items = card.items ?? [];
     if (items.length === 0) {
-      // Card without items only enters L1 if severity is urgent (or linkbase/creator warn)
-      const isFuxi = card.sourceId.toLowerCase() === 'fuxi-memory' || card.id.toLowerCase().startsWith('fuxi');
-      if (!isFuxi && card.severity === 'urgent') {
-        const src: JarvisDecisionItem['source'] = card.sourceId.startsWith('linkbase')
-          ? 'linkbase'
-          : card.sourceId === 'site-data-hub'
-            ? 'site-data-hub'
-            : card.sourceId === 'wechat-channels' || card.sourceId === 'zhihu-ops'
-              ? 'creator-ops'
-              : 'cockpit';
+      // Card without items only enters L1 if severity is urgent
+      if (card.severity === 'urgent') {
+        const srcId = src?.id ?? 'cockpit';
         pushDecision({
-          id: `${src}:${card.id}:urgent`,
-          source: src,
-          category: src === 'linkbase' ? 'backlink_anomaly' : 'exception',
+          id: `${srcId}:${card.id}:urgent`,
+          source: srcId,
+          category: src?.category ?? 'exception',
           severity: 'urgent',
           title: card.title,
           detail: card.summary,
@@ -978,13 +814,9 @@ export function buildJarvisSnapshot(args: {
                 launchLabel: card.suggestedPlaybook.label,
               }
             : {}),
-          ...(src === 'linkbase'
-            ? { pluginId: 'linkbase', pluginRoute: '#/', pluginLabel: '看外链' }
-            : src === 'site-data-hub'
-              ? { pluginId: 'site-data-hub', pluginRoute: '#overview', pluginLabel: '看数据中台' }
-              : src === 'creator-ops'
-                ? { pluginId: 'creator-ops', pluginRoute: '#/', pluginLabel: '看创作看板' }
-                : {}),
+          ...(src?.pluginId ? { pluginId: src.pluginId } : {}),
+          ...(src?.pluginRoute ? { pluginRoute: src.pluginRoute } : {}),
+          ...(src?.pluginLabel ? { pluginLabel: src.pluginLabel } : {}),
           updatedAt: card.updatedAt ?? args.now,
         });
       }
@@ -992,7 +824,7 @@ export function buildJarvisSnapshot(args: {
     }
 
     for (const item of items) {
-      const cls = classifyCardItemForJarvis(card, item);
+      const cls = classifyCardItemForJarvis(args.config, card, item);
       if (!cls.include) continue;
       if (cls.category === 'review_due') dueReviewCount += 1;
       if (cls.category === 'experiment_ready') readyExpCount += 1;
@@ -1000,9 +832,7 @@ export function buildJarvisSnapshot(args: {
       const proj = item.projectId ? projectById.get(item.projectId) : undefined;
       const effectiveProjectId =
         proj?.id ??
-        (cls.source === 'site-data-hub' && (cls.category === 'review_due' || cls.category === 'experiment_ready')
-          ? dataHubProject?.id
-          : undefined);
+        (cls.useReviewProject ? reviewProject?.id : undefined);
       const effectiveProject = effectiveProjectId ? projectById.get(effectiveProjectId) : undefined;
       const validPbId = cls.playbookId && pbIds.has(cls.playbookId) ? cls.playbookId : undefined;
 
@@ -1052,40 +882,39 @@ export function buildJarvisSnapshot(args: {
   activeDecisions.sort((a, b) => sevRank(b.severity) - sevRank(a.severity) || b.updatedAt - a.updatedAt);
   const trimmedDecisions = activeDecisions.slice(0, MAX_DECISIONS);
 
-  // 3. Build Data Hub Review Launch summary
+  // 3. Review strip: shown when a review project is configured and registered, or something is due
   const reviewLaunch: JarvisReviewLaunch | undefined =
-    dataHubProject || dueReviewCount > 0 || readyExpCount > 0
+    reviewProject || dueReviewCount > 0 || readyExpCount > 0
       ? {
+          label: review?.label ?? '定时复盘',
           dueCount: dueReviewCount,
           readyExperimentsCount: readyExpCount,
           summary:
-            dueReviewCount > 0 || readyExpCount > 0
-              ? [
-                  dueReviewCount > 0 ? `${dueReviewCount} 站到期复盘` : '',
-                  readyExpCount > 0 ? `${readyExpCount} 项实验可裁决` : '',
-                ]
-                  .filter(Boolean)
-                  .join(' · ')
-              : '今日无到期复盘，可按需在数据中台巡检',
-          ...(dataHubProject ? { projectId: dataHubProject.id } : {}),
-          ...(pbIds.has('launch-site-review-cli') ? { playbookId: 'launch-site-review-cli' } : {}),
-          pluginId: 'site-data-hub',
-          pluginRoute: '#review',
+            [
+              dueReviewCount > 0 ? `${dueReviewCount} 站到期复盘` : '',
+              readyExpCount > 0 ? `${readyExpCount} 项实验可裁决` : '',
+            ]
+              .filter(Boolean)
+              .join(' · ') || (review?.idleSummary ?? '今日无到期复盘'),
+          ...(reviewProject ? { projectId: reviewProject.id } : {}),
+          ...(review?.playbookId && pbIds.has(review.playbookId) ? { playbookId: review.playbookId } : {}),
+          ...(review?.playbookParams ? { playbookParams: review.playbookParams } : {}),
+          ...(review?.pluginId ? { pluginId: review.pluginId } : {}),
+          ...(review?.pluginRoute ? { pluginRoute: review.pluginRoute } : {}),
+          ...(review?.pluginLabel ? { pluginLabel: review.pluginLabel } : {}),
         }
       : undefined;
 
   // 4. Build Serene Sanctuary Study Items (ZERO badges, ZERO alerts!)
-  const study = readFuxiStudyItems(args.config, args.projects);
+  const study = readStudyItems(args.config, args.projects);
 
-  // 5. Build Per-Plugin Converged Badges (fuxi-kb ALWAYS 0 / none!)
-  const pluginBadges: Record<string, JarvisPluginBadge> = {
-    'site-data-hub': { pluginId: 'site-data-hub', count: 0, tone: 'none' },
-    linkbase: { pluginId: 'linkbase', count: 0, tone: 'none' },
-    'creator-ops': { pluginId: 'creator-ops', count: 0, tone: 'none' },
-    'fuxi-kb': { pluginId: 'fuxi-kb', count: 0, tone: 'none' },
-  };
+  // 5. Build Per-Plugin Converged Badges (quiet plugins always stay at 0 / none)
+  const quietPlugins = new Set(args.config.plugins.filter(p => p.quiet).map(p => p.id));
+  const pluginBadges: Record<string, JarvisPluginBadge> = Object.fromEntries(
+    args.config.plugins.map(p => [p.id, { pluginId: p.id, count: 0, tone: 'none' } as JarvisPluginBadge]),
+  );
   for (const d of trimmedDecisions) {
-    if (!d.pluginId || d.pluginId === 'fuxi-kb') continue;
+    if (!d.pluginId || quietPlugins.has(d.pluginId)) continue;
     const entry = pluginBadges[d.pluginId] ?? { pluginId: d.pluginId, count: 0, tone: 'none' };
     entry.count += 1;
     if (d.severity === 'urgent') entry.tone = 'danger';
@@ -1178,6 +1007,7 @@ export function projectJarvisForMobile(
     ...(jarvis.reviewLaunch
       ? {
           reviewLaunch: {
+            label: scrub(jarvis.reviewLaunch.label) ?? '',
             dueCount: jarvis.reviewLaunch.dueCount,
             readyExperimentsCount: jarvis.reviewLaunch.readyExperimentsCount,
             summary: scrub(jarvis.reviewLaunch.summary) ?? '',
@@ -1185,7 +1015,7 @@ export function projectJarvisForMobile(
             ...(jarvis.reviewLaunch.playbookId && mobilePlaybookIds.has(jarvis.reviewLaunch.playbookId)
               ? { playbookId: jarvis.reviewLaunch.playbookId }
               : {}),
-            // pluginId / pluginRoute omitted on mobile
+            // playbookParams / plugin link omitted on mobile
           },
         }
       : {}),
@@ -1196,7 +1026,7 @@ export function projectJarvisForMobile(
       subtitle: scrub(st.subtitle) ?? '',
       ...(st.projectId ? { projectId: st.projectId } : {}),
       ...(st.updatedAt ? { updatedAt: st.updatedAt } : {}),
-      // pluginId / pluginRoute omitted on mobile
+      // plugin link / prompt omitted on mobile
     })),
     // pluginBadges omitted on mobile
   };

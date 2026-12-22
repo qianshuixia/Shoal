@@ -773,7 +773,7 @@ export const DEFAULT_DELEGATION_RULES = [
   '### 能力与额度池',
   '- Claude（Claude Code 独立池 / Antigravity `3p` 共享池）：长于拆解设计、多步重构、前端视觉动效、代码评审与写作；弱项：易改不全或未验先报、不能生图、安全类易拦。',
   '- Codex（OpenAI 独立池）：最严谨，长于接口已定的后端/算法/迁移/批量改造、排障与代码评审；弱项：照字面执行、少反问、汇报密、审美弱、普通权限沙箱无网络。',
-  '- Antigravity（`Gemini` 主池 + `3p` Claude/GPT 池）：Gemini 长于独立方案、多模态、全库通读与交互文案，但最易编造行号和结论须核实；同时自带 `3p` 池可直接跑 Claude 只读评审。浏览器统一走 ego lite。',
+  '- Antigravity（`Gemini` 主池 + `3p` Claude/GPT 池）：Gemini 长于独立方案、多模态、全库通读与交互文案，但最易编造行号和结论须核实；同时自带 `3p` 池可直接跑 Claude 只读评审。',
   '',
   '### 委派门槛与验收',
   '- 按「模型家族」计数：同次多方评审每家族至多一方；允许同宿主异模型家族（如 agy-Gemini 派 agy-Claude）。',
@@ -797,7 +797,7 @@ export const DEFAULT_DELEGATION_RULES = [
   '- 主动评审：动手前涉跨模块/迁移/安全/计费/权限/公开接口；交付前超约 300 行/跨多模块/难回滚；用户说「评审一下/三方评审」。高风险或点名做三方，其余中等改动请一位。',
   '- 裁决：仅后果严重且说得出触发路径（算错钱、丢数据、越权泄露、发错消息、发布事故、不达验收）才为 BLOCKING；同类缺陷同步写成类型检查或守卫测试。',
   '- 轮次：不设上限。改了 BLOCKING 必须送复核，直到没有 BLOCKING 或新一轮没有新信息；每轮要带新改动、新证据或更具体的问题。同一条连续两轮未关闭，先请评审者写清触发路径和期望结果再改；双方补过证据仍谈不拢的分歧才交用户拍板。单个评审会话满 4 轮就新开一个并附历史结论，第 5 轮时向用户简报一次，不停下等。',
-  '- 格式：公开发布按 `agy-prepublish-review` 以最终文本 PASS 为准，brief 指定格式（如 `VERDICT: PASS/FAIL`）优先。',
+  '- 格式：公开发布以最终待发文本 PASS 为准，brief 指定格式（如 `VERDICT: PASS/FAIL`）优先。',
   '- 三方步骤：写项目内自包含 brief → 并行派另两家族 → 等待期间主会话先独立写结论防被带偏 → 收齐逐条裁决、`shoal done` 关闭并汇总各方结论、分歧与取舍。',
 ].join('\n');
 export const DEFAULT_SETTINGS: Settings = { aiTitles: false, closeAction: 'tray', autoDelegate: true, richOutputHints: true };
@@ -3224,6 +3224,8 @@ export type CockpitPluginServiceState = 'stopped' | 'starting' | 'running' | 'ex
 export interface CockpitPluginView {
   id: string;
   name: string;
+  shortName?: string; // tab label; falls back to name
+  quiet?: boolean; // never shows a status dot or a count
   description?: string;
   icon?: CockpitPluginIcon;
   order: number;
@@ -3238,7 +3240,7 @@ export interface CockpitPluginView {
 
 export interface JarvisDecisionItem {
   id: string; // canonical dedupe key: `${source}:${entityId}:${issueType}`
-  source: 'site-data-hub' | 'linkbase' | 'creator-ops' | 'site-probe' | 'fuxi' | 'cockpit';
+  source: string; // 'site-probe', 'cockpit', or an id from jarvis.sources in cockpit.json
   category: JarvisAlertCategory;
   severity: JarvisAlertSeverity;
   title: string;
@@ -3281,12 +3283,14 @@ export interface JarvisLaunchpadSite {
 }
 
 export interface JarvisStudyItem {
-  id: 'guoxue' | 'overseas';
+  id: string;
   label: string;
   title: string;
   subtitle: string;
   pluginId?: string; // desktop-only; omitted on mobile
   pluginRoute?: string; // desktop-only; omitted on mobile
+  actionLabel?: string;
+  prompt?: string; // desktop-only; omitted on mobile
   projectId?: string;
   updatedAt?: number;
 }
@@ -3298,11 +3302,14 @@ export interface JarvisPluginBadge {
 }
 
 export interface JarvisReviewLaunch {
+  label: string;
   dueCount: number;
   readyExperimentsCount: number;
   summary: string;
   projectId?: string;
   playbookId?: string;
+  playbookParams?: Record<string, unknown>; // desktop-only; omitted on mobile
+  pluginLabel?: string; // desktop-only; omitted on mobile
   pluginId?: string; // desktop-only; omitted on mobile
   pluginRoute?: string; // desktop-only; omitted on mobile
 }
