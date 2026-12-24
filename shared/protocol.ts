@@ -2072,6 +2072,8 @@ export function composeSessionInstructions(opts: {
   return parts.length > 0 ? parts.join('\n\n') : undefined;
 }
 
+const READ_ONLY_LIMITS = '- 本会话由 Shoal 按只读权限启动，写文件和不在只读名单里的命令会被拦截（git status / diff / log / show 等可用；Pi 只有读文件和搜索）。被拦截时不要换写法重试；需要跑测试或执行脚本才能确认的，标「未验证」并写明要主任务跑什么命令。';
+
 // First prompt of a delegated task; `review` makes it a read-only reviewer, `plan` a read-only advisor.
 export function delegationPrompt(parent: { title: string; agent: AgentKind }, brief: string, opts?: { mode?: DelegationMode }): string {
   const safeTitle = stripUnsafeControlChars(parent.title).replace(/\s+/g, ' ').trim() || '主任务';
@@ -2081,6 +2083,7 @@ export function delegationPrompt(parent: { title: string; agent: AgentKind }, br
       `你是任务「${safeTitle}」（${agentLabel(parent.agent)}）请来的独立方案顾问。只按下面「任务」里给的问题和背景出方案。`,
       '',
       '- 只读：不修改、创建或删除项目文件，不提交，不安装依赖，不运行会改动工作区或外部状态的命令；可以读文件、搜索、运行只读检查（若任务说明禁用工具则不调工具）。',
+      READ_ONLY_LIMITS,
       '- 独立出方案：不要猜主任务倾向哪种做法；需要时自己读代码和资料核实现状。任务给了现有版本请你改进的（例如界面文案），在回复里给出替代版本和理由，不直接改文件。',
       '- 用一条回复交付：先写推荐方案和理由，再写考虑过的其他做法和取舍、主要风险和还没定的问题（若任务说明指定了专门输出格式，以任务说明为准）。关键判断写依据（文件:行号、命令输出或来源链接），没核实的标「未验证」。这条回复会自动送回主任务，不需要你自己回传。',
       '- 需要更多信息就在回复里提问并结束本轮，主任务会补充。',
@@ -2095,6 +2098,7 @@ export function delegationPrompt(parent: { title: string; agent: AgentKind }, br
       `你是任务「${safeTitle}」（${agentLabel(parent.agent)}）请来的独立评审者。只按下面「任务」里给的评审对象和角度评审。`,
       '',
       '- 只读：不修改、创建或删除项目文件，不提交，不安装依赖，不运行会改动工作区或外部状态的命令；可以读文件、搜索、运行只读检查（若任务说明明确要求不使用工具，则严禁调用任何工具）。',
+      READ_ONLY_LIMITS,
       '- 用一条回复交付：默认第一行写「结论：PASS」或「结论：FAIL」，然后列 BLOCKING 和 NON-BLOCKING；若下面「任务」指定了专门输出格式（例如 `VERDICT: PASS` / `FAIL`），严格以任务说明为准。有 BLOCKING 就是 FAIL。每条写依据（文件:行号、命令输出或来源链接），没核实的标「未验证」。这条回复会自动送回主任务，不需要你自己回传。',
       '- BLOCKING 只放后果严重、并且说得出怎么发生的问题，例如算错钱、丢数据、越权或泄露、发错消息、发布出事故、达不到任务里的验收标准；任务另给了标准的按任务。其余都放 NON-BLOCKING（建议）。',
       '- 需要更多信息就在回复里提问并结束本轮，主任务会补充。',

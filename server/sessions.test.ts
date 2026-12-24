@@ -506,6 +506,8 @@ describe('agy hook filtering, intermediate Stop, and self-healing resume', () =>
     const untrusted = [hooks, `${fwd(state)}/collab/p1`];
     expect(agyPrimaryWorkspaces(game, state, untrusted, collab)).toBe(true);
     expect(agyPrimaryWorkspaces(game, state, [...untrusted, `${fwd(state)}/agy-instructions`], collab)).toBe(true);
+    // A read-only reviewer also carries the guard folder.
+    expect(agyPrimaryWorkspaces(game, state, [...untrusted, `${fwd(state)}/agy-readonly`], collab)).toBe(true);
     // ...but not when the collab folder is another project's, missing, or joined by a folder Shoal did not add.
     expect(agyPrimaryWorkspaces(game, state, untrusted, collab.replace('p1', 'p2'))).toBe(false);
     expect(agyPrimaryWorkspaces(game, state, untrusted)).toBe(false);

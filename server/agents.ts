@@ -40,6 +40,7 @@ export function shortPath(p: string): string {
 }
 
 export const ROOT = path.resolve(import.meta.dirname, '..');
+const READONLY_GUARD = shortPath(path.join(ROOT, 'hooks', 'readonly-guard.mjs')).replaceAll('\\', '/');
 export const NOTIFY = shortPath(path.join(ROOT, 'hooks', 'notify.mjs')).replaceAll('\\', '/');
 const STATUSLINE = shortPath(path.join(ROOT, 'hooks', 'statusline.mjs')).replaceAll('\\', '/');
 // The desktop app's hooks run on its bundled Node: the user's machine may have none on PATH. A checkout keeps `node`.
@@ -179,6 +180,11 @@ export function formatHookCommand(agent: string, ev: string, node = NODE, notify
 export function formatStatusLineCommand(agent: string, node = NODE, statusline = STATUSLINE): string {
   if (UNSAFE_HOOK_NODE_RE.test(node) || UNSAFE_HOOK_SCRIPT_RE.test(statusline)) return `shoal-statusline ${agent}`;
   return `${node} "${statusline}" ${agent}`;
+}
+// PreToolUse guard of delegated reviewers and advisors (see hooks/readonly-policy.mjs).
+export function formatReadOnlyGuardCommand(agent: string, node = NODE, guard = READONLY_GUARD): string {
+  if (UNSAFE_HOOK_NODE_RE.test(node) || UNSAFE_HOOK_SCRIPT_RE.test(guard)) return `shoal-readonly-guard ${agent}`;
+  return `${node} "${guard}" ${agent}`;
 }
 const hookCmd = (agent: string, ev: string) => formatHookCommand(agent, ev);
 // agy hooks and statusLine always invoke the PATH-resolved `shoal-hook` / `shoal-statusline` wrappers in `<stateDir>/bin`,
@@ -527,6 +533,9 @@ function writeNodeShim(binDir: string, name: string, scriptName: string): void {
   }
 }
 
+// Workspace folder that adds the read-only guard hook to an agy session.
+export const AGY_READONLY_DIR = 'agy-readonly';
+
 // Writes the per-agent hook config files and shoal CLI/hook shims into the state dir (idempotent).
 export function writeHookFiles(stateDir: string): void {
   const binDir = path.join(stateDir, 'bin');
@@ -534,13 +543,14 @@ export function writeHookFiles(stateDir: string): void {
   fs.mkdirSync(binDir, { recursive: true });
   fs.mkdirSync(collabDir, { recursive: true });
 
-  for (const script of ['shoal-cli.mjs', 'notify.mjs', 'statusline.mjs', 'pi-extension.mjs']) {
+  for (const script of ['shoal-cli.mjs', 'notify.mjs', 'statusline.mjs', 'pi-extension.mjs', 'readonly-guard.mjs', 'readonly-policy.mjs']) {
     const src = path.join(ROOT, 'hooks', script);
     if (fs.existsSync(src)) fs.copyFileSync(src, path.join(binDir, script));
   }
   writeNodeShim(binDir, 'shoal', 'shoal-cli.mjs');
   writeNodeShim(binDir, 'shoal-hook', 'notify.mjs');
   writeNodeShim(binDir, 'shoal-statusline', 'statusline.mjs');
+  writeNodeShim(binDir, 'shoal-readonly-guard', 'readonly-guard.mjs');
 
   const hooks: Record<string, unknown> = {};
   for (const ev of CLAUDE_EVENTS) hooks[ev] = [{ hooks: [{ type: 'command', command: hookCmd('claude', ev), timeout: 5 }] }];
@@ -551,6 +561,13 @@ export function writeHookFiles(stateDir: string): void {
   // (--settings wins), so it runs that for us: see userStatusLine and hooks/statusline.mjs.
   const statusLine = { type: 'command', command: formatStatusLineCommand('claude') };
   fs.writeFileSync(path.join(stateDir, 'claude-hooks.json'), JSON.stringify({ hooks, statusLine }, null, 2));
+  // Delegated reviewers and advisors load these files instead: the same hooks plus the read-only guard on every tool.
+  // Both CLIs let the call through when a hook times out, so the limit leaves room for a slow Node start.
+  const guard = (command: string) => [{ matcher: '*', hooks: [{ type: 'command', command, timeout: 60 }] }];
+  fs.writeFileSync(
+    path.join(stateDir, 'claude-readonly-hooks.json'),
+    JSON.stringify({ hooks: { ...hooks, PreToolUse: guard(formatReadOnlyGuardCommand('claude')) }, statusLine }, null, 2),
+  );
 
   // Earlier versions synced a shoal-collab skill for agy; it now gets its instructions like the other CLIs (see buildLaunch).
   fs.rmSync(path.join(stateDir, 'agy-hooks', '.agents', 'skills', 'shoal-collab'), { recursive: true, force: true });
@@ -563,6 +580,13 @@ export function writeHookFiles(stateDir: string): void {
   const dir = path.join(stateDir, 'agy-hooks', '.agents');
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'hooks.json'), JSON.stringify({ workbench: agy }, null, 2));
+  // A folder of its own, so ordinary agy sessions do not start the guard on every tool call.
+  const guardDir = path.join(stateDir, AGY_READONLY_DIR, '.agents');
+  fs.mkdirSync(guardDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(guardDir, 'hooks.json'),
+    JSON.stringify({ 'workbench-readonly': { PreToolUse: guard('shoal-readonly-guard agy') } }, null, 2),
+  );
   const agySl = agyUserStatusLine();
   const agyStatusLine = {
     type: 'command',
@@ -572,6 +596,11 @@ export function writeHookFiles(stateDir: string): void {
     padding: agySl.padding,
   };
   fs.writeFileSync(path.join(stateDir, 'agy-settings.json'), JSON.stringify({ statusLine: agyStatusLine }, null, 2));
+  // The deny rule holds even if agy cannot run the guard (it lets a call through when a hook fails to start).
+  fs.writeFileSync(
+    path.join(stateDir, 'agy-readonly-settings.json'),
+    JSON.stringify({ statusLine: agyStatusLine, permissions: { deny: ['write_file(*)'] } }, null, 2),
+  );
 }
 
 export function preparePrompt(prompt: string, sessionId: string, stateDir: string): string {
@@ -1491,6 +1520,7 @@ export function buildLaunch(opts: {
   instructionsDir?: string; // custom directory for agy per-role AGENTS.md (avoids overwriting shared agy-instructions)
   instructions?: string; // standing instructions for the session (the fake agent ignores them)
   readOnly?: boolean; // true = enforce CLI-native read-only mode where supported (claude plan+disallowedTools, codex -s read-only)
+  readOnlyGuard?: boolean; // with readOnly: delegated reviewers/advisors, held to hooks/readonly-policy.mjs in claude and agy
   permissionMode?: PermissionMode; // default 'full'; 'normal' omits skip-permission flags
   peerAuthFile?: string; // session-scoped ephemeral peer auth file path (non-secret pointer for Codex shell_environment_policy)
   logFile?: string; // per-session `--log-file` path for agy (isolates concurrent startup/experiment logs)
@@ -1499,13 +1529,19 @@ export function buildLaunch(opts: {
   const { agent, sessionId, stateDir, resume, model, reasoningEffort, collabDir, extraDirs, instructionsDir, readOnly, peerAuthFile, logFile, cliMeta } = opts;
   const instructions = opts.instructions !== undefined ? stripUnsafeControlChars(opts.instructions) : undefined;
   const fullAccess = opts.permissionMode !== 'normal' && !readOnly;
+  const guarded = Boolean(readOnly && opts.readOnlyGuard);
   const prompt = resume ? '' : preparePrompt(opts.prompt, sessionId, stateDir);
   const dirs = (extraDirs ?? []).filter(Boolean);
   switch (agent) {
     case 'claude': {
       const native = resume ?? crypto.randomUUID();
-      const args = [resume ? '--resume' : '--session-id', native, '--settings', path.join(stateDir, 'claude-hooks.json').replaceAll('\\', '/')];
-      if (readOnly) {
+      const args = [resume ? '--resume' : '--session-id', native, '--settings', path.join(stateDir, guarded ? 'claude-readonly-hooks.json' : 'claude-hooks.json').replaceAll('\\', '/')];
+      if (guarded) {
+        // The guard approves read-only calls (git included); dontAsk denies the rest instead of waiting for an answer.
+        // Not plan mode: there a hook cannot approve shell commands. --disallowedTools takes every word up to the next
+        // flag, so another flag must follow it or it swallows the prompt.
+        args.push('--disallowedTools', 'Edit', 'Write', 'NotebookEdit', 'ExitPlanMode', '--permission-mode', 'dontAsk');
+      } else if (readOnly) {
         args.push('--permission-mode', 'plan', '--disallowedTools', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'Bash', 'ExitPlanMode');
       } else if (fullAccess) {
         args.push(FULL_ACCESS.claude);
@@ -1585,7 +1621,8 @@ export function buildLaunch(opts: {
     }
     case 'agy': {
       const args = resume ? ['--conversation', resume] : [];
-      args.push('--settings', path.join(stateDir, 'agy-settings.json').replaceAll('\\', '/'), '--add-dir', path.join(stateDir, 'agy-hooks'));
+      args.push('--settings', path.join(stateDir, guarded ? 'agy-readonly-settings.json' : 'agy-settings.json').replaceAll('\\', '/'), '--add-dir', path.join(stateDir, 'agy-hooks'));
+      if (guarded) args.push('--add-dir', path.join(stateDir, AGY_READONLY_DIR));
       if (collabDir) {
         fs.mkdirSync(collabDir, { recursive: true });
         args.push('--add-dir', collabDir);
@@ -1667,6 +1704,7 @@ export function buildLaunch(opts: {
       return { file: process.execPath, args, nativeSessionId: resume ?? null };
     }
     default: {
+      if (guarded) throw new Error(`${agent} 没有只读模式，不能用于只读评审或方案任务`);
       const target = cliMeta?.path ?? cliMeta?.command ?? agent;
       const modeArgs = fullAccess ? (cliMeta?.fullAccessArgs ?? []) : (cliMeta?.normalArgs ?? []);
       const args = [...modeArgs];

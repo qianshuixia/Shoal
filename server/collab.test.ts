@@ -935,6 +935,39 @@ describe('cross-CLI delegation', () => {
     }
   });
 
+  it('reviewers and advisors are spawned read-only, also when resumed; the main task and executors are not', async () => {
+    process.env.WORKBENCH_FAKE_AGENT = '1';
+    const spawnSpy = vi.spyOn(SessionManager.prototype, 'spawn');
+    const flags = (taskId: string) => spawnSpy.mock.calls.map(c => c[0]).filter(o => o.taskId === taskId)
+      .map(o => [o.readOnly ?? false, o.readOnlyGuard ?? false]);
+    const h = await setupHarness();
+    try {
+      const p = (await h.api('POST', '/api/projects', { name: 'RO', path: h.projDir })).json;
+      const main = await startMain(h, p.id, 'Main RO');
+      for (const mode of ['review', 'plan'] as const) {
+        const child = childOf(h, (await delegate(h, main, { title: mode, note: 'look', [mode]: true })).json.task.id);
+        const id = child.task.id;
+        expect(flags(id), mode).toEqual([[true, true]]);
+        child.rec.emitExit(0);
+        expect((await h.api('POST', `/api/tasks/${id}/resume`, { fresh: true })).status).toBe(200);
+        expect(flags(id), mode).toEqual([[true, true], [true, true]]);
+      }
+      const ui = await h.api('POST', `/api/tasks/${main.id}/review`, { agent: 'fake' });
+      expect(flags(ui.json.task.id)).toEqual([[true, true]]);
+      // A CLI without a read-only mode cannot take over a reviewer; the running session stays as it is.
+      const set = await h.api('POST', '/api/settings', { customClis: [{ id: 'mycli', label: 'My CLI', command: process.execPath }] });
+      expect(set.status).toBe(200);
+      const sw = await h.api('POST', `/api/tasks/${ui.json.task.id}/switch`, { agent: 'mycli' });
+      expect([sw.status, sw.json.error]).toEqual([400, '只读评审和方案任务只能换到支持只读模式的 CLI']);
+      expect(flags(ui.json.task.id)).toHaveLength(1);
+      const exec = childOf(h, (await delegate(h, main, { title: 'Exec', note: 'do it' })).json.task.id);
+      expect(flags(exec.task.id)).toEqual([[false, false]]);
+      expect(flags(main.id)).toEqual([[false, false]]);
+    } finally {
+      await h.close();
+    }
+  });
+
   it('shoal delegate --plan makes a read-only advisor child whose plan comes back to merge, never as work to accept', { timeout: 120_000 }, async () => {
     process.env.WORKBENCH_FAKE_AGENT = '1';
     const h = await setupHarness();

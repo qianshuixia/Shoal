@@ -869,6 +869,11 @@ export function createApp(cfg: AppConfig) {
     });
   }
 
+  // Reviewers and advisors are read-only by launch flags, not only by their brief; every spawn of the task goes through here.
+  function delegatedReadOnly(task: Pick<Task, 'delegation'>): { readOnly?: true; readOnlyGuard?: true } {
+    return task.delegation?.mode ? { readOnly: true, readOnlyGuard: true } : {};
+  }
+
   // Resolves the effective permission mode for a task spawn:
   // - Explicit mode from caller (e.g. parent -> child delegation / peer spawn) wins.
   // - Delegated child tasks inherit their parent's live session (or parent task's) permission mode.
@@ -935,7 +940,7 @@ export function createApp(cfg: AppConfig) {
     try {
       session = sessions.spawn({
         taskId: task.id, projectId: project.id, agent, cwd: project.path, prompt, model, reasoningEffort,
-        permissionMode, cliMeta,
+        permissionMode, cliMeta, ...delegatedReadOnly(task),
         instructions: delegationInstructions(task),
         cols: typeof body.cols === 'number' ? body.cols : undefined,
         rows: typeof body.rows === 'number' ? body.rows : undefined,
@@ -1076,7 +1081,7 @@ export function createApp(cfg: AppConfig) {
     try {
       session = sessions.spawn({
         taskId: task.id, projectId: project.id, agent: merged.agent, cwd: project.path, model, reasoningEffort,
-        permissionMode, cliMeta, instructions: delegationInstructions(merged),
+        permissionMode, cliMeta, ...delegatedReadOnly(merged), instructions: delegationInstructions(merged),
         prompt: o.prompt, resume: o.resume, cols: o.cols, rows: o.rows,
       });
     } catch (e) {
@@ -1294,6 +1299,7 @@ export function createApp(cfg: AppConfig) {
     const first = store.getTask(id);
     if (!first) throw new HttpError(404, '任务不存在');
     if (first.roomId) throw new HttpError(409, '群聊成员的 CLI 绑定请在「职位工牌」中调整');
+    if (first.delegation?.mode && !isDeepAgent(agent)) throw new HttpError(400, '只读评审和方案任务只能换到支持只读模式的 CLI');
     const project = store.getProject(first.projectId);
     if (!project) throw new HttpError(400, '项目不存在');
     if (switching.has(id)) throw new HttpError(409, '正在换 agent');

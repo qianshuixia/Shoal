@@ -9,7 +9,7 @@ import type { AgentKind, HookBody, InteractiveInputReason, InteractiveKey, Pendi
 
 const { Terminal: HeadlessTerminal } = xtermHeadless;
 import { formatCoalescedDelegations, isDeepAgent, isSingleLineSlashCommand, MAX_INTERACTIVE_TEXT, stripUnsafeControlChars } from '../shared/protocol.ts';
-import { agyConversationState, agySessionLogFile, agyTranscriptFile, agyUserStatusLine, buildLaunch, codexPeerAuthPolicy, pruneAgyLogs, userStatusLine } from './agents.ts';
+import { AGY_READONLY_DIR, agyConversationState, agySessionLogFile, agyTranscriptFile, agyUserStatusLine, buildLaunch, codexPeerAuthPolicy, pruneAgyLogs, userStatusLine } from './agents.ts';
 import type { LaunchCliMeta } from './agents.ts';
 import { isAgyTranscriptTerminalError, readAgyCompletedTurnReply } from './cards.ts';
 import { feedbackMatchesUserText } from '../shared/textMatch.ts';
@@ -650,6 +650,7 @@ export interface SpawnOptions {
   instructionsDir?: string; // custom directory for agy per-role AGENTS.md
   extraDirs?: string[]; // additional workspace folders granted via --add-dir
   readOnly?: boolean; // enforce CLI-native read-only mode where supported
+  readOnlyGuard?: boolean; // with readOnly: add the PreToolUse guard for delegated reviewers/advisors (see buildLaunch)
   disablePeerToken?: boolean; // do not issue WORKBENCH_PEER_TOKEN / collab env (used by room bots)
   permissionMode?: PermissionMode; // default 'full'; 'normal' omits skip-permission flags
   cliMeta?: LaunchCliMeta; // resolved executable & flags for generic/custom CLIs
@@ -705,7 +706,7 @@ export function agyPrimaryWorkspaces(
     const child = p.slice(instrBase.length + 1);
     return /^[0-9a-f]{8}$/.test(child);
   };
-  const ours = new Set([hooks, instrBase, ...anchorDirs]);
+  const ours = new Set([hooks, normPath(path.join(stateDir, AGY_READONLY_DIR)), instrBase, ...anchorDirs]);
   return [...have].every(p => ours.has(p) || isOwnInstructionsDir(p));
 }
 
@@ -1839,7 +1840,7 @@ export class SessionManager {
         resume: o.resume, model: o.model, reasoningEffort: o.reasoningEffort, collabDir,
         extraDirs: o.extraDirs, instructionsDir: o.instructionsDir,
         instructions: effectiveInstructions,
-        readOnly: o.readOnly,
+        readOnly: o.readOnly, readOnlyGuard: o.readOnlyGuard,
         permissionMode, peerAuthFile, logFile: agyLogFile, cliMeta: o.cliMeta,
       });
       const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !ENV_STRIP.test(k))) as Record<string, string>;

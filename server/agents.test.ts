@@ -387,6 +387,75 @@ describe('agy hook and settings files', () => {
   });
 });
 
+describe('read-only guard of delegated reviewers', () => {
+  const launch = (agent: 'claude' | 'codex' | 'agy' | 'pi', o: { readOnlyGuard?: boolean; resume?: string } = {}) =>
+    buildLaunch({ agent, sessionId: 's', prompt: 'review', stateDir, readOnly: true, permissionMode: 'full', ...o }).args;
+  const addDirs = (args: string[]) => args.flatMap((v, i) => (v === '--add-dir' ? [args[i + 1]] : []));
+
+  it('writes the guard hook for claude and agy without touching the files ordinary sessions load', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-guard-'));
+    try {
+      writeHookFiles(dir);
+      const read = (...p: string[]) => JSON.parse(fs.readFileSync(path.join(dir, ...p), 'utf8'));
+      const normal = read('claude-hooks.json');
+      const guarded = read('claude-readonly-hooks.json');
+      expect(normal.hooks.PreToolUse).toBeUndefined();
+      const { PreToolUse, ...others } = guarded.hooks;
+      expect(others).toEqual(normal.hooks);
+      expect(PreToolUse[0].matcher).toBe('*');
+      expect(PreToolUse[0].hooks[0].command).toMatch(/readonly-guard(\.mjs")? claude$/);
+
+      expect(JSON.stringify(read('agy-hooks', '.agents', 'hooks.json'))).not.toContain('PreToolUse');
+      expect(read('agy-readonly', '.agents', 'hooks.json')['workbench-readonly'].PreToolUse[0])
+        .toMatchObject({ matcher: '*', hooks: [{ command: 'shoal-readonly-guard agy' }] });
+      expect(read('agy-settings.json').permissions).toBeUndefined();
+      expect(read('agy-readonly-settings.json').permissions.deny).toEqual(['write_file(*)']);
+      for (const f of ['readonly-guard.mjs', 'readonly-policy.mjs', 'shoal-readonly-guard', 'shoal-readonly-guard.cmd']) {
+        expect(fs.existsSync(path.join(dir, 'bin', f)), f).toBe(true);
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('never passes a skip-permissions flag, on a new session or a resumed one', () => {
+    for (const resume of [undefined, '0199d7a4-0000-7000-8000-000000000001']) {
+      for (const agent of ['claude', 'codex', 'agy', 'pi'] as const) {
+        const args = launch(agent, { readOnlyGuard: true, resume });
+        expect(args.filter(a => /dangerously|bypass/i.test(a)), agent).toEqual([]);
+      }
+      const claude = launch('claude', { readOnlyGuard: true, resume });
+      expect(claude.join(' ')).toContain('claude-readonly-hooks.json');
+      expect(claude[claude.indexOf('--permission-mode') + 1]).toBe('dontAsk');
+      // The flag takes every word up to the next flag, so the prompt must not follow it directly.
+      const denied = claude.slice(claude.indexOf('--disallowedTools') + 1);
+      expect(denied.slice(0, denied.findIndex(a => a.startsWith('--')))).toEqual(['Edit', 'Write', 'NotebookEdit', 'ExitPlanMode']);
+      if (!resume) expect(claude.at(-1)).toBe('review');
+      const codex = launch('codex', { readOnlyGuard: true, resume });
+      expect(codex[codex.indexOf('-s') + 1]).toBe('read-only');
+      expect(codex[codex.indexOf('-a') + 1]).toBe('never');
+      const agy = launch('agy', { readOnlyGuard: true, resume });
+      expect(agy.join(' ')).toContain('agy-readonly-settings.json');
+      expect(addDirs(agy)).toContain(path.join(stateDir, 'agy-readonly'));
+      const pi = launch('pi', { readOnlyGuard: true, resume });
+      expect(pi[pi.indexOf('--tools') + 1]).toBe('read,grep,find,ls');
+    }
+  });
+
+  it('refuses a CLI that has no read-only mode', () => {
+    const custom = { agent: 'mycli', sessionId: 's', prompt: 'review', stateDir, readOnly: true };
+    expect(() => buildLaunch({ ...custom, readOnlyGuard: true })).toThrow('没有只读模式');
+    expect(() => buildLaunch(custom)).not.toThrow();
+  });
+
+  it('rooms pass readOnly alone and keep their launch arguments', () => {
+    expect(launch('claude').join(' ')).toContain('claude-hooks.json');
+    expect(launch('claude').join(' ')).not.toContain('dontAsk');
+    expect(launch('agy').join(' ')).toContain('agy-settings.json');
+    expect(addDirs(launch('agy'))).not.toContain(path.join(stateDir, 'agy-readonly'));
+  });
+});
+
 describe('pickColor', () => {
   it('picks the least used color, ties to the first', () => {
     expect(pickColor([])).toBe(TASK_COLORS[0]);

@@ -90,7 +90,7 @@
 | 命令 | 作用 |
 |---|---|
 | `shoal quota [--json]` | 只读查询服务端采集的各 CLI 与 agy 分池（`gemini` / `3p` Claude & GPT 共享池）用量、重置时间与是否已过重置点（`expired`），并给出 `agyClaude` 建议（5h ≥ 90% 或 7d ≥ 95% 建议降级 Claude Code） |
-| `shoal delegate <claude\|codex\|agy> [--review\|--plan] [--model <slug>] [--title] [-m\|--file\|--stdin]` | 新建子任务并启动对应 CLI，首条提示词是 `delegationPrompt`（只含任务说明，不带主对话历史）。`--model <slug>` 仅 `agy` 支持（允许 Gemini 4 与 3p 池 `claude-*` 模型，拒绝已停用的 `3.8-flash*`），便于跨模型家族一跳直达 agy-Claude；支持同宿主异模型委派。`--review` 派出只读评审者（默认第一行「结论：PASS/FAIL」，若任务说明指定了 `VERDICT: PASS/FAIL` 或禁用工具则以任务说明为准）；`--plan` 派出只读方案顾问。委派子任务在服务端禁止再调用 `shoal delegate`、`shoal send` 与 `shoal ask`。 |
+| `shoal delegate <claude\|codex\|agy> [--review\|--plan] [--model <slug>] [--title] [-m\|--file\|--stdin]` | 新建子任务并启动对应 CLI，首条提示词是 `delegationPrompt`（只含任务说明，不带主对话历史）。`--model <slug>` 仅 `agy` 支持（允许 Gemini 4 与 3p 池 `claude-*` 模型，拒绝已停用的 `3.8-flash*`），便于跨模型家族一跳直达 agy-Claude；支持同宿主异模型委派。`--review` 派出只读评审者（默认第一行「结论：PASS/FAIL」，若任务说明指定了 `VERDICT: PASS/FAIL` 或禁用工具则以任务说明为准）；`--plan` 派出只读方案顾问。两者的只读由启动参数强制，新建、恢复和返工都一样：Codex 用 `-s read-only -a never`；Pi 只开读文件和搜索工具；Claude Code 与 agy 不带跳过权限参数，并加载 `PreToolUse` 守卫（`hooks/readonly-guard.mjs`，规则在 `hooks/readonly-policy.mjs`），只放行名单内的读文件、搜索和 `git status/diff/log/show` 等命令，写入、测试、构建和脚本一律拦截，需要时由主任务运行。委派子任务在服务端禁止再调用 `shoal delegate`、`shoal send` 与 `shoal ask`。 |
 | `shoal status [--json]` | 列出自己派出的子任务：句柄、模型（请求/实际观测）、状态、轮次 |
 | `shoal rework <句柄> [-m\|--file\|--stdin]` | 把验收意见发回同一个子会话，`round + 1`；子任务仍在执行中（`working` / `rework`）时返回 `409` 防止上一轮结果被错标为新轮次 |
 | `shoal done <句柄>` | 验收通过：结束子 CLI 进程并归档，`outcome = accepted`。只在 `review` 状态可用 |
