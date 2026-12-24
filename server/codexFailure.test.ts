@@ -277,8 +277,29 @@ describe('failed Codex turns', () => {
     }
   }, 20_000);
 
-  it('keeps the repo write lock with a room member that is already on its next turn', async () => {
-    const { root, port, token, written, sessions, post, proj, close } = await startApp(60_000);
+  it('waits for a retry the user is typing, and settles once the terminal is quiet', async () => {
+    const { sessions, session, notices, hook, append, close } = await delegatedReviewer(POLL_MS);
+    try {
+      await hook('SessionStart', { source: 'startup' });
+      await hook('UserPromptSubmit', { turn_id: 'a', prompt: '请评审' });
+      sessions.input(session().id, 'x');
+      append(taskComplete('a', refused));
+      await sleep(POLL_MS * 8);
+      expect(session().status).toBe('working');
+      expect(notices()).toHaveLength(0);
+      (sessions as unknown as { live: Map<string, { lastInputAt: number }> }).live.get(session().id)!.lastInputAt -= 5000;
+      await vi.waitFor(() => expect(session().status).toBe('needs_you'), { timeout: 3000 });
+      expect(notices()).toHaveLength(1);
+    } finally {
+      await close();
+    }
+  }, 20_000);
+
+  it.each([
+    ['its prompt hook', 60_000],
+    ['the poll', 100],
+  ])('keeps the repo write lock with a room member that retries, when %s comes first', async (_first, pollMs) => {
+    const { root, port, token, written, sessions, post, proj, close } = await startApp(pollMs);
     const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { origin: `http://127.0.0.1:${port}` });
     try {
       await new Promise<void>((resolve, reject) => { ws.once('open', () => resolve()); ws.once('error', reject); });
@@ -308,7 +329,8 @@ describe('failed Codex turns', () => {
 
       // The member still holds the lock, so a retry typed into its terminal goes through and runs under that lock.
       fs.appendFileSync(transcript, taskComplete('a', refused));
-      expect(await typed('retry-1')).toBe(true);
+      expect(await typed('retry-1\r')).toBe(true);
+      await sleep(500);
       await hook('UserPromptSubmit', { turn_id: 'b', prompt: 'retry-1' });
       await sleep(200);
       expect(sessions.list().find(s => s.id === sid)!.status).toBe('working');

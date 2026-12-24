@@ -2178,7 +2178,9 @@ export class SessionManager {
       return;
     }
     if (turn.failure) {
-      this.settleFailedCodexTurn(s, turn, turn.failure);
+      // The user may just have submitted a retry whose UserPromptSubmit is still on its way: let that hook settle this turn.
+      if (Date.now() - s.lastInputAt < TYPING_QUIET_MS) this.scheduleCodexPoll(s, turn);
+      else this.settleFailedCodexTurn(s, turn, turn.failure);
       return;
     }
     if (this.readCodexTurnEnd(turn) === 'ended') { // a normal end sends Stop, an interrupt is handled from the terminal
