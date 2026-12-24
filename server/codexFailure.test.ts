@@ -75,6 +75,7 @@ async function delegatedReviewer(pollMs: number) {
   const sid = store.getTask(child.id)!.sessionId!;
   const session = () => sessions.list().find(s => s.id === sid)!;
   const notices = () => store.cards().filter(c => c.taskId === parent.task.id && c.meta?.delegation === 'failed');
+  const parentQueued = () => sessions.list().find(s => s.id === store.getTask(parent.task.id)!.sessionId)?.queued ?? 0;
   const results = () => store.cards().filter(c => c.taskId === child.id && c.kind === 'result');
 
   const native = '01a2a5bf-af16-7bd3-b999-000000000001';
@@ -91,7 +92,7 @@ async function delegatedReviewer(pollMs: number) {
     await new Promise<void>(r => app.server.close(() => r()));
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   };
-  return { root, sessions, session, notices, results, hook, append, activity, close };
+  return { root, sessions, session, notices, parentQueued, results, hook, append, activity, close };
 }
 
 describe('failed Codex turns', () => {
@@ -175,7 +176,7 @@ describe('failed Codex turns', () => {
 
   // The poll never fires here, so every failure below is found by the hook that moves the session on.
   it('settles a failed turn before the next one starts and never lets it touch that one', async () => {
-    const { session, notices, results, hook, append, activity, close } = await delegatedReviewer(60_000);
+    const { session, notices, parentQueued, results, hook, append, activity, close } = await delegatedReviewer(60_000);
     try {
       await hook('SessionStart', { source: 'startup' });
       await hook('UserPromptSubmit', { turn_id: 'a', prompt: '请评审' });
@@ -184,9 +185,11 @@ describe('failed Codex turns', () => {
       expect(notices()).toHaveLength(1);
       expect(session()).toMatchObject({ status: 'working' });
       expect(session().turnError).toBeUndefined();
+      expect(parentQueued()).toBe(0); // a retry withdraws the undelivered notice, as after a real StopFailure
 
       append(taskComplete('b', refused));
       await hook('UserPromptSubmit', { turn_id: 'c', prompt: '再试' });
+      expect(notices()).toHaveLength(2); // and the retry's own failure is reported again
       expect(await activity()).toBeTruthy();
       // Both earlier turns are remembered, not only the last one.
       for (const turn_id of ['a', 'b']) await hook('Stop', { turn_id, last_assistant_message: null });
@@ -197,6 +200,7 @@ describe('failed Codex turns', () => {
       await hook('Stop', { turn_id: 'c', last_assistant_message: 'VERDICT: PASS' });
       expect(session().status).toBe('needs_you');
       expect(results()).toHaveLength(1);
+      expect(parentQueued()).toBe(1); // the parent still gets the outcome of the last turn
     } finally {
       await close();
     }
