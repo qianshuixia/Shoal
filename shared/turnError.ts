@@ -105,6 +105,20 @@ export function classifyTurnError(
 }
 
 /**
+ * Error text of a Codex `task_complete` record whose turn failed (refusal, HTTP error, overload); null when the turn
+ * ended normally. Codex sends no Stop hook for such a turn, so this record is the only sign that it is over.
+ */
+export function codexTurnFailure(payload: Record<string, unknown>): { message: string; limit: boolean } | null {
+  if (payload.type !== 'task_complete' || !payload.error) return null;
+  const err = payload.error;
+  if (typeof err !== 'object') return { message: String(err), limit: LIMIT_RE.test(String(err)) };
+  const { message, codex_error_info: info } = err as Record<string, unknown>;
+  const code = typeof info === 'string' ? info : info && typeof info === 'object' ? Object.keys(info)[0] ?? '' : '';
+  const text = typeof message === 'string' ? message.trim() : '';
+  return { message: text || code || 'Codex 本轮执行出错', limit: LIMIT_RE.test(`${code} ${text}`) };
+}
+
+/**
  * Extracts a structured `SessionTurnError` from a `Stop` or `StopFailure` hook payload.
  * Returns `null` for normal successful stops.
  */

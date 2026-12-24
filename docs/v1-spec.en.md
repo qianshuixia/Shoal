@@ -94,7 +94,7 @@ Letting an agent act as the overall dispatcher to assign work, automatic flow be
   - agy: `--add-dir <dir>`, with `.agents/hooks.json` placed under dir, in the format `{workbench:{Stop:[{type:"command",command,timeout}]}}`. agy runs commands through `cmd /c`, and **the command cannot contain quotes**, so the workbench's install path must not contain spaces.
 - Event mapping:
   - Claude: `Stop` and `StopFailure` count as stopped; `Notification` and `PermissionRequest` count as waiting for you; `UserPromptSubmit` and `PreToolUse` count as working.
-  - Codex: `Stop` counts as stopped; `PermissionRequest` counts as waiting for you; `UserPromptSubmit` counts as working. The OSC 7501 `state=done|idle:app=codex` in the terminal output serves as a secondary signal.
+  - Codex: `Stop` counts as stopped; `PermissionRequest` counts as waiting for you; `UserPromptSubmit` counts as working. The OSC 7501 `state=done|idle:app=codex` in the terminal output serves as a secondary signal. When a turn fails (refusal, HTTP error, overload) Codex sends no `Stop` and only writes a `task_complete` record with an `error` to its transcript; Shoal watches the current turn by `turn_id` and ends it as `StopFailure`.
   - agy: `Stop` counts as stopped (with `terminationReason`, `fullyIdle`, `error`); `PreInvocation` counts as working.
 - **Ctrl+C does not trigger Stop** (verified on all three): after the workbench sends Ctrl+C, it sets the state to "Needs you" itself.
 - **Fallback**: analyze terminal output, for example the appearance of an input prompt, busy markers such as "esc to interrupt", or 15 seconds without output.

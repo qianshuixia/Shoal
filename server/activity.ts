@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { ActivityPhase, ActivityStep, AgentKind, SessionActivity, SessionInfo } from '../shared/protocol.ts';
-import { classifyTurnError } from '../shared/turnError.ts';
+import { classifyTurnError, codexTurnFailure } from '../shared/turnError.ts';
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -219,7 +219,7 @@ export function summarizeToolCall(rawName: string, rawArgs: unknown): ParsedTool
 }
 
 // Reads complete UTF-8 lines appended after `offset`, holding back any partial trailing line without '\n'.
-function readNewLines(file: string, offset: number): { lines: string[]; next: number; truncated: boolean } | null {
+export function readNewLines(file: string, offset: number): { lines: string[]; next: number; truncated: boolean } | null {
   let fd: number;
   try {
     fd = fs.openSync(file, 'r');
@@ -533,10 +533,11 @@ function applyCodexRecord(v: Obj, tracked: TrackedSession, nowMs: number) {
     resetForNewUserTurn(tracked, nowMs);
     return;
   }
-  if (v.type === 'event_msg' && p && (p.type === 'turn_aborted' || p.type === 'error' || p.type === 'stream_error')) {
+  const failure = v.type === 'event_msg' && p ? codexTurnFailure(p) : null;
+  if (v.type === 'event_msg' && p && (failure || p.type === 'turn_aborted' || p.type === 'error' || p.type === 'stream_error')) {
     st.lastProgressAt = nowMs;
     st.phase = 'error';
-    const rawErr = str(p.message) || str(p.error) || str(p.reason);
+    const rawErr = failure?.message || str(p.message) || str(p.error) || str(p.reason);
     const parsed = classifyTurnError(rawErr, { reason: str(p.reason) });
     st.summary = parsed.summary;
     pushStep(st.recentSteps, { at: nowMs, kind: 'error', summary: st.summary, status: 'error' });

@@ -12,7 +12,7 @@ import {
   extractPtyPromptState, parsePtySubagentLine,
 } from '../shared/ptyLive.ts';
 import { FALLBACK_CARD_SKEW_MS, PENDING_TRANSCRIPT_ADVANCE_MS, PENDING_USER_CLOCK_SKEW_MS, feedbackMatchesUserText } from '../shared/textMatch.ts';
-import { classifyTurnError, extractHookTurnError } from '../shared/turnError.ts';
+import { classifyTurnError, codexTurnFailure, extractHookTurnError } from '../shared/turnError.ts';
 import { resolveLiveTranscript, summarizeToolCall, unquoteArg } from './activity.ts';
 import { readPrompt } from './prompt.ts';
 import type { PendingUserInput } from './sessions.ts';
@@ -2031,10 +2031,11 @@ function createTranscriptParser(agent: AgentKind, keyPrefix: string) {
     const at = parseMs(v.timestamp);
     if (v.type === 'event_msg' && isObj(v.payload)) {
       const ep = v.payload;
-      if (ep.type === 'turn_aborted' || ep.type === 'error' || ep.type === 'stream_error') {
+      const failure = codexTurnFailure(ep);
+      if (failure || ep.type === 'turn_aborted' || ep.type === 'error' || ep.type === 'stream_error') {
         markLatestStepAllDone();
         const reason = str(ep.reason) || (ep.type === 'turn_aborted' ? 'interrupted' : '');
-        const rawErr = (str(ep.message) || str(ep.error) || reason).trim();
+        const rawErr = (failure?.message || str(ep.message) || str(ep.error) || reason).trim();
         pushErrorBlock({
           id: nextId('err'),
           raw: rawErr,

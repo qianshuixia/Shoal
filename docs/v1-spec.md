@@ -94,7 +94,7 @@
   - agy：`--add-dir <dir>`，dir 下放 `.agents/hooks.json`，格式为 `{workbench:{Stop:[{type:"command",command,timeout}]}}`。agy 通过 `cmd /c` 执行命令，**命令里不能带引号**，所以工作台的安装路径不能含空格。
 - 事件映射：
   - Claude：`Stop`、`StopFailure` 视为停下；`Notification`、`PermissionRequest` 视为在等你；`UserPromptSubmit`、`PreToolUse` 视为在工作。
-  - Codex：`Stop` 视为停下；`PermissionRequest` 视为在等你；`UserPromptSubmit` 视为在工作。终端输出里的 OSC 7501 `state=done|idle:app=codex` 作为辅助信号。
+  - Codex：`Stop` 视为停下；`PermissionRequest` 视为在等你；`UserPromptSubmit` 视为在工作。终端输出里的 OSC 7501 `state=done|idle:app=codex` 作为辅助信号。一轮因拒答、HTTP 错误或过载失败时 Codex 不发 `Stop`，只在 transcript 写一条带 `error` 的 `task_complete`；Shoal 按 `turn_id` 盯住当前这一轮，读到后按 `StopFailure` 收尾。
   - agy：`Stop` 视为停下（带 `terminationReason`、`fullyIdle`、`error`）；`PreInvocation` 视为在工作。
 - **Ctrl+C 不会触发 Stop**（三家都实测过）：工作台发出 Ctrl+C 后，自己把状态设为「需要你」。
 - **兜底**：分析终端输出，比如出现输入提示符、“esc to interrupt”这类忙碌标志，或者 15 秒没有输出。

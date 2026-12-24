@@ -19,7 +19,8 @@ import { prepareScreenReplay, renderScreen, SCREEN_TAIL_BYTES } from './prompt.t
 import { isStatusHook, isWorkingHook, reduceStatus } from './status.ts';
 import type { StatusEvent } from './status.ts';
 import { CockpitLockError, type ActiveSessionRef } from './cockpitLock.ts';
-import { extractHookTurnError } from '../shared/turnError.ts';
+import { codexTurnFailure, extractHookTurnError } from '../shared/turnError.ts';
+import { readNewLines } from './activity.ts';
 
 const BUF_KEEP = 1024 * 1024;
 const BUF_MAX = BUF_KEEP + 256 * 1024; // trim in batches so we do not re-slice on every chunk
@@ -64,6 +65,7 @@ export interface SyntheticFailureEvent {
   undelivered?: boolean; // true when launch prompt never reached the CLI (e.g. cold-start gate timeout)
   at: number;
 }
+const CODEX_FAILURE_POLL_MS = 1500;
 const SCROLL_SAVE_MS = 30_000; // how often changed terminal output is written to `<stateDir>/scrollback`
 const QUEUE_TICK_MS = 250;
 const TYPING_QUIET_MS = 5000; // no user keystrokes this long before a queued message is pasted
@@ -492,6 +494,15 @@ interface AgyTurnTracker {
   idleTimer: NodeJS.Timeout | null;
 }
 
+// The Codex turn being watched for a failed end, which Codex reports only in its transcript (no Stop hook).
+interface CodexTurnWatch {
+  turnId: string;
+  file: string;
+  offset: number;
+  failure: { message: string; limit: boolean } | null; // seen; settled at the next poll unless a real Stop arrives first
+  timer: NodeJS.Timeout | null;
+}
+
 interface AgySettledRecord {
   convId: string;
   userText: string | null;
@@ -608,6 +619,8 @@ interface Live {
   agyTurn: AgyTurnTracker | null; // per-turn baseline for zero-hook statusline fallback & idempotent settlement
   agyTurnHookSeen: boolean; // true once PreInvocation/PostInvocation/Stop/StopFailure was accepted (SessionStart alone does not count)
   agyLastSettledBytes: number; // EOF byte offset anchored from resume or last settled turn (prevents cross-turn bleed)
+  codexTurn: CodexTurnWatch | null;
+  codexFailedTurnId: string | null; // last turn settled from the transcript; a late real Stop for it is ignored
   agyLastStopAt: number; // timestamp of last accepted lifecycle Stop/StopFailure (filters out-of-order statusline working)
   agyLastSettledTurn: AgySettledRecord | null; // last settled turn fingerprint so late Stop from Turn A never settles Turn B
 }
@@ -633,6 +646,7 @@ export interface SessionManagerConfig {
   conptyChunking?: boolean; // defaults to process.platform === 'win32'
   agyLaunchGateTimeoutMs?: number; // defaults to AGY_LAUNCH_GATE_TIMEOUT_MS (20s)
   agyIdleFallbackMs?: number; // defaults to AGY_IDLE_FALLBACK_SETTLE_MS (3s)
+  codexFailurePollMs?: number; // defaults to CODEX_FAILURE_POLL_MS (1.5s)
 }
 
 export interface SpawnOptions {
@@ -1929,6 +1943,8 @@ export class SessionManager {
         if (!tp) return 0;
         try { return fs.statSync(tp).size; } catch { return 0; }
       })(),
+      codexTurn: null,
+      codexFailedTurnId: null,
       agyLastStopAt: 0,
       agyLastSettledTurn: null,
     };
@@ -2049,6 +2065,7 @@ export class SessionManager {
       if (s.quiet) clearTimeout(s.quiet);
       this.stopAgyLaunchGate(s);
       this.clearAgyTurnTimer(s);
+      this.clearCodexTurn(s);
       if (s.agyLogFile) {
         const activeFiles = new Set<string>();
         for (const live of this.live.values()) {
@@ -2129,6 +2146,74 @@ export class SessionManager {
       clearTimeout(s.agyTurn.idleTimer);
       s.agyTurn.idleTimer = null;
     }
+  }
+
+  private clearCodexTurn(s: Live) {
+    if (s.codexTurn?.timer) clearTimeout(s.codexTurn.timer);
+    s.codexTurn = null;
+  }
+
+  private watchCodexTurn(s: Live, turnId: string, file: string) {
+    if (s.codexTurn?.turnId === turnId && s.codexTurn.file === file) return; // more input for the running turn
+    this.clearCodexTurn(s);
+    let offset = 0;
+    try { offset = fs.statSync(file).size; } catch { /* not created yet */ }
+    s.codexTurn = { turnId, file, offset, failure: null, timer: null };
+    this.scheduleCodexPoll(s, s.codexTurn);
+  }
+
+  private scheduleCodexPoll(s: Live, turn: CodexTurnWatch) {
+    turn.timer = setTimeout(() => this.pollCodexTurn(s, turn), this.cfg.codexFailurePollMs ?? CODEX_FAILURE_POLL_MS);
+    turn.timer.unref?.();
+  }
+
+  private pollCodexTurn(s: Live, turn: CodexTurnWatch) {
+    if (s.codexTurn !== turn) return;
+    turn.timer = null;
+    if (s.removed || s.info.status === 'exited') {
+      s.codexTurn = null;
+      return;
+    }
+    if (turn.failure) {
+      this.settleFailedCodexTurn(s, turn, turn.failure);
+      return;
+    }
+    const chunk = readNewLines(turn.file, turn.offset);
+    if (chunk) turn.offset = chunk.next;
+    for (const line of chunk?.lines ?? []) {
+      if (!line.includes(turn.turnId) || !(line.includes('"task_complete"') || line.includes('"turn_aborted"'))) continue;
+      let rec: { type?: unknown; payload?: Record<string, unknown> | null };
+      try { rec = JSON.parse(line); } catch { continue; }
+      const p = rec.payload;
+      if (rec.type !== 'event_msg' || !p || p.turn_id !== turn.turnId) continue;
+      if (p.type !== 'task_complete' && p.type !== 'turn_aborted') continue;
+      turn.failure = codexTurnFailure(p);
+      if (!turn.failure) { // a normal end sends Stop, an interrupt is handled from the terminal
+        s.codexTurn = null;
+        return;
+      }
+      break;
+    }
+    this.scheduleCodexPoll(s, turn);
+  }
+
+  private settleFailedCodexTurn(s: Live, turn: CodexTurnWatch, failure: { message: string; limit: boolean }) {
+    const at = Date.now();
+    this.hook({
+      sessionId: s.info.id,
+      agent: 'codex',
+      event: 'StopFailure',
+      at,
+      payload: {
+        session_id: s.info.nativeSessionId,
+        turn_id: turn.turnId,
+        ...(failure.limit && { error: 'usage_limit' }),
+        last_assistant_message: failure.message,
+        _synthetic: true,
+      },
+    });
+    s.codexFailedTurnId = turn.turnId;
+    this.onSyntheticFailureCb?.({ sessionId: s.info.id, agent: 'codex', kind: failure.limit ? 'limit' : 'error', message: failure.message, at });
   }
 
   private currentAgyTranscriptSize(s: Live): number {
@@ -2733,6 +2818,9 @@ export class SessionManager {
         return { userTurn: false };
       }
     } else {
+      if (s.info.agent === 'codex' && body.event === 'Stop' && s.codexFailedTurnId && p.turn_id === s.codexFailedTurnId) {
+        return { userTurn: false, alreadySettled: true };
+      }
       const nativeUpdate = nativeIdUpdate(s.info.nativeSessionId, body.event, p.session_id, p.source);
       if (nativeUpdate) {
         s.info.nativeSessionId = nativeUpdate.id;
@@ -2743,6 +2831,15 @@ export class SessionManager {
       if (typeof tp === 'string' && tp && tp !== s.info.transcriptPath) {
         s.info.transcriptPath = tp;
         changed = true;
+      }
+      if (s.info.agent === 'codex') {
+        if (body.event === 'UserPromptSubmit' && typeof p.turn_id === 'string' && p.turn_id && s.info.transcriptPath
+          && p.session_id === s.info.nativeSessionId) {
+          this.watchCodexTurn(s, p.turn_id, s.info.transcriptPath);
+        } else if ((body.event === 'Stop' || body.event === 'StopFailure')
+          && (typeof p.turn_id !== 'string' || p.turn_id === s.codexTurn?.turnId)) {
+          this.clearCodexTurn(s);
+        }
       }
     }
     if (body.event !== 'RateLimits') s.hookSeen = true;
@@ -4859,6 +4956,7 @@ export class SessionManager {
     if (s.quiet) clearTimeout(s.quiet);
     this.stopAgyLaunchGate(s);
     this.clearAgyTurnTimer(s);
+    this.clearCodexTurn(s);
     if (s.enterTimer) {
       clearTimeout(s.enterTimer);
       s.enterTimer = null;
