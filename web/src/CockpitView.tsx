@@ -143,13 +143,14 @@ async function cockpitReq<T>(
   body?: unknown,
   idempotencyKey?: string,
 ): Promise<T> {
+  const hasJsonBody = body !== undefined || method === 'POST' || method === 'PATCH';
   const headers: Record<string, string> = {};
-  if (body !== undefined) headers['content-type'] = 'application/json';
+  if (hasJsonBody) headers['content-type'] = 'application/json';
   if (idempotencyKey) headers['idempotency-key'] = idempotencyKey;
   const res = await fetch(url, {
     method,
     headers,
-    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    ...(hasJsonBody ? { body: JSON.stringify(body ?? {}) } : {}),
   });
   const json = (await res.json().catch(() => ({}))) as { error?: string; code?: string };
   if (!res.ok) {
@@ -602,7 +603,7 @@ export function CockpitView({
   const handleReload = async () => {
     setBusyId('reload');
     try {
-      const next = await cockpitReq<CockpitSnapshot>('POST', '/api/cockpit/reload');
+      const next = await cockpitReq<CockpitSnapshot>('POST', '/api/cockpit/reload', {});
       onCockpitUpdated(next);
       onNotice('已重载贾维斯与插件配置');
     } catch (e) {
