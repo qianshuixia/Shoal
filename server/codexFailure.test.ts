@@ -3,6 +3,7 @@ import net, { type AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import pty from 'node-pty';
+import { WebSocket } from 'ws';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SessionInfo } from '../shared/protocol.ts';
 import { codexTurnFailure } from '../shared/turnError.ts';
@@ -28,7 +29,7 @@ const forbidden = { message: 'unexpected status 403 Forbidden', codex_error_info
 
 afterEach(() => { vi.restoreAllMocks(); });
 
-async function delegatedReviewer(pollMs: number) {
+async function startApp(pollMs: number) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'shoal-cxfail-'));
   const stateDir = path.join(root, 'state');
   const projDir = path.join(root, 'proj');
@@ -36,6 +37,7 @@ async function delegatedReviewer(pollMs: number) {
   fs.mkdirSync(projDir);
   writeHookFiles(stateDir);
   const envs: Array<Record<string, string>> = [];
+  const written: Array<{ sessionId: string; data: string }> = [];
   vi.spyOn(pty, 'spawn').mockImplementation(((_f: string, _a: string[] | string, o: { env: Record<string, string> }) => {
     envs.push(o.env);
     let exit = (_e: { exitCode: number }) => {};
@@ -43,7 +45,7 @@ async function delegatedReviewer(pollMs: number) {
       pid: 71000 + envs.length, cols: 120, rows: 36, process: 'codex', handleFlowControl: false,
       onData: () => ({ dispose() {} }),
       onExit: (cb: typeof exit) => { exit = cb; return { dispose() {} }; },
-      write() {}, resize() {}, kill() { exit({ exitCode: 0 }); }, pause() {}, resume() {}, clear() {},
+      write(data: string) { written.push({ sessionId: o.env.WORKBENCH_SESSION_ID, data }); }, resize() {}, kill() { exit({ exitCode: 0 }); }, pause() {}, resume() {}, clear() {},
     };
   }) as unknown as typeof pty.spawn);
 
@@ -70,6 +72,17 @@ async function delegatedReviewer(pollMs: number) {
   };
 
   const proj = await post('/api/projects', { name: 'p', path: projDir });
+  const close = async () => {
+    await sessions.killAll();
+    await app.mobile?.close();
+    await new Promise<void>(r => app.server.close(() => r()));
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  };
+  return { root, port, token, envs, written, store, sessions, post, proj, close };
+}
+
+async function delegatedReviewer(pollMs: number) {
+  const { root, port, token, envs, store, sessions, post, proj, close } = await startApp(pollMs);
   const parent = await post('/api/tasks', { projectId: proj.id, agent: 'codex', title: '主任务', prompt: '' });
   const { task: child } = await post('/api/peer/delegate', { agent: 'codex', review: true, title: '评审', note: '请评审' }, envs[0].WORKBENCH_PEER_TOKEN);
   const sid = store.getTask(child.id)!.sessionId!;
@@ -86,12 +99,6 @@ async function delegatedReviewer(pollMs: number) {
   }, token);
   const append = (text: string) => fs.appendFileSync(transcript, text);
   const activity = async () => (await (await fetch(`http://127.0.0.1:${port}/api/state`)).json()).activity?.[sid];
-  const close = async () => {
-    await sessions.killAll();
-    await app.mobile?.close();
-    await new Promise<void>(r => app.server.close(() => r()));
-    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-  };
   return { root, sessions, session, notices, parentQueued, results, hook, append, activity, close };
 }
 
@@ -266,6 +273,56 @@ describe('failed Codex turns', () => {
       expect(session().status).toBe('working');
       expect(session().turnError).toBeUndefined();
     } finally {
+      await close();
+    }
+  }, 20_000);
+
+  it('keeps the repo write lock with a room member that is already on its next turn', async () => {
+    const { root, port, token, written, sessions, post, proj, close } = await startApp(60_000);
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { origin: `http://127.0.0.1:${port}` });
+    try {
+      await new Promise<void>((resolve, reject) => { ws.once('open', () => resolve()); ws.once('error', reject); });
+      const role = (name: string) => post('/api/roles', { name, agent: 'codex', systemPrompt: '写代码' });
+      const [first, second] = [await role('w1'), await role('w2')];
+      const { id: roomId } = await post('/api/rooms', { projectId: proj.id, roleIds: [first.id, second.id] });
+      const room = async () => (await fetch(`http://127.0.0.1:${port}/api/rooms/${roomId}`)).json();
+      const say = (roleId: string) => post(`/api/rooms/${roomId}/messages`, { content: '改一下', explicitRoleIds: [roleId] });
+
+      await say(first.id);
+      await vi.waitFor(async () => expect((await room()).members[first.id].sessionId).toBeTruthy(), { timeout: 3000 });
+      const sid = (await room()).members[first.id].sessionId as string;
+      const transcript = path.join(root, 'member.jsonl');
+      const hook = (event: string, payload: Record<string, unknown> = {}) => post('/hook', {
+        sessionId: sid, agent: 'codex', event, at: Date.now(),
+        payload: { session_id: '01a2a5bf-af16-7bd3-b999-000000000004', transcript_path: transcript, ...payload },
+      }, token);
+      const typed = async (text: string) => {
+        ws.send(JSON.stringify({ t: 'in', id: sid, d: text }));
+        await sleep(80);
+        return written.some(w => w.sessionId === sid && w.data.includes(text));
+      };
+      await hook('SessionStart', { source: 'startup' });
+      await hook('UserPromptSubmit', { turn_id: 'a', prompt: '改一下' });
+      await say(second.id);
+      expect((await room()).writeLock.roleId).toBe(first.id);
+
+      // The member still holds the lock, so a retry typed into its terminal goes through and runs under that lock.
+      fs.appendFileSync(transcript, taskComplete('a', refused));
+      expect(await typed('retry-1')).toBe(true);
+      await hook('UserPromptSubmit', { turn_id: 'b', prompt: 'retry-1' });
+      await sleep(200);
+      expect(sessions.list().find(s => s.id === sid)!.status).toBe('working');
+      expect((await room()).writeLock.roleId).toBe(first.id);
+      expect((await room()).members[first.id].status).toBe('working');
+      expect((await room()).members[second.id].sessionId).toBeFalsy();
+
+      // The lock moves on when that turn ends, and from then on the terminal takes no more input.
+      await hook('Stop', { turn_id: 'b', last_assistant_message: '改好了' });
+      await vi.waitFor(async () => expect((await room()).writeLock?.roleId).toBe(second.id), { timeout: 3000 });
+      expect((await room()).members[second.id].sessionId).toBeTruthy();
+      expect(await typed('retry-2')).toBe(false);
+    } finally {
+      ws.close();
       await close();
     }
   }, 20_000);

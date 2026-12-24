@@ -63,6 +63,7 @@ export interface SyntheticFailureEvent {
   message: string;
   turnSeq?: number;
   undelivered?: boolean; // true when launch prompt never reached the CLI (e.g. cold-start gate timeout)
+  superseded?: boolean; // the session's next turn has already begun, so it is still at work
   at: number;
 }
 const CODEX_FAILURE_POLL_MS = 1500;
@@ -2205,15 +2206,15 @@ export class SessionManager {
 
   // The session moves on to another turn or conversation: report the watched turn now if it failed, because a later
   // report would hit the new one.
-  private finishCodexTurn(s: Live) {
+  private finishCodexTurn(s: Live, superseded: boolean) {
     const turn = s.codexTurn;
     if (!turn) return;
     if (!turn.failure) this.readCodexTurnEnd(turn);
     this.clearCodexTurn(s);
-    if (turn.failure) this.settleFailedCodexTurn(s, turn, turn.failure);
+    if (turn.failure) this.settleFailedCodexTurn(s, turn, turn.failure, superseded);
   }
 
-  private settleFailedCodexTurn(s: Live, turn: CodexTurnWatch, failure: { message: string; limit: boolean }) {
+  private settleFailedCodexTurn(s: Live, turn: CodexTurnWatch, failure: { message: string; limit: boolean }, superseded = false) {
     const at = Date.now();
     this.hook({
       sessionId: s.info.id,
@@ -2229,7 +2230,14 @@ export class SessionManager {
       },
     });
     s.codexFailedTurnIds = [...s.codexFailedTurnIds, turn.turnId].slice(-CODEX_FAILED_TURNS_KEPT);
-    this.onSyntheticFailureCb?.({ sessionId: s.info.id, agent: 'codex', kind: failure.limit ? 'limit' : 'error', message: failure.message, at });
+    this.onSyntheticFailureCb?.({
+      sessionId: s.info.id,
+      agent: 'codex',
+      kind: failure.limit ? 'limit' : 'error',
+      message: failure.message,
+      ...(superseded && { superseded: true }),
+      at,
+    });
   }
 
   private currentAgyTranscriptSize(s: Live): number {
@@ -2625,7 +2633,7 @@ export class SessionManager {
     if (s.codexTurn && typeof p.session_id === 'string' && p.session_id) {
       const sameSession = p.session_id === s.info.nativeSessionId;
       const nextTurn = body.event === 'UserPromptSubmit' && sameSession && typeof p.turn_id === 'string' && p.turn_id !== s.codexTurn.turnId;
-      if (nextTurn || (body.event === 'SessionStart' && !sameSession)) this.finishCodexTurn(s);
+      if (nextTurn || (body.event === 'SessionStart' && !sameSession)) this.finishCodexTurn(s, nextTurn);
     }
     const beforeStatus = s.info.status;
     const beforeNative = s.info.nativeSessionId;

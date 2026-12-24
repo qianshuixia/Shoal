@@ -2983,6 +2983,8 @@ export function createApp(cfg: AppConfig) {
     if (task.delegation && task.phase === 'archived') return;
     streamWatcher.onHook(latest.id);
     if (task.roomId) {
+      // The next turn runs under the same dispatch: ending it here would hand the repo write lock to another member.
+      if (ev.superseded) return;
       void rooms.onMemberStop({
         task,
         session: latest,
