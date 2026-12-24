@@ -1535,24 +1535,28 @@ export function buildLaunch(opts: {
   switch (agent) {
     case 'claude': {
       const native = resume ?? crypto.randomUUID();
-      const args = [resume ? '--resume' : '--session-id', native, '--settings', path.join(stateDir, guarded ? 'claude-readonly-hooks.json' : 'claude-hooks.json').replaceAll('\\', '/')];
+      const args = [resume ? '--resume' : '--session-id', native];
+      // --add-dir and --disallowedTools take every word up to the next flag, so they go before --settings:
+      // right before the prompt they would swallow it.
+      for (const d of dirs) {
+        fs.mkdirSync(d, { recursive: true });
+        args.push('--add-dir', d);
+      }
+      if (guarded) args.push('--disallowedTools', 'Edit', 'Write', 'NotebookEdit', 'ExitPlanMode');
+      else if (readOnly) args.push('--disallowedTools', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'Bash', 'ExitPlanMode');
+      args.push('--settings', path.join(stateDir, guarded ? 'claude-readonly-hooks.json' : 'claude-hooks.json').replaceAll('\\', '/'));
       if (guarded) {
         // The guard approves read-only calls (git included); dontAsk denies the rest instead of waiting for an answer.
-        // Not plan mode: there a hook cannot approve shell commands. --disallowedTools takes every word up to the next
-        // flag, so another flag must follow it or it swallows the prompt.
-        args.push('--disallowedTools', 'Edit', 'Write', 'NotebookEdit', 'ExitPlanMode', '--permission-mode', 'dontAsk');
+        // Not plan mode: there a hook cannot approve shell commands.
+        args.push('--permission-mode', 'dontAsk');
       } else if (readOnly) {
-        args.push('--permission-mode', 'plan', '--disallowedTools', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'Bash', 'ExitPlanMode');
+        args.push('--permission-mode', 'plan');
       } else if (fullAccess) {
         args.push(FULL_ACCESS.claude);
       }
       if (model && isValidModelForAgent('claude', model)) args.push('--model', model);
       if (reasoningEffort && isValidReasoningEffort(reasoningEffort) && CLAUDE_VALID_EFFORTS.has(reasoningEffort)) {
         args.push('--effort', reasoningEffort);
-      }
-      for (const d of dirs) {
-        fs.mkdirSync(d, { recursive: true });
-        args.push('--add-dir', d);
       }
       const resolved = cliMeta?.path ?? resolveClaude() ?? 'claude';
       if (instructions) {

@@ -454,6 +454,19 @@ describe('read-only guard of delegated reviewers', () => {
     expect(launch('agy').join(' ')).toContain('agy-settings.json');
     expect(addDirs(launch('agy'))).not.toContain(path.join(stateDir, 'agy-readonly'));
   });
+
+  it('never puts a claude flag that takes several words right before the prompt', () => {
+    const roomDir = path.join(stateDir, 'rooms', 'r1');
+    for (const readOnly of [true, false]) {
+      for (const permissionMode of ['normal', 'full'] as const) {
+        const { args } = buildLaunch({ agent: 'claude', sessionId: 's', prompt: 'review', stateDir, readOnly, permissionMode, extraDirs: [roomDir] });
+        const lastFlag = args.findLastIndex(a => a.startsWith('--'));
+        expect(['--add-dir', '--disallowedTools']).not.toContain(args[lastFlag]);
+        expect(args.at(-1)).toBe('review');
+        expect(addDirs(args)).toEqual([roomDir]);
+      }
+    }
+  });
 });
 
 describe('pickColor', () => {
