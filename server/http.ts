@@ -2859,9 +2859,12 @@ export function createApp(cfg: AppConfig) {
     if (hookRes) { // unknown sessions are logged and ignored
       const latest = sessions.list().find(s => s.id === hookBody.sessionId);
       if (latest) {
-        activity.onHook(latest, hookBody.event, (hookBody.payload ?? {}) as Record<string, unknown>, {
-          intermediateStop: hookRes.intermediateStop,
-        });
+        // A late Stop of a turn that already ended must not drop the activity of the turn running now.
+        if (!(hookRes.alreadySettled && latest.status === 'working')) {
+          activity.onHook(latest, hookBody.event, (hookBody.payload ?? {}) as Record<string, unknown>, {
+            intermediateStop: hookRes.intermediateStop,
+          });
+        }
         streamWatcher.onHook(latest.id);
       }
       if (!hookRes.intermediateStop) {

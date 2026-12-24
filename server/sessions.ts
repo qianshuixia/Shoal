@@ -66,6 +66,8 @@ export interface SyntheticFailureEvent {
   at: number;
 }
 const CODEX_FAILURE_POLL_MS = 1500;
+const CODEX_FAILURE_TAIL_BYTES = 64 * 1024; // read back this far when a turn starts, in case its end is already written
+const CODEX_FAILED_TURNS_KEPT = 20;
 const SCROLL_SAVE_MS = 30_000; // how often changed terminal output is written to `<stateDir>/scrollback`
 const QUEUE_TICK_MS = 250;
 const TYPING_QUIET_MS = 5000; // no user keystrokes this long before a queued message is pasted
@@ -620,7 +622,7 @@ interface Live {
   agyTurnHookSeen: boolean; // true once PreInvocation/PostInvocation/Stop/StopFailure was accepted (SessionStart alone does not count)
   agyLastSettledBytes: number; // EOF byte offset anchored from resume or last settled turn (prevents cross-turn bleed)
   codexTurn: CodexTurnWatch | null;
-  codexFailedTurnId: string | null; // last turn settled from the transcript; a late real Stop for it is ignored
+  codexFailedTurnIds: string[]; // recent turns settled from the transcript; a late real Stop for one is ignored
   agyLastStopAt: number; // timestamp of last accepted lifecycle Stop/StopFailure (filters out-of-order statusline working)
   agyLastSettledTurn: AgySettledRecord | null; // last settled turn fingerprint so late Stop from Turn A never settles Turn B
 }
@@ -1944,7 +1946,7 @@ export class SessionManager {
         try { return fs.statSync(tp).size; } catch { return 0; }
       })(),
       codexTurn: null,
-      codexFailedTurnId: null,
+      codexFailedTurnIds: [],
       agyLastStopAt: 0,
       agyLastSettledTurn: null,
     };
@@ -2157,7 +2159,7 @@ export class SessionManager {
     if (s.codexTurn?.turnId === turnId && s.codexTurn.file === file) return; // more input for the running turn
     this.clearCodexTurn(s);
     let offset = 0;
-    try { offset = fs.statSync(file).size; } catch { /* not created yet */ }
+    try { offset = Math.max(0, fs.statSync(file).size - CODEX_FAILURE_TAIL_BYTES); } catch { /* not created yet */ }
     s.codexTurn = { turnId, file, offset, failure: null, timer: null };
     this.scheduleCodexPoll(s, s.codexTurn);
   }
@@ -2178,6 +2180,14 @@ export class SessionManager {
       this.settleFailedCodexTurn(s, turn, turn.failure);
       return;
     }
+    if (this.readCodexTurnEnd(turn) === 'ended') { // a normal end sends Stop, an interrupt is handled from the terminal
+      s.codexTurn = null;
+      return;
+    }
+    this.scheduleCodexPoll(s, turn);
+  }
+
+  private readCodexTurnEnd(turn: CodexTurnWatch): 'failed' | 'ended' | null {
     const chunk = readNewLines(turn.file, turn.offset);
     if (chunk) turn.offset = chunk.next;
     for (const line of chunk?.lines ?? []) {
@@ -2188,13 +2198,19 @@ export class SessionManager {
       if (rec.type !== 'event_msg' || !p || p.turn_id !== turn.turnId) continue;
       if (p.type !== 'task_complete' && p.type !== 'turn_aborted') continue;
       turn.failure = codexTurnFailure(p);
-      if (!turn.failure) { // a normal end sends Stop, an interrupt is handled from the terminal
-        s.codexTurn = null;
-        return;
-      }
-      break;
+      return turn.failure ? 'failed' : 'ended';
     }
-    this.scheduleCodexPoll(s, turn);
+    return null;
+  }
+
+  // The session moves on to another turn or conversation: report the watched turn now if it failed, because a later
+  // report would hit the new one.
+  private finishCodexTurn(s: Live) {
+    const turn = s.codexTurn;
+    if (!turn) return;
+    if (!turn.failure) this.readCodexTurnEnd(turn);
+    this.clearCodexTurn(s);
+    if (turn.failure) this.settleFailedCodexTurn(s, turn, turn.failure);
   }
 
   private settleFailedCodexTurn(s: Live, turn: CodexTurnWatch, failure: { message: string; limit: boolean }) {
@@ -2212,7 +2228,7 @@ export class SessionManager {
         _synthetic: true,
       },
     });
-    s.codexFailedTurnId = turn.turnId;
+    s.codexFailedTurnIds = [...s.codexFailedTurnIds, turn.turnId].slice(-CODEX_FAILED_TURNS_KEPT);
     this.onSyntheticFailureCb?.({ sessionId: s.info.id, agent: 'codex', kind: failure.limit ? 'limit' : 'error', message: failure.message, at });
   }
 
@@ -2606,6 +2622,11 @@ export class SessionManager {
       return false;
     }
     const p = (body.payload ?? {}) as Record<string, unknown>;
+    if (s.codexTurn && typeof p.session_id === 'string' && p.session_id) {
+      const sameSession = p.session_id === s.info.nativeSessionId;
+      const nextTurn = body.event === 'UserPromptSubmit' && sameSession && typeof p.turn_id === 'string' && p.turn_id !== s.codexTurn.turnId;
+      if (nextTurn || (body.event === 'SessionStart' && !sameSession)) this.finishCodexTurn(s);
+    }
     const beforeStatus = s.info.status;
     const beforeNative = s.info.nativeSessionId;
     let changed = false;
@@ -2818,7 +2839,7 @@ export class SessionManager {
         return { userTurn: false };
       }
     } else {
-      if (s.info.agent === 'codex' && body.event === 'Stop' && s.codexFailedTurnId && p.turn_id === s.codexFailedTurnId) {
+      if (s.info.agent === 'codex' && body.event === 'Stop' && typeof p.turn_id === 'string' && s.codexFailedTurnIds.includes(p.turn_id)) {
         return { userTurn: false, alreadySettled: true };
       }
       const nativeUpdate = nativeIdUpdate(s.info.nativeSessionId, body.event, p.session_id, p.source);
