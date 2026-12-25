@@ -1,4 +1,3 @@
-import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -18,6 +17,7 @@ import { detectLimit, readResetsAt } from './quota.ts';
 import { prepareScreenReplay, renderScreen, SCREEN_TAIL_BYTES } from './prompt.ts';
 import { isStatusHook, isWorkingHook, reduceStatus } from './status.ts';
 import type { StatusEvent } from './status.ts';
+import { KILL_AHEAD_MS, killConptyTree } from './conptyKill.ts';
 import { CockpitLockError, type ActiveSessionRef } from './cockpitLock.ts';
 import { codexTurnFailure, extractHookTurnError } from '../shared/turnError.ts';
 import { readNewLines } from './activity.ts';
@@ -4850,6 +4850,9 @@ export class SessionManager {
     });
   }
 
+  /** PTYs being ended right now. */
+  private ending = new Set<Promise<void>>();
+
   private dropQueue(s: Live) {
     if (s.queue.length) this.log({ kind: 'inject-dropped', sessionId: s.info.id, count: s.queue.length, at: Date.now() });
     const dropped = s.queue.splice(0);
@@ -4886,12 +4889,20 @@ export class SessionManager {
   // Kills the PTY, but leaves a young claude running until it is past its fullscreen health check (CLAUDE_HEALTHY_MS).
   // On Windows ConPTY, `node-pty`'s `kill()` uses an async `conpty_console_list_agent` fork and does not wait for the
   // shell process to exit; calling `process.exit(0)` right away then deadlocks inside `conpty.node`'s ThreadSafeFunction
-  // finalizer (`th->join()`). Killing the process tree first with `taskkill.exe` and awaiting `onExit` avoids both
+  // finalizer (`th->join()`). Ending the process tree ourselves (`killConptyTree`) and awaiting `onExit` avoids both
   // leaked `CREATE_NO_WINDOW` descendants and the exit deadlock.
   private endProc(s: Live): Promise<void> {
+    const done = this.endProcNow(s).finally(() => { this.ending.delete(done); });
+    this.ending.add(done);
+    return done;
+  }
+
+  private endProcNow(s: Live): Promise<void> {
+    const wait = s.info.agent === 'claude' ? (s.firstOutAt || Date.now()) + CLAUDE_HEALTHY_MS - Date.now() : 0;
+    const notBefore = Date.now() + wait;
+    const realWinPty = process.platform === 'win32' && '_agent' in s.proc && Number.isInteger(s.proc.pid) && s.proc.pid > 0;
     const kill = (): Promise<void> => {
       if (s.info.exitCode !== null) return Promise.resolve();
-      const realWinPty = process.platform === 'win32' && '_agent' in s.proc && Number.isInteger(s.proc.pid) && s.proc.pid > 0;
       if (!realWinPty) {
         try {
           s.proc.kill();
@@ -4900,46 +4911,15 @@ export class SessionManager {
         }
         return Promise.resolve();
       }
-      return new Promise<void>(resolve => {
-        let settled = false;
-        let ptyExited = false;
-        let treeKilled = false;
-        const done = () => {
-          if (settled || !ptyExited || !treeKilled) return;
-          settled = true;
-          clearTimeout(timer);
-          const idx = s.exitWaiters.indexOf(onPtyExit);
-          if (idx >= 0) s.exitWaiters.splice(idx, 1);
-          // Yield one event-loop turn so `conpty.node` finishes `ThreadSafeFunction.Release()` after `onExit`.
-          setImmediate(resolve);
-        };
-        const onPtyExit = () => {
-          ptyExited = true;
-          done();
-        };
-        const timer = setTimeout(() => {
-          ptyExited = true;
-          treeKilled = true;
-          done();
-        }, 3000);
-        timer.unref?.();
-        s.exitWaiters.push(onPtyExit);
-        // Kill the whole ConPTY process tree BEFORE calling `s.proc.kill()` (`ClosePseudoConsole`),
-        // otherwise `ClosePseudoConsole` kills the root shell first and `taskkill /T` misses `CREATE_NO_WINDOW` children.
-        execFile('taskkill.exe', ['/PID', String(s.proc.pid), '/T', '/F'], { windowsHide: true, timeout: 2500 }, () => {
-          try {
-            s.proc.kill();
-          } catch (e) {
-            console.warn('[kill]', (e as Error).message);
-          }
-          treeKilled = true;
-          done();
-        });
-      });
+      const exited = new Promise<void>(resolve => { s.exitWaiters.push(resolve); });
+      return killConptyTree(s.proc, s.info.startedAt, notBefore)
+        .then(() => Promise.race([exited, new Promise<void>(resolve => { setTimeout(resolve, 3000).unref(); })]))
+        // Yield one event-loop turn so `conpty.node` finishes `ThreadSafeFunction.Release()` after `onExit`.
+        .then(() => new Promise<void>(resolve => { setImmediate(resolve); }));
     };
-    const wait = s.info.agent === 'claude' ? (s.firstOutAt || Date.now()) + CLAUDE_HEALTHY_MS - Date.now() : 0;
     if (wait <= 0) return kill();
-    return new Promise(resolve => setTimeout(() => { void kill().then(resolve); }, wait));
+    // The shutdown limit is only 1 s longer than this wait, so the slow part of ending a ConPTY starts ahead of time
+    return new Promise(resolve => setTimeout(() => { void kill().then(resolve); }, realWinPty ? wait - KILL_AHEAD_MS : wait));
   }
 
   // Kills the PTY and forgets the session (no further broadcasts for it), including its saved output.
@@ -5012,6 +4992,8 @@ export class SessionManager {
     this.scrollTimer = null;
     // Saved before the kill, so the output survives a restart (onExit skips removed sessions).
     for (const s of this.live.values()) if (s.scrollDirty || s.scrollWriting) this.saveScrollback(s);
-    await Promise.all([...this.live.keys()].map(id => this.drop(id)));
+    for (const id of [...this.live.keys()]) void this.drop(id);
+    // Includes sessions removed or replaced just before, which are no longer in `live`
+    while (this.ending.size) await Promise.all(this.ending);
   }
 }

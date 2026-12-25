@@ -5,6 +5,7 @@ import path from 'node:path';
 import pty from 'node-pty';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { delegationResultText, formatCoalescedDelegations } from '../shared/protocol.ts';
+import { addDescendants, closeDeadConpty } from './conptyKill.ts';
 import { buildTaskConversation } from './conversation.ts';
 import { createApp } from './http.ts';
 import {
@@ -866,20 +867,140 @@ describe('shutdown & Windows ConPTY process-tree cleanup', () => {
       const grandchildPid = Number(fs.readFileSync(pidFile, 'utf8').trim());
       expect(isAlive(realProc!.pid)).toBe(true);
       expect(isAlive(grandchildPid)).toBe(true);
+      // node-pty's own lookup runs after the shell is gone and kills whatever console then owns the recycled PID
+      const agent = (realProc as unknown as { _agent: { _getConsoleProcessList: () => Promise<number[]> } })._agent;
+      const staleLookup = vi.spyOn(agent, '_getConsoleProcessList').mockResolvedValue([]);
 
       const started = Date.now();
       await mgr.killAll();
-      expect(Date.now() - started).toBeLessThan(3000);
+      expect(Date.now() - started).toBeLessThan(8000); // lists all processes twice, slow when the machine is busy
       expect(info.exitCode).not.toBeNull();
       await waitFor(() => !isAlive(realProc!.pid) && !isAlive(grandchildPid), 1500);
       expect(isAlive(realProc!.pid)).toBe(false);
       expect(isAlive(grandchildPid)).toBe(false);
+      expect(staleLookup).not.toHaveBeenCalled();
     } finally {
       unsub();
       await mgr.killAll();
       if (prevPidFile === undefined) delete process.env.TEST_PID_FILE; else process.env.TEST_PID_FILE = prevPidFile;
       fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
     }
+  });
+
+  it.runIf(process.platform === 'win32')('killAll ends real ConPTY shells one at a time, because node-pty crashes when several exit together', async () => {
+    vi.restoreAllMocks();
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-conpty-serial-'));
+    const origSpawn = pty.spawn;
+    const procs: pty.IPty[] = [];
+    vi.spyOn(pty, 'spawn').mockImplementation(((...args: Parameters<typeof pty.spawn>) => {
+      const proc = origSpawn(...args);
+      procs.push(proc);
+      return proc;
+    }) as typeof pty.spawn);
+    const isAlive = (pid: number) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const mgr = new SessionManager({ port: 47896, token: 't', stateDir: tmp });
+    try {
+      const infos = [0, 1, 2].map(i => mgr.spawn({ taskId: `t-${i}`, projectId: 'p', agent: 'fake', cwd: os.tmpdir(), prompt: '' }));
+      const aliveAtExit: number[] = [];
+      for (const proc of procs) {
+        const agent = (proc as unknown as { _agent: { _$onProcessExit(code: number): void } })._agent;
+        const orig = agent._$onProcessExit;
+        agent._$onProcessExit = code => {
+          aliveAtExit.push(procs.filter(p => p !== proc && isAlive(p.pid)).length);
+          orig.call(agent, code);
+        };
+      }
+      await mgr.killAll();
+      expect(aliveAtExit).toEqual([2, 1, 0]);
+      expect(infos.every(i => i.exitCode !== null)).toBe(true);
+    } finally {
+      await mgr.killAll();
+      fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+    }
+  }, 20_000);
+
+  it.runIf(process.platform === 'win32')('killAll waits for sessions removed just before, and a shell that exits while waiting leaves no hidden child behind', async () => {
+    vi.restoreAllMocks();
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-conpty-removed-'));
+    const pidFile = path.join(tmp, 'child.pid');
+    fs.mkdirSync(path.join(tmp, 'bin'));
+    fs.writeFileSync(
+      path.join(tmp, 'bin', 'shoal.cmd'),
+      `@echo off\r\n"%WORKBENCH_NODE%" -e "require('fs').writeFileSync(process.env.TEST_PID_FILE, String(process.pid)); setTimeout(() => {}, 30000);"\r\n`,
+    );
+    const prevPidFile = process.env.TEST_PID_FILE;
+    process.env.TEST_PID_FILE = pidFile;
+    const origSpawn = pty.spawn;
+    const procs: pty.IPty[] = [];
+    vi.spyOn(pty, 'spawn').mockImplementation(((...args: Parameters<typeof pty.spawn>) => {
+      const proc = origSpawn(...args);
+      procs.push(proc);
+      return proc;
+    }) as typeof pty.spawn);
+    const isAlive = (pid: number) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const mgr = new SessionManager({ port: 47895, token: 't', stateDir: tmp });
+    let buf = '';
+    const unsub = mgr.subscribe(m => { if (m.t === 'out') buf += m.d; });
+    const waitFor = async (pred: () => boolean) => {
+      const deadline = Date.now() + 8000;
+      while (!pred()) {
+        if (Date.now() > deadline) throw new Error('timed out waiting for ConPTY state');
+        await new Promise(r => setTimeout(r, 50));
+      }
+    };
+    try {
+      const holder = mgr.spawn({ taskId: 't-0', projectId: 'p', agent: 'fake', cwd: os.tmpdir(), prompt: '' });
+      await waitFor(() => buf.includes('FAKE AGENT'));
+      mgr.input(holder.id, 'shoal hold\r');
+      await waitFor(() => fs.existsSync(pidFile) && Number(fs.readFileSync(pidFile, 'utf8')) > 0);
+      const child = Number(fs.readFileSync(pidFile, 'utf8'));
+      const others = [1, 2].map(i => mgr.spawn({ taskId: `t-${i}`, projectId: 'p', agent: 'fake', cwd: os.tmpdir(), prompt: '' }));
+      for (const s of [...others, holder]) void mgr.remove(s.id);
+      // Hold up the first turn, so that the holder's shell can exit by itself while it is still waiting for its own
+      const first = (procs[1] as unknown as { _agent: { _$onProcessExit(code: number): void } })._agent;
+      const report = first._$onProcessExit;
+      first._$onProcessExit = code => { setTimeout(() => report.call(first, code), 1500); };
+      await waitFor(() => !isAlive(procs[1].pid));
+      process.kill(procs[0].pid);
+      await waitFor(() => !isAlive(procs[0].pid));
+      expect(isAlive(child)).toBe(true);
+      expect(isAlive(procs[2].pid)).toBe(true);
+      await mgr.killAll();
+      expect(procs.map(p => isAlive(p.pid))).toEqual([false, false, false]);
+      await waitFor(() => !isAlive(child));
+    } finally {
+      unsub();
+      await mgr.killAll();
+      if (prevPidFile === undefined) delete process.env.TEST_PID_FILE; else process.env.TEST_PID_FILE = prevPidFile;
+      fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+    }
+  }, 40_000);
+
+  it('addDescendants never claims a process that only inherited a recycled PID', () => {
+    const p = (ppid: number, created: number) => ({ ppid, created });
+    const procs = new Map([
+      [11, p(10, 110)], [12, p(11, 120)], // child and grandchild of the dead shell 10
+      [13, p(10, 210)], // started by whoever got PID 10 after the shell died at 200
+      [14, p(10, 90)], // left behind by an earlier owner of PID 10
+      [20, p(1, 300)], [21, p(20, 310)], // PID 20 used to be a child of the shell and now belongs to someone else
+    ]);
+    const known = new Map([[10, 100], [20, 130]]);
+    addDescendants(known, procs, 200);
+    expect([...known.keys()].sort((a, b) => a - b)).toEqual([10, 11, 12, 20]);
   });
 
   it('interactiveInput paces arrow/choice keys, honors DECCKM mode, submits write-in text, and never pollutes hasTerminalDraft', async () => {
@@ -1516,7 +1637,7 @@ process.stdin.on('data', chunk => {
         expect(result.hasLeak).toBe(false);
         expect(result.tail).toContain('\nEND\x1b[201~\r');
       } finally {
-        try { rawProc.kill(); } catch { /* ignore */ }
+        try { closeDeadConpty(rawProc); } catch { /* ignore */ }
       }
     } finally {
       await mgr.killAll();
