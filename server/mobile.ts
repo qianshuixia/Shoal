@@ -47,6 +47,7 @@ import { readPrompt } from './prompt.ts';
 import { sendRawPreview } from './raw-stream.ts';
 import type { SessionManager } from './sessions.ts';
 import type { Store } from './store.ts';
+import { scrubAroundWebUrls } from './webUrls.ts';
 import { createCfAccessVerifier, createTunnelManager, extractTunnelToken, normalizeTeamDomain } from './tunnel.ts';
 import {
   projectBatchTriggerResponseForMobile,
@@ -308,30 +309,97 @@ function escapeRegExp(s: string): string {
 const TRAILING_PATH_DELIM = String.raw`\s"'` + '`' + String.raw`),;\]\}>，。；：！？）」』】》”’、`;
 const TRAILING_DELIM_RE = new RegExp(`[${TRAILING_PATH_DELIM}]`);
 const SPACE_SEG_STOP_RE = new RegExp(`[${TRAILING_PATH_DELIM}:<>*?|]`);
+const UNIX_ROOTS = 'Users|home|tmp|var|opt|srv|mnt';
+// The first branch hides a whole URL; plain web addresses never get here, see `scrubAroundWebUrls`.
 const GENERIC_ABS_PATH_RE = new RegExp(
-  `(?:file:\\/\\/\\/?)?(?:[A-Za-z]:[\\\\/]|\\/(?:Users|home|tmp|var|opt|srv|mnt)[\\\\/])[^${TRAILING_PATH_DELIM}]*`,
+  `(?:\\b(?!file:)[A-Za-z][A-Za-z0-9+.-]{0,30}(?<=[A-Za-z]{2}):(?:\\/\\/|\\\\\\/\\\\\\/)|(?:file:\\/\\/\\/?)?(?:[A-Za-z]:[\\\\/]|\\/(?:${UNIX_ROOTS})[\\\\/]))[^${TRAILING_PATH_DELIM}]*`,
   'g',
 );
+// UNC shares: `\\server\share`, JSON-escaped, `\\?\C:\x`, `//server/share`, `file://server/share`. Not UNC: a `//` right
+// after a URL scheme, the escaped slashes of `C:\\x`, and `file:///C:/x` or `file:///home/x`, which name local files.
+// The lookbehinds only let a match start at the head of a slash run, which keeps scanning linear.
+const UNC_PATH_RE = new RegExp(
+  `(?:file:\\/{2,}(?!\\/|[A-Za-z]:)(?<!file:\\/{3}(?=(?:${UNIX_ROOTS})\\/))` +
+    `|(?<![\\\\\\w])(?<!(?<![A-Za-z])[A-Za-z]:)\\\\{2,}` +
+    `|(?<![\\\\/\\w])(?<![A-Za-z0-9+.-]:)\\/{2,})` +
+    `[^${TRAILING_PATH_DELIM}\\\\/]+[\\\\/]+[^${TRAILING_PATH_DELIM}]*`,
+  'g',
+);
+const UNC_HARD_STOP_RE = /[\r\n"<>|*?:]/; // never part of a Windows file name
+const UNC_SOFT_STOP_RE = /[，。；：！？）」』】》”’、]/; // legal in a name, but normally the prose around it
+
+// Folder names on a share are often client or deal names, and nearly all punctuation is legal in them. So everything up to
+// the last separator before a hard stop is path, and the segment after it runs to the next full-width punctuation mark.
+// Losing a few words of prose is the cheaper mistake.
+function extendUncMatchEnd(text: string, matchStart: number, matchEnd: number, knownDir: boolean): number {
+  const quote = matchStart > 0 && /['`]/.test(text[matchStart - 1]) ? text[matchStart - 1] : '';
+  let hard = matchEnd;
+  while (hard < text.length && !UNC_HARD_STOP_RE.test(text[hard])) hard++;
+  let end = hard;
+  while (end > matchEnd && text[end - 1] !== '\\' && text[end - 1] !== '/') end--;
+  // Written with a single leading slash only a registered share is recognized, and what follows its full name is prose
+  if (knownDir && end === matchEnd && !/^(?:file:)?[\\/]{2}/i.test(text.slice(matchStart, matchStart + 7))) return end;
+  while (end < hard && !UNC_SOFT_STOP_RE.test(text[end])) {
+    if (text[end] === quote && !/[A-Za-z0-9]/.test(text[end + 1] ?? '')) return end; // an apostrophe has a letter after it
+    end++;
+  }
+  while (text[end - 1] === ' ') end--;
+  return end;
+}
 
 const TRAILING_SPACED_FILENAME_RE = new RegExp(
   `^(?: [A-Za-z0-9_()+-]{1,32}){0,2} [A-Za-z0-9_()+-]{1,48}\\.[A-Za-z0-9]{1,10}(?=$|[${TRAILING_PATH_DELIM}])`,
 );
 const SEGMENT_HAS_EXT_RE = /\.[A-Za-z0-9]{1,10}$/;
+const NAME_HAS_FILE_EXT_RE = /\.(?=[0-9]*[A-Za-z])[A-Za-z0-9]{1,10}$/; // unlike a version such as `v1.2`
+const CJK_START_RE = /^[\[({<]?[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]/;
+const MAX_SPACED_NAME_WORDS = 8;
+
+// An unquoted last segment such as `Case Acme X` cannot be told apart from the prose after it, so the following words are
+// hidden too, up to punctuation, a shell operator or a file extension. Two signs of prose end it early: a Chinese word
+// after a name without any Chinese (`D:\repo 不存在`), and the start of a URL or of another path.
+function extendSpacedLastSegment(text: string, segStart: number, from: number, maxEnd: number): number {
+  let end = from;
+  const asciiName = !/[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]/.test(text.slice(segStart, from));
+  let parens = 0;
+  for (let i = segStart; i < from; i++) if (text[i] === '(') parens++;
+  for (let words = 0; words < MAX_SPACED_NAME_WORDS && text[end] === ' '; words++) {
+    if (NAME_HAS_FILE_EXT_RE.test(text.slice(segStart, end))) break;
+    let start = end;
+    while (start < maxEnd && text[start] === ' ') start++;
+    let stop = start;
+    while (stop < maxEnd) {
+      const ch = text[stop];
+      if (ch === '(') parens++;
+      else if (ch === ')' && parens > 0) parens--; // closes a bracket that belongs to the name
+      else if (SPACE_SEG_STOP_RE.test(ch) || text.startsWith('&&', stop)) break;
+      stop++;
+    }
+    const word = text.slice(start, stop);
+    if (!word) break;
+    if (/^:[\\/]/.test(text.slice(stop, stop + 2))) break;
+    if (/^\[(?:本机路径|图片附件|文件附件)/.test(word)) break;
+    if (asciiName && CJK_START_RE.test(word) && !NAME_HAS_FILE_EXT_RE.test(word)) break;
+    end = stop;
+  }
+  return end;
+}
 
 // Extends a matched absolute/project path across embedded spaces in directory segments (e.g. `C:\Repo\Private Folder\tail.txt`),
 // trailing spaced filenames with extensions (e.g. `C:\Example\my draft.txt`), or inside matching quotes
 // (`"C:\Repo\Private Folder\my file.txt"`) in strictly linear O(n) time without eating trailing prose.
-function extendPathMatchEnd(text: string, matchStart: number, matchEnd: number): number {
+function extendPathMatchEnd(text: string, matchStart: number, matchEnd: number, unc: boolean, knownDir: boolean): number {
   const maxEnd = Math.min(text.length, matchStart + 512);
   let end = matchEnd;
 
   // Quoted path: consume up to the matching closing quote on the same line.
   const openQuote = matchStart > 0 ? text[matchStart - 1] : '';
-  if (openQuote === '"' || openQuote === "'" || openQuote === '`') {
+  if (openQuote === '"' || (!unc && (openQuote === "'" || openQuote === '`'))) {
     let i = end;
     while (i < maxEnd && text[i] !== '\n' && text[i] !== '\r' && text[i] !== openQuote) i++;
     if (i < maxEnd && text[i] === openQuote) return i;
   }
+  if (unc) return extendUncMatchEnd(text, matchStart, matchEnd, knownDir);
 
   // Unquoted path: advance across space-separated directory segments when another `/` or `\` follows before any stop char.
   while (end < maxEnd && text[end] === ' ') {
@@ -359,15 +427,21 @@ function extendPathMatchEnd(text: string, matchStart: number, matchEnd: number):
     const matched = text.slice(matchStart, end);
     const lastSep = Math.max(matched.lastIndexOf('\\'), matched.lastIndexOf('/'));
     const lastSeg = lastSep >= 0 ? matched.slice(lastSep + 1) : matched;
-    if (lastSeg && !SEGMENT_HAS_EXT_RE.test(lastSeg)) {
-      const tailMatch = TRAILING_SPACED_FILENAME_RE.exec(text.slice(end, Math.min(maxEnd, end + 128)));
-      if (tailMatch) end += tailMatch[0].length;
-    }
+    const tailMatch = lastSeg && !SEGMENT_HAS_EXT_RE.test(lastSeg)
+      ? TRAILING_SPACED_FILENAME_RE.exec(text.slice(end, Math.min(maxEnd, end + 128)))
+      : null;
+    if (tailMatch) end += tailMatch[0].length;
+    // A registered directory matched as a whole is complete: what follows it is prose
+    else if (lastSeg && (!knownDir || end > matchEnd)) end = extendSpacedLastSegment(text, matchStart + lastSep + 1, end, maxEnd);
   }
   return end;
 }
 
-function replacePathsWithSpaces(text: string, re: RegExp, replacement: string): string {
+// `dirs` marks `re` as a registered-directory pattern whose group 1 is the part below that directory. `alsoDirs` are such
+// patterns looked up inside each match, so a registered name is hidden whole even where its punctuation ends a match.
+function replacePathsWithSpaces(
+  text: string, re: RegExp, replacement: string, unc = false, dirs = false, alsoDirs: RegExp[] = [],
+): string {
   re.lastIndex = 0;
   let out = '';
   let last = 0;
@@ -377,7 +451,13 @@ function replacePathsWithSpaces(text: string, re: RegExp, replacement: string): 
       re.lastIndex = last;
       continue;
     }
-    const end = extendPathMatchEnd(text, m.index, m.index + m[0].length);
+    let end = extendPathMatchEnd(text, m.index, m.index + m[0].length, unc, dirs && !m[1]);
+    const around = alsoDirs.length ? text.slice(m.index, end + 600) : ''; // bounded, so many matches stay linear
+    for (const dirRe of alsoDirs) {
+      const known = dirRe.exec(around);
+      if (!known || m.index + known.index >= end) continue;
+      end = Math.max(end, extendPathMatchEnd(text, m.index, m.index + known.index + known[0].length, unc, !known[1]));
+    }
     out += text.slice(last, m.index) + replacement;
     last = end;
     re.lastIndex = end === m.index ? end + 1 : end;
@@ -421,6 +501,8 @@ export function createMobileScrubber(
 ): (text: string) => string {
   const flags = process.platform === 'win32' ? 'gi' : 'g';
   const sep = '[\\\\/]';
+  // Only at the head of a slash run, so a long run stays linear. One slash is enough: other notations wrap the share path.
+  const uncPrefix = `(?:(?<!${sep})${sep}{2,}[?.]${sep}+UNC)?(?<!${sep})${sep}+`;
   const attachRes: RegExp[] = [];
   if (stateDir) {
     const resolved = path.resolve(stateDir);
@@ -433,20 +515,23 @@ export function createMobileScrubber(
     for (const norm of stateNorms) {
       const parts = norm.split('/').filter(Boolean);
       if (parts.length === 0) continue;
-      const prefix = norm.startsWith('/') ? sep : '';
+      const prefix = norm.startsWith('//') ? uncPrefix : norm.startsWith('/') ? sep : '';
       const dirPattern = prefix + parts.map(escapeRegExp).join(sep);
       attachRes.push(new RegExp(String.raw`(?:file:\/\/\/?)?${dirPattern}${sep}attachments${sep}([^\\/:*?"<>|\x00-\x1f\s]+\.[a-zA-Z0-9]{1,12})(?=$|[${TRAILING_PATH_DELIM}])`, flags));
     }
   }
-  const dirRes: RegExp[] = [];
+  const dirRes: { re: RegExp; unc: boolean }[] = [];
   for (const norm of collectScrubDirs(stateDir, extraDirs)) {
     const parts = norm.split('/').filter(Boolean);
-    const prefix = norm.startsWith('/') ? sep : '';
-    const dirPattern = `(?:file:\\/\\/\\/?)?${prefix}${parts.map(escapeRegExp).join(sep)}`;
-    dirRes.push(new RegExp(`${dirPattern}(?:${sep}[^${TRAILING_PATH_DELIM}]*)?`, flags));
+    const unc = norm.startsWith('//');
+    const prefix = unc ? uncPrefix : norm.startsWith('/') ? sep : '';
+    const dirPattern = `(?:file:${unc ? '' : '\\/\\/\\/?'})?${prefix}${parts.map(escapeRegExp).join(unc ? `${sep}+` : sep)}`;
+    dirRes.push({ re: new RegExp(`${dirPattern}(${sep}[^${TRAILING_PATH_DELIM}]*)?`, flags), unc });
   }
   const fileUriRe = new RegExp(`file:\\/\\/\\/?[A-Za-z]:[^${TRAILING_PATH_DELIM}]*`, 'gi');
   const genericRe = opts.includeGenericAbsPaths ? new RegExp(GENERIC_ABS_PATH_RE.source, 'g') : null;
+  const uncDirRes = dirRes.filter(d => d.unc).map(d => new RegExp(d.re.source, flags.replace('g', '')));
+  const uncRe = opts.includeGenericAbsPaths ? new RegExp(UNC_PATH_RE.source, 'g') : null;
 
   return (text: string): string => {
     if (!text) return text;
@@ -454,11 +539,13 @@ export function createMobileScrubber(
     for (const attachRe of attachRes) {
       out = out.replace(attachRe, (_match, name: string) => `[${/\.(?:png|jpe?g|gif|webp|bmp|svg|ico|avif|heic|tiff?)$/i.test(name) ? '图片' : '文件'}附件: ${name}]`);
     }
-    for (const anyRe of dirRes) {
-      out = replacePathsWithSpaces(out, anyRe, '[本机路径]');
+    // Before the known directories: replacing a known prefix first would leave the rest of the share path unrecognizable
+    if (uncRe) out = replacePathsWithSpaces(out, uncRe, '[本机路径]', true, false, uncDirRes);
+    for (const { re, unc } of dirRes) {
+      out = replacePathsWithSpaces(out, re, '[本机路径]', unc, true);
     }
     out = replacePathsWithSpaces(out, fileUriRe, '[本机路径]');
-    if (genericRe) out = replacePathsWithSpaces(out, genericRe, '[本机路径]');
+    if (genericRe) out = scrubAroundWebUrls(out, part => replacePathsWithSpaces(part, genericRe, '[本机路径]'));
     return out;
   };
 }

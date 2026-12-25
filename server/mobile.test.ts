@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { MobileAdminStatus, MobilePairClaimResult, ServerMsg, Snapshot, TaskConversationResponse } from '../shared/protocol.ts';
 import { createApp, pruneAttachments } from './http.ts';
 import { sanitizeActivityForMobile, sanitizeSessionForMobile, sanitizeTaskForMobile, scrubErrorForMobile, scrubStatePaths } from './mobile.ts';
+import { projectTodoForMobile } from './cockpit.ts';
 import * as handoff from './handoff.ts';
 import { SessionManager } from './sessions.ts';
 import { createFileStore } from './store.ts';
@@ -949,6 +950,113 @@ describe('mobile gateway & security integration', () => {
 
     const errScrubbed = scrubErrorForMobile('项目目录不存在：D:\\very-secret\\repo', tmpState);
     expect(errScrubbed).toBe('项目目录不存在：[本机路径]');
+
+    // UNC shares: plain, JSON-escaped, device-prefixed, spaced and file:// forms
+    for (const unc of [
+      '\\\\nas-secret\\share\\repo',
+      '\\\\\\\\nas-secret\\\\share\\\\repo',
+      '\\\\?\\C:\\nas-secret\\repo',
+      '\\\\nas-secret\\My Share\\repo',
+      'file://nas-secret/share/repo',
+      '//nas-secret/share/repo',
+      '//nas-secret/My Share/repo',
+      '//nas-secret/share/Case Acme-Unannounced',
+      '\\\\nas-secret\\share\\客户 甲方 合同',
+      'file://nas-secret/share/Case Acme-Unannounced',
+      '\\\\nas-secret\\share\\Case, Acme-Unannounced\\contract.docx',
+      '\\\\nas-secret\\share\\Case, Acme-Unannounced',
+      '\\\\nas-secret\\share\\Acme (draft); v2 [final]\\contract.docx',
+      '\\\\nas-secret\\share\\甲方，乙方（未公开）\\合同 终稿.docx',
+      '\\\\nas-secret\\share\\甲方，乙方/state.json',
+      '//nas-secret/share/Client\'s Deal, Acme/contract.docx',
+      '\\\\?\\C:\\very-secret\\Case, Acme\\x.txt',
+    ]) {
+      expect(scrubErrorForMobile(`目录 ${unc}，不存在`, tmpState)).toBe('目录 [本机路径]，不存在');
+      expect(scrubErrorForMobile(`目录:${unc}`, tmpState)).toBe('目录:[本机路径]');
+    }
+    for (const q of ['"', "'", '`']) {
+      expect(scrubErrorForMobile(`open ${q}\\\\nas-secret\\share\\Client's Deal, Acme\\x.txt${q} failed`, tmpState)).toBe(`open ${q}[本机路径]${q} failed`);
+    }
+    // A registered directory that lives on a share must not shorten what gets hidden
+    if (process.platform === 'win32') {
+      const registered = '\\\\127.0.0.1\\shoal-no-such-share\\registered';
+      for (const tail of ['', '\\Case Acme-Unannounced', '\\Case, Acme-Unannounced\\contract.docx']) {
+        expect(scrubErrorForMobile(`读取 ${registered}${tail}，失败`, tmpState, [registered])).toBe('读取 [本机路径]，失败');
+        expect(scrubStatePaths(`读取 ${registered}${tail}，失败`, tmpState, [registered])).toBe('读取 [本机路径]，失败');
+      }
+      // Its full-width punctuation belongs to the name
+      const punctuated = '\\\\127.0.0.1\\shoal-no-such-share\\甲方，乙方（未公开）项目';
+      for (const p of [punctuated, `${punctuated}\\合同`, `\\\\?\\${punctuated}`, `file:${punctuated.replaceAll('\\', '/')}`]) {
+        expect(scrubErrorForMobile(`读取 ${p}，失败`, tmpState, [punctuated])).toBe('读取 [本机路径]，失败');
+      }
+      expect(scrubErrorForMobile(`读取 file:///${punctuated}，失败`, tmpState, [punctuated])).not.toMatch(/甲方|乙方|项目/);
+      expect(scrubStatePaths(`read ${punctuated.slice(1).replaceAll('\\', '/')} not found`, tmpState, [punctuated])).toBe('read [本机路径] not found');
+      for (const p of [`\\\\?\\UNC${punctuated.slice(1)}\\file.md`, `\\\\.\\UNC${punctuated.slice(1)}`]) {
+        expect(scrubStatePaths(`读取 ${p}，失败`, tmpState, [punctuated])).toBe('读取 [本机路径]，失败');
+      }
+      expect(scrubErrorForMobile('读取 \\\\?\\C:\\very-secret\\repo\\Case Acme，失败', tmpState, ['C:\\very-secret\\repo'])).toBe('读取 [本机路径]，失败');
+    }
+    // Long slash runs must not stall the gateway (a quadratic scan takes over ten seconds here)
+    const started = Date.now();
+    for (const run of ['\\', '/']) scrubErrorForMobile(run.repeat(200_000), tmpState, ['\\\\127.0.0.1\\shoal-no-such-share\\registered']);
+    expect(Date.now() - started).toBeLessThan(3000);
+    // Local paths keep their own rules
+    expect(scrubErrorForMobile('cwd C:\\\\very-secret\\\\repo, retry', tmpState)).toBe('cwd [本机路径], retry');
+    expect(scrubErrorForMobile('打开 file:///home/very-secret/x, retry', tmpState)).toBe('打开 [本机路径], retry');
+    const benign = '见 // 注释，正则 a\\\\b\\c，10\\20，a//b/c，s3://bucket/x';
+    expect(scrubErrorForMobile(benign, tmpState)).toBe(benign);
+    // An unquoted last segment with spaces is hidden to the end of the name
+    for (const p of [
+      'C:\\very-secret\\Case Acme X', 'C:\\very-secret\\case acme unannounced', 'C:\\very-secret\\Case (Acme) X', 'C:\\very-secret\\v1.2 Acme',
+      'C:\\very-secret\\Smith & Acme', 'C:\\very-secret\\客户 甲方 合同', 'C:\\very-secret\\my 甲方草稿.docx', '/home/very-secret/Case Acme X',
+      'file:///C:/very-secret/Case Acme X', 'D:\\proj\\app\\Case Acme X', 'pathC:\\very-secret\\Acme',
+    ]) {
+      const label = p.startsWith('path') ? 'path' : '';
+      expect(scrubErrorForMobile(`读取 ${p}，失败`, tmpState, ['D:\\proj\\app'])).toBe(`读取 ${label}[本机路径]，失败`);
+      expect(scrubErrorForMobile(`(${p}) 失败`, tmpState, ['D:\\proj\\app'])).toBe(`(${label}[本机路径]) 失败`);
+    }
+    // ...but prose, commands, URLs and other paths after it survive
+    for (const rest of [' 不存在', ' 附近配置', ' && npm test', ' Acme&&npm test', ' https://example.com/a', ' | more', '\nnext line']) {
+      expect(scrubErrorForMobile(`cd C:\\very-secret\\repo${rest}`, tmpState)).toBe(`cd [本机路径]${rest.replace(' Acme', '')}`);
+    }
+    expect(scrubErrorForMobile('比较 C:\\very-secret\\a D:\\very-secret\\b', tmpState)).toBe('比较 [本机路径] [本机路径]');
+    if (process.platform === 'win32') expect(scrubErrorForMobile('cwd D:\\proj\\app not found', tmpState, ['D:\\proj\\app'])).toBe('cwd [本机路径] not found');
+  });
+
+  it('leaves web addresses readable on mobile without letting them carry local paths', () => {
+    const tmpState = path.join(os.tmpdir(), 'shoal-url-scrub');
+    for (const url of [
+      'https://example.com/docs/a', 'http://example.com', 'wss://example.com/live', 'https:\\/\\/example.com\\/a',
+      'https://example.com/home/a', 'https://example.com/en/tmp/b?x=1#y', '[文档](https://example.com/var/log)', 's3://bucket/x',
+      'HTTPS://example.com/home/a', 'http://localhost:5173/docs/a?x=1', 'https://example.com/?next=https%3A%2F%2Fexample.org%2Fa',
+      'https://example.com/%E6%96%87%E6%A1%A3?x=a.ts#L1', '（https://example.com/a）',
+    ]) {
+      expect(scrubErrorForMobile(`见 ${url} 说明`, tmpState)).toBe(`见 ${url} 说明`);
+      const todo = projectTodoForMobile({ id: 't', title: `见 ${url} 说明` } as never, new Set(), t => scrubErrorForMobile(t, tmpState));
+      expect(todo.title).toBe(`见 ${url} 说明`);
+    }
+    for (const leak of [
+      'http://localhost:5173/home/very-secret/x', 'http://127.0.0.1:5173/@fs/C:/very-secret/x', 'https://example.com/@fs/home/very-secret/x',
+      'https://example.com/?file=/home/very-secret/x', 'https://example.com/?file=C:\\very-secret\\x', 'https://example.com/a,/home/very-secret/x',
+      'vscode://file/C:/very-secret/x', 'vscode://file/home/very-secret/x', 'D://very-secret/x',
+      'http://0x7f000001:5173/home/very-secret/x', 'http://2130706433/home/very-secret/x', 'http://localhost:5173/@fs//server/share/very-secret/x',
+      'vscode://file/c%3A/very-secret/x', 'https://example.com/?file=C%3A%5Cvery-secret', 'https://example.com/?file=%2Fhome%2Fvery-secret',
+      'https://example.com/%40fs/home/very-secret/x', 'https://example.com/?file=%43%3A/very-secret/x', 'https://example.com/?file=%2F%68ome%2Fvery-secret',
+      'https://example.com/?file=(/data/very-secret/x)', 'https://example.com/#(/data/very-secret/x)', 'https://example.com/?file=(%25%32%46data%25%32%46very-secret)', 'https://example.com/?file=~/data/very-secret/x',
+      'https://example.com/?file=$HOME/data/very-secret', 'https://example.com/$HOME/data/very-secret', 'https://example.com/a/../data/very-secret', 'https://example.com/?file=../data/very-secret', 'https://example.com/a=/data/very-secret',
+      'https://example.com%2Fhome%2Fvery-secret', 'https://example.com/a%2Fhome%2Fvery-secret', 'https://example.com%252Fdata%252Fvery-secret',
+      'https://example.com/a%25%32%66data%25%32%66very-secret', 'https://example.com/?next=https://example.org%2Fdata%2Fvery-secret',
+      'https://example.com/?next=https%3A%2F%2Fexample.org%252Fdata%252Fvery-secret', 'https://example.com/a%3Ff=/data/very-secret',
+      'https://example.com/?file=/data/very-secret/x', 'https://example.com/#/very-secret', 'https://example.com/files/%2Fdata%2Fvery-secret',
+      'https://example.com/?next=https%3A%2F%2Fexample.org%2F%3Ff%3D%2Fdata%2Fvery-secret', 'https://example.com/?f=%C4%2Fvery-secret',
+      'https://example.com/?file=C%253A%255Cvery-secret', 'http://localhost:5173/?path=/data/very-secret', 'https://example.com/a//home/very-secret/x', 'https://example.com/?u=//server/share/very-secret',
+    ]) {
+      expect(scrubErrorForMobile(`见 ${leak}`, tmpState)).not.toContain('very-secret');
+    }
+    const started = Date.now();
+    scrubErrorForMobile(`https://example.com${'/home/a'.repeat(30_000)}`, tmpState);
+    scrubErrorForMobile('C:\\a\\b c d e '.repeat(20_000), tmpState);
+    expect(Date.now() - started).toBeLessThan(3000);
   });
 
   it('ignores spoofed CF-Connecting-IP when tunnel/Access verification is not enabled and enforces sockIp rate limit', async () => {
