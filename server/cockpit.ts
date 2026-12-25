@@ -76,9 +76,11 @@ import {
   type CockpitRunRecord,
 } from './cockpitRuns.ts';
 import { CockpitScheduler } from './cockpitScheduler.ts';
+import { scrubAroundWebUrls } from './webUrls.ts';
 
 const QUOTA_STALE_MS = 30 * 60_000;
 const QUOTA_WARN_PCT = 80;
+const STALE_REVIEW_MS = 48 * 3600_000; // older deliveries are backlog, not today's to-do
 
 // ---- Quota pool aggregation (read-only from quota.json; NEVER auto-switches CLI) ----
 
@@ -140,7 +142,7 @@ const GENERIC_ABS_PATH_RE =
 function scrubMobileText(text: unknown, scrubber?: (s: string) => string): string | undefined {
   if (typeof text !== 'string' || !text) return undefined;
   const first = scrubber ? scrubber(text) : text;
-  return first.replace(GENERIC_ABS_PATH_RE, '[path]');
+  return scrubAroundWebUrls(first, part => part.replace(GENERIC_ABS_PATH_RE, '[path]'));
 }
 
 function scrubCardForMobile(
@@ -330,9 +332,7 @@ export function projectJarvisSiteLaunchForMobile(
   return {
     startedCount: res.startedCount,
     alreadyRunningCount: res.alreadyRunningCount,
-    queuedLimitCount: res.queuedLimitCount,
     failedCount: res.failedCount,
-    maxConcurrency: res.maxConcurrency,
     results: res.results.map(item => {
       const safeMsg =
         item.code && PUBLIC_ERROR_MESSAGES[item.code]
@@ -680,7 +680,11 @@ export function projectCockpitSnapshotForMobile(
     projectActionForMobile(a, mobilePlaybookIds, scrubber),
   );
 
-  const jarvis = projectJarvisForMobile(snap.jarvis, mobilePlaybookIds, s => scrubMobileText(s, scrubber));
+  // Counted for the user, but their playbook is not allowed on mobile, so the schedule itself is filtered out below
+  const hiddenMissedCount = snap.schedules.filter(
+    s => s.missed && !s.missed.dismissed && !mobilePlaybookIds.has(s.playbookId),
+  ).length;
+  const jarvis = projectJarvisForMobile(snap.jarvis, mobilePlaybookIds, s => scrubMobileText(s, scrubber), hiddenMissedCount);
 
   return {
     configured: snap.configured,
@@ -1250,12 +1254,18 @@ export function createCockpitController(opts: CockpitControllerOptions) {
     });
 
     const missedCount = built.schedulesView.filter(s => s.missed && !s.missed.dismissed).length;
-    const stalledCount = built.runList.filter(r => r.status === 'unknown_outcome' || r.status === 'stalled').length;
+    const stalledRunIds = new Set(
+      built.runList.filter(r => r.status === 'unknown_outcome' || r.status === 'stalled').map(r => r.runId),
+    );
+    const lockViews = locks.listLockViews();
+    // A tainted lock whose run is already listed as stalled is the same incident
+    const orphanTaintedLockCount = lockViews.filter(l => l.state === 'tainted' && !stalledRunIds.has(l.runId)).length;
     const sessById = new Map(built.ctx.sessions.map(s => [s.id, s]));
+    // Same rows the overview lists: live conversations waiting for a reply, plus fresh deliveries awaiting acceptance
     const needsYouTaskCount = built.ctx.tasks.filter(t => {
-      if (t.roomId || t.phase === 'archived') return false;
-      const s = t.sessionId ? sessById.get(t.sessionId) : undefined;
-      return Boolean(s && s.status === 'needs_you');
+      if (t.roomId) return false;
+      if (t.phase === 'active') return Boolean(t.sessionId && sessById.get(t.sessionId)?.status === 'needs_you');
+      return isActionableReview(t, built.ctx.tasks, sessById, false) && curNow - t.phaseSince <= STALE_REVIEW_MS;
     }).length;
     const jarvis = buildJarvisSnapshot({
       now: curNow,
@@ -1266,11 +1276,13 @@ export function createCockpitController(opts: CockpitControllerOptions) {
       sessions: built.ctx.sessions,
       projectLinks: built.grouping.projectLinks,
       cards: built.allCards,
+      connectorCards: connectors.getCards(),
       playbooks: built.playbooksView,
       allRuns: runs.getAllRuns(),
       pendingApprovalCount: built.pendingApprovals.length,
       missedScheduleCount: missedCount,
-      stalledRunCount: stalledCount,
+      stalledRunCount: stalledRunIds.size,
+      orphanTaintedLockCount,
       needsYouTaskCount,
       probeManager: jarvisProbes,
       snoozeStore: jarvisSnoozes,
@@ -1291,7 +1303,7 @@ export function createCockpitController(opts: CockpitControllerOptions) {
       schedules: built.schedulesView,
       runs: built.runList.map(toRunView),
       pendingApprovals: built.pendingApprovals,
-      locks: locks.listLockViews(),
+      locks: lockViews,
       plugins: buildPluginViews(),
       quotaPools: built.quotaPools,
       briefing,
@@ -1690,7 +1702,6 @@ export function createCockpitController(opts: CockpitControllerOptions) {
       return base;
     };
 
-    const STALE_REVIEW_MS = 48 * 3600_000;
     const lanes: ButlerLaneView[] = args.groups.map((g, idx) => {
       const actions = (laneActionsMap.get(g.id) ?? []).sort((a, b) => actionRank(b) - actionRank(a) || (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
       const doneTodayActions = (laneDoneMap.get(g.id) ?? []).sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
@@ -2914,12 +2925,18 @@ export function createCockpitController(opts: CockpitControllerOptions) {
     return snap;
   }
 
-  function snoozeJarvisDecision(input: { id: string; mode: '4h' | 'tomorrow'; source: 'desktop' | 'mobile'; actorId: string }): CockpitSnapshot {
+  function snoozeJarvisDecision(input: { id: string; mode: '4h' | 'tomorrow'; severity?: unknown; source: 'desktop' | 'mobile'; actorId: string }): CockpitSnapshot {
     const id = input.id.trim();
     if (!id) throw new CockpitRunError(400, '缺少待延后事项 ID', 'invalid-param');
     const mode = input.mode === '4h' ? '4h' : 'tomorrow';
     try {
-      jarvisSnoozes.snooze(id, mode, now(), config.timezone);
+      // The level the user was looking at: the row may have got worse on the server since their screen was drawn
+      const seen = input.severity;
+      const severity =
+        seen === 'urgent' || seen === 'warn' || seen === 'info'
+          ? seen
+          : snapshot().jarvis?.decisions.find(d => d.id === id)?.severity;
+      jarvisSnoozes.snooze(id, mode, now(), config.timezone, severity);
     } catch (e) {
       throw new CockpitRunError(500, (e as Error).message || '延后状态写入失败', 'snooze-write-failed');
     }
@@ -2955,9 +2972,10 @@ export function createCockpitController(opts: CockpitControllerOptions) {
 
   function launchJarvisSite(input: {
     projectIds: string[];
-    agent?: string;
+    agent?: string; // default for every site not listed in `agents`
+    agents?: unknown; // projectId -> CLI, picked per site in the launch list
+    launchKeys?: unknown; // projectId -> client key, sent again when the first response got lost
     forceOnLowQuota?: boolean;
-    maxConcurrency?: number;
     source: 'desktop' | 'mobile';
     actorId: string;
   }): JarvisSiteLaunchResponse {
@@ -2965,7 +2983,6 @@ export function createCockpitController(opts: CockpitControllerOptions) {
     if (rawIds.length === 0) {
       throw new CockpitRunError(400, '请至少指定一个目标项目', 'invalid-project');
     }
-    const maxConcurrency = Math.min(5, Math.max(1, Number.isFinite(input.maxConcurrency) ? Math.floor(input.maxConcurrency!) : 3));
     const projects = opts.getProjects();
     const projectById = new Map(projects.map(p => [p.id, p]));
     const { daily } = config.jarvis;
@@ -2987,17 +3004,56 @@ export function createCockpitController(opts: CockpitControllerOptions) {
     }
     const available = opts.getAvailableAgents?.() ?? [];
     const fallbackAgent: AgentKind = (dailyPb?.agent ?? (available.includes('agy') ? 'agy' : available[0]) ?? 'agy') as AgentKind;
-    const rawAgent = typeof input.agent === 'string' && input.agent.trim() ? input.agent.trim() : undefined;
-    if (rawAgent) {
-      const allowed = new Set<string>(available.length > 0 ? available : ['claude', 'codex', 'agy', 'pi', 'fake']);
-      if (dailyPb?.agent) allowed.add(dailyPb.agent);
-      if (!allowed.has(rawAgent)) {
-        throw new CockpitRunError(400, `当前工作台未启用或不支持该 Agent：${rawAgent}`, 'invalid-agent');
+    const allowedAgents = new Set<string>(available.length > 0 ? available : ['claude', 'codex', 'agy', 'pi', 'fake']);
+    if (dailyPb?.agent) allowedAgents.add(dailyPb.agent);
+    const resolveAgent = (raw: unknown): AgentKind | undefined => {
+      if (raw === undefined || raw === null || raw === '') return undefined;
+      const name = typeof raw === 'string' ? raw.trim() : '';
+      if (!allowedAgents.has(name)) {
+        throw new CockpitRunError(400, `当前工作台未启用或不支持该 Agent：${name || '无效值'}`, 'invalid-agent');
       }
+      return name as AgentKind;
+    };
+    const defaultAgent: AgentKind = resolveAgent(input.agent) ?? fallbackAgent;
+    const perSite = (raw: unknown, label: string, code: string): [string, unknown][] => {
+      if (raw === undefined) return [];
+      const entries = raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? Object.entries(raw) : null;
+      if (!entries || entries.some(([pid]) => !rawIds.includes(pid))) throw new CockpitRunError(400, `${label}格式不正确`, code);
+      return entries;
+    };
+    // Every choice is checked before the first site starts, so a bad CLI or a low pool never leaves the batch half launched
+    const agentByProject = new Map(rawIds.map(pid => [pid, defaultAgent]));
+    for (const [pid, raw] of perSite(input.agents, '按站点指定的 CLI ', 'invalid-agent')) {
+      const agent = resolveAgent(raw);
+      if (!agent) throw new CockpitRunError(400, '当前工作台未启用或不支持该 Agent：无效值', 'invalid-agent');
+      agentByProject.set(pid, agent);
     }
-    const launchAgent: AgentKind = (rawAgent ?? fallbackAgent) as AgentKind;
+    const launchKeyByProject = new Map<string, string>();
+    for (const [pid, raw] of perSite(input.launchKeys, '发车标识', 'invalid-launch-key')) {
+      if (typeof raw !== 'string' || !/^[A-Za-z0-9_-]{8,128}$/.test(raw)) {
+        throw new CockpitRunError(400, '发车标识无效', 'invalid-launch-key');
+      }
+      launchKeyByProject.set(pid, raw);
+    }
+    // Sites this very request already started (its response got lost), whatever became of those sessions since
+    const replayByProject = new Map<string, CockpitRunRecord>();
+    for (const r of launchKeyByProject.size > 0 ? runs.getAllRuns() : []) {
+      if (!r.projectId || r.trigger.source !== input.source || r.trigger.actorId !== input.actorId) continue;
+      if (r.trigger.idempotencyKey && launchKeyByProject.get(r.projectId) === r.trigger.idempotencyKey) replayByProject.set(r.projectId, r);
+    }
     if (dailyPb) {
-      checkQuotaGuardForPlaybook(dailyPb, launchAgent, input.forceOnLowQuota === true);
+      const lowQuota: CockpitRunError[] = [];
+      for (const agent of new Set(rawIds.filter(pid => !replayByProject.has(pid)).map(pid => agentByProject.get(pid)!))) {
+        try {
+          checkQuotaGuardForPlaybook(dailyPb, agent, input.forceOnLowQuota === true);
+        } catch (e) {
+          if (!(e instanceof CockpitRunError) || e.code !== 'quota-low') throw e;
+          lowQuota.push(e);
+        }
+      }
+      if (lowQuota.length > 0) {
+        throw new CockpitRunError(409, lowQuota.map(e => e.message).join('；'), 'quota-low', lowQuota[0].extra);
+      }
     }
 
     const curNow = now();
@@ -3009,14 +3065,11 @@ export function createCockpitController(opts: CockpitControllerOptions) {
     const taskById = new Map(tasks.map(t => [t.id, t]));
     const sessById = new Map(sessions.map(s => [s.id, s]));
 
-    // Separate concurrency slot accounting (active + non-exited) from same-site mutex (any live non-exited unapproved session, including review+idle)
-    let liveDailyCount = 0;
+    // No cap on how many sites run at once; only the same site is never launched twice while it has a live unapproved session (including review+idle)
     const activeByProject = new Map<string, { taskId?: string; sessionId?: string; runId: string }>();
-    const countedSlotProjects = new Set<string>();
     for (const r of runs.getAllRuns()) {
       if (r.playbookId !== daily.playbookId && r.playbookId !== 'jarvis-daily-checklist') continue;
       if (!r.projectId) continue;
-      let occupiesSlot = false;
       let blocksSameSite = false;
       const liveTaskId = r.linkedTaskId;
       let liveSessId = r.linkedSessionId;
@@ -3025,16 +3078,10 @@ export function createCockpitController(opts: CockpitControllerOptions) {
         const s = t?.sessionId ? sessById.get(t.sessionId) : r.linkedSessionId ? sessById.get(r.linkedSessionId) : undefined;
         const sessionAlive = Boolean(s && s.status !== 'exited');
         const taskOpen = Boolean(t && t.phase !== 'approved' && t.phase !== 'archived');
-        occupiesSlot = Boolean(t && t.phase === 'active' && sessionAlive);
         blocksSameSite = Boolean(taskOpen && sessionAlive);
         if (s) liveSessId = s.id;
       } else {
-        occupiesSlot = r.status === 'running';
         blocksSameSite = r.status === 'running';
-      }
-      if (occupiesSlot && !countedSlotProjects.has(r.projectId)) {
-        countedSlotProjects.add(r.projectId);
-        liveDailyCount += 1;
       }
       if (blocksSameSite && !activeByProject.has(r.projectId)) {
         activeByProject.set(r.projectId, {
@@ -3056,10 +3103,10 @@ export function createCockpitController(opts: CockpitControllerOptions) {
     const results: JarvisSiteLaunchResultItem[] = [];
     let startedCount = 0;
     let alreadyRunningCount = 0;
-    let queuedLimitCount = 0;
     let failedCount = 0;
 
     for (const pid of rawIds) {
+      const launchAgent = agentByProject.get(pid)!;
       const project = projectById.get(pid);
       if (!project) {
         failedCount += 1;
@@ -3091,7 +3138,7 @@ export function createCockpitController(opts: CockpitControllerOptions) {
         results.push({
           projectId: pid,
           projectName: project.name,
-          agent: launchAgent,
+          agent: (active.taskId ? taskById.get(active.taskId)?.agent : undefined) ?? launchAgent, // the CLI that is really running
           status: 'already_running',
           ...(active.taskId ? { taskId: active.taskId } : {}),
           ...(input.source === 'desktop' && active.sessionId ? { sessionId: active.sessionId } : {}),
@@ -3100,15 +3147,20 @@ export function createCockpitController(opts: CockpitControllerOptions) {
         });
         continue;
       }
-      if (liveDailyCount + startedCount >= maxConcurrency) {
-        queuedLimitCount += 1;
+      const replay = replayByProject.get(pid);
+      if (replay) {
+        const task = replay.linkedTaskId ? taskById.get(replay.linkedTaskId) : undefined;
+        const session = replay.linkedSessionId ? sessById.get(replay.linkedSessionId) : undefined;
+        alreadyRunningCount += 1;
         results.push({
           projectId: pid,
           projectName: project.name,
-          agent: launchAgent,
-          status: 'queued_limit',
-          code: 'concurrency-limit',
-          message: `已达并发上限（${maxConcurrency} 站同时运行），待在途会话收敛后再点发`,
+          agent: task?.agent ?? launchAgent,
+          status: 'already_running',
+          ...(task ? { taskId: task.id } : {}),
+          ...(input.source === 'desktop' && session ? { sessionId: session.id } : {}),
+          runId: replay.runId,
+          message: `上次请求已启动该项目的${daily.label}，未重复启动`,
         });
         continue;
       }
@@ -3152,7 +3204,11 @@ export function createCockpitController(opts: CockpitControllerOptions) {
           kind: 'cli_session',
           riskLevel: 'write-local',
           lockMode: 'none',
-          trigger: { source: input.source, actorId: input.actorId },
+          trigger: {
+            source: input.source,
+            actorId: input.actorId,
+            ...(launchKeyByProject.has(pid) ? { idempotencyKey: launchKeyByProject.get(pid) } : {}),
+          },
           origin: { kind: 'routine', actionKey },
           actionKey,
           params: { projectId: pid },
@@ -3203,9 +3259,7 @@ export function createCockpitController(opts: CockpitControllerOptions) {
     return {
       startedCount,
       alreadyRunningCount,
-      queuedLimitCount,
       failedCount,
-      maxConcurrency,
       results,
     };
   }

@@ -280,6 +280,18 @@ process.stdout.write(JSON.stringify({
     await page.getByTestId('cockpit-refresh-connectors').click();
     await expect(page.getByTestId('butler-decisions').getByText('离线测试连接器 · 连接器异常')).toBeVisible({ timeout: 10_000 });
 
+    // The healthy connector's own numbers sit above the inbox; the broken one gets a one-click retry
+    await expect(page.getByTestId('jarvis-pulse').getByText('Live 外链')).toBeVisible();
+    await expect(page.getByTestId('jarvis-pulse').getByText('56', { exact: true })).toBeVisible();
+    await expect(page.getByTestId('butler-decisions').getByRole('button', { name: '重试采集' })).toBeVisible();
+
+    // Numbers, decisions, todos and the launchpad all fit one 1440x900 screen without scrolling
+    for (const id of ['jarvis-pulse', 'butler-decisions', 'butler-todos', 'jarvis-launchpad']) {
+      const box = await page.getByTestId(id).boundingBox();
+      expect(box, id).not.toBeNull();
+      expect(box!.y + box!.height, id).toBeLessThanOrEqual(900);
+    }
+
     // Trigger daily-growth-brief playbook -> generates pending approval card in L1 inbox
     await page.getByTestId('playbook-btn-daily-growth-brief').first().click();
     await page.getByRole('button', { name: '确认发车' }).click();
@@ -364,6 +376,229 @@ process.stdout.write(JSON.stringify({
     } catch {
       // ignore transient Windows file handle during child exit
     }
+  }
+});
+
+/** Four sites, a review task and the fake agent; the caller pairs phones and opens pages */
+async function startLaunchListServer() {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'shoal-launch-list-e2e-'));
+  const names = ['Site One', 'Site Two', 'Site Three', 'Site Four'];
+  const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(Date.now());
+  const siteDirs = names.map((name, i) => {
+    const dir = path.join(stateDir, `site-${i + 1}`);
+    fs.mkdirSync(path.join(dir, '.agent', 'skills', 'daily-checklist'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.agent', 'skills', 'daily-checklist', 'SKILL.md'), `# ${name}\n`);
+    fs.mkdirSync(path.join(dir, '.tmp', 'daily-checklist'), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, '.tmp', 'daily-checklist', `${today}.json`),
+      JSON.stringify(i < 3 ? { overall_status: 'WARN', warnings: [`${name} 需要检查`], alerts: [] } : { overall_status: 'GREEN', warnings: [], alerts: [] }),
+    );
+    return dir;
+  });
+  const cliPlaybook = (id: string, name: string) => ({
+    id, name, description: name, groupId: 'web', kind: 'cli_session', riskLevel: 'read', agent: 'fake', allowMobile: true,
+    promptTemplate: 'run {{projectName}}',
+    paramsSchema: [{ name: 'projectId', label: '项目', type: 'projectId', required: true }],
+  });
+  fs.writeFileSync(
+    path.join(stateDir, 'cockpit.json'),
+    JSON.stringify({
+      version: 1,
+      timezone: 'Asia/Shanghai',
+      jarvis: { review: { label: '定时复盘', project: siteDirs[3], playbookId: 'launch-review-cli' } },
+      playbooks: [cliPlaybook('launch-daily-cli', '每日任务'), cliPlaybook('launch-review-cli', '复盘')],
+    }),
+  );
+  const mainPort = await getFreePort();
+  const mobPort = await getFreePort();
+  const mainOrigin = `http://127.0.0.1:${mainPort}`;
+  const child: ChildProcess = spawn(process.execPath, ['server/main.ts', '--port', String(mainPort)], {
+    cwd: process.cwd(),
+    env: { ...process.env, WORKBENCH_STATE_DIR: stateDir, WORKBENCH_MOBILE_PORT: String(mobPort), WORKBENCH_FAKE_AGENT: '1' },
+    stdio: 'pipe',
+  });
+  const post = (url: string, body: unknown) =>
+    fetch(`${mainOrigin}${url}`, { method: 'POST', headers: { 'content-type': 'application/json', origin: mainOrigin }, body: JSON.stringify(body) });
+  const stop = async () => {
+    child.kill();
+    await new Promise(r => setTimeout(r, 300));
+    try {
+      fs.rmSync(stateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+    } catch {
+      // ignore transient Windows file handle during child exit
+    }
+  };
+  try {
+    await waitReady(`${mainOrigin}/api/state`);
+    for (let i = 0; i < names.length; i += 1) expect((await post('/api/projects', { name: names[i], path: siteDirs[i] })).ok).toBe(true);
+    await post('/api/mobile/admin/config', { enabled: true, lanEnabled: false, keepAwake: false });
+  } catch (e) {
+    await stop();
+    throw e;
+  }
+  return { mainOrigin, mobPort, post, stop };
+}
+
+test('Launch list: pick sites and tasks, choose a CLI per row, on desktop and phone', async ({ browser }) => {
+  const { mainOrigin, mobPort, post, stop } = await startLaunchListServer();
+  try {
+    // The page always offers codex, but what reaches the server is rewritten to the fake agent so no real CLI ever starts
+    const sent: { projectIds: string[]; agents: Record<string, string> }[] = [];
+    const stub = async (ctx: Awaited<ReturnType<typeof browser.newContext>>) => {
+      await ctx.route('**/api/state', async route => {
+        const res = await route.fetch();
+        const json = await res.json();
+        json.agents = ['codex', 'fake'];
+        await route.fulfill({ response: res, json });
+      });
+      await ctx.route('**/api/cockpit/jarvis/launch-site', async route => {
+        const body = route.request().postDataJSON();
+        sent.push(body);
+        const agents = Object.fromEntries(Object.keys(body.agents).map(k => [k, 'fake']));
+        await route.continue({ postData: JSON.stringify({ ...body, agents, agent: 'fake' }) });
+      });
+    };
+
+    const desktop = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    await stub(desktop);
+    await desktop.addInitScript(() => localStorage.setItem('shoal.jarvis.launchAgent', 'fake'));
+    const taskAgents: string[] = [];
+    await desktop.route('**/api/cockpit/playbooks/*/trigger', async route => {
+      taskAgents.push(route.request().postDataJSON().agent);
+      await route.continue({ postData: JSON.stringify({ ...route.request().postDataJSON(), agent: 'fake' }) });
+    });
+    const page = await desktop.newPage();
+    await page.goto(mainOrigin);
+    await page.getByTestId('tab-cockpit').click();
+    const openBtn = page.getByTestId('jarvis-batch-launch-btn');
+    await expect(openBtn).toHaveText('选择发车 (3)', { timeout: 15_000 });
+    await openBtn.click();
+    const list = page.getByTestId('launch-picker');
+    const row = (name: string) => list.locator('.launch-pick-row').filter({ hasText: name }).first();
+    const summary = list.getByTestId('launch-pick-summary');
+    await expect(summary).toHaveText('将启动 3 个会话：fake 3');
+    await expect(row('Site Four').getByRole('checkbox')).not.toBeChecked();
+
+    // Esc leaves without launching anything
+    await page.keyboard.press('Escape');
+    await expect(list).toHaveCount(0);
+    expect(sent).toHaveLength(0);
+    await openBtn.click();
+
+    await row('Site Two').getByRole('checkbox').uncheck();
+    await row('Site Three').getByRole('button', { name: 'codex' }).click();
+    await row('定时复盘').getByRole('button', { name: 'codex' }).click(); // picking a CLI also ticks the row
+    await expect(row('定时复盘').getByRole('checkbox')).toBeChecked();
+    await expect(summary).toHaveText('将启动 3 个会话：codex 2 · fake 1');
+    await page.screenshot({ path: path.join(OUT, '03-desktop-launch-list.png') });
+    await list.getByTestId('launch-pick-submit').click();
+    await expect(list).toHaveCount(0, { timeout: 15_000 });
+    expect(sent).toHaveLength(1);
+    expect(Object.values(sent[0].agents)).toEqual(expect.arrayContaining(['fake', 'codex']));
+    expect(sent[0].projectIds).toHaveLength(2);
+    expect(taskAgents).toEqual(['codex']);
+
+    // Phone: the two running sites are listed but locked; the rest launch with the CLI picked for all
+    const pair = (await (await post('/api/mobile/admin/pair/start', {})).json()) as { activePair: { pairUrl: string } };
+    const mobile = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    await stub(mobile);
+    const mob = await mobile.newPage();
+    await mob.goto(`http://127.0.0.1:${mobPort}/#pair=${pair.activePair.pairUrl.split('#pair=')[1]}`);
+    const code = (await mob.getByTestId('mobile-claim-code').innerText({ timeout: 10_000 })).trim();
+    await post('/api/mobile/admin/pair/approve', { code });
+    await mob.getByTestId('mobile-jarvis-batch-launch').click({ timeout: 15_000 });
+    const sheet = mob.getByTestId('launch-picker');
+    const mobRow = (name: string) => sheet.locator('.launch-pick-row').filter({ hasText: name });
+    await expect(mobRow('Site One').getByRole('checkbox')).toBeDisabled();
+    await expect(sheet.getByTestId('launch-pick-summary')).toHaveText('将启动 1 个会话：fake 1');
+    await mobRow('Site Four').getByRole('checkbox').check();
+    await sheet.getByTestId('launch-pick-all').getByRole('button', { name: 'codex' }).click();
+    await expect(sheet.getByTestId('launch-pick-summary')).toHaveText('将启动 2 个会话：codex 2');
+    await mob.screenshot({ path: path.join(OUT, '04-mobile-launch-list.png') });
+    expect(await mob.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1)).toBe(false);
+    await sheet.getByTestId('launch-pick-submit').click();
+    await expect(sheet).toHaveCount(0, { timeout: 15_000 });
+    expect(Object.values(sent[1].agents)).toEqual(['codex', 'codex']);
+    const state = (await (await fetch(`${mainOrigin}/api/state`)).json()) as { sessions: { agent: string }[] };
+    expect(state.sessions.map(s => s.agent)).toEqual(['fake', 'fake', 'fake', 'fake', 'fake']);
+    await mobile.close();
+    await desktop.close();
+  } finally {
+    await stop();
+  }
+});
+
+test('Launch list: a retry after a lost response never starts a finished session again', async ({ browser }) => {
+  const { mainOrigin, post, stop } = await startLaunchListServer();
+  try {
+    const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    await ctx.route('**/api/state', async route => {
+      const res = await route.fetch();
+      await route.fulfill({ response: res, json: { ...(await res.json()), agents: ['fake'] } });
+    });
+    await ctx.addInitScript(() => localStorage.setItem('shoal.jarvis.launchAgent', 'fake'));
+    // The server handles these requests, but the page never gets the answer, or only half of it
+    const lose = (url: string, how: ('drop' | 'truncate')[]) => {
+      const keys: string[] = [];
+      return ctx
+        .route(url, async route => {
+          const req = route.request();
+          keys.push(req.headers()['idempotency-key'] ?? JSON.stringify(req.postDataJSON().launchKeys));
+          const mode = how[keys.length - 1];
+          if (!mode) return route.continue();
+          const res = await route.fetch();
+          if (mode === 'drop') return route.abort('connectionreset');
+          await route.fulfill({ status: res.status(), contentType: 'application/json', body: (await res.text()).slice(0, 20) });
+        })
+        .then(() => keys);
+    };
+    const siteKeys = await lose('**/api/cockpit/jarvis/launch-site', ['drop']);
+    const taskKeys = await lose('**/api/cockpit/playbooks/*/trigger', ['truncate', 'drop']);
+    const tasks = async () => ((await (await fetch(`${mainOrigin}/api/state`)).json()) as { tasks: { id: string; phase: string }[] }).tasks;
+    const finishAll = async () => {
+      for (const t of await tasks()) if (t.phase !== 'approved') expect((await post(`/api/tasks/${t.id}/approve`, {})).ok).toBe(true);
+    };
+
+    const page = await ctx.newPage();
+    await page.goto(mainOrigin);
+    await page.getByTestId('tab-cockpit').click();
+    await page.getByTestId('jarvis-batch-launch-btn').click({ timeout: 15_000 });
+    const list = page.getByTestId('launch-picker');
+    const submit = list.getByTestId('launch-pick-submit');
+    const row = (name: string) => list.locator('.launch-pick-row').filter({ hasText: name }).first();
+    await row('Site Two').getByRole('checkbox').uncheck();
+    await row('Site Three').getByRole('checkbox').uncheck();
+    await row('定时复盘').getByRole('checkbox').check();
+
+    await submit.click();
+    await expect(list.getByRole('alert')).toBeVisible();
+    expect(await tasks()).toHaveLength(1);
+    await finishAll();
+    await expect(row('Site One').getByRole('checkbox')).toBeEnabled({ timeout: 15_000 });
+    await expect(submit).toHaveText('发车 (2)');
+
+    await submit.click(); // the site is recognised; the task starts, but its answer is cut off
+    await expect(row('定时复盘').locator('.launch-pick-error')).toHaveText(/响应不完整/);
+    await expect(submit).toHaveText('发车 (1)');
+    expect(await tasks()).toHaveLength(2);
+    await finishAll();
+
+    // The list stays open for a long time before the next tries, one of which gets lost again
+    await page.evaluate(() => {
+      const real = Date.now.bind(Date);
+      Date.now = () => real() + 11 * 60_000;
+    });
+    await submit.click();
+    await expect.poll(() => taskKeys.length).toBe(2);
+    await expect(submit).toBeEnabled();
+    await submit.click();
+    await expect(list).toHaveCount(0, { timeout: 15_000 });
+    expect(await tasks()).toHaveLength(2);
+    expect([siteKeys.length, new Set(siteKeys).size]).toEqual([2, 1]);
+    expect([taskKeys.length, new Set(taskKeys).size]).toEqual([3, 1]);
+    await ctx.close();
+  } finally {
+    await stop();
   }
 });
 

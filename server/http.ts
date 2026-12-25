@@ -1969,7 +1969,7 @@ export function createApp(cfg: AppConfig) {
       if (method === 'POST' && pathname === '/api/cockpit/jarvis/snooze') {
         const id = typeof body.id === 'string' ? body.id : '';
         const mode = body.mode === '4h' ? '4h' : 'tomorrow';
-        return send(res, 200, cockpit.snoozeJarvisDecision({ id, mode, source: 'desktop', actorId: 'desktop' }));
+        return send(res, 200, cockpit.snoozeJarvisDecision({ id, mode, severity: body.severity, source: 'desktop', actorId: 'desktop' }));
       }
       if (method === 'DELETE' && pathname === '/api/cockpit/jarvis/snooze') {
         const id = new URL(req.url ?? '/', 'http://x').searchParams.get('id') || (typeof body.id === 'string' ? body.id : undefined);
@@ -1983,12 +1983,12 @@ export function createApp(cfg: AppConfig) {
             : [];
         const agent = typeof body.agent === 'string' ? body.agent : undefined;
         const forceOnLowQuota = body.forceOnLowQuota === true;
-        const maxConcurrency = typeof body.maxConcurrency === 'number' ? body.maxConcurrency : undefined;
         const out = cockpit.launchJarvisSite({
           projectIds,
           agent,
+          agents: body.agents,
+          launchKeys: body.launchKeys,
           forceOnLowQuota,
-          maxConcurrency,
           source: 'desktop',
           actorId: 'desktop',
         });

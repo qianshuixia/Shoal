@@ -2928,6 +2928,7 @@ export interface CockpitConnectorStatusView {
   lastSuccessAt?: number;
   lastAttemptAt?: number;
   stale: boolean;
+  staleAt?: number; // when the cached data expires; the cockpit is not re-broadcast at that moment, so clients compare it with their clock
   errorCode?: string;
   errorMessage?: string;
   cardCount: number;
@@ -3260,10 +3261,32 @@ export interface JarvisDecisionItem {
   pluginId?: string; // desktop-only; omitted on mobile
   pluginRoute?: string; // desktop-only; omitted on mobile
   pluginLabel?: string;
+  connectorId?: string; // desktop-only; set on a degraded connector so it can be re-collected in place
   liveState?: ButlerLiveState;
   linkedTaskId?: string;
   linkedSessionId?: string; // desktop-only; omitted on mobile
   updatedAt: number;
+}
+
+// 'info' decisions are routine items a source lists for reference. They never count as "needs you"
+// (headline, tab badges, plugin badges); every surface must use this one predicate.
+export const isJarvisActionable = (d: Pick<JarvisDecisionItem, 'severity'>): boolean => d.severity !== 'info';
+
+export const jarvisActionableCount = (jarvis: Pick<JarvisSnapshot, 'decisions'> | null | undefined): number =>
+  (jarvis?.decisions ?? []).filter(isJarvisActionable).length;
+
+// One data source on the overview's metrics strip.
+export interface JarvisPulseSource {
+  cardId: string;
+  sourceId: string;
+  label: string;
+  metrics: CockpitCardMetric[];
+  updatedAt?: number;
+  quiet?: boolean; // shown, but never in an alert colour
+  stale?: boolean;
+  pluginId?: string;
+  pluginRoute?: string;
+  pluginLabel?: string;
 }
 
 export type JarvisProbeStatus = 'green' | 'warn' | 'alert' | 'pending' | 'error';
@@ -3279,6 +3302,7 @@ export interface JarvisLaunchpadSite {
   probeUpdatedAt?: number;
   needsAttention: boolean;
   attentionReason?: string;
+  checkpointDue?: boolean; // a dated checkpoint is due; stays open even after today's run
   hasProbeScript: boolean;
   liveState: ButlerLiveState;
   linkedTaskId?: string;
@@ -3321,6 +3345,8 @@ export interface JarvisReviewLaunch {
 export interface JarvisSnapshot {
   headline: string;
   allClear: boolean;
+  actionableTotal: number; // everything waiting for the user; the headline and every tab badge show this number
+  desktopOnlyTotal: number; // the part of actionableTotal that mobile can only name: abnormal runs, leftover repo locks and, in the mobile projection, missed schedules not allowed there
   decisions: JarvisDecisionItem[];
   snoozedCount: number;
   launchpad: JarvisLaunchpadSite[];
@@ -3329,13 +3355,14 @@ export interface JarvisSnapshot {
   reviewLaunch?: JarvisReviewLaunch;
   study: JarvisStudyItem[];
   pluginBadges?: Record<string, JarvisPluginBadge>; // desktop-only; omitted on mobile
+  pulse?: JarvisPulseSource[]; // desktop-only; omitted on mobile
 }
 
 export interface JarvisSiteLaunchResultItem {
   projectId: string;
   projectName: string;
   agent: AgentKind;
-  status: 'started' | 'already_running' | 'queued_limit' | 'failed';
+  status: 'started' | 'already_running' | 'failed';
   taskId?: string;
   sessionId?: string; // desktop-only; omitted on mobile
   runId?: string;
@@ -3346,9 +3373,7 @@ export interface JarvisSiteLaunchResultItem {
 export interface JarvisSiteLaunchResponse {
   startedCount: number;
   alreadyRunningCount: number;
-  queuedLimitCount: number;
   failedCount: number;
-  maxConcurrency: number;
   results: JarvisSiteLaunchResultItem[];
 }
 

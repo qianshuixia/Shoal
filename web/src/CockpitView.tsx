@@ -5,6 +5,7 @@ import type {
   Card,
   CockpitApprovalView,
   CockpitBatchTriggerResponse,
+  CockpitCardMetric,
   CockpitCardView,
   CockpitPlaybookView,
   CockpitPluginView,
@@ -20,9 +21,11 @@ import type {
   SessionInfo,
   Task,
 } from '../../shared/protocol.ts';
-import { cleanPreviewText, isActionableReview } from '../../shared/protocol.ts';
+import { cleanPreviewText, isActionableReview, isJarvisActionable } from '../../shared/protocol.ts';
 import { needsList, waitText } from './util.ts';
 import { projectPrivacyAttr } from './privacy.ts';
+import { claimLaunch, dropStaleLaunchKeys, settleLaunch } from './launchKeys.ts';
+import { LaunchPicker, sitePickItem, siteStatusText, type LaunchOutcome, type LaunchPick, type LaunchPickItem } from './LaunchPicker.tsx';
 import {
   PluginIcon,
   isPluginReady,
@@ -106,9 +109,45 @@ function stripMdSnippet(raw: string): string {
     .trim();
 }
 
-function isLongText(text?: string): boolean {
-  if (!text) return false;
-  return text.length > 600 || text.split('\n').length > 8;
+// One line per item, grouped by what kind of attention it needs; 'routine' is reference only and never counted.
+type InboxGroupId = 'fault' | 'session' | 'due' | 'radar' | 'routine' | 'backlog';
+const INBOX_GROUP_LABEL: Record<InboxGroupId, string> = {
+  fault: '异常',
+  session: '会话',
+  due: '到期',
+  radar: '雷达',
+  routine: '例行',
+  backlog: '积压',
+};
+const INBOX_GROUP_LIMIT = 6;
+const AUTO_COLLECT_COOLDOWN_MS = 10 * 60_000;
+
+function decisionGroup(d: JarvisDecisionItem): InboxGroupId {
+  if (!isJarvisActionable(d)) return 'routine';
+  if (d.category === 'radar') return 'radar';
+  if (d.category === 'exception' || d.category === 'backlink_anomaly' || d.category === 'site_probe') return 'fault';
+  return 'due';
+}
+
+interface InboxRow {
+  key: string;
+  testId?: string;
+  tone: 'urgent' | 'warn' | 'info' | 'muted';
+  chip?: string;
+  extraChip?: string;
+  project?: { name: string; privacy: string | undefined };
+  title: string;
+  titlePrivate?: boolean;
+  note?: string;
+  detail?: string;
+  acts: React.ReactNode;
+}
+
+// Time only for today, date and time otherwise, so yesterday's data never reads as fresh
+function fmtStamp(ms: number, now: number): string {
+  const d = new Date(ms);
+  const hm = fmtTime(ms);
+  return d.toDateString() === new Date(now).toDateString() ? hm : `${d.getMonth() + 1}/${d.getDate()} ${hm}`;
 }
 
 function buildPluginUrl(baseUrl: string, route?: string): string {
@@ -258,11 +297,11 @@ export function CockpitView({
     return (agents.includes('agy') ? 'agy' : agents[0]) ?? 'agy';
   });
   const [showGreenSites, setShowGreenSites] = useState(false);
+  const [showLaunchPicker, setShowLaunchPicker] = useState(false);
   const [quotaRetryBanner, setQuotaRetryBanner] = useState<{
     message: string;
-    projectIds: string[];
+    projectId: string;
   } | null>(null);
-  const [remainingBatchIds, setRemainingBatchIds] = useState<string[]>([]);
   const [pendingPluginDispatch, setPendingPluginDispatch] = useState<{
     pluginName: string;
     projectId: string;
@@ -270,14 +309,18 @@ export function CockpitView({
     agent: AgentKind;
     prompt: string;
   } | null>(null);
-  const [confirmDecisionId, setConfirmDecisionId] = useState<string | null>(null);
+  const [confirmDecisionKey, setConfirmDecisionKey] = useState<string | null>(null);
 
   // Inbox & fold state
   const [busyId, setBusyId] = useState<string | null>(null);
   const [expandedApprovalIds, setExpandedApprovalIds] = useState<Record<string, boolean>>({});
   const [confirmingApprovalId, setConfirmingApprovalId] = useState<string | null>(null);
   const [expandedDetailIds, setExpandedDetailIds] = useState<Record<string, boolean>>({});
-  const [showAllAttention, setShowAllAttention] = useState(false);
+  const [openGroups, setOpenGroups] = useState<Partial<Record<InboxGroupId, boolean>>>({});
+  // Collecting data runs beside the user's clicks, so it never takes busyId
+  const [collecting, setCollecting] = useState(false);
+  const [collectError, setCollectError] = useState<string | null>(null);
+  const autoCollectAtRef = useRef(0);
   const [showStaleReviews, setShowStaleReviews] = useState(false);
   const [showClosedTodos, setShowClosedTodos] = useState(false);
   const [snoozeMenuId, setSnoozeMenuId] = useState<string | null>(null);
@@ -286,7 +329,7 @@ export function CockpitView({
   const [drawer, setDrawer] = useState<
     | null
     | { kind: 'projects' }
-    | { kind: 'card'; cardId: string }
+    | { kind: 'card'; sourceId: string; cardId: string }
     | { kind: 'runs' }
   >(null);
   const [projectSearch, setProjectSearch] = useState('');
@@ -504,13 +547,14 @@ export function CockpitView({
       const waitMs = Math.max(0, now - task.phaseSince);
       const c = latestCardByTask.get(task.id);
       const snippet = c ? stripMdSnippet(cleanPreviewText(c.body || '')).slice(0, 140) : '';
-      if (waitMs > STALE_MS) stale.push({ task, session, kind: 'review', waitMs, snippet });
+      // Split at the snapshot's own clock: the headline and tab badges were counted at that instant
+      if (snap.updatedAt - task.phaseSince > STALE_MS) stale.push({ task, session, kind: 'review', waitMs, snippet });
       else urgent.push({ task, session, kind: 'review', waitMs, snippet });
     }
     urgent.sort((a, b) => (a.kind !== b.kind ? (a.kind === 'needs_you' ? -1 : 1) : b.waitMs - a.waitMs));
     stale.sort((a, b) => b.waitMs - a.waitMs);
     return { urgentAttention: urgent, staleReviewBacklog: stale };
-  }, [tasks, sessions, sessById, tasksById, latestCardByTask, now]);
+  }, [tasks, sessions, sessById, tasksById, latestCardByTask, now, snap.updatedAt]);
 
   const missedSchedules = useMemo(
     () => snap.schedules.filter((s) => s.missed && !s.missed.dismissed),
@@ -527,14 +571,13 @@ export function CockpitView({
 
   const jarvisDecisions = useMemo(() => jarvis?.decisions ?? [], [jarvis?.decisions]);
   const launchpadSites = useMemo(() => jarvis?.launchpad ?? [], [jarvis?.launchpad]);
-  const attentionSites = useMemo(
-    () => launchpadSites.filter((s) => s.needsAttention || s.liveState === 'running' || s.liveState === 'needs_you' || s.liveState === 'review'),
-    [launchpadSites],
-  );
-  const greenFoldedSites = useMemo(
-    () => launchpadSites.filter((s) => !s.needsAttention && s.liveState !== 'running' && s.liveState !== 'needs_you' && s.liveState !== 'review'),
-    [launchpadSites],
-  );
+  // A site already run today only stays in view while its probe is failing or a dated checkpoint is due
+  const isSiteFolded = (s: JarvisLaunchpadSite): boolean =>
+    s.liveState === 'done'
+      ? s.probeStatus !== 'alert' && s.probeStatus !== 'error' && !s.checkpointDue
+      : !s.needsAttention && s.liveState !== 'running' && s.liveState !== 'needs_you' && s.liveState !== 'review';
+  const attentionSites = useMemo(() => launchpadSites.filter((s) => !isSiteFolded(s)), [launchpadSites]);
+  const foldedSites = useMemo(() => launchpadSites.filter(isSiteFolded), [launchpadSites]);
   const attentionIdleSiteIds = useMemo(
     () => attentionSites.filter((s) => s.liveState === 'idle' || s.liveState === 'failed').map((s) => s.projectId),
     [attentionSites],
@@ -565,11 +608,93 @@ export function CockpitView({
   }, [displayGroups, projects.length]);
 
   const activeCardForDrawer = useMemo(
-    () => (drawer?.kind === 'card' ? snap.cards.find((c) => c.id === drawer.cardId) ?? null : null),
+    () => (drawer?.kind === 'card' ? snap.cards.find((c) => c.id === drawer.cardId && c.sourceId === drawer.sourceId) ?? null : null),
     [drawer, snap.cards],
   );
 
+  // Data can expire while no new snapshot arrives, so staleness also follows the local clock
+  const enabledConnectors = snap.connectors.filter((c) => c.enabled);
+  const staleConnectorIds = enabledConnectors
+    .filter((c) => c.stale || (c.staleAt !== undefined && now > c.staleAt))
+    .map((c) => c.id)
+    .join('\n');
+  const hasStaleConnector = staleConnectorIds !== '';
+  const pulseSources = useMemo(() => {
+    const staleIds = new Set(staleConnectorIds.split('\n'));
+    return (jarvis?.pulse ?? []).map((p) => (!p.stale && staleIds.has(p.sourceId) ? { ...p, stale: true } : p));
+  }, [jarvis?.pulse, staleConnectorIds]);
+  const activeCardPulse = activeCardForDrawer
+    ? pulseSources.find((p) => p.cardId === activeCardForDrawer.id && p.sourceId === activeCardForDrawer.sourceId)
+    : undefined;
+  const pulseStaleCount = pulseSources.filter((p) => p.stale && !p.quiet).length;
+  const pulseUpdatedAt = pulseSources.reduce((max, p) => Math.max(max, p.updatedAt ?? 0), 0);
+
+  const workbenchMetrics = useMemo<CockpitCardMetric[]>(() => {
+    const working = tasks.filter(
+      (t) => t.phase === 'active' && !t.roomId && t.sessionId && sessById.get(t.sessionId)?.status === 'working',
+    ).length;
+    const waiting = urgentAttention.filter((a) => a.kind === 'needs_you').length;
+    const review = urgentAttention.length - waiting;
+    const doneSites = launchpadSites.filter((s) => s.liveState === 'done').length;
+    const badSites = launchpadSites.filter((s) => s.probeStatus === 'alert' || s.probeStatus === 'error').length;
+    return [
+      { label: '进行中', value: String(working) },
+      { label: '等你回复', value: String(waiting), ...(waiting > 0 ? { tone: 'warn' as const } : {}) },
+      { label: '待验收', value: String(review), ...(review > 0 ? { tone: 'warn' as const } : {}) },
+      ...(launchpadSites.length > 0
+        ? [
+            { label: '站点已跑', value: `${doneSites}/${launchpadSites.length}` },
+            { label: '站点告警', value: String(badSites), ...(badSites > 0 ? { tone: 'danger' as const } : {}) },
+          ]
+        : []),
+    ];
+  }, [tasks, sessById, urgentAttention, launchpadSites]);
+
   // ---- Action Handlers ----
+
+  // force=false re-collects only expired sources (no AI call); force=true re-runs every connector
+  const collectData = async (force: boolean) => {
+    autoCollectAtRef.current = Date.now();
+    setCollecting(true);
+    setCollectError(null);
+    try {
+      const next = force
+        ? await cockpitReq<CockpitSnapshot>('POST', '/api/cockpit/connectors/all/refresh', {})
+        : await cockpitReq<CockpitSnapshot>('POST', '/api/cockpit/briefing/refresh', { forceAi: false, refreshData: true });
+      onCockpitUpdated(next);
+    } catch (e) {
+      setCollectError((e as Error).message);
+    } finally {
+      setCollecting(false);
+    }
+  };
+
+  // Connectors are only collected at startup, so the overview tops up expired ones while it is on screen
+  const autoCollectTick = Math.floor(now / AUTO_COLLECT_COOLDOWN_MS);
+  useEffect(() => {
+    if (!visible || activeSubTab !== 'overview' || !hasStaleConnector || collecting) return;
+    if (Date.now() - autoCollectAtRef.current < AUTO_COLLECT_COOLDOWN_MS) return;
+    void collectData(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [visible, activeSubTab, hasStaleConnector, autoCollectTick]);
+
+  const handleRetryConnector = async (connectorId: string) => {
+    setBusyId(`conn:${connectorId}`);
+    try {
+      const next = await cockpitReq<CockpitSnapshot>(
+        'POST',
+        `/api/cockpit/connectors/${encodeURIComponent(connectorId)}/refresh`,
+        {},
+      );
+      onCockpitUpdated(next);
+      const st = next.connectors.find((c) => c.id === connectorId);
+      onNotice(st?.status === 'degraded' ? `仍采集失败：${st.errorMessage || '请检查连接器脚本'}` : '已重新采集');
+    } catch (e) {
+      onNotice((e as Error).message);
+    } finally {
+      setBusyId(null);
+    }
+  };
 
   const handleRefreshAll = async () => {
     setBusyId('sync');
@@ -639,55 +764,47 @@ export function CockpitView({
     }
   };
 
-  // Zero-modal 1-click daily launcher (single or batch)
-  const handleLaunchSites = async (projectIds: string[], forceOnLowQuota = false) => {
-    if (projectIds.length === 0) return;
-    const key = projectIds.length === 1 ? `launch:${projectIds[0]}` : 'launch:batch';
-    setBusyId(key);
+  // Zero-modal 1-click daily launcher for one site; several go through the launch list
+  const handleLaunchSite = async (projectId: string, forceOnLowQuota = false) => {
+    setBusyId(`launch:${projectId}`);
     setQuotaRetryBanner(null);
+    dropStaleLaunchKeys();
     try {
       const res = await cockpitReq<JarvisSiteLaunchResponse>('POST', '/api/cockpit/jarvis/launch-site', {
-        projectIds,
+        projectIds: [projectId],
         agent: resolvedLaunchAgent,
+        launchKeys: { [projectId]: claimLaunch(`site:${projectId}`, resolvedLaunchAgent, forceOnLowQuota).key },
         forceOnLowQuota,
-        maxConcurrency: 3,
       });
-      const handledIds = new Set(
-        res.results.filter((r) => r.status === 'started' || r.status === 'already_running').map((r) => r.projectId),
-      );
-      const queuedIds = res.results.filter((r) => r.status === 'queued_limit').map((r) => r.projectId);
-      setRemainingBatchIds((prev) => {
-        if (queuedIds.length > 0) return queuedIds;
-        return prev.filter((id) => !handledIds.has(id));
-      });
-      if (projectIds.length === 1) {
-        const only = res.results[0];
-        if (only?.sessionId) {
-          onNotice(only.status === 'already_running' ? `正在切回在途会话：${only.projectName}` : `已一键发车：${only.projectName}（${only.agent}）`);
-          onOpenSession(only.sessionId);
-          return;
-        }
-        onNotice(only?.message || '发车未产生新会话');
+      const only = res.results[0];
+      settleLaunch(`site:${projectId}`);
+      if (only?.sessionId) {
+        onNotice(only.status === 'already_running' ? `已有会话，未重复启动：${only.projectName}` : `已一键发车：${only.projectName}（${only.agent}）`);
+        onOpenSession(only.sessionId);
         return;
       }
-      const summaryParts: string[] = [];
-      if (res.startedCount > 0) summaryParts.push(`已发车 ${res.startedCount} 站`);
-      if (res.alreadyRunningCount > 0) summaryParts.push(`在途跳过 ${res.alreadyRunningCount} 站`);
-      if (res.queuedLimitCount > 0) summaryParts.push(`剩余 ${res.queuedLimitCount} 站待续发`);
-      if (res.failedCount > 0) summaryParts.push(`失败 ${res.failedCount} 站`);
-      onNotice(summaryParts.join(' · ') || '批量发车完成');
-      const firstStarted = res.results.find((r) => r.status === 'started' && r.sessionId);
-      if (firstStarted?.sessionId) onOpenSession(firstStarted.sessionId);
+      onNotice(only?.message || '发车未产生新会话');
     } catch (e) {
       const err = e as Error & { code?: string };
       if (err.code === 'quota-low') {
-        setQuotaRetryBanner({ message: err.message, projectIds });
+        setQuotaRetryBanner({ message: err.message, projectId });
       } else {
         onNotice(err.message);
       }
     } finally {
       setBusyId(null);
     }
+  };
+
+  // Exactly what a 1-click launch submits, so a confirmation can be bound to it
+  const resolvePlaybookParams = (pb: CockpitPlaybookView, params?: Record<string, unknown>): Record<string, unknown> => {
+    const merged: Record<string, unknown> = {};
+    for (const s of pb.paramsSchema) {
+      if (params && params[s.name] !== undefined) merged[s.name] = params[s.name];
+      else if (s.defaultValue !== undefined) merged[s.name] = s.defaultValue;
+      else if (s.enum && s.enum.length > 0) merged[s.name] = s.enum[0];
+    }
+    return merged;
   };
 
   // Zero-modal 1-click playbook trigger (for site-review or read playbooks)
@@ -698,17 +815,11 @@ export function CockpitView({
   ) => {
     setBusyId(`pb:${pb.id}`);
     try {
-      const mergedParams: Record<string, unknown> = {};
-      for (const s of pb.paramsSchema) {
-        if (params && params[s.name] !== undefined) mergedParams[s.name] = params[s.name];
-        else if (s.defaultValue !== undefined) mergedParams[s.name] = s.defaultValue;
-        else if (s.enum && s.enum.length > 0) mergedParams[s.name] = s.enum[0];
-      }
       const res = await cockpitReq<{ run?: CockpitRunView; session?: SessionInfo }>(
         'POST',
         `/api/cockpit/playbooks/${encodeURIComponent(pb.id)}/trigger`,
         {
-          params: mergedParams,
+          params: resolvePlaybookParams(pb, params),
           ...(pb.kind === 'cli_session' ? { agent: resolvedLaunchAgent } : {}),
           ...(origin ? { origin } : {}),
           ...(pb.riskLevel === 'write-local' ? { confirmed: true } : {}),
@@ -734,13 +845,15 @@ export function CockpitView({
     }
   };
 
-  const handleSnoozeDecision = async (id: string, mode: '4h' | 'tomorrow') => {
+  const handleSnoozeDecision = async ({ id, severity }: JarvisDecisionItem, mode: '4h' | 'tomorrow') => {
     setBusyId(`snooze:${id}`);
     setSnoozeMenuId(null);
     try {
-      const next = await cockpitReq<CockpitSnapshot>('POST', '/api/cockpit/jarvis/snooze', { id, mode });
+      const next = await cockpitReq<CockpitSnapshot>('POST', '/api/cockpit/jarvis/snooze', { id, mode, severity });
       onCockpitUpdated(next);
-      onNotice(mode === '4h' ? '已延后 4 小时提醒' : '已延后至明天');
+      // The server keeps a row that got worse after this screen was drawn
+      const stillOpen = next.jarvis?.decisions.some((d) => d.id === id);
+      onNotice(stillOpen ? '该事项已升级，未延后，仍需处理' : mode === '4h' ? '已延后 4 小时提醒' : '已延后至明天');
     } catch (e) {
       onNotice((e as Error).message);
     } finally {
@@ -1134,13 +1247,137 @@ export function CockpitView({
     stalledRuns.length +
     orphanTaintedLocks.length +
     urgentAttention.length +
-    jarvisDecisions.length;
+    jarvisDecisions.filter(isJarvisActionable).length;
 
-  const visibleAttention = showAllAttention ? urgentAttention : urgentAttention.slice(0, 5);
+  const foldedDoneCount = foldedSites.filter((x) => x.liveState === 'done').length;
+  const foldedSummary = [
+    foldedDoneCount > 0 ? `${foldedDoneCount} 站今日已跑` : '',
+    foldedSites.length > foldedDoneCount ? `${foldedSites.length - foldedDoneCount} 站无需处理` : '',
+  ].filter(Boolean).join(' · ');
   const studyItems = jarvis?.study ?? [];
   const reviewLaunch = jarvis?.reviewLaunch;
   const reviewPb = reviewLaunch?.playbookId ? playbooksById.get(reviewLaunch.playbookId) : undefined;
   const pluginBadges = jarvis?.pluginBadges ?? {};
+
+  // CLI tasks offered in the launch list next to the sites: today's review plus due items that open a CLI session
+  const launchTasks = new Map<string, { item: LaunchPickItem; pb: CockpitPlaybookView; params: Record<string, unknown> }>();
+  const addLaunchTask = (pb: CockpitPlaybookView | undefined, raw: Record<string, unknown> | undefined, name: string, status: string, sub?: string) => {
+    if (!pb || pb.kind !== 'cli_session' || pb.approvalOnly || pb.riskLevel === 'external') return;
+    const params = resolvePlaybookParams(pb, raw);
+    if (pb.paramsSchema.some((s) => s.required && (params[s.name] === undefined || params[s.name] === ''))) return;
+    // Several due items often open the same session, which must start only once
+    const key = `task:${pb.id}:${JSON.stringify(params)}`;
+    const seen = launchTasks.get(key);
+    if (seen) {
+      seen.item.sub = [seen.item.sub, name].filter(Boolean).join('、');
+      return;
+    }
+    launchTasks.set(key, { item: { key, kind: 'task', name, status, sub, preselected: false }, pb, params });
+  };
+  if (reviewLaunch) {
+    addLaunchTask(
+      reviewPb,
+      reviewLaunch.projectId ? { projectId: reviewLaunch.projectId, ...reviewLaunch.playbookParams } : undefined,
+      reviewLaunch.label,
+      reviewLaunch.dueCount > 0 ? `${reviewLaunch.dueCount} 项到期` : '无到期',
+      reviewLaunch.summary,
+    );
+  }
+  for (const d of jarvisDecisions) {
+    // Non-idempotent work keeps its own two-step confirmation in the inbox
+    if (d.source === 'site-probe' || d.nonIdempotent || d.linkedSessionId || d.connectorId || !d.playbookId) continue;
+    addLaunchTask(playbooksById.get(d.playbookId), d.playbookParams, d.title, d.badge ?? '待处理');
+  }
+  const launchItems: LaunchPickItem[] = [
+    ...[...attentionSites, ...foldedSites].map((s) =>
+      sitePickItem(s, attentionIdleSiteIds.includes(s.projectId), projectPrivacyAttr(projectsById.get(s.projectId))),
+    ),
+    ...[...launchTasks.values()].map((t) => t.item),
+  ];
+
+  const handleLaunchPicks = async (picks: LaunchPick[], forceOnLowQuota: boolean): Promise<LaunchOutcome> => {
+    const sitePicks = picks.filter((p) => p.key.startsWith('site:')).map((p) => ({ ...p, projectId: p.key.slice('site:'.length) }));
+    const taskPicks = picks.filter((p) => p.key.startsWith('task:'));
+    const errors: Record<string, string> = {};
+    let started = 0;
+    let alreadyRunning = 0;
+    let quotaLow = false;
+    let firstSessionId: string | undefined;
+    setBusyId('launch:batch');
+    try {
+      if (sitePicks.length > 0) {
+        try {
+          const res = await cockpitReq<JarvisSiteLaunchResponse>('POST', '/api/cockpit/jarvis/launch-site', {
+            projectIds: sitePicks.map((p) => p.projectId),
+            agents: Object.fromEntries(sitePicks.map((p) => [p.projectId, p.agent])),
+            launchKeys: Object.fromEntries(sitePicks.map((p) => [p.projectId, claimLaunch(p.key, p.agent, forceOnLowQuota).key])),
+            forceOnLowQuota,
+          });
+          started += res.startedCount;
+          alreadyRunning += res.alreadyRunningCount;
+          for (const r of res.results) {
+            settleLaunch(`site:${r.projectId}`);
+            if (r.status === 'failed') errors[`site:${r.projectId}`] = r.message || '启动失败';
+            else if (r.status === 'started') firstSessionId ??= r.sessionId;
+          }
+        } catch (e) {
+          // Refused as a whole, or the answer got lost: the tasks wait, and the kept keys stop a retry from starting a site twice
+          const err = e as Error & { code?: string };
+          return { remaining: picks.map((p) => p.key), message: err.message, quotaLow: err.code === 'quota-low' };
+        }
+      }
+      for (const pick of taskPicks) {
+        const task = launchTasks.get(pick.key);
+        if (!task) {
+          errors[pick.key] = '该任务已更新，请重新打开清单';
+          continue;
+        }
+        const claim = claimLaunch(pick.key, pick.agent, forceOnLowQuota);
+        try {
+          const res = await cockpitReq<{ run?: CockpitRunView }>(
+            'POST',
+            `/api/cockpit/playbooks/${encodeURIComponent(task.pb.id)}/trigger`,
+            {
+              params: task.params,
+              agent: pick.agent,
+              origin: { kind: 'routine' },
+              ...(task.pb.riskLevel === 'write-local' ? { confirmed: true } : {}),
+              ...(claim.force ? { forceOnLowQuota: true } : {}),
+            },
+            claim.key,
+          );
+          // cockpitReq turns a cut-off body into {}: the task may have started, so its key has to stay
+          if (!res.run) throw Object.assign(new Error('响应不完整，请重试'), { status: 200, code: 'bad-response' });
+          settleLaunch(pick.key);
+          started += 1;
+          firstSessionId ??= res.run.linkedSessionId;
+        } catch (e) {
+          const err = e as Error & { code?: string };
+          settleLaunch(pick.key, err);
+          if (err.code === 'quota-low') quotaLow = true;
+          errors[pick.key] =
+            err.code === 'action-already-running'
+              ? '该任务已有会话在运行，未重复启动'
+              : err.code === 'idempotency-payload-mismatch' || err.code === 'idempotency-unknown-outcome'
+                ? '上次请求已送达，可能已经启动。请先核对会话，再点发车会另开一个'
+                : err.message;
+        }
+      }
+    } finally {
+      setBusyId(null);
+    }
+    const remaining = picks.map((p) => p.key).filter((key) => errors[key]);
+    const summary = [
+      started > 0 ? `已发车 ${started} 个` : '',
+      alreadyRunning > 0 ? `已有会话，未重复启动 ${alreadyRunning} 个` : '',
+      remaining.length > 0 ? `未启动 ${remaining.length} 个` : '',
+    ].filter(Boolean).join(' · ');
+    if (remaining.length === 0) {
+      onNotice(summary || '发车完成');
+      if (firstSessionId) onOpenSession(firstSessionId);
+    }
+    return { remaining, errors, message: summary, quotaLow };
+  };
 
   const renderSiteRow = (site: JarvisLaunchpadSite) => {
     const isBusy = busyId === `launch:${site.projectId}` || busyId === 'launch:batch';
@@ -1155,17 +1392,7 @@ export function CockpitView({
               ? 'is-ok'
               : 'is-muted';
 
-    const statusTag =
-      site.liveState === 'running'
-        ? '进行中'
-        : site.liveState === 'needs_you'
-          ? '需要你'
-          : site.liveState === 'review'
-            ? '待验收'
-            : site.liveState === 'done'
-              ? '今日已跑'
-              : site.attentionReason || (site.probeStatus === 'green' ? '探针全绿' : '待预探');
-
+    const statusTag = siteStatusText(site);
     const proj = projectsById.get(site.projectId);
     return (
       <div
@@ -1173,24 +1400,20 @@ export function CockpitView({
         className={`jarvis-site-row ${site.probeStatus === 'alert' ? 'is-alert' : ''} ${site.liveState === 'running' ? 'is-running' : ''}`}
         data-testid={`jarvis-site-${site.projectId}`}
       >
-        <div className="jarvis-site-main">
-          <div className="jarvis-site-top">
-            <span className={`jarvis-dot ${dotCls}`} aria-hidden="true" />
-            <button
-              type="button"
-              className="jarvis-site-name"
-              data-private={projectPrivacyAttr(proj)}
-              onClick={() => onOpenProject(site.projectId)}
-            >
-              {site.projectName}
-            </button>
-            <span className={`jarvis-chip ${dotCls}`}>{statusTag}</span>
-            {site.tier && <span className="jarvis-tier">{site.tier}</span>}
-          </div>
-          {(site.probeSummary || site.todayRule) && (
-            <p className="jarvis-site-sub">{site.probeSummary || site.todayRule}</p>
-          )}
-        </div>
+        <span className={`jarvis-dot ${dotCls}`} aria-hidden="true" />
+        <button
+          type="button"
+          className="jarvis-site-name"
+          data-private={projectPrivacyAttr(proj)}
+          title="打开项目"
+          onClick={() => onOpenProject(site.projectId)}
+        >
+          {site.projectName}
+        </button>
+        <span className={`jarvis-chip ${dotCls}`}>{statusTag}</span>
+        <span className="jarvis-site-sub" title={site.probeSummary || site.todayRule}>
+          {site.probeSummary || site.todayRule}
+        </span>
         <div className="jarvis-site-acts">
           {(site.liveState === 'running' || site.liveState === 'needs_you') && site.linkedSessionId ? (
             <button
@@ -1225,9 +1448,9 @@ export function CockpitView({
               className={`butler-mini-btn ${site.liveState === 'done' ? 'is-muted' : 'is-accent'}`}
               data-testid={`jarvis-launch-${site.projectId}`}
               disabled={isBusy}
-              onClick={() => void handleLaunchSites([site.projectId])}
+              onClick={() => void handleLaunchSite(site.projectId)}
             >
-              {isBusy ? '发车中…' : site.liveState === 'done' ? '再发一次' : '一键发车'}
+              {isBusy ? '发车中…' : site.liveState === 'done' ? '再发' : '发车'}
             </button>
           )}
         </div>
@@ -1235,44 +1458,23 @@ export function CockpitView({
     );
   };
 
-  const renderDecisionItem = (d: JarvisDecisionItem) => {
+  const decisionRow = (d: JarvisDecisionItem): InboxRow => {
     const pb = d.playbookId ? playbooksById.get(d.playbookId) : undefined;
-    const isLong = isLongText(d.detail);
-    const expanded = Boolean(expandedDetailIds[d.id]);
+    // Bound to what the user read and what would be submitted: a collection or config reload may change either between the two clicks
+    const confirmKey = JSON.stringify([d.id, d.title, d.detail, d.playbookId, pb && resolvePlaybookParams(pb, d.playbookParams)]);
     const isBusy = busyId === `snooze:${d.id}` || (pb ? busyId === `pb:${pb.id}` : false) || (d.projectId ? busyId === `launch:${d.projectId}` : false);
     const hasPlugin = Boolean(d.pluginId && plugins.some((p) => p.id === d.pluginId));
-
-    return (
-      <div
-        key={d.id}
-        className={`jarvis-inbox-row is-${d.severity}`}
-        data-testid={`jarvis-decision-${d.id}`}
-      >
-        <div className="jarvis-inbox-body">
-          <div className="jarvis-inbox-top">
-            <span className={`jarvis-dot ${d.severity === 'urgent' ? 'is-danger' : d.severity === 'warn' ? 'is-warn' : 'is-info'}`} />
-            {d.badge && (
-              <span className={`jarvis-chip ${d.severity === 'urgent' ? 'is-danger' : 'is-warn'}`}>{d.badge}</span>
-            )}
-            {d.nonIdempotent && <span className="jarvis-chip is-danger">非幂等</span>}
-            <strong className="jarvis-inbox-title">{d.title}</strong>
-          </div>
-          {d.detail && (
-            <div className={`jarvis-inbox-detail ${isLong && !expanded ? 'is-clamped' : ''}`}>
-              <p>{d.detail}</p>
-              {isLong && (
-                <button
-                  type="button"
-                  className="butler-link-btn"
-                  onClick={() => setExpandedDetailIds((prev) => ({ ...prev, [d.id]: !expanded }))}
-                >
-                  {expanded ? '收起详情' : '展开全文'}
-                </button>
-              )}
-            </div>
-          )}
-        </div>
-        <div className="jarvis-inbox-acts">
+    const hasPrimary = Boolean(d.linkedSessionId || d.connectorId || pb || d.projectId);
+    return {
+      key: d.id,
+      testId: `jarvis-decision-${d.id}`,
+      tone: d.severity === 'info' ? 'muted' : d.severity,
+      chip: d.badge,
+      extraChip: d.nonIdempotent ? '非幂等' : undefined,
+      title: d.title,
+      detail: d.detail,
+      acts: (
+        <>
           {d.linkedSessionId ? (
             <button
               type="button"
@@ -1281,33 +1483,42 @@ export function CockpitView({
             >
               查看会话
             </button>
+          ) : d.connectorId ? (
+            <button
+              type="button"
+              className="butler-mini-btn is-accent"
+              disabled={busyId !== null}
+              onClick={() => void handleRetryConnector(d.connectorId!)}
+            >
+              {busyId === `conn:${d.connectorId}` ? '采集中…' : '重试采集'}
+            </button>
           ) : d.source === 'site-probe' && d.projectId ? (
             <button
               type="button"
               className="butler-mini-btn is-accent"
               disabled={isBusy}
-              onClick={() => void handleLaunchSites([d.projectId!])}
+              onClick={() => void handleLaunchSite(d.projectId!)}
             >
               {d.launchLabel || '一键修复'}
             </button>
           ) : pb ? (
-            d.nonIdempotent && confirmDecisionId !== d.id ? (
+            d.nonIdempotent && confirmDecisionKey !== confirmKey ? (
               <button
                 type="button"
                 className="butler-mini-btn is-accent"
                 disabled={isBusy}
-                onClick={() => setConfirmDecisionId(d.id)}
+                onClick={() => setConfirmDecisionKey(confirmKey)}
               >
                 {d.launchLabel || '一键发车'}
               </button>
-            ) : d.nonIdempotent && confirmDecisionId === d.id ? (
+            ) : d.nonIdempotent ? (
               <span className="jarvis-snooze-inline">
                 <button
                   type="button"
                   className="butler-mini-btn is-accent"
                   disabled={isBusy}
                   onClick={() => {
-                    setConfirmDecisionId(null);
+                    setConfirmDecisionKey(null);
                     void handleDirectPlaybookTrigger(pb, d.playbookParams, { kind: 'routine' });
                   }}
                 >
@@ -1316,7 +1527,7 @@ export function CockpitView({
                 <button
                   type="button"
                   className="butler-mini-btn is-muted"
-                  onClick={() => setConfirmDecisionId(null)}
+                  onClick={() => setConfirmDecisionKey(null)}
                 >
                   取消
                 </button>
@@ -1344,10 +1555,11 @@ export function CockpitView({
           {hasPlugin && d.pluginId && (
             <button
               type="button"
-              className="butler-mini-btn"
+              className={`butler-mini-btn ${hasPrimary ? '' : 'is-accent'}`}
+              title={d.pluginLabel || '打开看板'}
               onClick={() => openPluginAt(d.pluginId!, d.pluginRoute)}
             >
-              {d.pluginLabel || '看现场'}
+              {hasPrimary ? '看板' : d.pluginLabel || '打开看板'}
             </button>
           )}
 
@@ -1357,7 +1569,7 @@ export function CockpitView({
                 type="button"
                 className="butler-mini-btn is-muted"
                 disabled={isBusy}
-                onClick={() => void handleSnoozeDecision(d.id, '4h')}
+                onClick={() => void handleSnoozeDecision(d, '4h')}
               >
                 4h
               </button>
@@ -1365,7 +1577,7 @@ export function CockpitView({
                 type="button"
                 className="butler-mini-btn is-muted"
                 disabled={isBusy}
-                onClick={() => void handleSnoozeDecision(d.id, 'tomorrow')}
+                onClick={() => void handleSnoozeDecision(d, 'tomorrow')}
               >
                 明天
               </button>
@@ -1387,10 +1599,163 @@ export function CockpitView({
               延后
             </button>
           )}
-        </div>
+        </>
+      ),
+    };
+  };
+
+  const sessionRow = (a: (typeof urgentAttention)[number] | (typeof staleReviewBacklog)[number], backlog = false): InboxRow => {
+    const proj = projectsById.get(a.task.projectId);
+    return {
+      key: a.task.id,
+      tone: backlog ? 'muted' : a.kind === 'needs_you' ? 'warn' : 'info',
+      chip: a.kind === 'needs_you' ? '等你回复' : '待验收',
+      project: { name: proj?.name ?? a.task.projectId, privacy: projectPrivacyAttr(proj) },
+      title: a.task.title,
+      titlePrivate: true,
+      note: waitText(a.waitMs),
+      detail: a.snippet,
+      acts: (
+        <>
+          {a.kind === 'review' && (
+            <button
+              type="button"
+              className={`butler-mini-btn ${backlog ? '' : 'is-accent'}`}
+              onClick={() => void onApproveTask(a.task.id)}
+            >
+              直接通过
+            </button>
+          )}
+          <button
+            type="button"
+            className={`butler-mini-btn ${a.kind === 'needs_you' ? 'is-accent' : ''}`}
+            onClick={() => {
+              if (a.session?.id) onOpenSession(a.session.id);
+              else onOpenProject(a.task.projectId);
+            }}
+          >
+            {a.kind === 'needs_you' ? '去处理' : '去验收'}
+          </button>
+        </>
+      ),
+    };
+  };
+
+  const inboxGroups: Array<{ id: InboxGroupId; rows: InboxRow[] }> = [
+    {
+      id: 'fault' as const,
+      rows: [
+        ...stalledRuns.map((r): InboxRow => ({
+          key: r.runId,
+          tone: 'urgent',
+          chip: '运行异常',
+          title: r.playbookName,
+          detail: r.error || '服务中断后结果未知，已暂停自动重试',
+          acts: (
+            <button
+              type="button"
+              className="butler-mini-btn is-accent"
+              disabled={busyId === `resolve:${r.runId}`}
+              onClick={() => void handleResolveRun(r.runId, true)}
+            >
+              核查并解锁
+            </button>
+          ),
+        })),
+        ...orphanTaintedLocks.map((l): InboxRow => ({
+          key: l.lockKeyHash,
+          tone: 'urgent',
+          chip: '残留锁',
+          title: l.label || l.lockKeyHash.slice(0, 10),
+          acts: (
+            <button
+              type="button"
+              className="butler-mini-btn is-accent"
+              disabled={busyId === `lock:${l.lockKeyHash}`}
+              onClick={() => void handleReleaseTaintedLock(l.lockKeyHash)}
+            >
+              释放锁
+            </button>
+          ),
+        })),
+        ...missedSchedules.map((sch): InboxRow => ({
+          key: sch.id,
+          tone: 'warn',
+          chip: '错过计划',
+          title: sch.name,
+          note: `错过 ${sch.missed!.missedCount} 次`,
+          detail: sch.missed!.reason === 'runner-busy' ? '原因：通道忙' : '原因：休眠或重启',
+          acts: (
+            <>
+              <button
+                type="button"
+                className="butler-mini-btn is-accent"
+                disabled={busyId === `catchup:${sch.id}`}
+                onClick={() => void handleCatchup(sch.id, sch.missed!.latestSlotKey)}
+              >
+                补跑最新
+              </button>
+              <button
+                type="button"
+                className="butler-mini-btn is-muted"
+                disabled={busyId === `dismiss:${sch.id}`}
+                onClick={() => void handleDismissMissed(sch.id)}
+              >
+                忽略
+              </button>
+            </>
+          ),
+        })),
+        ...jarvisDecisions.filter((d) => decisionGroup(d) === 'fault').map(decisionRow),
+      ],
+    },
+    { id: 'session' as const, rows: urgentAttention.map((a) => sessionRow(a)) },
+    ...(['due', 'radar', 'routine'] as const).map((id) => ({
+      id,
+      rows: jarvisDecisions.filter((d) => decisionGroup(d) === id).map(decisionRow),
+    })),
+    { id: 'backlog' as const, rows: showStaleReviews ? staleReviewBacklog.map((a) => sessionRow(a, true)) : [] },
+  ].filter((g) => g.rows.length > 0);
+
+  const renderInboxRow = (r: InboxRow) => {
+    const open = Boolean(expandedDetailIds[r.key]);
+    const chipCls = r.tone === 'urgent' ? 'is-danger' : r.tone === 'warn' ? 'is-warn' : r.tone === 'info' ? 'is-info' : 'is-muted';
+    return (
+      <div key={r.key} className={`jarvis-inbox-row is-${r.tone} ${open ? 'is-open' : ''}`} data-testid={r.testId}>
+        <button
+          type="button"
+          className="jarvis-inbox-main"
+          aria-expanded={open}
+          title={open ? '收起' : r.titlePrivate ? '展开全文' : [r.title, r.detail].filter(Boolean).join('\n')}
+          onClick={() => setExpandedDetailIds((prev) => ({ ...prev, [r.key]: !open }))}
+        >
+          {r.chip && <span className={`jarvis-chip ${chipCls}`}>{r.chip}</span>}
+          {r.extraChip && <span className="jarvis-chip is-danger">{r.extraChip}</span>}
+          {r.project && (
+            <span className="butler-proj-tag" data-private={r.project.privacy}>
+              {r.project.name}
+            </span>
+          )}
+          <strong className="jarvis-inbox-title" data-private={r.titlePrivate ? '' : undefined}>{r.title}</strong>
+          {!open && r.detail && <span className="jarvis-inbox-sub" data-private={r.titlePrivate ? '' : undefined}>{r.detail}</span>}
+          {r.note && <span className="butler-wait butler-num">{r.note}</span>}
+        </button>
+        <div className="jarvis-inbox-acts">{r.acts}</div>
+        {open && r.detail && <p className="jarvis-inbox-detail" data-private={r.titlePrivate ? '' : undefined}>{r.detail}</p>}
       </div>
     );
   };
+
+  const renderMetrics = (metrics: readonly CockpitCardMetric[], quiet = false) => (
+    <dl className="jarvis-metrics">
+      {metrics.map((m, i) => (
+        <div key={`${i}:${m.label}`} className={`jarvis-metric ${!quiet && m.tone ? `is-${m.tone}` : ''}`} title={`${m.label}：${m.value}`}>
+          <dt>{m.label}</dt>
+          <dd className="butler-num">{m.value}</dd>
+        </div>
+      ))}
+    </dl>
+  );
 
   return (
     <section
@@ -1681,7 +2046,7 @@ export function CockpitView({
                 <button
                   type="button"
                   className="butler-mini-btn is-accent"
-                  onClick={() => void handleLaunchSites(quotaRetryBanner.projectIds, true)}
+                  onClick={() => void handleLaunchSite(quotaRetryBanner.projectId, true)}
                 >
                   仍要强行发车
                 </button>
@@ -1696,11 +2061,98 @@ export function CockpitView({
             </div>
           )}
 
-          {/* Band 1: L1 拍板与异常收件箱 */}
+          {/* Band 1: today's numbers from every source */}
+          <section className="jarvis-pulse" data-testid="jarvis-pulse" aria-label="今日数据">
+            <div className="jarvis-sec-head">
+              <div className="jarvis-sec-title">
+                <h2>今日数据</h2>
+                {pulseUpdatedAt > 0 && <span className="butler-muted butler-num">更新于 {fmtStamp(pulseUpdatedAt, now)}</span>}
+                {pulseStaleCount > 0 && !collecting && (
+                  <span className="jarvis-chip is-warn">{pulseStaleCount} 个来源已过期</span>
+                )}
+                {collectError && <span className="jarvis-chip is-danger" title={collectError}>采集失败</span>}
+              </div>
+              {enabledConnectors.length > 0 && (
+                <button
+                  type="button"
+                  className="butler-link-btn"
+                  data-testid="jarvis-collect-btn"
+                  disabled={collecting}
+                  onClick={() => void collectData(true)}
+                >
+                  {collecting ? '采集中…' : '立即采集'}
+                </button>
+              )}
+            </div>
+            <div className="jarvis-tiles">
+              <div className="jarvis-tile">
+                <div className="jarvis-tile-head">
+                  <span className="jarvis-tile-name">工作台</span>
+                  <span className="jarvis-tile-time">实时</span>
+                </div>
+                {renderMetrics(workbenchMetrics)}
+              </div>
+              {snap.quotaPools.length > 0 && (
+                <div className="jarvis-tile" data-testid="jarvis-pulse-quota">
+                  <div className="jarvis-tile-head">
+                    <span className="jarvis-tile-name">订阅额度</span>
+                    <span className="jarvis-tile-time">已用</span>
+                  </div>
+                  {renderMetrics(
+                    snap.quotaPools.slice(0, 6).map((q) => ({
+                      label: q.poolLabel,
+                      value: q.expired ? '已重置' : `${Math.round(q.usedPercent)}%`,
+                      ...(q.expired || q.status === 'ok' ? {} : { tone: q.status === 'depleted' ? ('danger' as const) : ('warn' as const) }),
+                    })),
+                  )}
+                </div>
+              )}
+              {pulseSources.map((p) => (
+                <div
+                  key={`${p.sourceId}:${p.cardId}`}
+                  className={`jarvis-tile is-link ${p.stale && !p.quiet ? 'is-stale' : ''}`}
+                  data-testid={`jarvis-pulse-${p.cardId}`}
+                >
+                  <div className="jarvis-tile-head">
+                    <button
+                      type="button"
+                      className="jarvis-tile-name"
+                      title={`查看「${p.label}」明细`}
+                      onClick={() => setDrawer({ kind: 'card', sourceId: p.sourceId, cardId: p.cardId })}
+                    >
+                      {p.label}
+                    </button>
+                    {p.updatedAt && (
+                      <span className="jarvis-tile-time butler-num" title={p.stale ? '数据已过期' : '最近更新'}>
+                        {fmtStamp(p.updatedAt, now)}
+                        {p.stale && !p.quiet ? ' 已过期' : ''}
+                      </span>
+                    )}
+                    {p.pluginId && plugins.some((x) => x.id === p.pluginId) && (
+                      <button
+                        type="button"
+                        className="jarvis-tile-open"
+                        title={p.pluginLabel || '打开看板'}
+                        aria-label={`${p.label}：${p.pluginLabel || '打开看板'}`}
+                        onClick={() => openPluginAt(p.pluginId!, p.pluginRoute)}
+                      >
+                        ↗
+                      </button>
+                    )}
+                  </div>
+                  {renderMetrics(p.metrics, p.quiet)}
+                </div>
+              ))}
+            </div>
+          </section>
+
+          <div className="jarvis-cols">
+          <div className="jarvis-col">
+          {/* Band 2: what needs the user now */}
           <section className="jarvis-sec" data-testid="butler-decisions">
             <div className="jarvis-sec-head">
               <div className="jarvis-sec-title">
-                <h2>拍板与异常</h2>
+                <h2>要你处理</h2>
                 {decisionTotal > 0 && <span className="butler-count butler-num">{decisionTotal}</span>}
               </div>
               <div className="jarvis-sec-meta">
@@ -1726,10 +2178,10 @@ export function CockpitView({
               </div>
             </div>
 
-            {decisionTotal === 0 && !showStaleReviews ? (
+            {snap.pendingApprovals.length === 0 && inboxGroups.length === 0 ? (
               <div className="jarvis-clear-strip">
                 <span className="jarvis-dot is-ok" aria-hidden="true" />
-                <span>当前无异常或待拍板事项，系统安静运行中。</span>
+                <span>没有要你处理的事。</span>
               </div>
             ) : (
               <div className="jarvis-inbox-list">
@@ -1829,339 +2281,34 @@ export function CockpitView({
                   );
                 })}
 
-                {/* 1b. Operational Faults: Missed Schedules, Stalled Runs, Orphan Tainted Locks */}
-                {missedSchedules.map((s) => (
-                  <div key={s.id} className="jarvis-inbox-row is-warn">
-                    <div className="jarvis-inbox-body">
-                      <div className="jarvis-inbox-top">
-                        <span className="jarvis-dot is-warn" />
-                        <span className="jarvis-chip is-warn">错过计划</span>
-                        <strong className="jarvis-inbox-title">{s.name}</strong>
-                        <span className="butler-muted">
-                          错过 {s.missed!.missedCount} 次（{s.missed!.reason === 'runner-busy' ? '通道忙' : '休眠/重启'}）
-                        </span>
-                      </div>
-                    </div>
-                    <div className="jarvis-inbox-acts">
-                      <button
-                        type="button"
-                        className="butler-mini-btn is-accent"
-                        disabled={busyId === `catchup:${s.id}`}
-                        onClick={() => void handleCatchup(s.id, s.missed!.latestSlotKey)}
-                      >
-                        补跑最新
-                      </button>
-                      <button
-                        type="button"
-                        className="butler-mini-btn is-muted"
-                        disabled={busyId === `dismiss:${s.id}`}
-                        onClick={() => void handleDismissMissed(s.id)}
-                      >
-                        忽略
-                      </button>
-                    </div>
-                  </div>
-                ))}
-
-                {stalledRuns.map((r) => (
-                  <div key={r.runId} className="jarvis-inbox-row is-urgent">
-                    <div className="jarvis-inbox-body">
-                      <div className="jarvis-inbox-top">
-                        <span className="jarvis-dot is-danger" />
-                        <span className="jarvis-chip is-danger">运行异常</span>
-                        <strong className="jarvis-inbox-title">{r.playbookName}</strong>
-                      </div>
-                      <p className="jarvis-inbox-sub">{r.error || '服务中断后结果未知，已暂停自动重试'}</p>
-                    </div>
-                    <div className="jarvis-inbox-acts">
-                      <button
-                        type="button"
-                        className="butler-mini-btn is-accent"
-                        disabled={busyId === `resolve:${r.runId}`}
-                        onClick={() => void handleResolveRun(r.runId, true)}
-                      >
-                        核查并解锁
-                      </button>
-                    </div>
-                  </div>
-                ))}
-
-                {orphanTaintedLocks.map((l) => (
-                  <div key={l.lockKeyHash} className="jarvis-inbox-row is-urgent">
-                    <div className="jarvis-inbox-body">
-                      <div className="jarvis-inbox-top">
-                        <span className="jarvis-dot is-danger" />
-                        <span className="jarvis-chip is-danger">残留锁</span>
-                        <strong className="jarvis-inbox-title">{l.label || l.lockKeyHash.slice(0, 10)}</strong>
-                      </div>
-                    </div>
-                    <div className="jarvis-inbox-acts">
-                      <button
-                        type="button"
-                        className="butler-mini-btn"
-                        disabled={busyId === `lock:${l.lockKeyHash}`}
-                        onClick={() => void handleReleaseTaintedLock(l.lockKeyHash)}
-                      >
-                        释放锁
-                      </button>
-                    </div>
-                  </div>
-                ))}
-
-                {/* 1c. Live Workbench Needs You & Fresh (<48h) Reviews */}
-                {visibleAttention.map(({ task, session, kind, waitMs, snippet }) => {
-                  const proj = projectsById.get(task.projectId);
+                {/* 1b. Everything else, one line each, grouped by type */}
+                {inboxGroups.map((g) => {
+                  const all = Boolean(openGroups[g.id]);
+                  const hidden = g.rows.length - INBOX_GROUP_LIMIT;
                   return (
-                    <div key={task.id} className={`jarvis-inbox-row ${kind === 'needs_you' ? 'is-warn' : 'is-info'}`}>
-                      <div className="jarvis-inbox-body">
-                        <div className="jarvis-inbox-top">
-                          <span className={`jarvis-dot ${kind === 'needs_you' ? 'is-warn' : 'is-info'}`} />
-                          <span className="butler-proj-tag" data-private={projectPrivacyAttr(proj)}>
-                            {proj?.name ?? task.projectId}
-                          </span>
-                          <strong className="jarvis-inbox-title" data-private="">{task.title}</strong>
-                          <span className="butler-wait butler-num">{waitText(waitMs)}</span>
-                        </div>
-                        {snippet && <p className="jarvis-inbox-sub">{snippet}</p>}
+                    <div key={g.id} className={`jarvis-group is-${g.id}`} data-testid={`jarvis-group-${g.id}`}>
+                      <div className="jarvis-group-label">
+                        <span>{INBOX_GROUP_LABEL[g.id]}</span>
+                        <span className="butler-num">{g.rows.length}</span>
                       </div>
-                      <div className="jarvis-inbox-acts">
-                        {kind === 'review' && (
+                      <div className="jarvis-group-rows">
+                        {(all ? g.rows : g.rows.slice(0, INBOX_GROUP_LIMIT)).map(renderInboxRow)}
+                        {hidden > 0 && (
                           <button
                             type="button"
-                            className="butler-mini-btn is-accent"
-                            onClick={() => void onApproveTask(task.id)}
+                            className="butler-link-btn butler-expand-link"
+                            onClick={() => setOpenGroups((p) => ({ ...p, [g.id]: !all }))}
                           >
-                            直接通过
+                            {all ? '收起' : `展开其余 ${hidden} 项`}
                           </button>
                         )}
-                        <button
-                          type="button"
-                          className="butler-mini-btn"
-                          onClick={() => {
-                            if (session?.id) onOpenSession(session.id);
-                            else onOpenProject(task.projectId);
-                          }}
-                        >
-                          {kind === 'needs_you' ? '去处理' : '去验收'}
-                        </button>
                       </div>
                     </div>
                   );
                 })}
-                {urgentAttention.length > 5 && (
-                  <button
-                    type="button"
-                    className="butler-link-btn butler-expand-link"
-                    onClick={() => setShowAllAttention((v) => !v)}
-                  >
-                    {showAllAttention ? '收起' : `展开其余 ${urgentAttention.length - 5} 项工作台会话`}
-                  </button>
-                )}
-
-                {/* 1d. Converged Domain Decisions (configured sources and site probes) */}
-                {jarvisDecisions.map(renderDecisionItem)}
-
-                {/* 1e. Optional Folded Historical (>48h) Reviews */}
-                {showStaleReviews &&
-                  staleReviewBacklog.map(({ task, session, waitMs, snippet }) => {
-                    const proj = projectsById.get(task.projectId);
-                    return (
-                      <div key={task.id} className="jarvis-inbox-row is-stale">
-                        <div className="jarvis-inbox-body">
-                          <div className="jarvis-inbox-top">
-                            <span className="jarvis-dot is-muted" />
-                            <span className="butler-proj-tag" data-private={projectPrivacyAttr(proj)}>
-                              {proj?.name ?? task.projectId}
-                            </span>
-                            <strong className="jarvis-inbox-title" data-private="">{task.title}</strong>
-                            <span className="butler-wait butler-num">积压 {waitText(waitMs)}</span>
-                          </div>
-                          {snippet && <p className="jarvis-inbox-sub">{snippet}</p>}
-                        </div>
-                        <div className="jarvis-inbox-acts">
-                          <button
-                            type="button"
-                            className="butler-mini-btn"
-                            onClick={() => void onApproveTask(task.id)}
-                          >
-                            直接通过
-                          </button>
-                          <button
-                            type="button"
-                            className="butler-mini-btn"
-                            onClick={() => {
-                              if (session?.id) onOpenSession(session.id);
-                              else onOpenProject(task.projectId);
-                            }}
-                          >
-                            去验收
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
               </div>
             )}
           </section>
-
-          {/* Band 2: L2 一键发车台 (daily site launch + review) */}
-          {(launchpadSites.length > 0 || reviewLaunch || triggerablePlaybooks.length > 0) && (
-            <section className="jarvis-sec" data-testid="jarvis-launchpad">
-              <div className="jarvis-sec-head">
-                <div className="jarvis-sec-title">
-                  <h2>一键发车台</h2>
-                  {launchpadSites.length > 0 && (
-                    <span className="butler-muted butler-num">
-                      {attentionSites.length} 站待关注 · {greenFoldedSites.length} 站全绿
-                    </span>
-                  )}
-                </div>
-                <div className="jarvis-sec-meta">
-                  {agents.length > 1 && launchpadSites.length > 0 && (
-                    <div className="jarvis-agent-switch" role="radiogroup" aria-label="默认发车 CLI">
-                      {agents.slice(0, 4).map((a) => (
-                        <button
-                          key={a}
-                          type="button"
-                          className={`jarvis-agent-pill ${resolvedLaunchAgent === a ? 'is-on' : ''}`}
-                          onClick={() => setAndSaveLaunchAgent(a)}
-                        >
-                          {a}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                  {attentionIdleSiteIds.length >= 2 && (
-                    <button
-                      type="button"
-                      className="btn primary jarvis-batch-btn"
-                      data-testid="jarvis-batch-launch-btn"
-                      disabled={busyId !== null}
-                      onClick={() => void handleLaunchSites(attentionIdleSiteIds)}
-                    >
-                      {busyId === 'launch:batch'
-                        ? '批量发车中…'
-                        : attentionIdleSiteIds.length > 3
-                          ? `先发前 3 站（共 ${attentionIdleSiteIds.length} 站待办）`
-                          : `一键全发待办站 (${attentionIdleSiteIds.length})`}
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {remainingBatchIds.length > 0 && (
-                <div className="butler-banner is-warn">
-                  <span>受 3 并发保护，另有 {remainingBatchIds.length} 站待发车（待前批进入验收或完成后可续发）</span>
-                  <div className="jarvis-banner-acts">
-                    <button
-                      type="button"
-                      className="butler-mini-btn is-accent"
-                      disabled={busyId !== null}
-                      onClick={() => void handleLaunchSites(remainingBatchIds)}
-                    >
-                      继续发车 ({remainingBatchIds.length})
-                    </button>
-                    <button
-                      type="button"
-                      className="butler-mini-btn is-muted"
-                      onClick={() => setRemainingBatchIds([])}
-                    >
-                      收起
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {launchpadSites.length > 0 && (
-                <div className="jarvis-site-grid">
-                  {attentionSites.map(renderSiteRow)}
-                </div>
-              )}
-
-              {greenFoldedSites.length > 0 && (
-                <div className="jarvis-green-fold">
-                  <button
-                    type="button"
-                    className="jarvis-green-toggle"
-                    data-testid="jarvis-green-toggle"
-                    onClick={() => setShowGreenSites((v) => !v)}
-                  >
-                    <span className="jarvis-dot is-ok" aria-hidden="true" />
-                    <span>
-                      其余 {greenFoldedSites.length} 站探针全绿，今日免打扰
-                    </span>
-                    <span className="jarvis-green-chevron">
-                      {showGreenSites ? '收起 ▾' : '展开手动发车 ▸'}
-                    </span>
-                  </button>
-                  {showGreenSites && (
-                    <div className="jarvis-site-grid is-folded-list">
-                      {greenFoldedSites.map(renderSiteRow)}
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {/* Review 1-Click Strip */}
-              {reviewLaunch && (
-                <div className="jarvis-review-strip" data-testid="jarvis-review-strip">
-                  <div className="jarvis-review-info">
-                    <span
-                      className={`jarvis-dot ${reviewLaunch.dueCount > 0 || reviewLaunch.readyExperimentsCount > 0 ? 'is-warn' : 'is-ok'}`}
-                      aria-hidden="true"
-                    />
-                    <strong>{reviewLaunch.label}</strong>
-                    <span className="butler-muted">{reviewLaunch.summary}</span>
-                  </div>
-                  <div className="jarvis-site-acts">
-                    {reviewPb && (
-                      <button
-                        type="button"
-                        className="butler-mini-btn is-accent"
-                        data-testid="jarvis-review-launch-btn"
-                        disabled={busyId === `pb:${reviewPb.id}`}
-                        onClick={() =>
-                          void handleDirectPlaybookTrigger(
-                            reviewPb,
-                            reviewLaunch.projectId ? { projectId: reviewLaunch.projectId, ...reviewLaunch.playbookParams } : undefined,
-                            { kind: 'routine' },
-                          )
-                        }
-                      >
-                        {busyId === `pb:${reviewPb.id}` ? '启动中…' : '一键发车复盘'}
-                      </button>
-                    )}
-                    {reviewLaunch.pluginId && plugins.some((p) => p.id === reviewLaunch.pluginId) && (
-                      <button
-                        type="button"
-                        className="butler-mini-btn"
-                        onClick={() => openPluginAt(reviewLaunch.pluginId!, reviewLaunch.pluginRoute)}
-                      >
-                        {reviewLaunch.pluginLabel || '看详情'}
-                      </button>
-                    )}
-                  </div>
-                </div>
-              )}
-
-              {/* Fallback Playbook Chips for minimal/custom configs without daily-checklist sites */}
-              {launchpadSites.length === 0 && triggerablePlaybooks.length > 0 && (
-                <div className="jarvis-pb-chips">
-                  {triggerablePlaybooks.slice(0, 6).map((pb) => (
-                    <button
-                      key={pb.id}
-                      type="button"
-                      className="butler-mini-btn"
-                      data-testid={`playbook-btn-${pb.id}`}
-                      onClick={() => openTriggerModal(pb, undefined, { kind: 'launcher' })}
-                    >
-                      {pb.name}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </section>
-          )}
 
           {/* Band 3: Personal Todos (compact, collapsed when quiet) */}
           <section className="jarvis-sec jarvis-todos-sec" data-testid="butler-todos">
@@ -2182,7 +2329,7 @@ export function CockpitView({
             </div>
 
             {openTodos.length === 0 ? (
-              <div className="butler-empty-line">暂无零碎待办，有想法直接在顶部输入即可。</div>
+              <div className="butler-empty-line">暂无待办，在顶部输入即可添加。</div>
             ) : (
               <div className="butler-action-list">
                 {openTodos.map((todo) => {
@@ -2285,8 +2432,142 @@ export function CockpitView({
               </div>
             )}
           </section>
+          </div>
 
-          {/* Band 4: Serene Sanctuary Study Slot (ZERO badges / ZERO streaks) */}
+          <div className="jarvis-col">
+          {/* Band 4: one-click site launches and reviews */}
+          {(launchpadSites.length > 0 || reviewLaunch || triggerablePlaybooks.length > 0) && (
+            <section className="jarvis-sec" data-testid="jarvis-launchpad">
+              <div className="jarvis-sec-head">
+                <div className="jarvis-sec-title">
+                  <h2>一键发车台</h2>
+                  {launchpadSites.length > 0 && (
+                    <span className="butler-muted butler-num">
+                      {attentionSites.length} 站待处理 / 共 {launchpadSites.length} 站
+                    </span>
+                  )}
+                </div>
+                <div className="jarvis-sec-meta">
+                  {agents.length > 1 && launchpadSites.length > 0 && (
+                    <div className="jarvis-agent-switch" role="radiogroup" aria-label="默认发车 CLI">
+                      {agents.slice(0, 4).map((a) => (
+                        <button
+                          key={a}
+                          type="button"
+                          className={`jarvis-agent-pill ${resolvedLaunchAgent === a ? 'is-on' : ''}`}
+                          onClick={() => setAndSaveLaunchAgent(a)}
+                        >
+                          {a}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  {launchItems.filter((i) => !i.blocked).length >= 2 && (
+                    <button
+                      type="button"
+                      className="btn primary jarvis-batch-btn"
+                      data-testid="jarvis-batch-launch-btn"
+                      disabled={busyId !== null}
+                      onClick={() => setShowLaunchPicker(true)}
+                    >
+                      {attentionIdleSiteIds.length > 0 ? `选择发车 (${attentionIdleSiteIds.length})` : '选择发车'}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {attentionSites.length > 0 && (
+                <div className="jarvis-site-grid">
+                  {attentionSites.map(renderSiteRow)}
+                </div>
+              )}
+
+              {foldedSites.length > 0 && (
+                <div className="jarvis-green-fold">
+                  <button
+                    type="button"
+                    className="jarvis-green-toggle"
+                    data-testid="jarvis-green-toggle"
+                    onClick={() => setShowGreenSites((v) => !v)}
+                  >
+                    <span className="jarvis-dot is-ok" aria-hidden="true" />
+                    <span>
+                      {foldedSummary}
+                    </span>
+                    <span className="jarvis-green-chevron">
+                      {showGreenSites ? '收起 ▾' : '展开 ▸'}
+                    </span>
+                  </button>
+                  {showGreenSites && (
+                    <div className="jarvis-site-grid is-folded-list">
+                      {foldedSites.map(renderSiteRow)}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Review 1-Click Strip */}
+              {reviewLaunch && (
+                <div className="jarvis-review-strip" data-testid="jarvis-review-strip">
+                  <div className="jarvis-review-info">
+                    <span
+                      className={`jarvis-dot ${reviewLaunch.dueCount > 0 || reviewLaunch.readyExperimentsCount > 0 ? 'is-warn' : 'is-ok'}`}
+                      aria-hidden="true"
+                    />
+                    <strong>{reviewLaunch.label}</strong>
+                    <span className="butler-muted">{reviewLaunch.summary}</span>
+                  </div>
+                  <div className="jarvis-site-acts">
+                    {reviewPb && (
+                      <button
+                        type="button"
+                        className="butler-mini-btn is-accent"
+                        data-testid="jarvis-review-launch-btn"
+                        disabled={busyId === `pb:${reviewPb.id}`}
+                        onClick={() =>
+                          void handleDirectPlaybookTrigger(
+                            reviewPb,
+                            reviewLaunch.projectId ? { projectId: reviewLaunch.projectId, ...reviewLaunch.playbookParams } : undefined,
+                            { kind: 'routine' },
+                          )
+                        }
+                      >
+                        {busyId === `pb:${reviewPb.id}` ? '启动中…' : '发车复盘'}
+                      </button>
+                    )}
+                    {reviewLaunch.pluginId && plugins.some((p) => p.id === reviewLaunch.pluginId) && (
+                      <button
+                        type="button"
+                        className="butler-mini-btn"
+                        onClick={() => openPluginAt(reviewLaunch.pluginId!, reviewLaunch.pluginRoute)}
+                      >
+                        {reviewLaunch.pluginLabel || '看详情'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Fallback Playbook Chips for minimal/custom configs without daily-checklist sites */}
+              {launchpadSites.length === 0 && triggerablePlaybooks.length > 0 && (
+                <div className="jarvis-pb-chips">
+                  {triggerablePlaybooks.slice(0, 6).map((pb) => (
+                    <button
+                      key={pb.id}
+                      type="button"
+                      className="butler-mini-btn"
+                      data-testid={`playbook-btn-${pb.id}`}
+                      onClick={() => openTriggerModal(pb, undefined, { kind: 'launcher' })}
+                    >
+                      {pb.name}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* Band 5: Serene Sanctuary Study Slot (ZERO badges / ZERO streaks) */}
           {studyItems.length > 0 && (
             <section className="jarvis-sanctuary" data-testid="jarvis-sanctuary" aria-label="静谧学习">
               <div className="jarvis-sanctuary-head">
@@ -2336,6 +2617,8 @@ export function CockpitView({
               </div>
             </section>
           )}
+          </div>
+          </div>
         </div>
       </div>
 
@@ -2708,13 +2991,38 @@ export function CockpitView({
                 </div>
                 <div className="butler-drawer-body">
                   <p className="butler-drawer-summary">{activeCardForDrawer.summary}</p>
+                  {activeCardForDrawer.metrics && activeCardForDrawer.metrics.length > 0 && renderMetrics(activeCardForDrawer.metrics, activeCardPulse?.quiet)}
+                  <div className="jarvis-drawer-acts">
+                    {activeCardPulse?.pluginId && plugins.some((p) => p.id === activeCardPulse.pluginId) && (
+                      <button
+                        type="button"
+                        className="butler-mini-btn is-accent"
+                        onClick={() => {
+                          setDrawer(null);
+                          openPluginAt(activeCardPulse.pluginId!, activeCardPulse.pluginRoute);
+                        }}
+                      >
+                        {activeCardPulse.pluginLabel || '打开看板'}
+                      </button>
+                    )}
+                    {activeCardForDrawer.sourceKind === 'connector' && (
+                      <button
+                        type="button"
+                        className="butler-mini-btn"
+                        disabled={busyId !== null}
+                        onClick={() => void handleRetryConnector(activeCardForDrawer.sourceId)}
+                      >
+                        {busyId === `conn:${activeCardForDrawer.sourceId}` ? '采集中…' : '重新采集'}
+                      </button>
+                    )}
+                  </div>
                   {activeCardForDrawer.items && activeCardForDrawer.items.length > 0 && (
                     <div className="butler-detail-items">
                       {activeCardForDrawer.items.map((it, idx) => (
                         <div key={idx} className="butler-detail-item">
                           <div className="butler-detail-item-top">
                             <strong className="butler-detail-item-title">{it.title}</strong>
-                            {it.badge && <span className={`butler-tag is-${it.tone ?? 'info'}`}>{it.badge}</span>}
+                            {it.badge && <span className={`butler-tag ${activeCardPulse?.quiet ? '' : `is-${it.tone ?? 'info'}`}`}>{it.badge}</span>}
                           </div>
                           {it.subtitle && <p className="butler-detail-item-sub">{it.subtitle}</p>}
                         </div>
@@ -2726,6 +3034,17 @@ export function CockpitView({
             )}
           </div>
         </div>
+      )}
+
+      {showLaunchPicker && (
+        <LaunchPicker
+          variant="desktop"
+          items={launchItems}
+          agents={agents}
+          defaultAgent={resolvedLaunchAgent}
+          onLaunch={handleLaunchPicks}
+          onClose={() => setShowLaunchPicker(false)}
+        />
       )}
 
       {/* Manual Playbook Trigger Modal */}

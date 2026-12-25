@@ -295,6 +295,7 @@ export class CockpitConnectorManager {
         ...(st.lastSuccessAt !== undefined ? { lastSuccessAt: st.lastSuccessAt } : {}),
         ...(st.lastAttemptAt !== undefined ? { lastAttemptAt: st.lastAttemptAt } : {}),
         stale: st.status === 'degraded' || stale,
+        ...(st.lastSuccessAt !== undefined ? { staleAt: st.lastSuccessAt + ttlMs } : {}),
         ...(st.errorCode ? { errorCode: st.errorCode } : {}),
         ...(st.errorMessage ? { errorMessage: st.errorMessage } : {}),
         cardCount: st.cards.length,

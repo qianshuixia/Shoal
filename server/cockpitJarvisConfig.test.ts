@@ -41,4 +41,18 @@ describe('jarvis config', () => {
     });
     expect(classifyWithSource(src, {}, { title: '今日到期', category: 'radar' }).useReviewProject).toBeUndefined();
   });
+
+  it('files items listed only because the whole card warns as routine unless the item itself is flagged', () => {
+    const src = parseJarvisConfig({
+      sources: [{ id: 'plan', sourceIds: ['plan'], cardSeverities: ['warn'], badges: ['缺稿'], tones: ['warn'] }],
+    }, []).sources[0];
+    const card = { severity: 'warn' };
+    for (const tone of ['neutral', 'ok', 'info']) {
+      expect(classifyWithSource(src, card, { title: '计划中', tone })).toMatchObject({ include: true, severity: 'info' });
+    }
+    expect(classifyWithSource(src, card, { title: '没写 tone' }).severity).toBe('warn');
+    expect(classifyWithSource(src, card, { title: '该写了', tone: 'warn' }).severity).toBe('warn');
+    expect(classifyWithSource(src, card, { title: '明天发', tone: 'neutral', badge: '缺稿' }).severity).toBe('warn');
+    expect(classifyWithSource(src, card, { title: '断更', tone: 'danger' }).severity).toBe('urgent');
+  });
 });

@@ -231,11 +231,15 @@
 
 开源代码只带通用引擎和中性默认值；具体的数据源、插件、剧本、提示词和学习文件都写在本机 `cockpit.json` 的 `jarvis` 里，不写进源码。解析见 `server/cockpitJarvisConfig.ts`，无效条目只告警并跳过。
 
-- `daily`：`playbookId`（默认 `launch-daily-cli`）、`label`、`intro`（发车提示词首段）、`rules`（末段红线）。
+- `daily`：`playbookId`（默认 `launch-daily-cli`）、`label`、`intro`（发车提示词首段）、`rules`（末段红线）。「选择发车」打开清单，勾选要启动的站点和任务，并逐项选择 CLI；待处理的站点默认勾选，不限同时运行的数量。`POST /api/cockpit/jarvis/launch-site` 的 `agents`（`projectId` → CLI）按站点指定，没列出的用 `agent`，再没有就用剧本默认值；任一 CLI 不可用或额度过低时，整批都不启动。同一站点已有未验收的在途会话时跳过，不重复启动。`launchKeys`（`projectId` → 客户端生成的标识）用于响应丢失后的重试：同一来源用同一标识再次请求时，即使首次会话已结束也不再启动；客户端拿到该站结果后就换新标识，未确认的标识在清单打开期间一直沿用，重新打开清单或点单站「发车」时，距上次尝试满 10 分钟的才丢弃。`agents` 和 `launchKeys` 只能包含本次 `projectIds` 里的站点，否则返回 400。清单里的任务包括复盘条和能启动 CLI 会话的今日决策（标记 `nonIdempotent` 的除外，仍在决策里单独确认），只在桌面端列出。
 - `siteProbe`：站点探针告警的跳转，`pluginId` / `pluginRoute` / `pluginLabel`。
-- `sources[]`：按 `sourceIds`（连接器 ID）或 `cardIds` 匹配，末尾 `*` 表示前缀。`quiet: true` 的来源从不进入今日决策；其余条目命中 `tones`、`badges`、`cardSeverities`、`pattern` 或任一 `rules[]` 才显示，首条命中的规则决定分类、跳转、剧本和按钮文案。未配置的来源走通用规则：只显示降级、警告和紧急项。
+- `sources[]`：按 `sourceIds`（连接器 ID）或 `cardIds` 匹配，末尾 `*` 表示前缀。`quiet: true` 的来源从不进入今日决策（只按 `cardIds` 配置时，连接器采集失败后按它缓存的卡片判断，全部静默才不提示）；其余条目命中 `tones`、`badges`、`cardSeverities`、`pattern` 或任一 `rules[]` 才显示，首条命中的规则决定分类、跳转、剧本和按钮文案。只因 `cardSeverities` 命中、且条目自身 `tone` 为 `neutral` / `ok` / `info` 的，按「例行」（`severity: info`）列在末尾，不计入「要你处理」的数量和任何角标。未配置的来源走通用规则：只显示降级、警告和紧急项。
 - `review`：复盘条，`label`、`project`（项目路径或名称）、`playbookId`、`playbookParams`、`idleSummary` 和插件跳转。
 - `study[]`：学习位，`id`、`label`、`file`（绝对路径）、`format`（`items` / `courses`）、`titles`、`project`、`actionLabel`、`prompt`（支持 `{{title}}`、`{{subtitle}}`）。
+
+总控页的「今日数据」带直接读取各卡片的 `metrics`，无需另外配置；页面打开时若有数据过期，会按连接器 TTL 自动采集一次（不调用 AI）；到期时间由 `connectors[].staleAt` 下发，停留在页面上等到期同样会触发。
+
+标题、顶栏角标和手机页签统一使用 `jarvis.actionableTotal`：待审批、错过的计划、异常运行、残留锁、等你回复或待验收（48 小时内）的会话，加上非例行的决策。`dedupeKey` 相同的条目保留更严重的一条；已延后的条目若变得更严重，会重新出现。异常运行、残留锁和未授权手机补跑的错过计划只能在桌面端处理，手机端用 `desktopOnlyTotal` 提示数量。
 
 插件清单另支持 `shortName`（页签短名）和 `quiet`（不显示状态点和角标）。
 

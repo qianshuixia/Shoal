@@ -300,12 +300,14 @@ export function classifyWithSource(
   const badge = (item.badge ?? '').trim();
   const text = `${badge} ${item.title}`;
   const rule = src.rules.find(r => (r.category && item.category === r.category) || r.pattern?.test(text));
-  const include =
+  const matched =
     Boolean(rule) ||
     Boolean(item.tone && src.tones.includes(item.tone)) ||
-    Boolean(card.severity && src.cardSeverities.includes(card.severity)) ||
     Boolean(badge && src.badges.includes(badge)) ||
     Boolean(src.pattern?.test(text));
+  const include = matched || Boolean(card.severity && src.cardSeverities.includes(card.severity));
+  // Listed only because the card as a whole warns, while the item itself says it is fine: routine, not a to-do
+  const routine = !matched && (item.tone === 'neutral' || item.tone === 'ok' || item.tone === 'info');
   const urgent =
     item.tone === 'danger' ||
     Boolean(badge && src.urgentBadges.includes(badge)) ||
@@ -321,7 +323,7 @@ export function classifyWithSource(
     include,
     source: src.id,
     category,
-    severity: urgent ? 'urgent' : 'warn',
+    severity: urgent ? 'urgent' : routine ? 'info' : 'warn',
     ...(pluginId ? { pluginId } : {}),
     ...(pluginRoute ? { pluginRoute } : {}),
     ...(src.pluginLabel ? { pluginLabel: src.pluginLabel } : {}),

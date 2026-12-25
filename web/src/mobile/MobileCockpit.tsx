@@ -7,11 +7,15 @@ import type {
   CockpitPlaybookView,
   CockpitRunOrigin,
   CockpitSnapshot,
+  JarvisDecisionItem,
   JarvisSiteLaunchResponse,
   Project,
 } from '../../../shared/protocol.ts';
+import { jarvisActionableCount } from '../../../shared/protocol.ts';
 import { mobileDelete, mobilePatch, mobilePost, newClientMsgId } from './api.ts';
 import { projectPrivacyAttr } from '../privacy.ts';
+import { claimLaunch, dropStaleLaunchKeys, settleLaunch } from '../launchKeys.ts';
+import { LaunchPicker, sitePickItem, type LaunchOutcome, type LaunchPick } from '../LaunchPicker.tsx';
 
 export interface MobileCockpitProps {
   cockpit?: CockpitSnapshot;
@@ -33,7 +37,7 @@ export function MobileCockpit({ cockpit, projects, agents = [], now, restricted,
   const [captureMode, setCaptureMode] = useState<'todo' | 'idea'>('todo');
   const [captureText, setCaptureText] = useState('');
   const [showGreenSites, setShowGreenSites] = useState(false);
-  const [remainingBatchIds, setRemainingBatchIds] = useState<string[]>([]);
+  const [showLaunchPicker, setShowLaunchPicker] = useState(false);
   const [showAllPlaybooks, setShowAllPlaybooks] = useState(false);
   const [confirmApproval, setConfirmApproval] = useState<{ apr: CockpitApprovalView; decision: 'approve' | 'reject' } | null>(null);
   const [triggerSheet, setTriggerSheet] = useState<{
@@ -224,11 +228,13 @@ export function MobileCockpit({ cockpit, projects, agents = [], now, restricted,
     }
   };
 
-  const handleSnoozeDecision = async (id: string, mode: '4h' | 'tomorrow') => {
+  const handleSnoozeDecision = async ({ id, severity }: JarvisDecisionItem, mode: '4h' | 'tomorrow') => {
     setBusyId(`snooze:${id}`);
     try {
-      await mobilePost('/api/cockpit/jarvis/snooze', { id, mode });
-      onNotify(mode === '4h' ? '已延后 4 小时' : '已延后至明天');
+      const next = await mobilePost<CockpitSnapshot>('/api/cockpit/jarvis/snooze', { id, mode, severity });
+      // The server keeps a row that got worse after this screen was drawn
+      const stillOpen = next.jarvis?.decisions.some((d) => d.id === id);
+      onNotify(stillOpen ? '该事项已升级，未延后，仍需处理' : mode === '4h' ? '已延后 4 小时' : '已延后至明天');
     } catch (err) {
       onNotify((err as Error).message);
     } finally {
@@ -248,27 +254,52 @@ export function MobileCockpit({ cockpit, projects, agents = [], now, restricted,
     }
   };
 
-  const handleLaunchSite = async (projectIds: string[]) => {
-    setBusyId(projectIds.length === 1 ? `launch:${projectIds[0]}` : 'launch:batch');
+  const handleLaunchSite = async (projectId: string) => {
+    setBusyId(`launch:${projectId}`);
+    dropStaleLaunchKeys();
     try {
       const res = await mobilePost<JarvisSiteLaunchResponse>('/api/cockpit/jarvis/launch-site', {
-        projectIds,
-        maxConcurrency: 3,
+        projectIds: [projectId],
+        launchKeys: { [projectId]: claimLaunch(`site:${projectId}`, undefined, false).key },
       });
-      const handledIds = new Set(
-        res.results.filter((r) => r.status === 'started' || r.status === 'already_running').map((r) => r.projectId),
-      );
-      const queuedIds = res.results.filter((r) => r.status === 'queued_limit').map((r) => r.projectId);
-      setRemainingBatchIds((prev) => (queuedIds.length > 0 ? queuedIds : prev.filter((id) => !handledIds.has(id))));
-
+      settleLaunch(`site:${projectId}`);
       const parts: string[] = [];
       if (res.startedCount > 0) parts.push(`已发车 ${res.startedCount} 站`);
-      if (res.alreadyRunningCount > 0) parts.push(`在途 ${res.alreadyRunningCount} 站`);
-      if (res.queuedLimitCount > 0) parts.push(`剩余 ${res.queuedLimitCount} 站待续发`);
+      if (res.alreadyRunningCount > 0) parts.push(`已有会话 ${res.alreadyRunningCount} 站`);
       if (res.failedCount > 0) parts.push(`失败 ${res.failedCount} 站`);
       onNotify(parts.join(' · ') || res.results[0]?.message || '发车完成');
     } catch (err) {
       onNotify((err as Error).message);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleLaunchPicks = async (picks: LaunchPick[], forceOnLowQuota: boolean): Promise<LaunchOutcome> => {
+    const byProject = picks.map((p) => [p.key.slice('site:'.length), p.agent] as const);
+    setBusyId('launch:batch');
+    try {
+      const res = await mobilePost<JarvisSiteLaunchResponse>('/api/cockpit/jarvis/launch-site', {
+        projectIds: byProject.map(([pid]) => pid),
+        agents: Object.fromEntries(byProject),
+        launchKeys: Object.fromEntries(picks.map((p) => [p.key.slice('site:'.length), claimLaunch(p.key, p.agent, forceOnLowQuota).key])),
+        forceOnLowQuota,
+      });
+      for (const r of res.results) settleLaunch(`site:${r.projectId}`);
+      const errors = Object.fromEntries(
+        res.results.filter((r) => r.status === 'failed').map((r) => [`site:${r.projectId}`, r.message || '启动失败']),
+      );
+      const parts: string[] = [];
+      if (res.startedCount > 0) parts.push(`已发车 ${res.startedCount} 站`);
+      if (res.alreadyRunningCount > 0) parts.push(`已有会话 ${res.alreadyRunningCount} 站`);
+      if (res.failedCount > 0) parts.push(`失败 ${res.failedCount} 站`);
+      const message = parts.join(' · ');
+      const remaining = Object.keys(errors);
+      if (remaining.length === 0) onNotify(message || '发车完成');
+      return { remaining, errors, message };
+    } catch (err) {
+      const e = err as Error & { code?: string };
+      return { remaining: picks.map((p) => p.key), message: e.message, quotaLow: e.code === 'quota-low' };
     } finally {
       setBusyId(null);
     }
@@ -560,11 +591,18 @@ export function MobileCockpit({ cockpit, projects, agents = [], now, restricted,
         </section>
       )}
 
+      {/* Counted in the tab badge, but these can only be cleared on the desktop */}
+      {(jarvis?.desktopOnlyTotal ?? 0) > 0 && (
+        <div className="mob-cockpit-banner is-warn" data-testid="mobile-jarvis-desktop-only">
+          {jarvis!.desktopOnlyTotal} 项只能在桌面端处理（异常运行、残留锁或未开放手机补跑的计划）
+        </div>
+      )}
+
       {/* 5. Converged Jarvis L1 Decisions (Anomalies / Due Reviews) */}
       {((jarvis?.decisions.length ?? 0) > 0 || (jarvis?.snoozedCount ?? 0) > 0) && (
         <section className="mob-cockpit-block" data-testid="mobile-jarvis-decisions">
           <div className="mob-cockpit-sec-title">
-            <span>异常与复盘 ({jarvis?.decisions.length ?? 0})</span>
+            <span>异常与复盘 ({jarvisActionableCount(jarvis)})</span>
             {(jarvis?.snoozedCount ?? 0) > 0 && (
               <button
                 type="button"
@@ -578,11 +616,12 @@ export function MobileCockpit({ cockpit, projects, agents = [], now, restricted,
           </div>
           {(jarvis?.decisions ?? []).map((d) => {
             const pb = d.playbookId ? playbooksById.get(d.playbookId) : undefined;
+            const cardTone = d.severity === 'urgent' ? 'is-approval' : d.severity === 'warn' ? 'is-warn' : '';
             return (
-              <div key={d.id} className={`mob-cockpit-card ${d.severity === 'urgent' ? 'is-approval' : 'is-warn'}`}>
+              <div key={d.id} className={`mob-cockpit-card ${cardTone}`}>
                 <div className="mob-cockpit-card-head">
                   <strong>{d.title}</strong>
-                  {d.badge && <span className="mob-pill is-warn">{d.badge}</span>}
+                  {d.badge && <span className={`mob-pill ${d.severity === 'info' ? '' : 'is-warn'}`}>{d.badge}</span>}
                 </div>
                 {d.detail && <p className="mob-cockpit-summary">{d.detail.slice(0, 180)}</p>}
                 <div className="mob-cockpit-actions">
@@ -591,7 +630,7 @@ export function MobileCockpit({ cockpit, projects, agents = [], now, restricted,
                       type="button"
                       className="mob-btn is-primary"
                       disabled={busyId !== null}
-                      onClick={() => void handleLaunchSite([d.projectId!])}
+                      onClick={() => void handleLaunchSite(d.projectId!)}
                     >
                       {d.launchLabel || '一键修复'}
                     </button>
@@ -608,7 +647,7 @@ export function MobileCockpit({ cockpit, projects, agents = [], now, restricted,
                     type="button"
                     className="mob-btn"
                     disabled={busyId === `snooze:${d.id}`}
-                    onClick={() => void handleSnoozeDecision(d.id, '4h')}
+                    onClick={() => void handleSnoozeDecision(d, '4h')}
                   >
                     延后 4h
                   </button>
@@ -631,7 +670,7 @@ export function MobileCockpit({ cockpit, projects, agents = [], now, restricted,
               <div className="mob-todo-title">
                 {s.projectName}
                 <span className="mob-pill is-muted mob-inline-pill">
-                  {s.liveState === 'running' ? '进行中' : s.liveState === 'done' ? '今日已跑' : s.attentionReason || '探针全绿'}
+                  {s.liveState === 'running' ? '进行中' : s.liveState === 'done' ? (s.checkpointDue ? '已跑，检查点到期' : '今日已跑') : s.attentionReason || '探针全绿'}
                 </span>
               </div>
               {s.probeSummary && <div className="mob-todo-note">{s.probeSummary}</div>}
@@ -641,7 +680,7 @@ export function MobileCockpit({ cockpit, projects, agents = [], now, restricted,
                 type="button"
                 className="mob-todo-act is-accent"
                 disabled={busyId !== null}
-                onClick={() => void handleLaunchSite([s.projectId])}
+                onClick={() => void handleLaunchSite(s.projectId)}
               >
                 发车
               </button>
@@ -651,35 +690,36 @@ export function MobileCockpit({ cockpit, projects, agents = [], now, restricted,
         const attnIdleIds = attnSites
           .filter((s) => s.liveState === 'idle' || s.liveState === 'failed')
           .map((s) => s.projectId);
+        const pickItems = [...attnSites, ...greenSites].map((s) =>
+          sitePickItem(s, attnIdleIds.includes(s.projectId), projectPrivacyAttr(projects.find((p) => p.id === s.projectId))),
+        );
+        const siteAgent = playbooksById.get(allSites[0].playbookId ?? '')?.agent;
         return (
           <section className="mob-cockpit-block" data-testid="mobile-jarvis-launchpad">
+            {showLaunchPicker && agents.length > 0 && (
+              <LaunchPicker
+                variant="mobile"
+                items={pickItems}
+                agents={agents}
+                defaultAgent={siteAgent && agents.includes(siteAgent) ? siteAgent : agents.includes('agy') ? 'agy' : agents[0]}
+                onLaunch={handleLaunchPicks}
+                onClose={() => setShowLaunchPicker(false)}
+              />
+            )}
             <div className="mob-cockpit-sec-title">
               <span>一键发车台 ({attnSites.length} 待关注)</span>
-              {attnIdleIds.length >= 2 && (
+              {pickItems.filter((i) => !i.blocked).length >= 2 && (
                 <button
                   type="button"
                   className="mob-todo-act is-accent"
                   data-testid="mobile-jarvis-batch-launch"
                   disabled={busyId !== null}
-                  onClick={() => void handleLaunchSite(attnIdleIds)}
+                  onClick={() => setShowLaunchPicker(true)}
                 >
-                  {attnIdleIds.length > 3 ? `先发 3/${attnIdleIds.length} 站` : `全发 (${attnIdleIds.length})`}
+                  {attnIdleIds.length > 0 ? `选择发车 (${attnIdleIds.length})` : '选择发车'}
                 </button>
               )}
             </div>
-            {remainingBatchIds.length > 0 && (
-              <div className="mob-cockpit-banner is-warn">
-                <span>剩余 {remainingBatchIds.length} 站待续发</span>
-                <button
-                  type="button"
-                  className="mob-todo-act is-accent"
-                  disabled={busyId !== null}
-                  onClick={() => void handleLaunchSite(remainingBatchIds)}
-                >
-                  继续发车 ({remainingBatchIds.length})
-                </button>
-              </div>
-            )}
             {attnSites.length > 0 && <div className="mob-todo-card">{attnSites.map(renderSite)}</div>}
             {greenSites.length > 0 && (
               <>

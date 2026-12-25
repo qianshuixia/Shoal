@@ -13,6 +13,7 @@ import type {
   JarvisLaunchpadSite,
   JarvisPluginBadge,
   JarvisProbeStatus,
+  JarvisPulseSource,
   JarvisReviewLaunch,
   JarvisSnapshot,
   JarvisStudyItem,
@@ -20,6 +21,7 @@ import type {
   SessionInfo,
   Task,
 } from '../shared/protocol.ts';
+import { isJarvisActionable } from '../shared/protocol.ts';
 import type { LoadedCockpitConfig } from './cockpitConfig.ts';
 import { classifyWithSource, findJarvisSource, type JarvisItemVerdict } from './cockpitJarvisConfig.ts';
 import { formatDatePartsInTz, nextDayStr } from './cockpitButler.ts';
@@ -34,9 +36,12 @@ const PASSIVE_RULE_RE = /0\s*分钟|免打卡|休整|静置保活|无需人工/;
 
 // ---- 1. Snooze Store (<stateDir>/cockpit/snoozes.json) ----
 
+const sevRank = (s: JarvisAlertSeverity): number => (s === 'urgent' ? 3 : s === 'warn' ? 2 : 1);
+
 interface SnoozeEntry {
   until: number;
   updatedAt: number;
+  severity?: JarvisAlertSeverity; // what the user put off; a more severe row under the same id comes back
 }
 
 interface SnoozeDisk {
@@ -63,6 +68,7 @@ export class JarvisSnoozeStore {
             clean[k] = {
               until: v.until,
               updatedAt: typeof v.updatedAt === 'number' ? v.updatedAt : v.until,
+              ...(v.severity === 'urgent' || v.severity === 'warn' || v.severity === 'info' ? { severity: v.severity } : {}),
             };
           }
         }
@@ -94,7 +100,7 @@ export class JarvisSnoozeStore {
     if (changed) this.save(false);
   }
 
-  isSnoozed(id: string, nowMs: number): boolean {
+  isSnoozed(id: string, nowMs: number, severity: JarvisAlertSeverity): boolean {
     const entry = this.items[id];
     if (!entry) return false;
     if (entry.until <= nowMs) {
@@ -102,7 +108,7 @@ export class JarvisSnoozeStore {
       this.save(false);
       return false;
     }
-    return true;
+    return !entry.severity || sevRank(severity) <= sevRank(entry.severity);
   }
 
   private computeTomorrowMorningMs(nowMs: number, timezone: string): number {
@@ -142,12 +148,12 @@ export class JarvisSnoozeStore {
     return nowMs + 16 * 3600_000;
   }
 
-  snooze(id: string, mode: '4h' | 'tomorrow', nowMs: number, timezone: string): number {
+  snooze(id: string, mode: '4h' | 'tomorrow', nowMs: number, timezone: string, severity?: JarvisAlertSeverity): number {
     const key = id.trim().slice(0, 180);
     if (!key) return nowMs;
     const until = mode === '4h' ? nowMs + 4 * 3600_000 : this.computeTomorrowMorningMs(nowMs, timezone);
     const prev = { ...this.items };
-    this.items[key] = { until, updatedAt: nowMs };
+    this.items[key] = { until, updatedAt: nowMs, ...(severity ? { severity } : {}) };
     try {
       this.save(true);
     } catch (err) {
@@ -598,11 +604,13 @@ export function buildJarvisSnapshot(args: {
   sessions: readonly SessionInfo[];
   projectLinks: Record<string, CockpitProjectGroupLink>;
   cards: readonly CockpitCardView[];
+  connectorCards: CockpitCardView[]; // as cached, before cross-source dedupe
   playbooks: readonly CockpitPlaybookView[];
   allRuns: readonly CockpitRunRecord[];
   pendingApprovalCount: number;
   missedScheduleCount: number;
   stalledRunCount: number;
+  orphanTaintedLockCount: number;
   needsYouTaskCount: number;
   probeManager: JarvisSiteProbeManager;
   snoozeStore: JarvisSnoozeStore;
@@ -666,12 +674,17 @@ export function buildJarvisSnapshot(args: {
   const discoveredSites = args.probeManager.discoverSites(args.projects, false, trustedProjectIds);
   const launchpad: JarvisLaunchpadSite[] = [];
   const rawDecisions: JarvisDecisionItem[] = [];
-  const seenDecisionIds = new Set<string>();
+  const decisionIndexById = new Map<string, number>();
 
+  // Same id twice: keep the more severe row, so a routine entry can never hide a real alert
   const pushDecision = (d: JarvisDecisionItem) => {
-    if (seenDecisionIds.has(d.id)) return;
-    seenDecisionIds.add(d.id);
-    rawDecisions.push(d);
+    const at = decisionIndexById.get(d.id);
+    if (at === undefined) {
+      decisionIndexById.set(d.id, rawDecisions.length);
+      rawDecisions.push(d);
+    } else if (sevRank(d.severity) > sevRank(rawDecisions[at].severity)) {
+      rawDecisions[at] = d;
+    }
   };
 
   for (const site of discoveredSites) {
@@ -725,6 +738,7 @@ export function buildJarvisSnapshot(args: {
       ...(probe?.updatedAt ? { probeUpdatedAt: probe.updatedAt } : {}),
       needsAttention,
       ...(attentionReason ? { attentionReason } : {}),
+      ...(probe?.dueCheckpoint ? { checkpointDue: true } : {}),
       hasProbeScript: Boolean(site.probeScriptPath),
       liveState,
       ...(live?.taskId ? { linkedTaskId: live.taskId } : {}),
@@ -772,13 +786,20 @@ export function buildJarvisSnapshot(args: {
   launchpad.sort((a, b) => launchpadRank(b) - launchpadRank(a) || a.projectName.localeCompare(b.projectName));
 
   // 2. Converge L1 Decisions from active connectors & cards (strictly exception/decision-first)
-  let dueReviewCount = 0;
-  let readyExpCount = 0;
+  const connectorIds = new Set(args.config.connectors.map(c => c.id));
+  // A degraded card has its own id, so a source silenced through `cardIds` is recognised by the cards it still caches.
+  // Judged before cross-source dedupe, which may have dropped its normal card. All of them must be quiet: a connector that also feeds a normal card still has to report its failure.
+  const quietByConnector = new Map<string, boolean>();
+  for (const c of args.connectorCards) {
+    if (c.degraded) continue;
+    const quiet = Boolean(findJarvisSource(args.config.jarvis, c)?.quiet);
+    quietByConnector.set(c.sourceId, quiet && (quietByConnector.get(c.sourceId) ?? true));
+  }
 
   for (const card of args.cards) {
     // Quiet sources never enter L1 decisions or the top-bar badge, not even when degraded
     const src = findJarvisSource(args.config.jarvis, card);
-    if (src?.quiet) continue;
+    if (src?.quiet || (card.degraded && !src && quietByConnector.get(card.sourceId))) continue;
 
     if (card.degraded) {
       pushDecision({
@@ -789,6 +810,7 @@ export function buildJarvisSnapshot(args: {
         title: `${card.sourceName || card.title} · 连接器异常`,
         detail: card.summary,
         badge: '采集异常',
+        ...(connectorIds.has(card.sourceId) ? { connectorId: card.sourceId } : {}),
         updatedAt: card.updatedAt ?? args.now,
       });
       continue;
@@ -826,8 +848,6 @@ export function buildJarvisSnapshot(args: {
     for (const item of items) {
       const cls = classifyCardItemForJarvis(args.config, card, item);
       if (!cls.include) continue;
-      if (cls.category === 'review_due') dueReviewCount += 1;
-      if (cls.category === 'experiment_ready') readyExpCount += 1;
 
       const proj = item.projectId ? projectById.get(item.projectId) : undefined;
       const effectiveProjectId =
@@ -871,16 +891,18 @@ export function buildJarvisSnapshot(args: {
   let snoozedCount = 0;
   const activeDecisions: JarvisDecisionItem[] = [];
   for (const d of rawDecisions) {
-    if (args.snoozeStore.isSnoozed(d.id, args.now)) {
+    if (args.snoozeStore.isSnoozed(d.id, args.now, d.severity)) {
       snoozedCount += 1;
       continue;
     }
     activeDecisions.push(d);
   }
 
-  const sevRank = (s: JarvisAlertSeverity): number => (s === 'urgent' ? 3 : s === 'warn' ? 2 : 1);
   activeDecisions.sort((a, b) => sevRank(b.severity) - sevRank(a.severity) || b.updatedAt - a.updatedAt);
   const trimmedDecisions = activeDecisions.slice(0, MAX_DECISIONS);
+  // Counted from the actionable rows actually listed, so duplicates, snoozed and routine reviews do not light the strip
+  const dueReviewCount = trimmedDecisions.filter(d => d.category === 'review_due' && isJarvisActionable(d)).length;
+  const readyExpCount = trimmedDecisions.filter(d => d.category === 'experiment_ready' && isJarvisActionable(d)).length;
 
   // 3. Review strip: shown when a review project is configured and registered, or something is due
   const reviewLaunch: JarvisReviewLaunch | undefined =
@@ -914,28 +936,51 @@ export function buildJarvisSnapshot(args: {
     args.config.plugins.map(p => [p.id, { pluginId: p.id, count: 0, tone: 'none' } as JarvisPluginBadge]),
   );
   for (const d of trimmedDecisions) {
-    if (!d.pluginId || quietPlugins.has(d.pluginId)) continue;
+    if (!d.pluginId || quietPlugins.has(d.pluginId) || !isJarvisActionable(d)) continue;
     const entry = pluginBadges[d.pluginId] ?? { pluginId: d.pluginId, count: 0, tone: 'none' };
     entry.count += 1;
     if (d.severity === 'urgent') entry.tone = 'danger';
-    else if (entry.tone !== 'danger') entry.tone = d.severity === 'warn' ? 'warn' : 'info';
+    else if (entry.tone !== 'danger') entry.tone = 'warn';
     pluginBadges[d.pluginId] = entry;
   }
 
-  // 6. Calm 1-Line Executive Headline
-  const interruptTotal =
+  // 6. Metrics strip: every card that reports numbers, quiet sources last
+  const pulse: JarvisPulseSource[] = args.cards
+    .filter(c => !c.degraded && (c.metrics?.length ?? 0) > 0)
+    .map(c => {
+      const src = findJarvisSource(args.config.jarvis, c);
+      return {
+        cardId: c.id,
+        sourceId: c.sourceId,
+        label: c.title,
+        metrics: c.metrics ?? [],
+        ...(c.updatedAt ? { updatedAt: c.updatedAt } : {}),
+        ...(src?.quiet ? { quiet: true } : {}),
+        ...(c.stale ? { stale: true } : {}),
+        ...(src?.pluginId ? { pluginId: src.pluginId } : {}),
+        ...(src?.pluginRoute ? { pluginRoute: src.pluginRoute } : {}),
+        ...(src?.pluginLabel ? { pluginLabel: src.pluginLabel } : {}),
+      };
+    })
+    .sort((a, b) => Number(Boolean(a.quiet)) - Number(Boolean(b.quiet)));
+
+  // 7. Calm 1-Line Executive Headline
+  const actionableTotal =
     args.pendingApprovalCount +
     args.missedScheduleCount +
     args.stalledRunCount +
+    args.orphanTaintedLockCount +
     args.needsYouTaskCount +
-    trimmedDecisions.length;
-  const attentionSites = launchpad.filter(s => s.needsAttention && s.liveState !== 'done').length;
+    trimmedDecisions.filter(isJarvisActionable).length;
+  const routineCount = trimmedDecisions.filter(d => !isJarvisActionable(d)).length;
+  const attentionSites = launchpad.filter(s => s.needsAttention && (s.liveState !== 'done' || s.checkpointDue)).length;
   const greenSites = launchpad.filter(s => !s.needsAttention && s.probeStatus === 'green').length;
-  const allClear = interruptTotal === 0 && attentionSites === 0;
+  const allClear = actionableTotal === 0 && attentionSites === 0;
 
   const parts: string[] = [];
-  if (interruptTotal > 0) parts.push(`${interruptTotal} 项待拍板/异常`);
+  if (actionableTotal > 0) parts.push(`${actionableTotal} 件要你处理`);
   if (attentionSites > 0) parts.push(`${attentionSites} 站待发车`);
+  if (routineCount > 0) parts.push(`${routineCount} 项例行`);
   if (greenSites > 0) parts.push(`其余 ${greenSites} 站探针全绿`);
   const headline =
     parts.length > 0 ? parts.join(' · ') : '今日全绿，暂无需要你拍板的事项';
@@ -943,6 +988,8 @@ export function buildJarvisSnapshot(args: {
   return {
     headline,
     allClear,
+    actionableTotal,
+    desktopOnlyTotal: args.stalledRunCount + args.orphanTaintedLockCount,
     decisions: trimmedDecisions,
     snoozedCount,
     launchpad,
@@ -951,6 +998,7 @@ export function buildJarvisSnapshot(args: {
     ...(reviewLaunch ? { reviewLaunch } : {}),
     study,
     pluginBadges,
+    pulse,
   };
 }
 
@@ -960,11 +1008,14 @@ export function projectJarvisForMobile(
   jarvis: JarvisSnapshot | undefined,
   mobilePlaybookIds: ReadonlySet<string>,
   scrub: (s: string | undefined) => string | undefined,
+  hiddenMissedCount: number,
 ): JarvisSnapshot | undefined {
   if (!jarvis) return undefined;
   return {
     headline: scrub(jarvis.headline) ?? '',
     allClear: jarvis.allClear,
+    actionableTotal: jarvis.actionableTotal,
+    desktopOnlyTotal: jarvis.desktopOnlyTotal + hiddenMissedCount,
     decisions: jarvis.decisions.map(d => ({
       id: d.id,
       source: d.source,
@@ -981,7 +1032,7 @@ export function projectJarvisForMobile(
       ...(d.launchLabel ? { launchLabel: scrub(d.launchLabel) } : {}),
       ...(d.liveState ? { liveState: d.liveState } : {}),
       ...(d.linkedTaskId ? { linkedTaskId: d.linkedTaskId } : {}),
-      // pluginId, pluginRoute, linkedSessionId intentionally omitted on mobile
+      // pluginId, pluginRoute, connectorId, linkedSessionId intentionally omitted on mobile
       updatedAt: d.updatedAt,
     })),
     snoozedCount: jarvis.snoozedCount,
@@ -996,6 +1047,7 @@ export function projectJarvisForMobile(
       ...(s.probeUpdatedAt ? { probeUpdatedAt: s.probeUpdatedAt } : {}),
       needsAttention: s.needsAttention,
       ...(s.attentionReason ? { attentionReason: scrub(s.attentionReason) } : {}),
+      ...(s.checkpointDue ? { checkpointDue: true } : {}),
       hasProbeScript: s.hasProbeScript,
       liveState: s.liveState,
       ...(s.linkedTaskId ? { linkedTaskId: s.linkedTaskId } : {}),
@@ -1028,6 +1080,6 @@ export function projectJarvisForMobile(
       ...(st.updatedAt ? { updatedAt: st.updatedAt } : {}),
       // plugin link / prompt omitted on mobile
     })),
-    // pluginBadges omitted on mobile
+    // pluginBadges / pulse omitted on mobile
   };
 }

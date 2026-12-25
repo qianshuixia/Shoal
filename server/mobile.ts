@@ -1734,7 +1734,7 @@ export function createMobileController(handlers: MobileHandlers) {
         assertDeviceAuthorized(device.id, 'any');
         const id = typeof body.id === 'string' ? body.id : '';
         const mode = body.mode === '4h' ? '4h' : 'tomorrow';
-        const snap = cockpit.snoozeJarvisDecision({ id, mode, source: 'mobile', actorId: device.id });
+        const snap = cockpit.snoozeJarvisDecision({ id, mode, severity: body.severity, source: 'mobile', actorId: device.id });
         return sendJson(res, 200, projectCockpitSnapshotForMobile(snap, mobileScrubber()));
       }
       if (method === 'DELETE' && pathname === '/api/cockpit/jarvis/snooze') {
@@ -1752,12 +1752,12 @@ export function createMobileController(handlers: MobileHandlers) {
             : [];
         const agent = typeof body.agent === 'string' ? body.agent : undefined;
         const forceOnLowQuota = body.forceOnLowQuota === true;
-        const maxConcurrency = typeof body.maxConcurrency === 'number' ? body.maxConcurrency : undefined;
         const out = cockpit.launchJarvisSite({
           projectIds,
           agent,
+          agents: body.agents,
+          launchKeys: body.launchKeys,
           forceOnLowQuota,
-          maxConcurrency,
           source: 'mobile',
           actorId: device.id,
         });

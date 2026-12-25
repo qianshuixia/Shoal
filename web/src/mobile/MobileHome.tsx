@@ -724,9 +724,7 @@ export function MobileHome({
                     [
                       'cockpit',
                       state.cockpit?.assistantName || '贾维斯',
-                      (state.cockpit?.pendingApprovals.length ?? 0) +
-                        (state.cockpit?.schedules.filter((s) => s.missed && !s.missed.dismissed).length ?? 0) +
-                        (state.cockpit?.jarvis?.decisions.length ?? 0),
+                      state.cockpit?.jarvis?.actionableTotal ?? 0,
                     ],
                   ] as const)
                 : []),

@@ -7,6 +7,9 @@ import {
   projectCockpitSnapshotForMobile,
   projectJarvisSiteLaunchForMobile,
 } from './cockpit.ts';
+import { loadCockpitConfig } from './cockpitConfig.ts';
+import { buildJarvisSnapshot, JarvisSiteProbeManager, JarvisSnoozeStore } from './cockpitJarvis.ts';
+import type { CockpitRunRecord } from './cockpitRuns.ts';
 import type { Project, SessionInfo, Task } from '../shared/protocol.ts';
 
 const tmpDirs: string[] = [];
@@ -53,7 +56,7 @@ function createDailyChecklistSite(
 }
 
 describe('Jarvis L0-L3 convergence, zombie filtering, one-click launch & mobile redaction', () => {
-  it('discovers daily-checklist sites, folds passive green sites, promotes ALERT to L1, supports snooze/unsnooze, enforces mutex + concurrency cap & redacts mobile', async () => {
+  it('discovers daily-checklist sites, folds passive green sites, promotes ALERT to L1, supports snooze/unsnooze, launches every site in one batch with a per-site mutex & redacts mobile', async () => {
     const root = makeTmpDir('shoal-jarvis-test-');
     const stateDir = path.join(root, 'state');
     const kbDir = path.join(root, 'knowledge-base');
@@ -316,25 +319,23 @@ describe('Jarvis L0-L3 convergence, zombie filtering, one-click launch & mobile 
     expect(afterUnsnooze.jarvis!.decisions.some(d => d.id === lbDecision.id)).toBe(true);
     expect(afterUnsnooze.jarvis!.snoozedCount).toBe(0);
 
-    // 6) One-click batch launch: concurrency cap (max 3) + single-target mutex (already_running)
+    // 6) One-click batch launch: every selected site starts at once + single-target mutex (already_running)
     const batch1 = ctrl.launchJarvisSite({
       projectIds: ['p-alert', 'p-w1', 'p-w2', 'p-w3'],
       agent: 'fake',
-      maxConcurrency: 3,
       source: 'desktop',
       actorId: 'desktop',
     });
-    expect(batch1.startedCount).toBe(3);
-    expect(batch1.queuedLimitCount).toBe(1);
+    expect(batch1.startedCount).toBe(4);
+    expect(batch1.failedCount).toBe(0);
     expect(tasks[0].title).toContain('每日巡检 · ');
     expect(tasks[0].prompt).toContain('INTRO-LINE');
     expect(tasks[0].prompt).toContain('RULES-LINE');
-    expect(batch1.results.find(r => r.projectId === 'p-w3')?.status).toBe('queued_limit');
+    expect(batch1.results.map(r => r.status)).toEqual(['started', 'started', 'started', 'started']);
 
     const relaunch = ctrl.launchJarvisSite({
       projectIds: ['p-alert'],
       agent: 'fake',
-      maxConcurrency: 3,
       source: 'desktop',
       actorId: 'desktop',
     });
@@ -342,7 +343,7 @@ describe('Jarvis L0-L3 convergence, zombie filtering, one-click launch & mobile 
     expect(relaunch.alreadyRunningCount).toBe(1);
     expect(relaunch.results[0].sessionId).toBeTruthy();
 
-    // 6b) review + idle live session STILL blocks same-site relaunch, while releasing concurrency slot for other sites!
+    // 6b) review + idle live session STILL blocks same-site relaunch
     const alertTask = tasks.find(t => t.projectId === 'p-alert')!;
     const alertSess = sessions.find(s => s.taskId === alertTask.id)!;
     alertTask.phase = 'review';
@@ -350,24 +351,22 @@ describe('Jarvis L0-L3 convergence, zombie filtering, one-click launch & mobile 
     const dupReviewIdle = ctrl.launchJarvisSite({
       projectIds: ['p-alert'],
       agent: 'fake',
-      maxConcurrency: 3,
       source: 'desktop',
       actorId: 'desktop',
     });
     expect(dupReviewIdle.startedCount).toBe(0);
     expect(dupReviewIdle.alreadyRunningCount).toBe(1);
 
-    // Meanwhile p-w3 CAN launch because review+idle no longer occupies the 3-slot active working concurrency budget
+    // Once that session has exited, the site can launch again even though the other three are still running
     alertSess.status = 'exited';
     const nextBatch = ctrl.launchJarvisSite({
-      projectIds: ['p-w3'],
+      projectIds: ['p-alert', 'p-w3'],
       agent: 'fake',
-      maxConcurrency: 3,
       source: 'desktop',
       actorId: 'desktop',
     });
     expect(nextBatch.startedCount).toBe(1);
-    expect(nextBatch.queuedLimitCount).toBe(0);
+    expect(nextBatch.alreadyRunningCount).toBe(1);
 
     // 6c) Mobile launch rejects non-discovered arbitrary projectId & redacts failed launch UNC error messages
     projects.push({ id: 'p-arbitrary', name: 'ArbitraryRepo', path: root, createdAt: fixedNow });
@@ -382,9 +381,7 @@ describe('Jarvis L0-L3 convergence, zombie filtering, one-click launch & mobile 
     const mobRedactedUnc = projectJarvisSiteLaunchForMobile({
       startedCount: 0,
       alreadyRunningCount: 0,
-      queuedLimitCount: 0,
       failedCount: 1,
-      maxConcurrency: 3,
       results: [{
         projectId: 'p-w1',
         projectName: 'WarnSite1',
@@ -415,6 +412,318 @@ describe('Jarvis L0-L3 convergence, zombie filtering, one-click launch & mobile 
     expect(mobLaunch.results[0].sessionId).toBeUndefined();
 
     await ctrl.shutdown();
+  });
+
+  it('counts only rows that need the user, exposes source metrics, and lets a broken connector be retried on desktop only', async () => {
+    const root = makeTmpDir('shoal-jarvis-pulse-');
+    const stateDir = path.join(root, 'state');
+    fs.mkdirSync(stateDir, { recursive: true });
+    const now = Date.parse('2026-12-20T10:00:00+08:00');
+    const okScript = path.join(root, 'ok.mjs');
+    fs.writeFileSync(okScript, `process.stdout.write(JSON.stringify({ version: 0, generatedAt: ${now}, cards: [{ id: 'posts', title: '发布', summary: 's', severity: 'warn', groupId: 'a', metrics: [{ label: '已发', value: '9' }], items: [{ title: '该更新了', tone: 'warn' }, { title: '周五排期', tone: 'neutral' }, { title: '例行检查', tone: 'neutral', dedupeKey: 'check' }, { title: '检查失败', tone: 'warn', dedupeKey: 'check' }] }] }));`);
+    const quietScript = path.join(root, 'quiet.mjs');
+    fs.writeFileSync(quietScript, `process.stdout.write(JSON.stringify({ version: 0, generatedAt: ${now}, cards: [{ id: 'aa-lib', title: '资料', summary: 's', severity: 'warn', groupId: 'a', metrics: [{ label: '条目', value: '3' }] }] }));`);
+    const badScript = path.join(root, 'bad.mjs');
+    fs.writeFileSync(badScript, 'process.stdout.write("{}");');
+    fs.writeFileSync(path.join(stateDir, 'cockpit.json'), JSON.stringify({
+      version: 1,
+      timezone: 'Asia/Shanghai',
+      assistant: { briefingAiEnabled: false },
+      plugins: [{ id: 'posts', name: '发布看板', url: 'http://127.0.0.1:9/' }],
+      jarvis: {
+        sources: [
+          { id: 'lib', sourceIds: ['lib'], quiet: true },
+          { id: 'posts', sourceIds: ['posts'], cardSeverities: ['warn'], pluginId: 'posts', pluginRoute: '#/p' },
+        ],
+      },
+      connectors: [
+        { id: 'lib', name: '资料', groupId: 'a', command: [process.execPath, quietScript], enabled: true },
+        { id: 'posts', name: '发布', groupId: 'a', command: [process.execPath, okScript], enabled: true },
+        { id: 'broken', name: '坏源', groupId: 'a', command: [process.execPath, badScript], enabled: true },
+      ],
+    }));
+    const HOUR = 3600_000;
+    const mk = (id: string, phase: Task['phase'], ageMs: number, status: SessionInfo['status']): [Task, SessionInfo] => [
+      { id, projectId: 'p', title: id, prompt: '', titleAuto: false, color: '#fff', agent: 'fake', phase, phaseSince: now - ageMs, sessionId: `s-${id}`, createdAt: now - ageMs },
+      { id: `s-${id}`, taskId: id, agent: 'fake', nativeSessionId: null, status, statusSince: now - ageMs, startedAt: now - ageMs, exitCode: null, cols: 80, rows: 24 },
+    ];
+    const pairs = [
+      mk('asking', 'active', HOUR, 'needs_you'), // counts
+      mk('delivered', 'review', HOUR, 'exited'), // counts
+      mk('old-delivery', 'review', 72 * HOUR, 'exited'), // backlog
+      mk('accepted', 'approved', HOUR, 'needs_you'), // finished; its idle prompt is not a to-do
+      mk('busy', 'active', HOUR, 'working'),
+    ];
+    const ctrl = createCockpitController({
+      stateDir,
+      getProjects: () => [{ id: 'p', name: 'P', path: root, createdAt: now }],
+      getTasks: () => pairs.map(x => x[0]),
+      getSessions: () => pairs.map(x => x[1]),
+      getQuotas: () => ({}),
+      getAvailableAgents: () => ['fake'],
+      getActiveSessions: () => [],
+      createTask: () => { throw new Error('unused'); },
+      broadcastCockpit: () => {},
+      now: () => now,
+      startTimers: false,
+    });
+    await ctrl.connectors.refreshAll({ force: true });
+    ctrl.locks.tryAcquireExclusiveLock({ lockKey: 'repo', runId: 'gone', now });
+    ctrl.locks.markLockTainted('repo', 'test', 'gone');
+    const snap = ctrl.snapshot();
+    const jarvis = snap.jarvis!;
+
+    // Same dedupeKey: the later alert replaces the routine row instead of being dropped
+    expect(jarvis.decisions.find(d => d.title === '检查失败')?.severity).toBe('warn');
+    expect(jarvis.decisions.some(d => d.title === '例行检查')).toBe(false);
+    // Clients need the expiry instant: nothing re-broadcasts the snapshot when a cache expires
+    const posts = snap.connectors.find(c => c.id === 'posts')!;
+    expect(posts.stale).toBe(false);
+    expect(posts.staleAt).toBeGreaterThan(posts.lastSuccessAt!);
+
+    expect(jarvis.decisions.map(d => [d.title, d.severity])).toEqual(expect.arrayContaining([['该更新了', 'warn'], ['周五排期', 'info']]));
+    expect(jarvis.decisions.at(-1)?.title).toBe('周五排期');
+    expect(jarvis.decisions.find(d => d.badge === '采集异常')?.connectorId).toBe('broken');
+    // 2 tasks + 该更新了 + 检查失败 + broken connector + orphan tainted lock; the routine item is named separately
+    expect(jarvis.actionableTotal).toBe(6);
+    expect(jarvis.desktopOnlyTotal).toBe(1); // the lock
+    expect(jarvis.allClear).toBe(false);
+    expect(jarvis.headline).toContain('6 件要你处理');
+    expect(jarvis.headline).toContain('1 项例行');
+    expect(jarvis.pluginBadges?.posts).toMatchObject({ count: 2, tone: 'warn' });
+    expect(jarvis.pulse?.map(p => p.cardId)).toEqual(['posts', 'aa-lib']); // quiet source last
+    expect(jarvis.pulse?.[0]).toMatchObject({ metrics: [{ label: '已发', value: '9' }], pluginId: 'posts', pluginRoute: '#/p' });
+    expect(jarvis.pulse?.[1].quiet).toBe(true);
+
+    const mob = projectCockpitSnapshotForMobile(snap, s => s).jarvis!;
+    expect(mob.pulse).toBeUndefined();
+    expect(mob.actionableTotal).toBe(6);
+    expect(mob.desktopOnlyTotal).toBe(1);
+    // A missed schedule whose playbook is not allowed on mobile is filtered out there, so it is named by count
+    const missed = { missedCount: 1, latestSlotKey: 'k', dismissed: false } as unknown as NonNullable<(typeof snap.schedules)[number]['missed']>;
+    const schedule = { id: 's1', name: 's1', cron: '0 9 * * *', playbookId: 'desk', playbookName: 'desk', groupId: 'a', enabled: true, misfirePolicy: 'skip', graceWindowSec: 0, missed } as (typeof snap.schedules)[number];
+    const mobMissed = projectCockpitSnapshotForMobile({ ...snap, schedules: [schedule] }, s => s);
+    expect(mobMissed.schedules).toEqual([]);
+    expect(mobMissed.jarvis!.desktopOnlyTotal).toBe(2);
+    expect(mob.decisions.every(d => d.connectorId === undefined)).toBe(true);
+    await ctrl.shutdown();
+  });
+
+  it('keeps card-level quiet sources silent when their connector fails, and brings a snoozed row back once it gets worse', async () => {
+    const root = makeTmpDir('shoal-jarvis-quiet-');
+    const stateDir = path.join(root, 'state');
+    fs.mkdirSync(stateDir, { recursive: true });
+    const now = Date.parse('2026-12-20T10:00:00+08:00');
+    const card = (id: string, items: unknown[] = []) => ({ id, title: id, summary: 's', severity: 'warn', groupId: 'a', items });
+    const write = (name: string, cards: unknown[] | null) =>
+      fs.writeFileSync(path.join(root, `${name}.mjs`), `process.stdout.write(${JSON.stringify(cards ? JSON.stringify({ version: 0, generatedAt: now, cards }) : '{}')});`);
+    const check = (tone: string) => [card('main', [{ title: '检查', tone, badge: '到期', category: 'review_due', dedupeKey: 'check' }])];
+    write('hushed', [card('lib')]);
+    write('mixed', [card('lib'), { ...card('extra'), updatedAt: now - 1000 }]);
+    write('newer', [card('extra')]); // wins the cross-source dedupe, leaving `mixed` with only its quiet card
+    write('work', check('neutral'));
+    const connector = (id: string) => ({ id, name: id, groupId: 'a', command: [process.execPath, path.join(root, `${id}.mjs`)], enabled: true });
+    fs.writeFileSync(path.join(stateDir, 'cockpit.json'), JSON.stringify({
+      version: 1,
+      timezone: 'Asia/Shanghai',
+      assistant: { briefingAiEnabled: false },
+      jarvis: { sources: [{ id: 'lib', cardIds: ['lib'], quiet: true }, { id: 'work', sourceIds: ['work'], cardSeverities: ['warn'] }] },
+      connectors: ['hushed', 'mixed', 'newer', 'work'].map(connector),
+    }));
+    const ctrl = createCockpitController({
+      stateDir,
+      getProjects: () => [],
+      getTasks: () => [],
+      getSessions: () => [],
+      getQuotas: () => ({}),
+      getAvailableAgents: () => ['fake'],
+      getActiveSessions: () => [],
+      createTask: () => { throw new Error('unused'); },
+      broadcastCockpit: () => {},
+      now: () => now,
+      startTimers: false,
+    });
+    const actor = { source: 'desktop', actorId: 'desktop' } as const;
+    await ctrl.connectors.refreshAll({ force: true });
+    const routine = ctrl.snapshot().jarvis!.decisions.find(d => d.title === '检查')!;
+    expect(routine.severity).toBe('info');
+    expect(ctrl.snapshot().cards.filter(c => c.id === 'extra').map(c => c.sourceId)).toEqual(['newer']);
+    expect(ctrl.snapshot().jarvis!.reviewLaunch).toBeUndefined(); // a routine review does not light the strip
+    const snoozed = ctrl.snoozeJarvisDecision({ id: routine.id, mode: '4h', ...actor }).jarvis!;
+    expect(snoozed.decisions.some(d => d.id === routine.id)).toBe(false);
+
+    write('hushed', null);
+    write('mixed', null);
+    write('work', check('warn'));
+    await ctrl.connectors.refreshAll({ force: true });
+    const after = ctrl.snapshot().jarvis!;
+    expect(after.decisions.filter(d => d.badge === '采集异常').map(d => d.connectorId)).toEqual(['mixed']);
+    expect(after.decisions.find(d => d.id === routine.id)?.severity).toBe('warn');
+    expect(after.reviewLaunch?.dueCount).toBe(1);
+    // A click on a screen still showing the routine row does not put off the alert that replaced it
+    const late = ctrl.snoozeJarvisDecision({ id: routine.id, mode: '4h', severity: 'info', ...actor }).jarvis!;
+    expect(late.decisions.some(d => d.id === routine.id)).toBe(true);
+    // Snoozed at its new level, it stays away and no longer lights the strip
+    const again = ctrl.snoozeJarvisDecision({ id: routine.id, mode: '4h', severity: 'warn', ...actor }).jarvis!;
+    expect(again.reviewLaunch).toBeUndefined();
+    expect(again.decisions.some(d => d.id === routine.id)).toBe(false);
+    await ctrl.shutdown();
+  });
+
+  it('keeps a site with a due checkpoint open after its daily run, but lets a plain warning rest', () => {
+    const root = makeTmpDir('shoal-jarvis-checkpoint-');
+    const now = Date.parse('2026-12-21T02:00:00Z');
+    const due = createDailyChecklistSite(root, 'due', '2026-12-21.json', {
+      overall_status: 'GREEN',
+      upcoming_checkpoints: [{ date: '2026-12-21', label: 'T+14 复盘', days_left: 0 }],
+    });
+    const plain = createDailyChecklistSite(root, 'plain', '2026-12-21.json', { overall_status: 'WARN', warnings: ['延迟'] });
+    const projects: Project[] = [
+      { id: 'due', name: 'Due', path: due, createdAt: now },
+      { id: 'plain', name: 'Plain', path: plain, createdAt: now },
+    ];
+    const config = loadCockpitConfig(path.join(root, 'state'));
+    const jarvis = buildJarvisSnapshot({
+      now,
+      timezone: 'Asia/Shanghai',
+      config,
+      projects,
+      tasks: [],
+      sessions: [],
+      projectLinks: {},
+      cards: [],
+      connectorCards: [],
+      playbooks: [],
+      allRuns: projects.map(p => ({ runId: p.id, projectId: p.id, playbookId: config.jarvis.daily.playbookId, status: 'succeeded', createdAt: now }) as CockpitRunRecord),
+      pendingApprovalCount: 0,
+      missedScheduleCount: 0,
+      stalledRunCount: 0,
+      orphanTaintedLockCount: 0,
+      needsYouTaskCount: 0,
+      probeManager: new JarvisSiteProbeManager({ onChange: () => {}, now: () => now }),
+      snoozeStore: new JarvisSnoozeStore(path.join(root, 'state')),
+    });
+    const byId = new Map(jarvis.launchpad.map(s => [s.projectId, s]));
+    expect(byId.get('due')).toMatchObject({ liveState: 'done', checkpointDue: true, attentionReason: '今日检查点到期' });
+    expect(byId.get('plain')?.liveState).toBe('done');
+    expect(byId.get('plain')?.checkpointDue).toBeUndefined();
+    expect(jarvis.headline).toContain('1 站待发车');
+    expect(jarvis.allClear).toBe(false);
+  });
+
+  it('launches each site with its own CLI, and starts nothing when any choice is invalid or low on quota', async () => {
+    const root = makeTmpDir('shoal-jarvis-pick-');
+    const stateDir = path.join(root, 'state');
+    fs.mkdirSync(stateDir, { recursive: true });
+    const now = Date.now();
+    const projects: Project[] = ['p-1', 'p-2', 'p-3'].map(id => ({ id, name: id, path: createDailyChecklistSite(root, id), createdAt: now }));
+    fs.writeFileSync(
+      path.join(stateDir, 'cockpit.json'),
+      JSON.stringify({
+        version: 1,
+        timezone: 'Asia/Shanghai',
+        playbooks: [
+          {
+            id: 'launch-daily-cli',
+            name: 'daily',
+            description: 'daily',
+            groupId: 'sites',
+            kind: 'cli_session',
+            riskLevel: 'write-local',
+            agent: 'fake',
+            model: 'fake-model',
+            allowMobile: true,
+            promptTemplate: 'run {{projectName}}',
+            paramsSchema: [{ name: 'projectId', label: '项目', type: 'projectId', required: true }],
+            quotaGuard: { agent: 'codex', maxUsedPercent: 90 },
+          },
+        ],
+      }),
+    );
+    const created: Record<string, unknown>[] = [];
+    const liveTasks: Task[] = [];
+    const liveSessions: SessionInfo[] = [];
+    let codexUsed = 95;
+    const pool = (label: string, usedPercent: number) => ({
+      at: now,
+      windows: [{ label: '5h', usedPercent, resetsAt: now + 3_600_000, pool: label, poolLabel: label, primary: true }],
+    });
+    const ctrl = createCockpitController({
+      stateDir,
+      getProjects: () => projects,
+      getQuotas: () => ({ codex: pool('Codex', codexUsed), agy: pool('Gemini', 99) }),
+      getAvailableAgents: () => ['fake', 'agy', 'codex'],
+      getActiveSessions: () => [],
+      getTasks: () => liveTasks,
+      getSessions: () => liveSessions,
+      createTask: body => {
+        created.push(body);
+        const id = String(created.length);
+        const task = { id: `t-${id}`, projectId: body.projectId, agent: body.agent, phase: 'active', sessionId: `s-${id}` } as unknown as Task;
+        const session = { id: `s-${id}`, taskId: `t-${id}`, agent: body.agent, status: 'working' } as unknown as SessionInfo;
+        liveTasks.push(task);
+        liveSessions.push(session);
+        return { task, session };
+      },
+      broadcastCockpit: () => {},
+      startTimers: false,
+    });
+    const launch = (input: { projectIds: string[]; agent?: string; agents?: unknown; launchKeys?: unknown; forceOnLowQuota?: boolean; actorId?: string }) =>
+      ctrl.launchJarvisSite({ source: 'mobile', actorId: 'mob-1', ...input });
+    try {
+      expect(() => launch({ projectIds: ['p-1', 'p-2'], agents: { 'p-2': 'nope' } })).toThrow(/nope/);
+      expect(() => launch({ projectIds: ['p-1', 'p-2'], agents: { 'p-2': 7 } })).toThrow(/Agent/);
+      expect(() => launch({ projectIds: ['p-1'], agents: ['codex'] })).toThrow(/格式/);
+      expect(() => launch({ projectIds: ['p-1'], agents: { 'p-1': '' } })).toThrow(/Agent/);
+      expect(() => launch({ projectIds: ['p-1'], agents: { 'p-1': 'fake', 'p-2': 'fake' } })).toThrow(/格式/); // not in this launch
+      expect(() => launch({ projectIds: ['p-1'], launchKeys: { 'p-1': 'short' } })).toThrow(/发车标识/);
+      expect(() => launch({ projectIds: ['p-1'], launchKeys: { 'p-2': 'launch-key-0001' } })).toThrow(/格式/);
+      // Every low pool is named at once, and the healthy site waits with the others
+      expect(() => launch({ projectIds: ['p-1', 'p-2', 'p-3'], agents: { 'p-2': 'codex', 'p-3': 'agy' } })).toThrow(/Codex.*Gemini/);
+      expect(created).toHaveLength(0);
+
+      codexUsed = 10;
+      const out = launch({ projectIds: ['p-1', 'p-2', 'p-3'], agent: 'agy', agents: { 'p-1': 'fake', 'p-2': 'codex' }, forceOnLowQuota: true });
+      expect(out.results.map(r => [r.projectId, r.agent, r.status])).toEqual([
+        ['p-1', 'fake', 'started'],
+        ['p-2', 'codex', 'started'],
+        ['p-3', 'agy', 'started'], // not listed: the batch default
+      ]);
+      expect(created.map(b => [b.projectId, b.agent, b.model])).toEqual([
+        ['p-1', 'fake', 'fake-model'],
+        ['p-2', 'codex', undefined], // the playbook model belongs to another CLI
+        ['p-3', 'agy', undefined],
+      ]);
+
+      // The response got lost and the sessions finished meanwhile: the same launch key must not open a second one
+      const finishAll = () => {
+        for (const t of liveTasks) t.phase = 'approved';
+        for (const s of liveSessions) s.status = 'exited';
+      };
+      finishAll();
+      const keys = { 'p-1': 'launch-key-0001', 'p-2': 'launch-key-0002' };
+      expect(launch({ projectIds: ['p-1'], agent: 'fake', launchKeys: { 'p-1': keys['p-1'] } }).startedCount).toBe(1);
+      expect(launch({ projectIds: ['p-1'], agent: 'codex', launchKeys: { 'p-1': keys['p-1'] } }).results[0]).toMatchObject({ agent: 'fake', status: 'already_running' });
+      finishAll();
+      expect(created).toHaveLength(4);
+      codexUsed = 95;
+      // Now picked with a low CLI: a site that already started needs no quota
+      const retry = launch({ projectIds: ['p-1', 'p-2'], agents: { 'p-1': 'codex', 'p-2': 'fake' }, launchKeys: keys });
+      expect(retry.results.map(r => [r.projectId, r.agent, r.status, r.taskId])).toEqual([
+        ['p-1', 'fake', 'already_running', 't-4'], // reports the CLI that really ran
+        ['p-2', 'fake', 'started', 't-5'],
+      ]);
+      expect(created).toHaveLength(5);
+
+      // A new launch on purpose, or the same key from another device, still starts
+      finishAll();
+      expect(launch({ projectIds: ['p-1'], agent: 'fake', launchKeys: { 'p-1': 'launch-key-0003' } }).startedCount).toBe(1);
+      finishAll();
+      expect(launch({ projectIds: ['p-1'], agent: 'fake', launchKeys: { 'p-1': 'launch-key-0003' }, actorId: 'mob-2' }).startedCount).toBe(1);
+      expect(JSON.stringify(ctrl.snapshot())).not.toContain('launch-key-');
+    } finally {
+      await ctrl.shutdown();
+    }
   });
 
   it('fails closed on mobile launchJarvisSite when launch-daily-cli is absent or is a read-only script, and blocks untrusted probe scripts', async () => {
